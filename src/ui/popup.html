@@ -1,0 +1,427 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>忘筌 · VoidInput</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-muted: #f1f5f9;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --text-muted: #64748b;
+      --accent: #4338ca;
+      --accent-soft: rgba(67, 56, 202, 0.1);
+      --ok: #059669;
+      --ok-soft: rgba(5, 150, 105, 0.12);
+      --warn: #d97706;
+      --warn-soft: rgba(217, 119, 6, 0.12);
+      --off: #64748b;
+      --off-soft: rgba(100, 116, 139, 0.12);
+      --shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1020;
+        --surface: #131b2e;
+        --surface-muted: #1b253d;
+        --border: #25324d;
+        --text: #f1f5f9;
+        --text-muted: #94a3b8;
+        --accent: #818cf8;
+        --accent-soft: rgba(129, 140, 248, 0.16);
+        --ok: #34d399;
+        --ok-soft: rgba(52, 211, 153, 0.14);
+        --warn: #fbbf24;
+        --warn-soft: rgba(251, 191, 36, 0.14);
+        --off: #94a3b8;
+        --off-soft: rgba(148, 163, 184, 0.14);
+        --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      width: 348px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+      font-size: 13px;
+      line-height: 1.45;
+      padding: 14px;
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .brand-icon {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      flex-shrink: 0;
+    }
+
+    .brand-title {
+      font-size: 15px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .mode-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+      background: var(--off-soft);
+      color: var(--off);
+    }
+
+    .mode-pill[data-mode="active"] {
+      background: var(--ok-soft);
+      color: var(--ok);
+    }
+
+    .mode-pill[data-mode="bypassed"] {
+      background: var(--warn-soft);
+      color: var(--warn);
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      box-shadow: var(--shadow);
+      margin-bottom: 10px;
+    }
+
+    .scope-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .scope-meta {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .scope-tags {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 4px;
+    }
+
+    .tag {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-size: 10.5px;
+      font-weight: 600;
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .scope-key {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11.5px;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .scope-title {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-top: 2px;
+    }
+
+    .switch {
+      position: relative;
+      display: inline-block;
+      width: 42px;
+      height: 24px;
+      flex-shrink: 0;
+    }
+
+    .switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+
+    .slider {
+      position: absolute;
+      inset: 0;
+      cursor: pointer;
+      background: var(--border);
+      border-radius: 999px;
+      transition: background 0.18s ease;
+    }
+
+    .slider::before {
+      content: "";
+      position: absolute;
+      width: 18px;
+      height: 18px;
+      left: 3px;
+      top: 3px;
+      border-radius: 50%;
+      background: #ffffff;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+      transition: transform 0.18s ease;
+    }
+
+    .switch input:checked + .slider {
+      background: var(--accent);
+    }
+
+    .switch input:checked + .slider::before {
+      transform: translateX(18px);
+    }
+
+    .switch input:disabled + .slider {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .stat-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 11px;
+      box-shadow: var(--shadow);
+    }
+
+    .stat-label {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-bottom: 3px;
+    }
+
+    .stat-value {
+      font-size: 13px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--off);
+      flex-shrink: 0;
+    }
+
+    .dot[data-state="ok"] {
+      background: var(--ok);
+    }
+
+    .dot[data-state="warn"] {
+      background: var(--warn);
+    }
+
+    .stat-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-top: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .notice {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      background: var(--surface-muted);
+      border-radius: 8px;
+      padding: 7px 9px;
+      margin-top: 8px;
+    }
+
+    .actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    button {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 550;
+      border-radius: 9px;
+      padding: 8px 10px;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    button:hover {
+      background: var(--surface-muted);
+    }
+
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    button.primary:hover {
+      filter: brightness(1.06);
+    }
+
+    .tips-drawer {
+      margin-top: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 11px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .tips-drawer[hidden] {
+      display: none;
+    }
+
+    .tips-drawer h3 {
+      margin: 0 0 6px;
+      font-size: 12px;
+      color: var(--text);
+    }
+
+    .tips-drawer ul {
+      margin: 0;
+      padding-left: 16px;
+    }
+
+    .tips-drawer li + li {
+      margin-top: 4px;
+    }
+
+    kbd {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 10.5px;
+      padding: 1px 4px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--surface-muted);
+      color: var(--text);
+    }
+  </style>
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <img class="brand-icon" src="icons/icon32.png" alt="忘筌" />
+      <div>
+        <div class="brand-title">忘筌 · VoidInput</div>
+        <div class="brand-sub">无选词框小鹤双拼与英文语义混输</div>
+      </div>
+    </div>
+    <span id="modePill" class="mode-pill" data-mode="inactive">检测中</span>
+  </header>
+
+  <section class="card">
+    <div class="scope-row">
+      <div class="scope-meta">
+        <div class="scope-tags">
+          <span id="scopeKindTag" class="tag">当前作用域</span>
+          <span id="scopeHint" class="brand-sub">仅记忆此网页/PWA</span>
+        </div>
+        <div id="scopeKeyText" class="scope-key">加载中...</div>
+        <div id="pageTitleText" class="scope-title"></div>
+      </div>
+      <label class="switch" title="切换当前网页或 PWA 的忘筌输入法状态">
+        <input id="toggleSwitch" type="checkbox" />
+        <span class="slider"></span>
+      </label>
+    </div>
+    <div id="scopeNotice" class="notice" hidden></div>
+  </section>
+
+  <section class="stats-grid">
+    <div class="stat-box">
+      <div class="stat-label">网页感知热词 (L0)</div>
+      <div class="stat-value">
+        <span id="hotwordCount">0</span>
+        <span class="brand-sub">个词条</span>
+      </div>
+      <div id="hotwordDetail" class="stat-sub">自动提取页面专有词</div>
+    </div>
+
+    <div class="stat-box">
+      <div class="stat-label">AI 自愈后端 (L2)</div>
+      <div class="stat-value">
+        <span id="backendDot" class="dot"></span>
+        <span id="backendLabel">检测中</span>
+      </div>
+      <div id="backendDetail" class="stat-sub">等待连接检查</div>
+    </div>
+  </section>
+
+  <footer class="actions">
+    <button id="openOptionsBtn" class="primary" type="button">全局设置</button>
+    <button id="toggleTipsBtn" type="button">测试场与快捷键</button>
+  </footer>
+
+  <section id="tipsDrawer" class="tips-drawer" hidden>
+    <h3>本地测试场与交互提示</h3>
+    <ul>
+      <li><strong>快捷键切换：</strong>轻按 <kbd>Shift</kbd> 或按 <kbd>Alt+Shift+V</kbd> / <kbd>Ctrl+Space</kbd> 独立切换当前网页或 PWA 的中/英状态。</li>
+      <li><strong>1% 驻留微调：</strong>发现错字时按 <kbd>←</kbd> / <kbd>→</kbd> 定位分词，再按 <kbd>↑</kbd> / <kbd>↓</kbd> 切换候选。</li>
+      <li><strong>本地测试场：</strong>在浏览器打开仓库根目录的 <code>playground/index.html</code>（建议允许扩展访问文件 URL，或使用 <code>npx vite</code> / 本地静态服务），即可在真实 GitHub PR / Slack / 法务卡片场景中测试混输。</li>
+    </ul>
+  </section>
+
+  <script src="popup.js"></script>
+</body>
+</html>

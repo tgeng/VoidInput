@@ -1,0 +1,627 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>忘筌 · VoidInput 设置</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-muted: #f1f5f9;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --text-muted: #64748b;
+      --accent: #4338ca;
+      --accent-soft: rgba(67, 56, 202, 0.1);
+      --ok: #059669;
+      --ok-soft: rgba(5, 150, 105, 0.12);
+      --warn: #d97706;
+      --warn-soft: rgba(217, 119, 6, 0.12);
+      --danger: #dc2626;
+      --danger-soft: rgba(220, 38, 38, 0.1);
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1020;
+        --surface: #131b2e;
+        --surface-muted: #1b253d;
+        --border: #25324d;
+        --text: #f1f5f9;
+        --text-muted: #94a3b8;
+        --accent: #818cf8;
+        --accent-soft: rgba(129, 140, 248, 0.16);
+        --ok: #34d399;
+        --ok-soft: rgba(52, 211, 153, 0.14);
+        --warn: #fbbf24;
+        --warn-soft: rgba(251, 191, 36, 0.14);
+        --danger: #f87171;
+        --danger-soft: rgba(248, 113, 113, 0.14);
+        --shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+      font-size: 14px;
+      line-height: 1.55;
+    }
+
+    .container {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 28px 20px 56px;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand img {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .brand p {
+      margin: 2px 0 0;
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+
+    .save-badge {
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--ok-soft);
+      color: var(--ok);
+      opacity: 0;
+      transition: opacity 0.2s ease;
+    }
+
+    .save-badge.visible {
+      opacity: 1;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+      margin-bottom: 18px;
+      box-shadow: var(--shadow);
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .card-title {
+      margin: 0;
+      font-size: 15.5px;
+      font-weight: 650;
+    }
+
+    .card-desc {
+      margin: 2px 0 0;
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+
+    .field-list {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .field-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+
+    .field-row:first-child {
+      padding-top: 0;
+      border-top: none;
+    }
+
+    .field-info {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .field-label {
+      font-weight: 600;
+      font-size: 13.5px;
+    }
+
+    .field-help {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    select,
+    input[type="text"],
+    input[type="number"],
+    textarea {
+      font: inherit;
+      font-size: 13px;
+      color: var(--text);
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 10px;
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+
+    select:focus,
+    input[type="text"]:focus,
+    input[type="number"]:focus,
+    textarea:focus {
+      border-color: var(--accent);
+    }
+
+    select {
+      min-width: 210px;
+    }
+
+    input[type="text"] {
+      width: 260px;
+    }
+
+    input[type="number"] {
+      width: 110px;
+    }
+
+    textarea {
+      width: 100%;
+      min-height: 112px;
+      resize: vertical;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      line-height: 1.5;
+    }
+
+    .switch {
+      position: relative;
+      display: inline-block;
+      width: 44px;
+      height: 24px;
+      flex-shrink: 0;
+    }
+
+    .switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+
+    .slider {
+      position: absolute;
+      inset: 0;
+      cursor: pointer;
+      background: var(--border);
+      border-radius: 999px;
+      transition: background 0.18s ease;
+    }
+
+    .slider::before {
+      content: "";
+      position: absolute;
+      width: 18px;
+      height: 18px;
+      left: 3px;
+      top: 3px;
+      border-radius: 50%;
+      background: #ffffff;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+      transition: transform 0.18s ease;
+    }
+
+    .switch input:checked + .slider {
+      background: var(--accent);
+    }
+
+    .switch input:checked + .slider::before {
+      transform: translateX(20px);
+    }
+
+    button {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface-muted);
+      color: var(--text);
+      font: inherit;
+      font-size: 13px;
+      font-weight: 550;
+      border-radius: 8px;
+      padding: 7px 13px;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    button:hover {
+      border-color: var(--accent);
+    }
+
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    button.danger {
+      color: var(--danger);
+      background: var(--danger-soft);
+      border-color: transparent;
+    }
+
+    button.danger:hover {
+      border-color: var(--danger);
+    }
+
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .status-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-top: 14px;
+    }
+
+    .status-card {
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 12.5px;
+    }
+
+    .status-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 600;
+      margin-bottom: 4px;
+    }
+
+    .pill {
+      display: inline-block;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--warn-soft);
+      color: var(--warn);
+    }
+
+    .pill.ok {
+      background: var(--ok-soft);
+      color: var(--ok);
+    }
+
+    .status-detail {
+      color: var(--text-muted);
+      font-size: 12px;
+      word-break: break-word;
+    }
+
+    .row-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-top: 10px;
+      justify-content: flex-end;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    th,
+    td {
+      text-align: left;
+      padding: 10px 8px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+
+    th {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      word-break: break-all;
+    }
+
+    .pwa-badge {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-size: 10.5px;
+      font-weight: 600;
+      background: var(--accent-soft);
+      color: var(--accent);
+      margin-left: 6px;
+    }
+
+    .empty-state {
+      text-align: center;
+      padding: 24px 12px;
+      color: var(--text-muted);
+      font-size: 13px;
+    }
+
+    @media (max-width: 640px) {
+      .field-row {
+        flex-direction: column;
+        align-items: flex-start;
+      }
+
+      .status-grid {
+        grid-template-columns: 1fr;
+      }
+
+      select,
+      input[type="text"] {
+        width: 100%;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <header class="topbar">
+      <div class="brand">
+        <img src="icons/icon48.png" alt="忘筌" />
+        <div>
+          <h1>忘筌 · VoidInput 设置</h1>
+          <p>管理双拼混输偏好、端侧小模型自愈后端、个人热词与单站点/PWA 独立状态记忆</p>
+        </div>
+      </div>
+      <span id="saveBadge" class="save-badge">已保存</span>
+    </header>
+
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">输入与交互偏好</h2>
+          <p class="card-desc">调整默认启用行为、切换热键、光标微提示样式与排版规则</p>
+        </div>
+      </div>
+
+      <div class="field-list">
+        <div class="field-row">
+          <div class="field-info">
+            <div class="field-label">新网页 / PWA 默认启用忘筌</div>
+            <div class="field-help">未单独记忆状态的页面将采用此默认值；密码框始终自动绕过。</div>
+          </div>
+          <label class="switch">
+            <input id="defaultActive" type="checkbox" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="field-row">
+          <div class="field-info">
+            <div class="field-label">主切换热键</div>
+            <div class="field-help">仅切换当前网页或独立 PWA 的中/英文混输状态。</div>
+          </div>
+          <select id="toggleHotkey">
+            <option value="shift-tap">Shift 轻按 (shift-tap)</option>
+            <option value="ctrl-space">Ctrl+Space</option>
+            <option value="alt-shift-v">Alt+Shift+V</option>
+          </select>
+        </div>
+
+        <div class="field-row">
+          <div class="field-info">
+            <div class="field-label">备用切换热键</div>
+            <div class="field-help">当网站拦截主热键时，可同时使用备用组合键切换。</div>
+          </div>
+          <select id="secondaryHotkey">
+            <option value="ctrl-space">Ctrl+Space</option>
+            <option value="alt-shift-v">Alt+Shift+V</option>
+            <option value="shift-tap">Shift 轻按 (shift-tap)</option>
+          </select>
+        </div>
+
+        <div class="field-row">
+          <div class="field-info">
+            <div class="field-label">光标伴随呼吸微提示样式</div>
+            <div class="field-help">保持零选词框的极简感知：切换瞬态微胶囊 + 光标微标。</div>
+          </div>
+          <select id="caretIndicatorStyle">
+            <option value="pill-dot">微胶囊+底脚微点</option>
+            <option value="pill-caret-color">微胶囊+光标着色</option>
+            <option value="pill-only">仅瞬态微胶囊</option>
+          </select>
+        </div>
+
+        <div class="field-row">
+          <div class="field-info">
+            <div class="field-label">中英文混排自动空格</div>
+            <div class="field-help">在汉字与英文单词之间自动补充一个半角空格（如「用 React 重构」）。</div>
+          </div>
+          <label class="switch">
+            <input id="autoSpaceCjkLatin" type="checkbox" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="field-row">
+          <div class="field-info">
+            <div class="field-label">中文标点自动转换</div>
+            <div class="field-help">中文语境下将常用半角标点自动映射为全角标点（如 ， 。 ？ ！ ： ）。</div>
+          </div>
+          <label class="switch">
+            <input id="autoPunctuation" type="checkbox" />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">端侧 AI 自愈后端 (Layer 2)</h2>
+          <p class="card-desc">用于短句停顿后的同音词与中英双语同形词（如 name / code / ui）双向异步纠偏</p>
+        </div>
+        <button id="checkBackendBtn" class="primary" type="button">检测后端连通性</button>
+      </div>
+
+      <div class="field-list">
+        <div class="field-row">
+          <div class="field-info">
+            <div class="field-label">推理后端选择</div>
+            <div class="field-help">「自动」模式优先使用 Chrome 内置 Gemini Nano，其次本地 Ollama，最后回退本地启发式。</div>
+          </div>
+          <select id="aiBackend">
+            <option value="auto">自动（内置 AI → Ollama → 启发式）</option>
+            <option value="chrome-builtin">Chrome 内置 AI (Gemini Nano)</option>
+            <option value="ollama">本地 Ollama</option>
+            <option value="heuristic">仅本地启发式</option>
+          </select>
+        </div>
+
+        <div class="field-row">
+          <div class="field-info">
+            <div class="field-label">Ollama 服务地址</div>
+            <div class="field-help">默认 <code>http://127.0.0.1:11434</code>（确保 Ollama 已开启本地访问权限）。</div>
+          </div>
+          <input id="ollamaUrl" type="text" placeholder="http://127.0.0.1:11434" />
+        </div>
+
+        <div class="field-row">
+          <div class="field-info">
+            <div class="field-label">Ollama 模型名称</div>
+            <div class="field-help">推荐使用低延迟小参数模型，如 <code>qwen2.5:0.5b</code> 或 <code>qwen2.5:1.5b</code>。</div>
+          </div>
+          <input id="ollamaModel" type="text" placeholder="qwen2.5:0.5b" />
+        </div>
+
+        <div class="field-row">
+          <div class="field-info">
+            <div class="field-label">异步自愈防抖延迟 (ms)</div>
+            <div class="field-help">停顿多少毫秒后触发 Layer 2 语义重排，默认 150ms。</div>
+          </div>
+          <input id="rescoreDelayMs" type="number" min="50" max="1000" step="10" />
+        </div>
+      </div>
+
+      <div class="status-grid">
+        <div class="status-card">
+          <div class="status-head">
+            <span>Chrome 内置 AI (Gemini Nano)</span>
+            <span id="chromeAiBadge" class="pill">未检测</span>
+          </div>
+          <div id="chromeAiDetail" class="status-detail">点击右上角「检测后端连通性」查看可用性</div>
+        </div>
+
+        <div class="status-card">
+          <div class="status-head">
+            <span>本地 Ollama 服务</span>
+            <span id="ollamaBadge" class="pill">未检测</span>
+          </div>
+          <div id="ollamaDetail" class="status-detail">点击右上角「检测后端连通性」测试连通状态</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">个人常驻热词表</h2>
+          <p class="card-desc">每行一个词条（支持中文专有名词或保留大小写的英文术语，如「忘筌」「VoidInput」「TypeScript」），将与网页提取热词合并加权。</p>
+        </div>
+      </div>
+      <textarea id="customHotwords" placeholder="每行输入一个热词，例如：&#10;忘筌&#10;VoidInput&#10;Kubernetes&#10;代码审查"></textarea>
+      <div class="row-actions">
+        <button id="saveHotwordsBtn" class="primary" type="button">保存热词表</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">站点 / 独立 PWA 状态记忆</h2>
+          <p class="card-desc">每个域名与独立安装 PWA 窗口（<code>pwa://...</code>）均各自独立记忆启用状态，互不串扰。</p>
+        </div>
+        <button id="refreshSitesBtn" type="button">刷新列表</button>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>作用域 (AppScopeKey)</th>
+              <th>页面标题</th>
+              <th>状态</th>
+              <th>更新时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="siteStatesBody"></tbody>
+        </table>
+      </div>
+      <div id="siteStatesEmpty" class="empty-state" hidden>
+        暂无已记录的站点或 PWA 状态。切换任意网页的输入法状态后，这里将自动出现对应记录。
+      </div>
+    </section>
+  </main>
+
+  <script src="options.js"></script>
+</body>
+</html>

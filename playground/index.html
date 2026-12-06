@@ -1,0 +1,648 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>忘筌 · VoidInput 本地综合测试场</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-muted: #f1f5f9;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --text-muted: #64748b;
+      --accent: #4338ca;
+      --accent-soft: rgba(67, 56, 202, 0.1);
+      --ok: #059669;
+      --ok-soft: rgba(5, 150, 105, 0.12);
+      --warn: #d97706;
+      --warn-soft: rgba(217, 119, 6, 0.12);
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1020;
+        --surface: #131b2e;
+        --surface-muted: #1b253d;
+        --border: #25324d;
+        --text: #f1f5f9;
+        --text-muted: #94a3b8;
+        --accent: #818cf8;
+        --accent-soft: rgba(129, 140, 248, 0.16);
+        --ok: #34d399;
+        --ok-soft: rgba(52, 211, 153, 0.14);
+        --warn: #fbbf24;
+        --warn-soft: rgba(251, 191, 36, 0.14);
+        --shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+      font-size: 14px;
+      line-height: 1.6;
+    }
+
+    .page {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 28px 20px 64px;
+    }
+
+    .hero {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 24px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .hero h1 {
+      margin: 0;
+      font-size: 24px;
+      font-weight: 750;
+      letter-spacing: -0.02em;
+    }
+
+    .hero p {
+      margin: 6px 0 0;
+      color: var(--text-muted);
+      max-width: 720px;
+    }
+
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .badge.ok {
+      background: var(--ok-soft);
+      color: var(--ok);
+    }
+
+    .badge.warn {
+      background: var(--warn-soft);
+      color: var(--warn);
+    }
+
+    .section-title {
+      margin: 26px 0 12px;
+      font-size: 16px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .section-sub {
+      margin: -6px 0 14px;
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+
+    .context-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      box-shadow: var(--shadow);
+    }
+
+    .ctx-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+
+    .ctx-tag {
+      font-size: 11.5px;
+      font-weight: 650;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--surface-muted);
+      color: var(--accent);
+    }
+
+    .ctx-card h3 {
+      margin: 0 0 6px;
+      font-size: 14.5px;
+      font-weight: 650;
+    }
+
+    .ctx-card p {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 10px;
+    }
+
+    .chip {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+
+    .layout-two {
+      display: grid;
+      grid-template-columns: 1.25fr 0.95fr;
+      gap: 18px;
+      align-items: start;
+    }
+
+    .input-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .field-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+
+    .field-title {
+      font-weight: 650;
+      font-size: 14px;
+    }
+
+    .field-tag {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      background: var(--surface-muted);
+      padding: 2px 8px;
+      border-radius: 6px;
+    }
+
+    input[type="text"],
+    input[type="password"],
+    textarea,
+    .rich-editor {
+      width: 100%;
+      font: inherit;
+      font-size: 14.5px;
+      line-height: 1.65;
+      color: var(--text);
+      background: var(--surface-muted);
+      border: 1.5px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    input[type="text"]:focus,
+    input[type="password"]:focus,
+    textarea:focus,
+    .rich-editor:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+
+    textarea {
+      min-height: 104px;
+      resize: vertical;
+    }
+
+    .rich-editor {
+      min-height: 128px;
+    }
+
+    .rich-editor code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+
+    .react-mirror {
+      margin-top: 8px;
+      padding: 9px 11px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px dashed var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: var(--text-muted);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .phrase-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .phrase-item {
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+    }
+
+    .phrase-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 4px;
+    }
+
+    .phrase-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--accent);
+      word-break: break-all;
+    }
+
+    .phrase-expected {
+      font-size: 13.5px;
+      font-weight: 600;
+    }
+
+    .phrase-note {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    button.mini-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font: inherit;
+      font-size: 11.5px;
+      font-weight: 600;
+      border-radius: 6px;
+      padding: 3px 8px;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    button.mini-btn:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    kbd {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--surface-muted);
+    }
+
+    @media (max-width: 900px) {
+      .context-grid,
+      .layout-two {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header class="hero">
+      <div>
+        <h1>忘筌 · VoidInput 本地综合测试场</h1>
+        <p>
+          本页面内置真实语义上下文卡片与五类经典输入控件，用于验证 <strong>Layer 0 网页热词提取</strong>、
+          <strong>Layer 1 小鹤双拼 + 英文零选词框联机解码</strong>、<strong>Layer 2 端侧小模型异步自愈</strong>，
+          以及 <strong>Layer 3 零 DOM 污染光标提示与密码框自动绕过</strong>。
+        </p>
+      </div>
+      <div class="badge-row">
+        <span class="badge">轻按 Shift / Alt+Shift+V 切换中英</span>
+        <span class="badge ok">← → ↑ ↓ 1% 驻留微调</span>
+        <span class="badge warn">Esc 退回原始键位</span>
+      </div>
+    </header>
+
+    <h2 class="section-title">一、Layer 0 网页上下文语境卡片（真实 DOM 热词源）</h2>
+    <p class="section-sub">
+      以下三张卡片直接存在于当前页面 DOM 中，忘筌会自动从中提取英文大小写专有词与中文领域高频词注入当前会话词表。
+    </p>
+
+    <section class="context-grid" aria-label="网页上下文热词来源">
+      <article class="card ctx-card">
+        <div class="ctx-head">
+          <span class="ctx-tag">GitHub PR #428</span>
+          <span class="field-tag">代码评审语境</span>
+        </div>
+        <h3>feat: 基于 WebGPU 与 Chromium Prompt API 优化端侧增量解码</h3>
+        <p>
+          本次合并请求在 <code>VoidInput</code> 的 <code>ServiceWorker</code> 中重构了异步重排队列，
+          修复了 <code>TypeScript</code> 严格模式下受控组件的光标漂移问题，并将热词提取耗时压降至 4ms 以内。
+        </p>
+        <div class="chips">
+          <span class="chip">VoidInput</span>
+          <span class="chip">TypeScript</span>
+          <span class="chip">WebGPU</span>
+          <span class="chip">ServiceWorker</span>
+          <span class="chip">端侧推理</span>
+          <span class="chip">增量解码</span>
+        </div>
+      </article>
+
+      <article class="card ctx-card">
+        <div class="ctx-head">
+          <span class="ctx-tag">Slack #dev-release</span>
+          <span class="field-tag">工程群聊语境</span>
+        </div>
+        <h3>今日灰度发布与线上延迟排查同步</h3>
+        <p>
+          请在提交 <code>hotfix</code> 前先执行 <code>rebase</code> 并完成代码审查。
+          当前生产环境接口 P99 latency 稳定在 18ms，注意观察 React 受控输入框中的字符同步日志。
+        </p>
+        <div class="chips">
+          <span class="chip">React</span>
+          <span class="chip">hotfix</span>
+          <span class="chip">rebase</span>
+          <span class="chip">latency</span>
+          <span class="chip">灰度发布</span>
+          <span class="chip">代码审查</span>
+        </div>
+      </article>
+
+      <article class="card ctx-card">
+        <div class="ctx-head">
+          <span class="ctx-tag">法务邮件 · NDA-2026</span>
+          <span class="field-tag">商务法务语境</span>
+        </div>
+        <h3>关于双方保密协议（NDA）及知识产权归属条款修订意见</h3>
+        <p>
+          甲方与乙方就技术授权范围、不可抗力免责条款及争议仲裁条款达成一致，请于周五前确认附件修订稿中的违约金上限表述。
+        </p>
+        <div class="chips">
+          <span class="chip">保密协议</span>
+          <span class="chip">知识产权</span>
+          <span class="chip">不可抗力</span>
+          <span class="chip">仲裁条款</span>
+          <span class="chip">NDA</span>
+        </div>
+      </article>
+    </section>
+
+    <h2 class="section-title">二、多形态输入控件测试区</h2>
+    <section class="layout-two">
+      <div class="input-stack">
+        <div class="card">
+          <div class="field-header">
+            <span class="field-title">1. 标准单行文本输入框 (&lt;input type="text"&gt;)</span>
+            <span class="field-tag">基础单行输入</span>
+          </div>
+          <input
+            id="plainInput"
+            type="text"
+            placeholder="点击此处，用小鹤双拼+英文直接输入，如：womfysreactisgzlevggeui"
+            autocomplete="off"
+          />
+        </div>
+
+        <div class="card">
+          <div class="field-header">
+            <span class="field-title">2. 多行文本域 (&lt;textarea&gt;)</span>
+            <span class="field-tag">长句 / 回车换行 / 标点</span>
+          </div>
+          <textarea
+            id="multilineTextarea"
+            placeholder="试试连续输入多句话、逗号句号自动转全角，或输入 vegecodeyzbug 测试英文混排..."
+          ></textarea>
+        </div>
+
+        <div class="card">
+          <div class="field-header">
+            <span class="field-title">3. 模拟 React 受控输入框 (Controlled Input)</span>
+            <span class="field-tag">检验状态同步与光标保持</span>
+          </div>
+          <input
+            id="reactControlledInput"
+            type="text"
+            placeholder="每次输入均由受控状态回写 value，验证不吞字、不跳光标"
+            autocomplete="off"
+          />
+          <div class="react-mirror" id="reactMirror">
+            <div>state.value: <span id="reactStateValue">""</span></div>
+            <div>selection: <span id="reactSelection">0..0</span> | events: <span id="reactEventCount">0</span></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="field-header">
+            <span class="field-title">4. 富文本编辑器 (contenteditable="true")</span>
+            <span class="field-tag">检验 CSS.highlights 零 DOM 污染</span>
+          </div>
+          <div
+            id="richEditor"
+            class="rich-editor"
+            contenteditable="true"
+            role="textbox"
+            aria-multiline="true"
+          >请在此段<strong>富文本</strong>后继续输入，例如测试 <code>CSS.highlights</code> 虚线标注与光标微胶囊：</div>
+        </div>
+
+        <div class="card">
+          <div class="field-header">
+            <span class="field-title">5. 密码输入框 (&lt;input type="password"&gt;)</span>
+            <span class="field-tag">验证 L3 自动 🔒 EN 绕过</span>
+          </div>
+          <input
+            id="passwordInput"
+            type="password"
+            placeholder="聚焦密码框后应自动切为 🔒 EN 直通，不拦截任何击键"
+            autocomplete="off"
+          />
+        </div>
+      </div>
+
+      <aside class="card">
+        <div class="field-header">
+          <span class="field-title">小鹤双拼 + 英文混输速测用例</span>
+          <span class="field-tag">逐字照敲即可验证</span>
+        </div>
+        <p class="section-sub" style="margin-top: 0;">
+          点击右侧「聚焦测试」会把光标放到第一个输入框，随后按下方字母串连续盲打（全程无需选词框）：
+        </p>
+
+        <div class="phrase-list">
+          <div class="phrase-item">
+            <div class="phrase-top">
+              <span class="phrase-code">womfysreactisgzlevggeui</span>
+              <button class="mini-btn" type="button" data-focus="#plainInput">聚焦输入</button>
+            </div>
+            <div class="phrase-expected">期望输出：我们用 React 重构了整个 UI</div>
+            <div class="phrase-note">测试中英连续无缝切换、自动空格与句末短词 <code>ui → UI</code>。</div>
+          </div>
+
+          <div class="phrase-item">
+            <div class="phrase-top">
+              <span class="phrase-code">namewomfkduiba</span>
+              <button class="mini-btn" type="button" data-focus="#plainInput">聚焦输入</button>
+            </div>
+            <div class="phrase-expected">期望输出：那么我们开始吧</div>
+            <div class="phrase-note">测试双语同形词 <code>name → 那么</code>、<code>ui → 始</code> 在纯中文语境的双向消歧。</div>
+          </div>
+
+          <div class="phrase-item">
+            <div class="phrase-top">
+              <span class="phrase-code">bauserdenamegdyixx</span>
+              <button class="mini-btn" type="button" data-focus="#reactControlledInput">测受控框</button>
+            </div>
+            <div class="phrase-expected">期望输出：把 user 的 name 改一下</div>
+            <div class="phrase-note">测试同一编码 <code>name</code> 在英文语义包围下保持为英文 <code>name</code>。</div>
+          </div>
+
+          <div class="phrase-item">
+            <div class="phrase-top">
+              <span class="phrase-code">vegecodeyzbug</span>
+              <button class="mini-btn" type="button" data-focus="#multilineTextarea">测多行框</button>
+            </div>
+            <div class="phrase-expected">期望输出：这个 code 有 bug</div>
+            <div class="phrase-note">测试编码 <code>code</code> 在编程语境下识别为英文单词 <code>code</code>。</div>
+          </div>
+
+          <div class="phrase-item">
+            <div class="phrase-top">
+              <span class="phrase-code">daanuicode</span>
+              <button class="mini-btn" type="button" data-focus="#richEditor">测富文本</button>
+            </div>
+            <div class="phrase-expected">期望输出：答案是错的</div>
+            <div class="phrase-note">测试同一编码 <code>ui + code</code> 在中文陈述句中自愈为「是错的」。</div>
+          </div>
+
+          <div class="phrase-item">
+            <div class="phrase-top">
+              <span class="phrase-code">ddmaufia · bcmi</span>
+              <button class="mini-btn" type="button" data-focus="#multilineTextarea">测热词</button>
+            </div>
+            <div class="phrase-expected">期望输出：代码审查 · 保密（受上方卡片加权）</div>
+            <div class="phrase-note">测试 Layer 0 从页面卡片提取的热词对同音词排序的直接加权。</div>
+          </div>
+        </div>
+
+        <div class="phrase-note" style="margin-top: 12px;">
+          提示：若想测试 1% 驻留微调，可在任意输出后按 <kbd>←</kbd> / <kbd>→</kbd> 移动光标到某分词，再用 <kbd>↑</kbd> / <kbd>↓</kbd> 轮换候选词，或按 <kbd>Esc</kbd> 回退原始键位。
+        </div>
+      </aside>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      // Simulate React-style controlled input behavior
+      const controlled = document.getElementById('reactControlledInput');
+      const stateValueEl = document.getElementById('reactStateValue');
+      const selectionEl = document.getElementById('reactSelection');
+      const eventCountEl = document.getElementById('reactEventCount');
+      const nativeValueDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+
+      let stateValue = '';
+      let eventCount = 0;
+
+      function syncMirror() {
+        stateValueEl.textContent = JSON.stringify(stateValue);
+        const start = controlled.selectionStart ?? 0;
+        const end = controlled.selectionEnd ?? 0;
+        selectionEl.textContent = start + '..' + end;
+        eventCountEl.textContent = String(eventCount);
+      }
+
+      controlled.addEventListener('input', function () {
+        eventCount += 1;
+        const next = controlled.value;
+        const selStart = controlled.selectionStart;
+        const selEnd = controlled.selectionEnd;
+        stateValue = next;
+
+        // Re-apply value through native setter like React controlled reconciliation
+        if (nativeValueDesc && nativeValueDesc.set) {
+          nativeValueDesc.set.call(controlled, stateValue);
+          if (typeof selStart === 'number' && typeof selEnd === 'number') {
+            controlled.setSelectionRange(selStart, selEnd);
+          }
+        }
+        syncMirror();
+      });
+
+      ['keyup', 'mouseup', 'focus'].forEach(function (evt) {
+        controlled.addEventListener(evt, syncMirror);
+      });
+
+      // Focus helper buttons on test phrase cards
+      document.querySelectorAll('[data-focus]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          const selector = btn.getAttribute('data-focus');
+          if (!selector) return;
+          const target = document.querySelector(selector);
+          if (target && typeof target.focus === 'function') {
+            target.focus();
+            if (target.isContentEditable) {
+              const range = document.createRange();
+              range.selectNodeContents(target);
+              range.collapse(false);
+              const sel = window.getSelection();
+              if (sel) {
+                sel.removeAllRanges();
+                sel.addRange(range);
+              }
+            }
+          }
+        });
+      });
+    })();
+  </script>
+</body>
+</html>
