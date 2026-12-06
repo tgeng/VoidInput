@@ -1,0 +1,651 @@
+import { pinyin } from 'pinyin-pro';
+import { pinyinListToXiaohe } from '../core/xiaohe';
+import type { DomainKind, HotwordBundle } from '../shared/types';
+
+const MAX_PAGE_SUMMARY_LEN = 220;
+const MAX_ZH_TERMS = 80;
+const MAX_EN_TERMS = 120;
+const MAX_TEXT_BUDGET = 5000;
+const MAX_HEADINGS = 12;
+const MAX_CODE_NODES = 30;
+const MAX_NEARBY_SIBLINGS = 12;
+const MAX_FALLBACK_NODES = 250;
+const XIAOHE_CACHE_LIMIT = 2000;
+
+/** Common polyphonic tech/domain words where default single-char pinyin can be inaccurate. */
+const POLYPHONIC_TERM_OVERRIDES: Record<string, string[]> = {
+  重构: ['chong', 'gou'],
+  重写: ['chong', 'xie'],
+  重命名: ['chong', 'ming', 'ming'],
+  重定向: ['chong', 'ding', 'xiang'],
+  重载: ['chong', 'zai'],
+  回调: ['hui', 'diao'],
+  回调函数: ['hui', 'diao', 'han', 'shu'],
+  调度: ['diao', 'du'],
+  行号: ['hang', 'hao'],
+  换行: ['huan', 'hang'],
+  首行: ['shou', 'hang'],
+  末行: ['mo', 'hang'],
+  下载: ['xia', 'zai'],
+  加载: ['jia', 'zai'],
+  长连接: ['chang', 'lian', 'jie'],
+  校验: ['jiao', 'yan'],
+  字节: ['zi', 'jie'],
+  缓存: ['huan', 'cun'],
+};
+
+/** High-frequency Chinese glue characters used to segment continuous runs into candidate terms. */
+const ZH_BOUNDARY_CHARS = new Set(
+  '的了着过是在有和与及或并而但却也都就才又还把被让给对向从到为以因由于我你他她它们这那哪谁么吗呢吧啊呀哦哇啦很更最太真不没无非未将已正请要会能可该想需'
+);
+
+/** Common 2-char Chinese function/filler words that should not be boosted as hotwords. */
+const ZH_STOP_TERMS = new Set([
+  '我们', '你们', '他们', '她们', '它们', '自己', '大家', '别人',
+  '这个', '那个', '这些', '那些', '这里', '那里', '这样', '那样',
+  '什么', '怎么', '怎样', '为什么', '哪里', '哪个', '多少', '几时',
+  '可以', '能够', '应该', '需要', '必须', '想要', '准备', '开始',
+  '已经', '正在', '将要', '曾经', '还是', '或者', '并且', '而且',
+  '因为', '所以', '如果', '但是', '虽然', '不过', '然而', '因此',
+  '关于', '对于', '由于', '以及', '通过', '进行', '使用', '处理',
+  '没有', '不是', '就是', '都是', '也是', '还有', '只有', '只要',
+  '一下', '一些', '一点', '一种', '一个', '一般', '一直', '一起',
+  '然后', '接着', '其实', '确实', '可能', '大概', '非常', '比较',
+]);
+
+/** Common English words / language keywords excluded from `enMap` unless internal camelCase or custom. */
+const EN_COMMON_STOPWORDS = new Set([
+  'the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'any', 'can',
+  'had', 'her', 'was', 'one', 'our', 'out', 'day', 'get', 'has', 'him',
+  'his', 'how', 'man', 'new', 'now', 'old', 'see', 'two', 'way', 'who',
+  'did', 'its', 'let', 'put', 'say', 'she', 'too', 'use', 'that', 'with',
+  'have', 'this', 'will', 'your', 'from', 'they', 'know', 'want', 'been',
+  'good', 'much', 'some', 'time', 'very', 'when', 'come', 'here', 'just',
+  'like', 'long', 'make', 'many', 'more', 'only', 'over', 'such', 'take',
+  'than', 'them', 'well', 'were', 'what', 'also', 'back', 'even', 'give',
+  'most', 'then', 'there', 'these', 'think', 'those', 'where', 'which',
+  'while', 'would', 'about', 'after', 'could', 'first', 'other', 'their',
+  'using', 'please', 'hello', 'welcome', 'thanks', 'thank', 'note', 'info',
+  'warning', 'error', 'update', 'create', 'delete', 'check', 'files', 'file',
+  'fix', 'add', 'edit', 'save', 'open', 'close', 'send', 'read', 'view',
+  'list', 'item', 'items', 'home', 'user', 'users', 'work', 'best', 'free',
+  'real', 'fast', 'easy', 'next', 'last', 'main', 'full', 'high', 'part',
+  'step', 'form', 'link', 'post', 'sign', 'log', 'click', 'submit', 'cancel',
+  'name', 'code', 'data', 'side', 'done', 'line', 'made', 'mode', 'node',
+  'page', 'path', 'role', 'rule', 'sale', 'go', 'do', 'he', 'me', 'no',
+  'so', 'to', 'in', 'on', 'at', 'by', 'as', 'is', 'it', 'of', 'or', 'if',
+  'const', 'let', 'var', 'function', 'return', 'import', 'export', 'default',
+  'class', 'extends', 'implements', 'interface', 'type', 'enum', 'public',
+  'private', 'protected', 'static', 'readonly', 'async', 'await', 'true',
+  'false', 'null', 'undefined', 'void', 'never', 'string', 'number', 'boolean',
+  'object', 'array', 'switch', 'case', 'break', 'continue', 'throw', 'catch',
+  'finally', 'else', 'elif', 'endif', 'into',
+]);
+
+const xiaoheMemo = new Map<string, string | null>();
+
+/** Convert a 2..8-char Chinese term to its Xiaohe Shuangpin key sequence. */
+export function chineseTermToXiaohe(term: string): string | null {
+  const clean = term.trim();
+  if (!/^[\u4e00-\u9fff]{2,8}$/.test(clean)) return null;
+
+  const cached = xiaoheMemo.get(clean);
+  if (cached !== undefined) return cached;
+
+  let result: string | null = null;
+  const override = POLYPHONIC_TERM_OVERRIDES[clean];
+  if (override) {
+    result = pinyinListToXiaohe(override);
+  } else {
+    const syllables = pinyin(clean, { toneType: 'none', type: 'array', v: true });
+    if (syllables.length === clean.length) {
+      result = pinyinListToXiaohe(syllables);
+    }
+  }
+
+  if (xiaoheMemo.size >= XIAOHE_CACHE_LIMIT) {
+    xiaoheMemo.clear();
+  }
+  xiaoheMemo.set(clean, result);
+  return result;
+}
+
+/** Detect the high-level `DomainKind` from a URL or hostname string. */
+export function detectDomainKind(urlOrHost: string): DomainKind {
+  if (!urlOrHost) return 'generic';
+
+  let host = urlOrHost.trim().toLowerCase();
+  let pathname = '';
+  try {
+    if (host.includes('://')) {
+      const parsed = new URL(host);
+      host = parsed.hostname.toLowerCase();
+      pathname = parsed.pathname.toLowerCase();
+    } else {
+      const slashIdx = host.indexOf('/');
+      if (slashIdx >= 0) {
+        pathname = host.slice(slashIdx);
+        host = host.slice(0, slashIdx);
+      }
+      host = host.split(':')[0];
+    }
+  } catch {
+    host = host.split('/')[0].split(':')[0];
+  }
+
+  if (!host) return 'generic';
+
+  if (/(^|\.)github\.(com|dev|io)$/.test(host) || host === 'githubusercontent.com' || host.endsWith('.githubusercontent.com')) {
+    return 'github';
+  }
+  if (/(^|\.)slack\.com$/.test(host)) {
+    return 'slack';
+  }
+  if (host === 'mail.google.com' || /(^|\.)gmail\.com$/.test(host)) {
+    return 'gmail';
+  }
+  if (/(^|\.)notion\.(so|site)$/.test(host)) {
+    return 'notion';
+  }
+  if (
+    host === 'docs.google.com' ||
+    /(^|\.)readthedocs\.(io|org)$/.test(host) ||
+    /(^|\.)gitbook\.io$/.test(host) ||
+    host === 'devdocs.io' ||
+    host === 'developer.mozilla.org' ||
+    /^docs\./.test(host) ||
+    /^developer\./.test(host) ||
+    pathname.startsWith('/docs/')
+  ) {
+    return 'docs';
+  }
+  if (
+    /(^|\.)(gitlab\.com|bitbucket\.org|stackoverflow\.com|stackexchange\.com|codepen\.io|codesandbox\.io|stackblitz\.com|replit\.com|vscode\.dev|npmjs\.com|pypi\.org|crates\.io|juejin\.cn|segmentfault\.com)$/.test(
+      host
+    ) ||
+    /(^|\.)leetcode\.(com|cn)$/.test(host) ||
+    /^code\./.test(host)
+  ) {
+    return 'code';
+  }
+
+  return 'generic';
+}
+
+function isSensitiveInput(el: Element): boolean {
+  if (el.tagName !== 'INPUT') return false;
+  const input = el as HTMLInputElement;
+  const type = (input.type || input.getAttribute('type') || '').toLowerCase();
+  if (type === 'password' || type === 'hidden') return true;
+  const autoComplete = (el.getAttribute('autocomplete') || '').toLowerCase();
+  return autoComplete.includes('password') || autoComplete.startsWith('cc-');
+}
+
+function isHiddenOrSkippedElement(el: Element): boolean {
+  const tag = el.tagName;
+  if (
+    tag === 'SCRIPT' ||
+    tag === 'STYLE' ||
+    tag === 'NOSCRIPT' ||
+    tag === 'TEMPLATE' ||
+    tag === 'SVG' ||
+    tag === 'CANVAS'
+  ) {
+    return true;
+  }
+  if (isSensitiveInput(el)) return true;
+  if (el.hasAttribute('hidden') || (el as HTMLElement).hidden === true) return true;
+  if (el.getAttribute('aria-hidden') === 'true') return true;
+
+  const styleAttr = el.getAttribute('style');
+  if (styleAttr) {
+    const compact = styleAttr.replace(/\s+/g, '').toLowerCase();
+    if (compact.includes('display:none') || compact.includes('visibility:hidden')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasHiddenAncestor(el: Element | null): boolean {
+  let cur: Element | null = el;
+  while (cur) {
+    if (isHiddenOrSkippedElement(cur)) return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+/** Collect visible text inside an element, strictly skipping password inputs, scripts, styles, and hidden nodes. */
+function collectVisibleText(
+  root: Element,
+  maxChars: number,
+  excludeEl?: Element | null
+): string {
+  if (isHiddenOrSkippedElement(root) || (excludeEl && root === excludeEl)) return '';
+
+  const parts: string[] = [];
+  let length = 0;
+  let visited = 0;
+
+  const doc = root.ownerDocument;
+  const NodeCtor = doc.defaultView?.Node;
+  const TEXT_NODE = NodeCtor?.TEXT_NODE ?? 3;
+  const ELEMENT_NODE = NodeCtor?.ELEMENT_NODE ?? 1;
+
+  const stack: Node[] = [root];
+  while (stack.length > 0 && length < maxChars && visited < MAX_FALLBACK_NODES) {
+    const node = stack.pop()!;
+    visited++;
+
+    if (node.nodeType === TEXT_NODE) {
+      const text = node.textContent?.replace(/\s+/g, ' ').trim();
+      if (text) {
+        parts.push(text);
+        length += text.length + 1;
+      }
+      continue;
+    }
+
+    if (node.nodeType === ELEMENT_NODE) {
+      const el = node as Element;
+      if (isHiddenOrSkippedElement(el) || (excludeEl && el === excludeEl) || el.tagName === 'TEXTAREA') {
+        continue;
+      }
+      // Push children in reverse so DFS visits them in document order.
+      const children = el.childNodes;
+      for (let i = children.length - 1; i >= 0; i--) {
+        stack.push(children[i]);
+      }
+    }
+  }
+
+  return parts.join(' ').slice(0, maxChars).trim();
+}
+
+function normalizeWhitespace(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+function collectNearbyText(activeEl: Element | null, maxChars: number): string {
+  if (!activeEl || isSensitiveInput(activeEl)) return '';
+
+  const chunks: string[] = [];
+  let total = 0;
+
+  // Include non-sensitive aria-label/placeholder hints (e.g. "Reply to Alice").
+  const label = activeEl.getAttribute('aria-label') || activeEl.getAttribute('placeholder');
+  if (label) {
+    const cleanLabel = normalizeWhitespace(label);
+    if (cleanLabel && cleanLabel.length <= 120) {
+      chunks.push(cleanLabel);
+      total += cleanLabel.length + 1;
+    }
+  }
+
+  let current: Element | null = activeEl;
+  for (let depth = 0; depth < 4 && current && total < maxChars; depth++) {
+    const parent: Element | null = current.parentElement;
+    if (!parent || parent.tagName === 'BODY' || parent.tagName === 'HTML') break;
+    if (isHiddenOrSkippedElement(parent)) break;
+
+    let siblingCount = 0;
+    let prev = current.previousElementSibling;
+    while (prev && siblingCount < MAX_NEARBY_SIBLINGS && total < maxChars) {
+      if (!isHiddenOrSkippedElement(prev)) {
+        const text = collectVisibleText(prev, 240);
+        if (text) {
+          chunks.push(text);
+          total += text.length + 1;
+        }
+      }
+      prev = prev.previousElementSibling;
+      siblingCount++;
+    }
+
+    let next = current.nextElementSibling;
+    let nextCount = 0;
+    while (next && nextCount < 4 && total < maxChars) {
+      if (!isHiddenOrSkippedElement(next)) {
+        const text = collectVisibleText(next, 180);
+        if (text) {
+          chunks.push(text);
+          total += text.length + 1;
+        }
+      }
+      next = next.nextElementSibling;
+      nextCount++;
+    }
+
+    current = parent;
+  }
+
+  return chunks.join(' ').slice(0, maxChars).trim();
+}
+
+function shouldKeepEnglishToken(token: string, fromCodeOrMention: boolean): boolean {
+  if (token.length < 2 || token.length > 36) return false;
+  if (/^[0-9]+$/.test(token)) return false;
+  if (/^[0-9a-f]{7,}$/i.test(token)) return false;
+
+  const hasUpper = /[A-Z]/.test(token);
+  const hasLower = /[a-z]/.test(token);
+  const lower = token.toLowerCase();
+
+  // Acronyms (API, DOM, SLM, IME, JSON, UI, AI) — skip stopword ALL-CAPS like THE/AND/FOR/NOT unless tech acronym
+  if (hasUpper && !hasLower) {
+    if (token === 'UI' || token === 'AI') return true;
+    if (EN_COMMON_STOPWORDS.has(lower) && token.length <= 4) return false;
+    return token.length >= 2 && token.length <= 10;
+  }
+
+  const hasInternalUpper = /^[a-z].*[A-Z]|^[A-Z].*[a-z].*[A-Z]/.test(token);
+  if (EN_COMMON_STOPWORDS.has(lower)) {
+    // Allow e.g. CodeMirror or TypeScript, reject generic "Name", "Code", "Fix", "name"
+    return hasInternalUpper;
+  }
+
+  // Mixed case (ProseMirror, useEffect, VoidInput, Vitest, iOS)
+  if (hasUpper && hasLower) {
+    return true;
+  }
+
+  // Pure lowercase tokens are kept only if sourced from <code>/<pre> or @mentions.
+  return fromCodeOrMention && token.length >= 3;
+}
+
+function addEnglishCandidates(
+  text: string,
+  fromCodeOrMention: boolean,
+  enMap: Record<string, string>,
+  enCountRef: { count: number }
+): void {
+  if (!text || enCountRef.count >= MAX_EN_TERMS) return;
+  const matches = text.match(/[A-Za-z][A-Za-z0-9]{1,35}/g);
+  if (!matches) return;
+
+  for (const token of matches) {
+    if (enCountRef.count >= MAX_EN_TERMS) break;
+    if (!shouldKeepEnglishToken(token, fromCodeOrMention)) continue;
+
+    const lower = token.toLowerCase();
+    const existing = enMap[lower];
+    if (!existing) {
+      enMap[lower] = token;
+      enCountRef.count++;
+    } else if (existing === lower && token !== lower) {
+      // Upgrade plain lowercase to canonical mixed/uppercase casing.
+      enMap[lower] = token;
+    } else if (existing === existing.toUpperCase() && /[A-Z]/.test(token) && /[a-z]/.test(token)) {
+      // Prefer mixed-case (e.g. ProseMirror) over ALL_CAPS if seen.
+      enMap[lower] = token;
+    }
+  }
+}
+
+function addChineseCandidate(
+  term: string,
+  scoreMap: Map<string, number>,
+  weight: number
+): void {
+  if (term.length < 2 || term.length > 4) return;
+  if (ZH_STOP_TERMS.has(term)) return;
+
+  let nonBoundaryCount = 0;
+  for (const ch of term) {
+    if (!ZH_BOUNDARY_CHARS.has(ch)) nonBoundaryCount++;
+  }
+  if (nonBoundaryCount === 0) return;
+
+  scoreMap.set(term, (scoreMap.get(term) ?? 0) + weight);
+}
+
+function extractChineseTermsFromText(
+  text: string,
+  weight: number,
+  scoreMap: Map<string, number>
+): void {
+  if (!text) return;
+
+  // High-signal bracketed / quoted phrases and @mentions
+  const specialMatches = text.matchAll(
+    /(?:「([^」]{2,4})」|《([^》]{2,4})》|【([^】]{2,4})】|“([^”]{2,4})”|@([\u4e00-\u9fff]{2,4}))/g
+  );
+  for (const m of specialMatches) {
+    const term = m[1] || m[2] || m[3] || m[4] || m[5];
+    if (term && /^[\u4e00-\u9fff]{2,4}$/.test(term)) {
+      addChineseCandidate(term, scoreMap, weight + 3);
+    }
+  }
+
+  // Continuous Chinese runs
+  const runs = text.match(/[\u4e00-\u9fff]{2,}/g);
+  if (!runs) return;
+
+  for (const run of runs) {
+    // Split continuous run around boundary glue characters
+    let cur = '';
+    const subChunks: string[] = [];
+    for (const ch of run) {
+      if (ZH_BOUNDARY_CHARS.has(ch)) {
+        if (cur.length >= 2) subChunks.push(cur);
+        cur = '';
+      } else {
+        cur += ch;
+      }
+    }
+    if (cur.length >= 2) subChunks.push(cur);
+
+    for (const chunk of subChunks) {
+      if (chunk.length >= 2 && chunk.length <= 4) {
+        addChineseCandidate(chunk, scoreMap, weight);
+        if (chunk.length === 4 && weight >= 2) {
+          // Also index 2-char halves for 4-char compounds from high-signal zones (title/headings/nearby)
+          addChineseCandidate(chunk.slice(0, 2), scoreMap, weight - 0.5);
+          addChineseCandidate(chunk.slice(2, 4), scoreMap, weight - 0.5);
+        }
+      } else if (chunk.length > 4) {
+        const capped = chunk.slice(0, 12);
+        // Strip leading stop 2-char prefix if present
+        const trimmed = ZH_STOP_TERMS.has(capped.slice(0, 2)) ? capped.slice(2) : capped;
+        if (trimmed.length >= 2 && trimmed.length <= 4) {
+          addChineseCandidate(trimmed, scoreMap, weight);
+        } else {
+          for (let i = 0; i + 2 <= trimmed.length; i++) {
+            addChineseCandidate(trimmed.slice(i, i + 2), scoreMap, Math.max(1, weight - 1));
+          }
+          for (let i = 0; i + 3 <= trimmed.length; i++) {
+            addChineseCandidate(trimmed.slice(i, i + 3), scoreMap, Math.max(1, weight - 0.5));
+          }
+        }
+      }
+    }
+  }
+}
+
+function buildPageSummary(
+  domainKind: DomainKind,
+  title: string,
+  headings: string[],
+  nearbyText: string,
+  bodySample: string
+): string {
+  const segments: string[] = [];
+  if (title) segments.push(title);
+
+  for (const h of headings) {
+    if (!h) continue;
+    if (title && (h === title || title.includes(h))) continue;
+    segments.push(h);
+    if (segments.join(' | ').length >= MAX_PAGE_SUMMARY_LEN) break;
+  }
+
+  if (segments.join(' | ').length < 100 && nearbyText) {
+    segments.push(nearbyText.slice(0, 120));
+  } else if (segments.join(' | ').length < 60 && bodySample) {
+    segments.push(bodySample.slice(0, 120));
+  }
+
+  const body = normalizeWhitespace(segments.join(' | '));
+  const rawSummary = body ? `${domainKind}: ${body}` : domainKind;
+
+  if (rawSummary.length <= MAX_PAGE_SUMMARY_LEN) {
+    return rawSummary;
+  }
+  return `${rawSummary.slice(0, MAX_PAGE_SUMMARY_LEN - 3).trimEnd()}...`;
+}
+
+/**
+ * Layer 0 Webpage Context & Hotword Extractor.
+ * Safely harvests visible contextual text within ~2ms while strictly skipping
+ * password inputs, scripts, styles, and hidden nodes.
+ */
+export function extractWebpageContext(
+  doc: Document,
+  activeEl: Element | null,
+  customHotwords: string[] = []
+): HotwordBundle {
+  const urlStr = doc?.location?.href || doc?.URL || '';
+  const domainKind = detectDomainKind(urlStr);
+
+  const enMap: Record<string, string> = {};
+  const enCountRef = { count: 0 };
+  const zhScoreMap = new Map<string, number>();
+
+  // 1. Custom hotwords (highest priority)
+  for (const rawWord of customHotwords) {
+    const word = rawWord.trim();
+    if (!word) continue;
+    if (/^[\u4e00-\u9fff]{2,8}$/.test(word)) {
+      zhScoreMap.set(word, (zhScoreMap.get(word) ?? 0) + 100);
+    } else {
+      extractChineseTermsFromText(word, 50, zhScoreMap);
+      if (/[A-Za-z]/.test(word)) {
+        const lower = word.toLowerCase();
+        if (!enMap[lower] && enCountRef.count < MAX_EN_TERMS) {
+          enMap[lower] = word;
+          enCountRef.count++;
+        }
+        addEnglishCandidates(word, true, enMap, enCountRef);
+      }
+    }
+  }
+
+  // 2. Document title
+  const title = normalizeWhitespace(doc?.title || '');
+  if (title) {
+    addEnglishCandidates(title, false, enMap, enCountRef);
+    extractChineseTermsFromText(title, 5, zhScoreMap);
+  }
+
+  // 3. Main headings (h1, h2, h3)
+  const headings: string[] = [];
+  if (doc?.querySelectorAll) {
+    const headingEls = doc.querySelectorAll('h1, h2, h3');
+    let hCount = 0;
+    let hChars = 0;
+    for (let i = 0; i < headingEls.length && hCount < MAX_HEADINGS && hChars < 600; i++) {
+      const el = headingEls[i];
+      if (hasHiddenAncestor(el)) continue;
+      const text = collectVisibleText(el, 160);
+      if (!text) continue;
+      headings.push(text);
+      hCount++;
+      hChars += text.length;
+      addEnglishCandidates(text, false, enMap, enCountRef);
+      extractChineseTermsFromText(text, 4, zhScoreMap);
+    }
+  }
+
+  // 4. Nearby siblings / chat messages around activeEl
+  const nearbyText = collectNearbyText(activeEl, 1200);
+  if (nearbyText) {
+    addEnglishCandidates(nearbyText, false, enMap, enCountRef);
+    extractChineseTermsFromText(nearbyText, 3, zhScoreMap);
+  }
+
+  // 5. <code> / <pre> identifiers
+  if (doc?.querySelectorAll) {
+    const codeEls = doc.querySelectorAll('code, pre');
+    let cCount = 0;
+    let cChars = 0;
+    for (let i = 0; i < codeEls.length && cCount < MAX_CODE_NODES && cChars < 2400; i++) {
+      const el = codeEls[i];
+      if (hasHiddenAncestor(el)) continue;
+      const text = collectVisibleText(el, 220);
+      if (!text) continue;
+      cCount++;
+      cChars += text.length;
+      addEnglishCandidates(text, true, enMap, enCountRef);
+      extractChineseTermsFromText(text, 2, zhScoreMap);
+    }
+  }
+
+  // 6. @mentions in text / explicit mention selectors
+  if (doc?.querySelectorAll) {
+    const mentionEls = doc.querySelectorAll('[data-hovercard-type="user"], .user-mention, [data-qa="member_name"]');
+    for (let i = 0; i < mentionEls.length && i < 20; i++) {
+      const el = mentionEls[i];
+      if (hasHiddenAncestor(el)) continue;
+      const text = collectVisibleText(el, 48).replace(/^@/, '');
+      if (!text) continue;
+      addEnglishCandidates(text, true, enMap, enCountRef);
+      if (/^[\u4e00-\u9fff]{2,4}$/.test(text)) {
+        addChineseCandidate(text, zhScoreMap, 5);
+      }
+    }
+  }
+
+  // 7. Bounded visible body sample if context is sparse
+  let bodySample = '';
+  const gatheredLen = title.length + headings.join(' ').length + nearbyText.length;
+  if (gatheredLen < 400 && doc?.body) {
+    bodySample = collectVisibleText(
+      doc.body,
+      Math.min(1800, MAX_TEXT_BUDGET - gatheredLen),
+      activeEl
+    );
+    if (bodySample) {
+      addEnglishCandidates(bodySample, false, enMap, enCountRef);
+      extractChineseTermsFromText(bodySample, 2, zhScoreMap);
+    }
+  }
+
+  // Also scan @mentions from harvested strings
+  const combinedForMentions = `${nearbyText} ${bodySample}`;
+  const atMatches = combinedForMentions.matchAll(/@([A-Za-z][A-Za-z0-9_-]{1,31}|[\u4e00-\u9fff]{2,4})/g);
+  for (const m of atMatches) {
+    const handle = m[1];
+    if (/^[\u4e00-\u9fff]{2,4}$/.test(handle)) {
+      addChineseCandidate(handle, zhScoreMap, 5);
+    } else {
+      addEnglishCandidates(handle, true, enMap, enCountRef);
+    }
+  }
+
+  // Rank and convert top Chinese hotwords to Xiaohe Shuangpin codes
+  const sortedZhTerms = Array.from(zhScoreMap.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, MAX_ZH_TERMS);
+
+  const zhMap: Record<string, string[]> = {};
+  for (const [term] of sortedZhTerms) {
+    const code = chineseTermToXiaohe(term);
+    if (!code) continue;
+    if (!zhMap[code]) {
+      zhMap[code] = [term];
+    } else if (!zhMap[code].includes(term)) {
+      zhMap[code].push(term);
+    }
+  }
+
+  const pageSummary = buildPageSummary(domainKind, title, headings, nearbyText, bodySample);
+
+  return {
+    zhMap,
+    enMap,
+    pageSummary,
+    domainKind,
+    extractedAt: Date.now(),
+  };
+}
