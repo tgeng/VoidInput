@@ -1,0 +1,645 @@
+export interface TextAndCaret {
+  text: string;
+  caretOffset: number;
+}
+
+export interface TextRange {
+  start: number;
+  end: number;
+}
+
+interface DomPosition {
+  node: Node;
+  offset: number;
+}
+
+interface HighlightRegistryLike {
+  set(name: string, highlight: unknown): void;
+  delete(name: string): boolean;
+}
+
+const UNCERTAIN_HIGHLIGHT_NAME = 'voidinput-uncertain';
+const HIGHLIGHT_STYLE_ID = 'voidinput-highlight-style';
+
+const NON_TEXT_INPUT_TYPES = new Set<string>([
+  'button',
+  'submit',
+  'reset',
+  'image',
+  'checkbox',
+  'radio',
+  'file',
+  'range',
+  'color',
+  'date',
+  'datetime-local',
+  'month',
+  'time',
+  'week',
+  'hidden',
+]);
+
+const BLOCK_TAGS = new Set<string>([
+  'P',
+  'DIV',
+  'LI',
+  'H1',
+  'H2',
+  'H3',
+  'H4',
+  'H5',
+  'H6',
+  'BLOCKQUOTE',
+  'PRE',
+  'TD',
+  'TH',
+  'DT',
+  'DD',
+]);
+
+function isElementNode(target: EventTarget | null): target is HTMLElement {
+  if (!target || typeof target !== 'object') {
+    return false;
+  }
+  const node = target as Node;
+  if (node.nodeType !== 1) {
+    return false;
+  }
+  const el = target as HTMLElement;
+  const win = el.ownerDocument?.defaultView;
+  if (win && typeof win.HTMLElement === 'function') {
+    return el instanceof win.HTMLElement;
+  }
+  return typeof HTMLElement === 'undefined' || el instanceof HTMLElement;
+}
+
+export function isContentEditableElement(el: HTMLElement): boolean {
+  if (el.isContentEditable === true) {
+    return true;
+  }
+  let cur: HTMLElement | null = el;
+  while (cur) {
+    if (cur.hasAttribute('contenteditable')) {
+      const attr = (cur.getAttribute('contenteditable') ?? '').trim().toLowerCase();
+      if (attr === '' || attr === 'true' || attr === 'plaintext-only') {
+        return true;
+      }
+      if (attr === 'false') {
+        return false;
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return el.ownerDocument?.designMode === 'on';
+}
+
+function getContentEditableHost(el: HTMLElement): HTMLElement | null {
+  if (!isContentEditableElement(el)) {
+    return null;
+  }
+  let host = el;
+  let parent = el.parentElement;
+  while (parent && isContentEditableElement(parent)) {
+    host = parent;
+    parent = parent.parentElement;
+  }
+  return host;
+}
+
+function shouldSkipSubtree(node: Node): boolean {
+  if (node.nodeType !== 1) {
+    return false;
+  }
+  const el = node as Element;
+  const tag = el.tagName.toUpperCase();
+  if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') {
+    return true;
+  }
+  if (el.getAttribute('contenteditable')?.toLowerCase() === 'false') {
+    return true;
+  }
+  return false;
+}
+
+function collectTextNodes(container: HTMLElement): Text[] {
+  const result: Text[] = [];
+  const visit = (node: Node): void => {
+    if (node.nodeType === 3) {
+      result.push(node as Text);
+      return;
+    }
+    if (node !== container && shouldSkipSubtree(node)) {
+      return;
+    }
+    const children = node.childNodes;
+    for (let i = 0; i < children.length; i++) {
+      visit(children[i]);
+    }
+  };
+  visit(container);
+  return result;
+}
+
+function getActiveBlockContainer(host: HTMLElement, anchorNode: Node | null): HTMLElement {
+  if (!anchorNode || (anchorNode !== host && !host.contains(anchorNode))) {
+    return host;
+  }
+  let cur: HTMLElement | null =
+    anchorNode.nodeType === 1 ? (anchorNode as HTMLElement) : anchorNode.parentElement;
+  while (cur && cur !== host) {
+    if (BLOCK_TAGS.has(cur.tagName.toUpperCase())) {
+      return cur;
+    }
+    cur = cur.parentElement;
+  }
+  return host;
+}
+
+function getFlatOffset(container: HTMLElement, targetNode: Node, targetOffset: number): number {
+  let total = 0;
+  let found = false;
+
+  const accumulateAll = (node: Node): void => {
+    if (node.nodeType === 3) {
+      total += (node as Text).length;
+      return;
+    }
+    if (node !== container && shouldSkipSubtree(node)) {
+      return;
+    }
+    const children = node.childNodes;
+    for (let i = 0; i < children.length; i++) {
+      accumulateAll(children[i]);
+    }
+  };
+
+  const visit = (node: Node): void => {
+    if (found) {
+      return;
+    }
+    if (node === targetNode) {
+      if (node.nodeType === 3) {
+        total += Math.max(0, Math.min(targetOffset, (node as Text).length));
+      } else {
+        const children = node.childNodes;
+        const limit = Math.max(0, Math.min(targetOffset, children.length));
+        for (let i = 0; i < limit; i++) {
+          accumulateAll(children[i]);
+        }
+      }
+      found = true;
+      return;
+    }
+    if (node.nodeType === 3) {
+      total += (node as Text).length;
+      return;
+    }
+    if (node !== container && shouldSkipSubtree(node)) {
+      return;
+    }
+    const children = node.childNodes;
+    for (let i = 0; i < children.length; i++) {
+      visit(children[i]);
+      if (found) {
+        return;
+      }
+    }
+  };
+
+  visit(container);
+  return total;
+}
+
+function resolveOffsetPosition(
+  textNodes: Text[],
+  container: HTMLElement,
+  targetOffset: number,
+  preferNextAtBoundary: boolean
+): DomPosition {
+  if (textNodes.length === 0) {
+    return { node: container, offset: 0 };
+  }
+
+  let totalLen = 0;
+  for (const tn of textNodes) {
+    totalLen += tn.length;
+  }
+  const clamped = Math.max(0, Math.min(targetOffset, totalLen));
+
+  let acc = 0;
+  for (let i = 0; i < textNodes.length; i++) {
+    const tn = textNodes[i];
+    const len = tn.length;
+    const isLast = i === textNodes.length - 1;
+    if (preferNextAtBoundary) {
+      if (clamped < acc + len || (isLast && clamped <= acc + len)) {
+        return { node: tn, offset: Math.max(0, clamped - acc) };
+      }
+    } else if (clamped <= acc + len) {
+      return { node: tn, offset: Math.max(0, clamped - acc) };
+    }
+    acc += len;
+  }
+
+  const last = textNodes[textNodes.length - 1];
+  return { node: last, offset: last.length };
+}
+
+function isInputOrTextarea(
+  el: HTMLElement
+): el is HTMLInputElement | HTMLTextAreaElement {
+  const tag = el.tagName.toUpperCase();
+  return tag === 'INPUT' || tag === 'TEXTAREA';
+}
+
+function dispatchSafeInputEvent(target: HTMLElement, data: string): void {
+  const win = target.ownerDocument?.defaultView;
+  const InputEventCtor = win?.InputEvent ?? (typeof InputEvent !== 'undefined' ? InputEvent : undefined);
+  if (typeof InputEventCtor === 'function') {
+    try {
+      target.dispatchEvent(
+        new InputEventCtor('input', {
+          bubbles: true,
+          cancelable: false,
+          inputType: 'insertText',
+          data,
+        })
+      );
+      return;
+    } catch {
+      // Fallback to generic Event below
+    }
+  }
+  target.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+function ensureHighlightStyleInjected(doc: Document): void {
+  if (doc.getElementById(HIGHLIGHT_STYLE_ID)) {
+    return;
+  }
+  const styleEl = doc.createElement('style');
+  styleEl.id = HIGHLIGHT_STYLE_ID;
+  styleEl.textContent = `::highlight(${UNCERTAIN_HIGHLIGHT_NAME}) {
+  text-decoration: underline dotted rgba(99, 102, 241, 0.8);
+  text-underline-offset: 3px;
+  background-color: rgba(99, 102, 241, 0.08);
+}`;
+  (doc.head ?? doc.documentElement)?.appendChild(styleEl);
+}
+
+/**
+ * Unified DOM editor adapter supporting:
+ * - `<input>` and `<textarea>` (React/Vue controlled-input compatible)
+ * - `contenteditable` editors (ProseMirror / Lexical / Slate compatible)
+ * - Zero-DOM-mutation uncertain range underlines via CSS Custom Highlight API
+ *
+ * All operations are exposed both as static methods and instance methods.
+ */
+export class EditorAdapter {
+  static isEditableElement(el: EventTarget | null): el is HTMLElement {
+    if (!isElementNode(el)) {
+      return false;
+    }
+    const tag = el.tagName.toUpperCase();
+    if (tag === 'TEXTAREA') {
+      return true;
+    }
+    if (tag === 'INPUT') {
+      const type = (
+        el.getAttribute('type') ??
+        (el as HTMLInputElement).type ??
+        'text'
+      )
+        .trim()
+        .toLowerCase();
+      return !NON_TEXT_INPUT_TYPES.has(type);
+    }
+    return isContentEditableElement(el);
+  }
+
+  static isMultiline(el: HTMLElement): boolean {
+    const tag = el.tagName.toUpperCase();
+    if (tag === 'TEXTAREA') {
+      return true;
+    }
+    if (tag === 'INPUT') {
+      return false;
+    }
+    const host = getContentEditableHost(el) ?? el;
+    if (
+      el.getAttribute('aria-multiline') === 'false' ||
+      host.getAttribute('aria-multiline') === 'false'
+    ) {
+      return false;
+    }
+    return isContentEditableElement(el);
+  }
+
+  static getTextAndCaret(el: HTMLElement): TextAndCaret | null {
+    if (!EditorAdapter.isEditableElement(el)) {
+      return null;
+    }
+
+    if (isInputOrTextarea(el)) {
+      const value = el.value ?? '';
+      const caretOffset =
+        typeof el.selectionStart === 'number' ? el.selectionStart : value.length;
+      return { text: value, caretOffset };
+    }
+
+    const doc = el.ownerDocument;
+    const host = getContentEditableHost(el) ?? el;
+    const sel = doc?.getSelection?.() ?? doc?.defaultView?.getSelection?.() ?? null;
+
+    if (sel && sel.rangeCount > 0) {
+      const range = sel.getRangeAt(0);
+      if (range.startContainer === host || host.contains(range.startContainer)) {
+        const block = getActiveBlockContainer(host, range.startContainer);
+        const textNodes = collectTextNodes(block);
+        const text = textNodes.map((n) => n.data).join('');
+        const useFocus =
+          !sel.isCollapsed &&
+          sel.focusNode &&
+          (sel.focusNode === block || block.contains(sel.focusNode));
+        const anchorNode = useFocus ? sel.focusNode! : range.startContainer;
+        const anchorOffset = useFocus ? sel.focusOffset : range.startOffset;
+        const caretOffset = getFlatOffset(block, anchorNode, anchorOffset);
+        return { text, caretOffset };
+      }
+    }
+
+    if (doc?.activeElement === host || host.contains(doc?.activeElement ?? null)) {
+      const textNodes = collectTextNodes(host);
+      const text = textNodes.map((n) => n.data).join('');
+      return { text, caretOffset: text.length };
+    }
+
+    return null;
+  }
+
+  static replaceRange(
+    el: HTMLElement,
+    start: number,
+    end: number,
+    replacement: string,
+    newCaretOffset?: number
+  ): boolean {
+    if (!EditorAdapter.isEditableElement(el)) {
+      return false;
+    }
+
+    const doc = el.ownerDocument;
+    if (!doc) {
+      return false;
+    }
+
+    if (isInputOrTextarea(el)) {
+      if (el.disabled || el.readOnly) {
+        return false;
+      }
+
+      if (doc.activeElement !== el) {
+        el.focus?.({ preventScroll: true });
+      }
+
+      const value = el.value ?? '';
+      const safeStart = Math.max(0, Math.min(start, value.length));
+      const safeEnd = Math.max(safeStart, Math.min(end, value.length));
+      const expectedValue =
+        value.slice(0, safeStart) + replacement + value.slice(safeEnd);
+      const targetCaret =
+        newCaretOffset !== undefined
+          ? Math.max(0, Math.min(newCaretOffset, expectedValue.length))
+          : safeStart + replacement.length;
+
+      el.setSelectionRange?.(safeStart, safeEnd);
+
+      let applied = false;
+      if (typeof doc.execCommand === 'function') {
+        try {
+          const ok = doc.execCommand('insertText', false, replacement);
+          if (ok && el.value === expectedValue) {
+            applied = true;
+          }
+        } catch {
+          applied = false;
+        }
+      }
+
+      if (!applied) {
+        const win = doc.defaultView;
+        const proto =
+          el.tagName.toUpperCase() === 'TEXTAREA'
+            ? win?.HTMLTextAreaElement?.prototype ?? HTMLTextAreaElement.prototype
+            : win?.HTMLInputElement?.prototype ?? HTMLInputElement.prototype;
+        const valueSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (valueSetter) {
+          valueSetter.call(el, expectedValue);
+        } else {
+          el.value = expectedValue;
+        }
+        dispatchSafeInputEvent(el, replacement);
+      }
+
+      el.setSelectionRange?.(targetCaret, targetCaret);
+      return true;
+    }
+
+    // contenteditable path
+    if (
+      el.getAttribute('aria-disabled') === 'true' ||
+      el.getAttribute('aria-readonly') === 'true'
+    ) {
+      return false;
+    }
+
+    const host = getContentEditableHost(el) ?? el;
+    if (doc.activeElement !== host && !host.contains(doc.activeElement)) {
+      host.focus?.({ preventScroll: true });
+    }
+
+    const sel = doc.getSelection?.() ?? doc.defaultView?.getSelection?.() ?? null;
+    const activeAnchor =
+      sel && sel.rangeCount > 0 && (sel.getRangeAt(0).startContainer === host || host.contains(sel.getRangeAt(0).startContainer))
+        ? sel.getRangeAt(0).startContainer
+        : null;
+    const block = getActiveBlockContainer(host, activeAnchor);
+    const textNodes = collectTextNodes(block);
+    const beforeText = textNodes.map((n) => n.data).join('');
+
+    const safeStart = Math.max(0, Math.min(start, beforeText.length));
+    const safeEnd = Math.max(safeStart, Math.min(end, beforeText.length));
+    const expectedText =
+      beforeText.slice(0, safeStart) + replacement + beforeText.slice(safeEnd);
+    const targetCaret =
+      newCaretOffset !== undefined
+        ? Math.max(0, Math.min(newCaretOffset, expectedText.length))
+        : safeStart + replacement.length;
+
+    const startPos = resolveOffsetPosition(
+      textNodes,
+      block,
+      safeStart,
+      safeStart < safeEnd
+    );
+    const endPos = resolveOffsetPosition(textNodes, block, safeEnd, false);
+
+    const range = doc.createRange();
+    range.setStart(startPos.node, startPos.offset);
+    range.setEnd(endPos.node, endPos.offset);
+
+    if (sel) {
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+
+    let applied = false;
+    if (typeof doc.execCommand === 'function') {
+      try {
+        const ok = doc.execCommand('insertText', false, replacement);
+        const afterText = collectTextNodes(block)
+          .map((n) => n.data)
+          .join('');
+        if (
+          ok &&
+          (afterText === expectedText ||
+            (afterText !== beforeText &&
+              (replacement !== '' || safeStart !== safeEnd)))
+        ) {
+          applied = true;
+        }
+      } catch {
+        applied = false;
+      }
+    }
+
+    if (!applied) {
+      if (startPos.node === endPos.node && startPos.node.nodeType === 3) {
+        (startPos.node as Text).replaceData(
+          startPos.offset,
+          endPos.offset - startPos.offset,
+          replacement
+        );
+      } else {
+        range.deleteContents();
+        if (replacement.length > 0) {
+          range.insertNode(doc.createTextNode(replacement));
+        }
+      }
+      dispatchSafeInputEvent(host, replacement);
+    }
+
+    if (sel && (!applied || newCaretOffset !== undefined || !sel.isCollapsed)) {
+      const updatedNodes = collectTextNodes(block);
+      const caretPos = resolveOffsetPosition(
+        updatedNodes,
+        block,
+        targetCaret,
+        false
+      );
+      const caretRange = doc.createRange();
+      caretRange.setStart(caretPos.node, caretPos.offset);
+      caretRange.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(caretRange);
+    }
+
+    return true;
+  }
+
+  static updateUncertainHighlights(el: HTMLElement, ranges: TextRange[]): void {
+    const cssAny = (typeof CSS !== 'undefined' ? CSS : undefined) as
+      | { highlights?: HighlightRegistryLike }
+      | undefined;
+    const HighlightCtor = (
+      globalThis as unknown as {
+        Highlight?: new (...ranges: AbstractRange[]) => unknown;
+      }
+    ).Highlight;
+
+    if (!cssAny?.highlights || typeof HighlightCtor !== 'function') {
+      return;
+    }
+
+    if (
+      !ranges ||
+      ranges.length === 0 ||
+      isInputOrTextarea(el) ||
+      !isContentEditableElement(el)
+    ) {
+      cssAny.highlights.delete(UNCERTAIN_HIGHLIGHT_NAME);
+      return;
+    }
+
+    const doc = el.ownerDocument;
+    if (!doc) {
+      return;
+    }
+
+    ensureHighlightStyleInjected(doc);
+
+    const host = getContentEditableHost(el) ?? el;
+    const sel = doc.getSelection?.() ?? doc.defaultView?.getSelection?.() ?? null;
+    const anchor =
+      sel && sel.rangeCount > 0 && (sel.getRangeAt(0).startContainer === host || host.contains(sel.getRangeAt(0).startContainer))
+        ? sel.getRangeAt(0).startContainer
+        : null;
+    const block = getActiveBlockContainer(host, anchor);
+    const textNodes = collectTextNodes(block);
+    const totalLen = textNodes.reduce((sum, n) => sum + n.length, 0);
+
+    const domRanges: Range[] = [];
+    for (const r of ranges) {
+      const start = Math.max(0, Math.min(r.start, totalLen));
+      const end = Math.max(start, Math.min(r.end, totalLen));
+      if (end <= start) {
+        continue;
+      }
+      const startPos = resolveOffsetPosition(textNodes, block, start, true);
+      const endPos = resolveOffsetPosition(textNodes, block, end, false);
+      const domRange = doc.createRange();
+      domRange.setStart(startPos.node, startPos.offset);
+      domRange.setEnd(endPos.node, endPos.offset);
+      domRanges.push(domRange);
+    }
+
+    if (domRanges.length === 0) {
+      cssAny.highlights.delete(UNCERTAIN_HIGHLIGHT_NAME);
+      return;
+    }
+
+    cssAny.highlights.set(UNCERTAIN_HIGHLIGHT_NAME, new HighlightCtor(...domRanges));
+  }
+
+  isEditableElement(el: EventTarget | null): el is HTMLElement {
+    return EditorAdapter.isEditableElement(el);
+  }
+
+  isMultiline(el: HTMLElement): boolean {
+    return EditorAdapter.isMultiline(el);
+  }
+
+  getTextAndCaret(el: HTMLElement): TextAndCaret | null {
+    return EditorAdapter.getTextAndCaret(el);
+  }
+
+  replaceRange(
+    el: HTMLElement,
+    start: number,
+    end: number,
+    replacement: string,
+    newCaretOffset?: number
+  ): boolean {
+    return EditorAdapter.replaceRange(
+      el,
+      start,
+      end,
+      replacement,
+      newCaretOffset
+    );
+  }
+
+  updateUncertainHighlights(el: HTMLElement, ranges: TextRange[]): void {
+    EditorAdapter.updateUncertainHighlights(el, ranges);
+  }
+}
