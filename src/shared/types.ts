@@ -1,0 +1,124 @@
+/**
+ * Core shared data contracts for VoidInput (忘筌).
+ * All modules (core decoder, DOM/UX content script, context/AI rescorer, UI)
+ * build strictly against these interfaces.
+ */
+
+export type AppScopeKey = string;
+
+export type ActivationMode = 'active' | 'inactive' | 'bypassed';
+
+export type AIBackendPreference = 'auto' | 'chrome-builtin' | 'ollama' | 'heuristic';
+
+export type AIBackendUsed = 'chrome-builtin' | 'ollama' | 'heuristic';
+
+export type CaretIndicatorStyle = 'pill-dot' | 'pill-caret-color' | 'pill-only';
+
+export type ToggleHotkey = 'shift-tap' | 'ctrl-space' | 'alt-shift-v';
+
+export type DomainKind = 'github' | 'slack' | 'gmail' | 'notion' | 'docs' | 'code' | 'generic';
+
+export interface VoidInputSettings {
+  defaultActive: boolean;
+  toggleHotkey: ToggleHotkey;
+  secondaryHotkey: ToggleHotkey;
+  caretIndicatorStyle: CaretIndicatorStyle;
+  autoSpaceCjkLatin: boolean;
+  autoPunctuation: boolean;
+  aiBackend: AIBackendPreference;
+  ollamaUrl: string;
+  ollamaModel: string;
+  rescoreDelayMs: number;
+  customHotwords: string[];
+}
+
+export interface SiteStateEntry {
+  active: boolean;
+  updatedAt: number;
+  title?: string;
+  isPwa?: boolean;
+}
+
+export type SiteStateMap = Record<AppScopeKey, SiteStateEntry>;
+
+export interface LexiconData {
+  /** 2-key Xiaohe syllable -> sorted [hanzi, logFreq] pairs */
+  chars: Record<string, Array<[string, number]>>;
+  /** 4..8-key Xiaohe phrase -> sorted [phrase, logFreq] pairs */
+  phrases: Record<string, Array<[string, number]>>;
+  /** lowercase English word -> [canonicalCase, logFreq] */
+  english: Record<string, [string, number]>;
+}
+
+export interface HotwordBundle {
+  /** Xiaohe code -> boosted Chinese terms extracted from current page */
+  zhMap: Record<string, string[]>;
+  /** lowercase English word -> canonical casing extracted from current page */
+  enMap: Record<string, string>;
+  /** Compact webpage summary for Layer 2 SLM context */
+  pageSummary: string;
+  domainKind: DomainKind;
+  extractedAt: number;
+}
+
+export type SegmentLang = 'zh' | 'en' | 'punct' | 'raw';
+
+export interface DecodedSegment {
+  id: string;
+  raw: string;
+  text: string;
+  lang: SegmentLang;
+  /** Ranked alternatives; for non-punct segments always includes raw keystroke fallback */
+  alternatives: string[];
+  selectedIndex: number;
+  /** 0..1 confidence score based on top-1 vs top-2 margin */
+  confidence: number;
+  /** True when top candidates are close or segment is a known bilingual homograph */
+  uncertain: boolean;
+  /** True once user explicitly picked via arrow keys; Layer 2 must not overwrite */
+  userLocked: boolean;
+  /** True if preceded by an explicit space key */
+  spaceBefore: boolean;
+  /** Transient visual flag after Layer 2 silent patch */
+  patched?: boolean;
+}
+
+export interface RescoreSegmentInput {
+  id: string;
+  raw: string;
+  text: string;
+  alternatives: string[];
+  uncertain: boolean;
+  userLocked: boolean;
+  lang: SegmentLang;
+}
+
+export interface RescoreRequest {
+  requestId: string;
+  pageSummary: string;
+  domainKind: DomainKind;
+  leftContext: string;
+  segments: RescoreSegmentInput[];
+  settings: Pick<VoidInputSettings, 'aiBackend' | 'ollamaUrl' | 'ollamaModel'>;
+}
+
+export interface RescorePatch {
+  segmentId: string;
+  newText: string;
+  reason?: string;
+}
+
+export interface RescoreResponse {
+  requestId: string;
+  backendUsed: AIBackendUsed;
+  latencyMs: number;
+  patches: RescorePatch[];
+}
+
+export interface BackendHealthStatus {
+  chromeBuiltinAvailable: boolean;
+  chromeBuiltinDetail: string;
+  ollamaReachable: boolean;
+  ollamaDetail: string;
+  activePreferred: AIBackendUsed;
+}

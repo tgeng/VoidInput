@@ -1,0 +1,6 @@
+node_modules/
+dist/
+src/data/lexicon.generated.json
+public/icons/*.png
+*.log
+.DS_Store
