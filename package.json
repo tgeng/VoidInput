@@ -10,7 +10,8 @@
     "build": "npm run build:dict && npm run build:icons && node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "eval:en": "EVAL_REPORT=1 vitest run tests/english-typing-e2e.test.ts"
   },
   "devDependencies": {
     "@types/chrome": "^0.0.312",
