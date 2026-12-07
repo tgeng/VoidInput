@@ -577,6 +577,251 @@ export class JointDecoder {
     return null;
   }
 
+  /**
+   * Intra-token joint Viterbi DP for unspaced mixed Chinese + English streams
+   * (e.g. "womfysreact" -> "我们用 React", "vegecodeyzbug" -> "这个 code 有 bug",
+   * "womfysraectisgzlevggeui" -> "我们用 React 重构了整个是").
+   */
+  private solveMixedTokenHypothesis(word: WordItem): TokenHypothesis | null {
+    const { raw, lower, spaceBefore, isTrailing } = word;
+    const len = lower.length;
+    if (len < 4 || len > 64) return null;
+
+    interface MixedDpNode {
+      score: number;
+      prevPos: number;
+      seg: SegmentDraft;
+      hasZh: boolean;
+      hasEn: boolean;
+    }
+
+    const dp: Array<MixedDpNode | null> = new Array(len + 1).fill(null);
+    const INTRA_SWITCH_PENALTY = -1.6;
+    const SHORT_EN_ACRONYMS = new Set(['ui', 'ai', 'pr', 'go', 'js', 'ts', 'db', 'os', 'io', 'ip', 'id', 'ok', 'ci', 'cd']);
+
+    const tryRelax = (
+      fromPos: number,
+      toPos: number,
+      seg: SegmentDraft,
+      edgeScore: number
+    ): void => {
+      const prev = fromPos === 0 ? null : dp[fromPos];
+      if (fromPos > 0 && !prev) return;
+
+      let switchPen = 0;
+      if (prev && prev.seg.lang !== seg.lang && prev.seg.lang !== 'raw' && seg.lang !== 'raw') {
+        switchPen = INTRA_SWITCH_PENALTY;
+      }
+      const nextScore = (prev ? prev.score : 0) + edgeScore + switchPen;
+      const existing = dp[toPos];
+      if (!existing || nextScore > existing.score) {
+        dp[toPos] = {
+          score: nextScore,
+          prevPos: fromPos,
+          seg,
+          hasZh: (prev?.hasZh ?? false) || seg.lang === 'zh',
+          hasEn: (prev?.hasEn ?? false) || seg.lang === 'en',
+        };
+      }
+    };
+
+    for (let pos = 0; pos < len; pos++) {
+      if (pos > 0 && !dp[pos]) continue;
+
+      // 1. Chinese Xiaohe single char (len 2) and phrases (len 4..maxPhraseKeyLen)
+      const maxZhEdge = Math.min(this.maxPhraseKeyLen, len - pos);
+      for (let edgeLen = 2; edgeLen <= maxZhEdge; edgeLen += 2) {
+        const sub = lower.slice(pos, pos + edgeLen);
+        if (hasIllegalXiaohePair(sub)) break;
+
+        if (edgeLen === 2) {
+          const charCands = this.getZhCharCandidates(sub);
+          if (charCands.length === 0) continue;
+          const joinPenalty = pos > 0 ? -1.5 : 0;
+          const edgeScore = charCands[0].score - CHAR_BASELINE + joinPenalty;
+          const secondEdgeScore =
+            charCands.length > 1
+              ? charCands[1].score - CHAR_BASELINE + joinPenalty
+              : edgeScore - 8.0;
+          tryRelax(
+            pos,
+            pos + 2,
+            {
+              raw: raw.slice(pos, pos + 2),
+              text: charCands[0].text,
+              lang: 'zh',
+              alternatives: charCands.slice(0, 6).map((c) => c.text),
+              score: edgeScore,
+              secondScore: secondEdgeScore,
+              spaceBefore: pos === 0 ? spaceBefore : false,
+            },
+            edgeScore
+          );
+        } else {
+          const phraseCands = this.getZhPhraseCandidates(sub);
+          if (phraseCands.length === 0) continue;
+          const charCount = edgeLen / 2;
+          const bonus = (charCount - 2) * MULTI_CHAR_BONUS;
+          const edgeScore = phraseCands[0].score - PHRASE_BASELINE + bonus;
+          const secondEdgeScore =
+            phraseCands.length > 1
+              ? phraseCands[1].score - PHRASE_BASELINE + bonus
+              : edgeScore - 8.0;
+          tryRelax(
+            pos,
+            pos + edgeLen,
+            {
+              raw: raw.slice(pos, pos + edgeLen),
+              text: phraseCands[0].text,
+              lang: 'zh',
+              alternatives: phraseCands.slice(0, 6).map((c) => c.text),
+              score: edgeScore,
+              secondScore: secondEdgeScore,
+              spaceBefore: pos === 0 ? spaceBefore : false,
+            },
+            edgeScore
+          );
+        }
+      }
+
+      // 2. Embedded English word (len 3..16, or known 2-letter tech acronyms)
+      const maxEnEdge = Math.min(16, len - pos);
+      for (let edgeLen = 2; edgeLen <= maxEnEdge; edgeLen++) {
+        // Avoid consuming the entire string (already covered by buildEnglishHypothesis)
+        if (pos === 0 && edgeLen === len) continue;
+        const sub = lower.slice(pos, pos + edgeLen);
+        if (edgeLen === 2 && !SHORT_EN_ACRONYMS.has(sub)) continue;
+
+        const exact = this.spellChecker.lookupExact(sub);
+        if (exact) {
+          // Guard against slicing ordinary Chinese syllables into noisy short English function words
+          const illegalXiaohe = hasIllegalXiaohePair(sub);
+          const isStrongEn =
+            exact.isHotword ||
+            illegalXiaohe ||
+            edgeLen >= 4 ||
+            (edgeLen === 3 && exact.freq >= 5.5) ||
+            SHORT_EN_ACRONYMS.has(sub);
+          if (!isStrongEn) continue;
+
+          const illegalBonus = illegalXiaohe ? ILLEGAL_XIAOHE_EN_BONUS : 0;
+          const lengthBonus = edgeLen >= 5 ? 1.8 : edgeLen === 4 ? 0.8 : 0;
+          const edgeScore = exact.freq - EN_BASELINE + illegalBonus + lengthBonus;
+          const sliceRaw = raw.slice(pos, pos + edgeLen);
+          const displayText =
+            !exact.isHotword && exact.word === exact.lower && sliceRaw !== sub
+              ? sliceRaw
+              : exact.word;
+
+          tryRelax(
+            pos,
+            pos + edgeLen,
+            {
+              raw: sliceRaw,
+              text: displayText,
+              lang: 'en',
+              alternatives: [displayText],
+              score: edgeScore,
+              secondScore: edgeScore - 5.0,
+              spaceBefore: pos === 0 ? spaceBefore : false,
+            },
+            edgeScore
+          );
+          continue;
+        }
+
+        // Typo-corrected embedded English word (e.g. "raect" -> "React", "prosemiror" -> "ProseMirror")
+        if (edgeLen >= 4 && hasIllegalXiaohePair(sub)) {
+          const suggestions = this.spellChecker.suggest(sub, edgeLen >= 7 ? 2 : 1);
+          if (suggestions.length > 0 && suggestions[0].word.length >= 4) {
+            const best = suggestions[0];
+            const edgeScore =
+              best.freq -
+              EN_BASELINE -
+              best.distance * TYPO_PENALTY_PER_EDIT +
+              ILLEGAL_XIAOHE_EN_BONUS +
+              (edgeLen >= 5 ? 1.2 : 0.3);
+            tryRelax(
+              pos,
+              pos + edgeLen,
+              {
+                raw: raw.slice(pos, pos + edgeLen),
+                text: best.word,
+                lang: 'en',
+                alternatives: suggestions.slice(0, 4).map((s) => s.word),
+                score: edgeScore,
+                secondScore: edgeScore - 4.0,
+                spaceBefore: pos === 0 ? spaceBefore : false,
+              },
+              edgeScore
+            );
+          }
+        }
+      }
+
+      // 3. Live trailing English prefix or odd Xiaohe trailing key at end of token
+      if (isTrailing && pos > 0) {
+        const rem = len - pos;
+        const tailLower = lower.slice(pos);
+        const tailRaw = raw.slice(pos);
+        if (rem === 1) {
+          tryRelax(
+            pos,
+            len,
+            {
+              raw: tailRaw,
+              text: tailRaw,
+              lang: 'raw',
+              alternatives: [tailRaw],
+              score: TRAILING_RAW_PENALTY,
+              secondScore: TRAILING_RAW_PENALTY - 5.0,
+              spaceBefore: false,
+            },
+            TRAILING_RAW_PENALTY
+          );
+        } else if (rem <= 12 && this.spellChecker.isValidPrefix(tailLower)) {
+          const prefixScore = LIVE_PREFIX_SCORE + (hasIllegalXiaohePair(tailLower) ? 1.5 : 0);
+          tryRelax(
+            pos,
+            len,
+            {
+              raw: tailRaw,
+              text: tailRaw,
+              lang: 'en',
+              alternatives: [tailRaw],
+              score: prefixScore,
+              secondScore: prefixScore - 3.0,
+              spaceBefore: false,
+            },
+            prefixScore
+          );
+        }
+      }
+    }
+
+    const endNode = dp[len];
+    if (!endNode || !(endNode.hasZh && endNode.hasEn)) {
+      return null;
+    }
+
+    const segments: SegmentDraft[] = [];
+    let cursor = len;
+    while (cursor > 0) {
+      const node = dp[cursor];
+      if (!node || node.prevPos < 0) return null;
+      segments.push(node.seg);
+      cursor = node.prevPos;
+    }
+    segments.reverse();
+
+    return {
+      lang: segments[segments.length - 1]?.lang ?? 'zh',
+      totalScore: endNode.score,
+      segments,
+      topTexts: [segments.map((s) => s.text).join('')],
+    };
+  }
+
   private buildTokenHypotheses(word: WordItem): TokenHypothesis[] {
     const { raw, lower, spaceBefore } = word;
 
@@ -632,6 +877,13 @@ export class JointDecoder {
     const enHyp = this.buildEnglishHypothesis(word);
     if (enHyp) {
       hypotheses.push(enHyp);
+    }
+
+    if (!enHyp) {
+      const mixedHyp = this.solveMixedTokenHypothesis(word);
+      if (mixedHyp) {
+        hypotheses.push(mixedHyp);
+      }
     }
 
     if (hypotheses.length === 0) {
@@ -785,7 +1037,7 @@ export class JointDecoder {
     }
 
     // Check if clause has any Chinese segment (determines punctuation localization)
-    const hasZh = chosenHypotheses.some((h) => h.lang === 'zh');
+    const hasZh = chosenHypotheses.some((h) => h.segments.some((s) => s.lang === 'zh'));
 
     // Merge word and punct items back into token order
     const decoded: DecodedSegment[] = [];
