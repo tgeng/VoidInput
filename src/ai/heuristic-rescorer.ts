@@ -552,12 +552,12 @@ const CHINESE_HOMOPHONE_RULES: Record<string, HomophoneCandidateRule> = {
   },
   在: {
     right:
-      /^(?:这里|那里|哪|家|公司|学校|网上|页面|代码|文件|里面|外面|上面|下面|做|写|看|用|跑|等|进行|处理|运行|测试|工作|学习|正|正在|哪儿)/,
+      /^(?:这里|那里|哪|家|公司|学校|网上|页面|代码|文件|里面|外面|上面|下面|做|写|看|用|跑|等|进行|处理|运行|测试|工作|学习|正|正在|哪儿|local|本地|线上|浏览器|终端)/i,
   },
   再: {
-    left: /(?:一|不|没|先.*|然后|接着|之后|等会|稍后|明天|下次)\s*$/,
+    left: /(?:一|不|没|先.+|然后|接着|之后|等会|稍后|明天|下次)\s*$/,
     right:
-      /^(?:说|看|试|次|来|见|去|等|想|问|改|查|确认|考虑|决定|一遍|一次|加|给|接着|继续|进一步|想想|看看|试试)/,
+      /^(?:说|看|试|次|来|见|去|等|想|问|改|查|确认|考虑|决定|一遍|一次|加|给|接着|继续|进一步|想想|看看|试试|切|deploy|push|commit|build|test|run|merge)/i,
   },
   智能: {
     any: /(?:程度|输入法|模型|助手|识别|推荐|纠错|人工|手机|硬件|体|算法|补全|联想|ai|llm)/i,
@@ -608,6 +608,28 @@ const CHINESE_HOMOPHONE_RULES: Record<string, HomophoneCandidateRule> = {
   },
   该: {
     right: /^(?:怎么|如何|做|去|说|是|不|有的|走了|睡了|吃饭|休息)/,
+  },
+  请: {
+    right: /^(?:检查|问|看|帮|帮我|确认|把|先|再|注意|确保|重试|发|给|打开|输入|选择)/,
+  },
+  吧: {
+    left: /(?:开始|走|好|行|算了|来|去|试|改|用|看|说|做|这样|那样|一下|一点|了吧)\s*$/,
+  },
+  组件: {
+    any: /(?:react|vue|ui|props|state|mock|data|前端|页面|渲染|传给|样式|布局)/i,
+    techDomainBoost: 0.8,
+  },
+  写: {
+    right: /^(?:代码|前端|后端|文档|测试|一个|了|得|完|出来|进去|成|给|过|好)/,
+  },
+  慢: {
+    left: /(?:这么|太|很|好|挺|有点|非常|比较|加载|运行|速度|反应|变)\s*$/,
+  },
+  先在: {
+    right: /^(?:local|本地|这里|测试|线上|上面|下面|页面|浏览器)/i,
+  },
+  先: {
+    any: /再\s*(?:deploy|push|commit|build|test|run|merge|说|看|试|切|做|改|发|提)/i,
   },
 };
 
@@ -682,7 +704,7 @@ function buildNeighborContext(
     !immediateRight || isClauseBreakToken(immediateRight);
 
   const leftHasEnglish =
-    leftSegTokens.some((t) => ASCII_WORD_RE.test(t)) || /[A-Za-z]{2,}$/.test(leftFromReq);
+    leftSegTokens.some((t) => ASCII_WORD_RE.test(t)) || /[A-Za-z0-9]{2,}[._/'-]?$/.test(leftFromReq);
   const rightHasEnglish = rightSegTokens.some((t) => ASCII_WORD_RE.test(t));
   const leftHasChinese = CHINESE_RE.test(leftJoinedRaw);
   const rightHasChinese = CHINESE_RE.test(rightJoined);
@@ -752,6 +774,7 @@ function scoreBilingualCandidate(
   const rule = BILINGUAL_RULES[rawLower];
   if (rule) {
     if (isCandEnglish && cand.toLowerCase() === rule.enWord.toLowerCase()) {
+      if (cand === rule.enWord) score += 0.2;
       if (rule.enLeft?.test(ctx.leftJoined)) score += 3.2;
       if (rule.enRight?.test(ctx.rightJoined)) score += 3.2;
       if (rule.enAny?.test(combinedNeighbors)) score += 2.2;
@@ -801,6 +824,11 @@ function scoreBilingualCandidate(
       }
       return score;
     }
+  }
+
+  // Never promote incomplete "zh + trailing raw letter" hybrids (e.g. "提么欧t") over clean English words
+  if (isCandChinese && /[A-Za-z]/.test(cand)) {
+    return -10;
   }
 
   // Fallback generic bilingual scoring (for segments without a bespoke rule)
@@ -885,8 +913,9 @@ export function rescoreHeuristically(req: RescoreRequest): RescorePatch[] {
       if (uniqueAlts.length <= 1) continue;
 
       const bilingual = isBilingualCandidateSet(seg, uniqueAlts);
+      const hasBespokeBilingualRule = Boolean(BILINGUAL_RULES[seg.raw.toLowerCase()]);
       const knownHomophone = hasKnownHomophoneRule(seg);
-      if (!seg.uncertain && !bilingual && !knownHomophone) continue;
+      if (!seg.uncertain && !hasBespokeBilingualRule && !knownHomophone) continue;
 
       const ctx = buildNeighborContext(req, workingTexts, i);
 

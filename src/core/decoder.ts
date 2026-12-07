@@ -669,6 +669,9 @@ export class JointDecoder {
 
     const illegalXiaohe = hasIllegalXiaohePair(lower);
     const illegalBonus = illegalXiaohe ? ILLEGAL_XIAOHE_EN_BONUS : 0;
+    // Users never hold Shift to type Xiaohe Chinese; explicit uppercase strongly signals English (e.g. "Next", "PR", "Edge")
+    const hasExplicitUpper = /[A-Z]/.test(raw);
+    const capBonus = hasExplicitUpper ? 6.5 : 0;
 
     // 1. Exact lexicon or hotword match
     const exact = this.spellChecker.lookupExact(lower);
@@ -691,8 +694,13 @@ export class JointDecoder {
       // Odd-length exact English words (e.g. "bug", "src", "dir", "fix") cannot be complete Xiaohe;
       // boost them above incomplete "zh + 1-char raw" so "有一个 bug" never gets stuck on "有一个不g".
       const oddExactBonus = lower.length >= 3 && lower.length % 2 === 1 ? 5.5 : 0;
-      const rawScore = exact.freq - EN_BASELINE + illegalBonus + oddExactBonus;
-      const score = preferEnglish ? Math.max(rawScore, -2.0) : rawScore;
+      // A real >=4-char English word (e.g. "push", "sync", "null") with no matching Chinese phrase
+      // should beat two unrelated glued single Chinese characters ("普+丧", "损+脑", "努+两").
+      const noZhPhraseBonus =
+        lower.length >= 4 && !homo && this.getZhPhraseCandidates(lower).length === 0 ? 3.0 : 0;
+      const rawScore =
+        exact.freq - EN_BASELINE + illegalBonus + oddExactBonus + noZhPhraseBonus + capBonus;
+      const score = preferEnglish ? Math.max(rawScore, 1.5) : rawScore;
       const alts = [displayText];
       if (homo && homo.en !== displayText) {
         alts.push(homo.en);
@@ -766,7 +774,13 @@ export class JointDecoder {
     // 2. Live trailing English prefix while user is mid-word (e.g. "th", "typescri", "gith", "goo")
     const isPrefix = this.spellChecker.isValidPrefix(lower);
     if (isTrailing && isPrefix) {
-      const score = LIVE_PREFIX_SCORE + (illegalXiaohe ? 2.0 : 0.8);
+      // For 2-letter valid Xiaohe syllables (e.g. "li" = 里, "uh" = 上, "de" = 的), keep the prefix
+      // score conservative (-8.6) so high-frequency Chinese postpositions win at clause end ("cache 里"),
+      // while rare-Xiaohe Backspace fragments ("i th") stay raw English.
+      const score =
+        !illegalXiaohe && lower.length === 2 && !hasExplicitUpper
+          ? -8.6
+          : LIVE_PREFIX_SCORE + (illegalXiaohe ? 2.0 : 0.8) + capBonus;
       return {
         lang: 'en',
         totalScore: score,
@@ -801,7 +815,7 @@ export class JointDecoder {
         if (allowAutoCorrect) {
           const effDist = isTransposition ? 1 : best.distance;
           const score =
-            best.freq - EN_BASELINE - effDist * 4.5 + illegalBonus;
+            best.freq - EN_BASELINE - effDist * 4.5 + illegalBonus + capBonus;
           const secondScore =
             suggestions.length > 1
               ? suggestions[1].freq -
@@ -832,7 +846,7 @@ export class JointDecoder {
 
         // Otherwise keep user's exact typed text and quietly offer suggestions in alternatives
         if (illegalXiaohe || preferEnglish) {
-          const score = LIVE_PREFIX_SCORE - 1.0 + illegalBonus;
+          const score = LIVE_PREFIX_SCORE - 1.0 + illegalBonus + capBonus;
           const alts = [raw, ...suggestions.slice(0, 5).map((s) => s.word)];
           return {
             lang: 'en',
@@ -855,9 +869,9 @@ export class JointDecoder {
     }
 
     // 4. Raw English preservation for completed odd-length words, ASCII-glued tokens (we're, baz_qux, decoder.ts),
-    // illegal-Xiaohe identifiers, or unknown tokens inside an ongoing English context (prevents Backspace zh-flips).
+    // illegal-Xiaohe identifiers, or short unknown trailing fragments inside an ongoing English context.
     if (preferEnglish) {
-      const score = -3.8 + illegalBonus;
+      const score = -3.8 + illegalBonus + capBonus;
       return {
         lang: 'en',
         totalScore: score,
@@ -879,7 +893,7 @@ export class JointDecoder {
 
     if (!isTrailing && lower.length >= 3 && lower.length % 2 === 1) {
       // A completed odd-length word cannot be pure Xiaohe: preserve exact raw instead of "zh + 1-char raw"
-      const score = -6.2 + illegalBonus;
+      const score = -6.2 + illegalBonus + capBonus;
       return {
         lang: 'en',
         totalScore: score,
@@ -899,7 +913,11 @@ export class JointDecoder {
     }
 
     if (illegalXiaohe) {
-      const score = NON_TRAILING_RAW_PENALTY + illegalBonus;
+      // Scale raw fallback penalty past 6 chars so long unspaced mixed streams like
+      // "woysReactxpqmdr" delegate cleanly to solveMixedTokenHypothesis ("我用 React 写前端"),
+      // while short identifiers ("ctx", "btn", "myVar", "fooBar") remain untouched.
+      const longRawPenalty = lower.length > 6 ? (lower.length - 6) * -2.2 : 0;
+      const score = NON_TRAILING_RAW_PENALTY + illegalBonus + longRawPenalty;
       return {
         lang: 'en',
         totalScore: score,
@@ -918,10 +936,10 @@ export class JointDecoder {
       };
     }
 
-    // Mild English raw fallback for unknown mid-typing/backspace trailing fragments inside an English sentence
-    // (only while trailing so completed valid Xiaohe words like "React zd Chrome" still decode to "在")
-    if (isTrailing && lower.length >= 2) {
-      const score = -9.6;
+    // Mild English raw fallback ONLY for short (2-4 char) trailing fragments during mid-typing/backspace
+    // (capped at <=4 chars so continuous Xiaohe sentences like "wojbtmysxnheulpbxpddma" are NEVER hijacked!)
+    if (isTrailing && lower.length >= 2 && lower.length <= 4) {
+      const score = -9.6 + capBonus;
       return {
         lang: 'en',
         totalScore: score,
@@ -1455,6 +1473,8 @@ export class JointDecoder {
               // Do not promote weak non-dictionary raw English fallbacks into top cross-alternatives;
               // `ensureRawFallback` already appends `seg.raw` at the tail for manual Ctrl+Space selection.
               if (hyp.lang === 'en' && !hyp.strongEn && hyp.totalScore < -7.0) continue;
+              // Do not pollute strong English words with incomplete "zh + trailing raw char" hybrids (e.g. "提么欧t")
+              if (chosen.strongEn && hyp.segments.some((s) => s.lang === 'raw')) continue;
               for (const t of hyp.topTexts) {
                 crossAlts.push(t);
               }

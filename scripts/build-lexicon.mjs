@@ -323,6 +323,21 @@ const CURATED_ZH_PHRASES = [
   ['保留', 2.2e-5],
   ['混合', 2.2e-5],
   ['列表', 2.4e-5],
+  ['格式', 3.5e-5],
+  ['不对', 4.5e-5],
+  ['调大', 2.0e-5],
+  ['一遍', 3.2e-5],
+  ['跑一遍', 2.4e-5],
+  ['加到', 2.6e-5],
+  ['加载', 3.2e-5],
+  ['组件', 3.4e-5],
+  ['先用', 2.2e-5],
+  ['再切', 1.8e-5],
+  ['改完', 2.4e-5],
+  ['提一个', 2.0e-5],
+  ['请检查', 2.6e-5],
+  ['先在', 2.4e-5],
+  ['表里', 1.8e-5],
   ['排列', 2.0e-5],
   ['实时', 2.4e-5],
   ['效果', 2.8e-5],
@@ -482,6 +497,27 @@ function buildPhraseTable(simpChars, bookWordFreq, movieWordFreq) {
       if (score > existing[1]) existing[1] = score;
     } else {
       phrases[code].push([word, score]);
+    }
+  }
+
+  // Explicit Xiaohe code overrides for polyphone phrases where pinyin-pro picks an alternate reading
+  // (e.g. 重构 = chong gou -> isgz, not zhong gou -> vsgz) and core modern tech/daily phrases.
+  const POLYPHONE_PHRASE_OVERRIDES = [
+    ['isgz', '重构', 9.2],
+    ['isxp', '重写', 8.6],
+    ['iszo', '重做', 8.2],
+    ['vedr', '这段', 9.0],
+    ['budv', '不对', 9.4],
+    ['pmyi', '偏移', 8.0],
+    ['glbn', '光标', 8.8],
+  ];
+  for (const [code, word, minScore] of POLYPHONE_PHRASE_OVERRIDES) {
+    if (!phrases[code]) phrases[code] = [];
+    const existing = phrases[code].find((item) => item[0] === word);
+    if (existing) {
+      if (minScore > existing[1]) existing[1] = minScore;
+    } else {
+      phrases[code].push([word, minScore]);
     }
   }
 
@@ -757,7 +793,25 @@ const CURATED_TECH_WORDS = [
   ['hover', 'hover', 10.0],
   ['blur', 'blur', 9.8],
   ['retry', 'retry', 10.0],
-  ['cache', 'cache', 10.4],
+  ['cache', 'cache', 11.8],
+  ['push', 'push', 12.4],
+  ['pull', 'pull', 11.8],
+  ['null', 'null', 12.4],
+  ['undefined', 'undefined', 11.8],
+  ['sync', 'sync', 12.2],
+  ['timeout', 'timeout', 12.0],
+  ['roadmap', 'roadmap', 11.6],
+  ['deploy', 'deploy', 11.8],
+  ['profile', 'profile', 11.8],
+  ['comment', 'comment', 11.8],
+  ['issue', 'issue', 11.8],
+  ['review', 'review', 11.8],
+  ['local', 'local', 11.8],
+  ['next', 'next', 11.8],
+  ['slack', 'Slack', 11.8],
+  ['ollama', 'Ollama', 11.8],
+  ['gemini', 'Gemini', 11.8],
+  ['nano', 'Nano', 11.2],
   ['queue', 'queue', 10.0],
   ['lexer', 'lexer', 9.6],
   ['parser', 'parser', 10.0],
@@ -877,10 +931,9 @@ const CONTRACTION_FRAGMENTS = new Set([
 ]);
 
 // Genuine 2-letter English words allowed from SUBTLEX (excludes foreign subtitle particles like
-// "de", "le", "la", "ba", "ge", "ni", "wo", "ta", "bu", "yi" that collide with core Xiaohe chars).
+// "de", "le", "la", "ba", "ge", "ni", "wo", "ta", "bu", "yi" and fillers like "uh" = 上 / "ah" = 昂).
 const ALLOWED_TWO_LETTER_ENGLISH = new Set([
   'ad',
-  'ah',
   'am',
   'an',
   'as',
@@ -919,13 +972,11 @@ const ALLOWED_TWO_LETTER_ENGLISH = new Set([
   'pc',
   'pm',
   'py',
-  'sh',
   'so',
   'st',
   'to',
   'ts',
   'tv',
-  'uh',
   'uk',
   'um',
   'up',

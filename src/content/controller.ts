@@ -1238,8 +1238,23 @@ export class VoidInputController {
       this.flushGhostKeyToClause();
     }
     this.applyPendingPatchesIfAny();
-    this.recordClauseInHistory(this.activeClause);
+    const committed = this.activeClause;
+    this.recordClauseInHistory(committed);
     this.activeClause = null;
+
+    // Run an independent final async Layer 2 rescore for the committed clause so subsequent
+    // typing in a new clause (e.g. after `_` or `.`) does not cancel disambiguation.
+    const hasUncertain = committed.segments.some(
+      (s) => !s.userLocked && s.alternatives.length > 1 && s.uncertain
+    );
+    if (hasUncertain) {
+      const targetRev = committed.revision;
+      setTimeout(() => {
+        if (this.mounted) {
+          void this.executeLayer2Rescore(committed, targetRev);
+        }
+      }, Math.min(20, this.settings.rescoreDelayMs));
+    }
   }
 
   private scheduleLayer2Rescore(clause: ActiveClause, overrideDelayMs?: number): void {
@@ -1382,13 +1397,17 @@ export class VoidInputController {
     const finalText = clause.trailingSpace ? `${rendered.text} ` : rendered.text;
     const delta = finalText.length - clause.renderedLength;
 
-    const nextCaret =
-      currentCaret >= prevEnd
-        ? clause.anchorOffset + finalText.length
-        : Math.max(
-            clause.anchorOffset,
-            Math.min(clause.anchorOffset + finalText.length, currentCaret + delta)
-          );
+    let nextCaret: number;
+    if (currentCaret < clause.anchorOffset) {
+      nextCaret = currentCaret;
+    } else if (currentCaret >= prevEnd) {
+      nextCaret = currentCaret + delta;
+    } else {
+      nextCaret = Math.max(
+        clause.anchorOffset,
+        Math.min(clause.anchorOffset + finalText.length, currentCaret + delta)
+      );
+    }
 
     this.writeClauseToDom(clause, nextSegments, rendered.spans, finalText, nextCaret);
   }
