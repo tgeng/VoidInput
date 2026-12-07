@@ -138,7 +138,7 @@ re ri rao rou ran ren rang reng rong ru rua ruan rui run ruo
 za ze zi zai zei zao zou zan zen zang zeng zong zu zuan zui zun zuo
 ca ce ci cai cao cou can cen cang ceng cong cu cuan cui cun cuo
 sa se si sai sao sou san sen sang seng song su suan sui sun suo
-ya yo ye yao you yan yin yang ying yong yu yuan yue yun
+ya yi yo ye yao you yan yin yang ying yong yu yuan yue yun
 wa wo wai wei wan wen wang weng wu`.split(/\s+/)
 );
 

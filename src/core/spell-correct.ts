@@ -1,0 +1,304 @@
+import type { LexiconData } from '../shared/types';
+
+export interface SpellCandidate {
+  word: string;
+  lower: string;
+  distance: number;
+  freq: number;
+  score: number;
+  isHotword: boolean;
+}
+
+interface LexiconWordEntry {
+  lower: string;
+  word: string;
+  freq: number;
+}
+
+const HOTWORD_BASE_FREQ = 16.0;
+const HOTWORD_BOOST = 6.0;
+const EDIT_DISTANCE_WEIGHT = 8.0;
+
+/**
+ * Optimal String Alignment (restricted Damerau-Levenshtein) distance.
+ * Counts adjacent transpositions (e.g. "raect" <-> "react") as edit distance 1.
+ */
+export function osaDistance(a: string, b: string, maxDist = 2): number {
+  const m = a.length;
+  const n = b.length;
+  if (a === b) return 0;
+  if (Math.abs(m - n) > maxDist) return maxDist + 1;
+  if (m === 0) return n;
+  if (n === 0) return m;
+
+  // 3 rolling rows of length n + 1
+  let prev2 = new Int32Array(n + 1);
+  let prev1 = new Int32Array(n + 1);
+  let curr = new Int32Array(n + 1);
+
+  for (let j = 0; j <= n; j++) {
+    prev1[j] = j;
+  }
+
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    const ai = a.charCodeAt(i - 1);
+    const aiPrev = i > 1 ? a.charCodeAt(i - 2) : -1;
+
+    for (let j = 1; j <= n; j++) {
+      const bj = b.charCodeAt(j - 1);
+      const cost = ai === bj ? 0 : 1;
+      let d = prev1[j] + 1;
+      const ins = curr[j - 1] + 1;
+      const sub = prev1[j - 1] + cost;
+      if (ins < d) d = ins;
+      if (sub < d) d = sub;
+
+      if (i > 1 && j > 1 && ai === b.charCodeAt(j - 2) && aiPrev === bj) {
+        const trans = prev2[j - 2] + cost;
+        if (trans < d) d = trans;
+      }
+
+      curr[j] = d;
+    }
+
+    const tmp = prev2;
+    prev2 = prev1;
+    prev1 = curr;
+    curr = tmp;
+  }
+
+  return prev1[n];
+}
+
+function generateDeletes(word: string, maxDelete: number): string[] {
+  const len = word.length;
+  if (maxDelete <= 0 || len <= 1) return [];
+
+  const results = new Set<string>();
+  const del1: string[] = [];
+
+  for (let i = 0; i < len; i++) {
+    if (i > 0 && word[i] === word[i - 1]) continue;
+    const d1 = word.slice(0, i) + word.slice(i + 1);
+    if (d1.length > 0) {
+      results.add(d1);
+      if (maxDelete >= 2 && d1.length > 1) {
+        del1.push(d1);
+      }
+    }
+  }
+
+  if (maxDelete >= 2) {
+    for (let k = 0; k < del1.length; k++) {
+      const w = del1[k];
+      for (let j = 0; j < w.length; j++) {
+        if (j > 0 && w[j] === w[j - 1]) continue;
+        const d2 = w.slice(0, j) + w.slice(j + 1);
+        if (d2.length > 0) {
+          results.add(d2);
+        }
+      }
+    }
+  }
+
+  return Array.from(results);
+}
+
+export class EnglishSpellChecker {
+  private readonly entries: LexiconWordEntry[] = [];
+  private readonly exactMap = new Map<string, number>();
+  private readonly deleteIndex = new Map<string, number[]>();
+  private readonly prefixSet = new Set<string>();
+
+  private readonly hotwordMap = new Map<string, LexiconWordEntry>();
+  private readonly hotwordDeleteIndex = new Map<string, string[]>();
+  private readonly hotwordPrefixSet = new Set<string>();
+
+  constructor(englishLexicon: LexiconData['english']) {
+    let id = 0;
+    for (const [rawKey, value] of Object.entries(englishLexicon)) {
+      const lower = rawKey.toLowerCase();
+      if (!lower || !Array.isArray(value) || value.length < 2) continue;
+      const [word, freq] = value;
+      this.entries.push({ lower, word, freq });
+      this.exactMap.set(lower, id);
+
+      for (let k = 1; k <= lower.length; k++) {
+        this.prefixSet.add(lower.slice(0, k));
+      }
+
+      const maxDel = lower.length <= 3 ? 1 : 2;
+      const deletes = generateDeletes(lower, maxDel);
+      for (const del of deletes) {
+        let bucket = this.deleteIndex.get(del);
+        if (!bucket) {
+          bucket = [];
+          this.deleteIndex.set(del, bucket);
+        }
+        bucket.push(id);
+      }
+
+      id++;
+    }
+  }
+
+  lookupExact(word: string): SpellCandidate | null {
+    const lower = word.toLowerCase();
+    if (!lower) return null;
+
+    const hw = this.hotwordMap.get(lower);
+    if (hw) {
+      return {
+        word: hw.word,
+        lower: hw.lower,
+        distance: 0,
+        freq: hw.freq,
+        score: hw.freq,
+        isHotword: true,
+      };
+    }
+
+    const id = this.exactMap.get(lower);
+    if (id !== undefined) {
+      const entry = this.entries[id];
+      return {
+        word: entry.word,
+        lower: entry.lower,
+        distance: 0,
+        freq: entry.freq,
+        score: entry.freq,
+        isHotword: false,
+      };
+    }
+
+    return null;
+  }
+
+  isValidPrefix(prefix: string): boolean {
+    const lower = prefix.toLowerCase();
+    if (!lower) return false;
+    return this.hotwordPrefixSet.has(lower) || this.prefixSet.has(lower);
+  }
+
+  addHotwords(enMap: Record<string, string>): void {
+    for (const [rawKey, canonical] of Object.entries(enMap)) {
+      const lower = rawKey.trim().toLowerCase();
+      const word = canonical.trim();
+      if (!lower || !word || lower.length < 2) continue;
+
+      const baseId = this.exactMap.get(lower);
+      const baseFreq = baseId !== undefined ? this.entries[baseId].freq : 0;
+      const freq = Math.max(baseFreq, HOTWORD_BASE_FREQ) + HOTWORD_BOOST;
+
+      const alreadyIndexed = this.hotwordMap.has(lower);
+      this.hotwordMap.set(lower, { lower, word, freq });
+
+      if (!alreadyIndexed) {
+        for (let k = 1; k <= lower.length; k++) {
+          this.hotwordPrefixSet.add(lower.slice(0, k));
+        }
+        const maxDel = lower.length <= 3 ? 1 : 2;
+        for (const del of generateDeletes(lower, maxDel)) {
+          let bucket = this.hotwordDeleteIndex.get(del);
+          if (!bucket) {
+            bucket = [];
+            this.hotwordDeleteIndex.set(del, bucket);
+          }
+          bucket.push(lower);
+        }
+      }
+    }
+  }
+
+  setHotwords(enMap: Record<string, string>): void {
+    this.hotwordMap.clear();
+    this.hotwordDeleteIndex.clear();
+    this.hotwordPrefixSet.clear();
+    this.addHotwords(enMap);
+  }
+
+  suggest(word: string, maxEditDistance = 2): SpellCandidate[] {
+    const lower = word.toLowerCase();
+    if (!lower || lower.length < 2) return [];
+
+    const effectiveMax = lower.length <= 2
+      ? Math.min(1, Math.max(0, maxEditDistance))
+      : Math.min(2, Math.max(0, maxEditDistance));
+
+    const resultsByLower = new Map<string, SpellCandidate>();
+    const exact = this.lookupExact(lower);
+    if (exact) {
+      resultsByLower.set(lower, exact);
+    }
+
+    if (effectiveMax > 0) {
+      const visitedIds = new Set<number>();
+      const queryDeletes = [lower, ...generateDeletes(lower, effectiveMax)];
+
+      const considerCandidate = (
+        entry: LexiconWordEntry,
+        isHotword: boolean
+      ): void => {
+        const existing = resultsByLower.get(entry.lower);
+        if (existing && (existing.isHotword || !isHotword)) return;
+
+        const dist = osaDistance(lower, entry.lower, effectiveMax);
+        if (dist > effectiveMax) return;
+
+        resultsByLower.set(entry.lower, {
+          word: entry.word,
+          lower: entry.lower,
+          distance: dist,
+          freq: entry.freq,
+          score: entry.freq - dist * EDIT_DISTANCE_WEIGHT,
+          isHotword,
+        });
+      };
+
+      for (const del of queryDeletes) {
+        // 1. Check dynamic hotword index first
+        const hwExact = this.hotwordMap.get(del);
+        if (hwExact) {
+          considerCandidate(hwExact, true);
+        }
+        const hwBucket = this.hotwordDeleteIndex.get(del);
+        if (hwBucket) {
+          for (const hwLower of hwBucket) {
+            const hw = this.hotwordMap.get(hwLower);
+            if (hw) considerCandidate(hw, true);
+          }
+        }
+
+        // 2. Check exact match of delete string in base lexicon (handles missing char typos like "prosemiror")
+        const baseExactDelId = this.exactMap.get(del);
+        if (baseExactDelId !== undefined && !visitedIds.has(baseExactDelId)) {
+          visitedIds.add(baseExactDelId);
+          const entry = this.entries[baseExactDelId];
+          const hw = this.hotwordMap.get(entry.lower);
+          considerCandidate(hw ?? entry, Boolean(hw));
+        }
+
+        // 3. Check delete bucket in base lexicon
+        const bucket = this.deleteIndex.get(del);
+        if (bucket) {
+          for (const id of bucket) {
+            if (visitedIds.has(id)) continue;
+            visitedIds.add(id);
+            const entry = this.entries[id];
+            const hw = this.hotwordMap.get(entry.lower);
+            considerCandidate(hw ?? entry, Boolean(hw));
+          }
+        }
+      }
+    }
+
+    const candidates = Array.from(resultsByLower.values());
+    candidates.sort((a, b) => {
+      if (a.distance !== b.distance) return a.distance - b.distance;
+      return b.freq - a.freq;
+    });
+
+    return candidates.slice(0, 10);
+  }
+}
