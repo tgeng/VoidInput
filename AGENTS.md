@@ -17,11 +17,11 @@
 npm install
 npm run build        # 生成词典 + PNG 图标 + esbuild 打包至 dist/
 npm run typecheck    # tsc --noEmit（要求 0 errors）
-npm test             # vitest run（当前 7 个测试文件共 89 项测试）
+npm test             # vitest run（当前 7 个测试文件共 95 项测试）
 npm run eval:en      # 纯英文与 typo E2E 击键基准评估（95 条场景 + 8 条 Backspace）
-npm run eval:mixed   # 中英混输与小鹤连打 E2E 基准评估（57 条场景 + 6 条 Backspace）
+npm run eval:mixed   # 中英混输与小鹤连打 E2E 基准评估（59 条场景 + 6 条 Backspace）
 npm run eval:coding  # 数字/小数点/括号/反引号与 Coding 场景 E2E 评估（32 条场景）
-npm run eval:all     # 全量 184 句 + 14 条 Backspace E2E 评估
+npm run eval:all     # 全量 186 句 + 14 条 Backspace E2E 评估
 npm run openjev:serve # 启动本地 OpenJev System One 概率直读服务（Qwen2.5-0.5B，默认 127.0.0.1:8765）
 npm run eval:openjev # 60 句完全未见 Holdout 集消融评估（Layer 1 vs Heuristic vs OpenJev）
 ```

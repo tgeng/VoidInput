@@ -558,6 +558,7 @@ const CURATED_TECH_WORDS = [
   ['apis', 'APIs', 10.2],
   ['pwa', 'PWA', 10.0],
   ['ollama', 'Ollama', 10.2],
+  ['jev', 'jev', 9.8],
   ['dom', 'DOM', 10.4],
   ['shadowdom', 'ShadowDOM', 9.6],
   ['docker', 'Docker', 10.6],

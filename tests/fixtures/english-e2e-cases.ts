@@ -715,26 +715,26 @@ export const ENGLISH_E2E_CASES: EnglishE2ECase[] = [
   {
     id: 'mixed-01',
     category: 'mixed-with-typos',
-    typed: 'womf ys raect he typescrpit xpddma',
+    typed: 'womfys raect he typescrpit xpddma',
     expected: '我们用 React 和 TypeScript 写代码',
     baselinePassing: true,
-    note: '"he" sandwiched between two EN words (React ... TypeScript) gets double EN transition bonus -> stays "he" instead of 和',
+    note: '"he" sandwiched between two EN words (React ... TypeScript) gets disambiguated to 和',
   },
   {
     id: 'mixed-02',
     category: 'mixed-with-typos',
-    typed: 'vege funciton yz yige bug',
+    typed: 'vege funciton yzyige bug',
     expected: '这个 function 有一个 bug',
     baselinePassing: true,
-    note: '"bu" decoded as 不 (zh) -> trailing "g" trapped in ghostKey ("有一个不" + ghost "g")',
+    note: 'Continuous Chinese + typo-corrected English function + bug',
   },
   {
     id: 'mixed-03',
     category: 'mixed-with-typos',
-    typed: 'ba user de name gd yixx',
+    typed: 'ba user de name gdyixx',
     expected: '把 user 的 name 改一下',
     baselinePassing: true,
-    note: '"gd" decoded as 该 (instead of 改) and Layer 2 did not flip "name" because right cue expected 改一下',
+    note: 'Mixed Chinese + bilingual homograph name + continuous Chinese',
   },
 ];
 

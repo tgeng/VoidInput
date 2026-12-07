@@ -20,6 +20,8 @@ export interface DecodeOptions {
   autoPunctuation?: boolean;
   /** True when continuing immediately after an ASCII glue separator (e.g. we're, baz_qux, src/core/decoder.ts) */
   preferEnglish?: boolean;
+  /** True when starting a word immediately after an explicit Space following Chinese (acts as English-switch signal) */
+  preferEnglishAfterSpace?: boolean;
 }
 
 export interface RenderedSpan {
@@ -49,6 +51,17 @@ export interface ReselectOption {
   learnText: string;
   /** Optional subtle hint (e.g. which syllable was replaced) */
   detail?: string;
+}
+
+export interface SlotMachineCandidates {
+  /** Ordered reel: [upper EN/raw options..., current word at centerIndex, ...all Chinese options] */
+  options: ReselectOption[];
+  /** Index of the currently displayed word (centered in the slot-machine viewport) */
+  centerIndex: number;
+  /** Number of English/raw options strictly above centerIndex */
+  enCount: number;
+  /** Number of Chinese options strictly below centerIndex */
+  zhCount: number;
 }
 
 const CHAR_BASELINE = 16.2;
@@ -160,8 +173,9 @@ export function renderSegmentsWithSpans(
       if (cur.lang === 'zh') {
         if (prevIsLatin) {
           prefixSpaceLen = autoSpaceCjkLatin ? 1 : 0;
-        } else if (prev.lang === 'raw' && cur.spaceBefore) {
-          prefixSpaceLen = autoSpaceCjkLatin ? 1 : 0;
+        } else if (cur.spaceBefore) {
+          // Always preserve explicit Space typed by the user (never silently eat Space after Chinese!)
+          prefixSpaceLen = 1;
         } else {
           prefixSpaceLen = 0;
         }
@@ -397,14 +411,26 @@ export class JointDecoder {
   private solveChineseHypothesis(word: WordItem): TokenHypothesis | null {
     const { raw, lower, spaceBefore, isTrailing } = word;
     const len = lower.length;
-    if (len < 2 || hasIllegalXiaohePair(lower)) {
+    if (len < 2) {
       return null;
     }
 
-    const evenLen = len - (len % 2);
-    const hasTrailingKey = len % 2 === 1;
+    const hasIllegal = hasIllegalXiaohePair(lower);
+    // For short tokens (len <= 6), any illegal Xiaohe pair immediately prunes Chinese
+    // so short English words/typos ("in", "st", "be", "raect", "chorme") stay fast & pure English.
+    // For longer continuous streams (len >= 8), allow fault-tolerant beam decoding so ONE typo
+    // in the middle of a 15-char Chinese sentence NEVER collapses the entire sentence into raw letters!
+    if (hasIllegal && len < 8) {
+      return null;
+    }
+
+    const evenLen = hasIllegal ? len : len - (len % 2);
+    const hasTrailingKey = !hasIllegal && len % 2 === 1;
     const BEAM_WIDTH = 4;
     const TOP_CANDS_PER_EDGE = 4;
+    const MAX_RAW_SKIPS = Math.min(3, Math.floor(len / 8) + 1);
+    const RAW_SKIP_2_PENALTY = -13.5;
+    const RAW_SKIP_1_PENALTY = -14.2;
 
     interface BeamNode {
       score: number;
@@ -412,9 +438,12 @@ export class JointDecoder {
       prevPos: number;
       sliceRaw: string;
       chosenText: string;
+      lang: 'zh' | 'raw';
       cands: ScoredCandidate[];
       edgeScore: number;
       secondEdgeScore: number;
+      zhCount: number;
+      skipCount: number;
     }
 
     const beams: BeamNode[][] = Array.from({ length: evenLen + 1 }, () => []);
@@ -424,15 +453,21 @@ export class JointDecoder {
       prevPos: -1,
       sliceRaw: '',
       chosenText: '',
+      lang: 'zh',
       cands: [],
       edgeScore: 0,
       secondEdgeScore: -Infinity,
+      zhCount: 0,
+      skipCount: 0,
     });
 
     const insertBeam = (targetPos: number, node: BeamNode): void => {
+      if (targetPos > evenLen) return;
       const bucket = beams[targetPos];
-      // Deduplicate by chosenText at the same position, keeping the highest score
-      const existingIdx = bucket.findIndex((b) => b.chosenText === node.chosenText);
+      // Deduplicate by chosenText + lang at the same position, keeping the highest score
+      const existingIdx = bucket.findIndex(
+        (b) => b.chosenText === node.chosenText && b.lang === node.lang
+      );
       if (existingIdx >= 0) {
         if (node.score > bucket[existingIdx].score) {
           bucket[existingIdx] = node;
@@ -447,52 +482,62 @@ export class JointDecoder {
       }
     };
 
-    for (let pos = 0; pos < evenLen; pos += 2) {
+    const stepInc = hasIllegal ? 1 : 2;
+    for (let pos = 0; pos < evenLen; pos += stepInc) {
       const curBeam = beams[pos];
       if (curBeam.length === 0) continue;
 
+      let matchedZhAtPos = false;
+
       // 1. Single 2-key Xiaohe syllable
-      const code2 = lower.slice(pos, pos + 2);
-      let effectiveCharCands = this.getZhCharCandidates(code2);
-      if (effectiveCharCands.length === 0) {
-        const pyFallback = XIAOHE_TO_PINYIN_MAP[code2]?.[0];
-        if (pyFallback) {
-          effectiveCharCands = [{ text: pyFallback, score: 2.0 }];
+      if (pos + 2 <= evenLen) {
+        const code2 = lower.slice(pos, pos + 2);
+        let effectiveCharCands = this.getZhCharCandidates(code2);
+        if (effectiveCharCands.length === 0) {
+          const pyFallback = XIAOHE_TO_PINYIN_MAP[code2]?.[0];
+          if (pyFallback) {
+            effectiveCharCands = [{ text: pyFallback, score: 2.0 }];
+          }
         }
-      }
-      if (effectiveCharCands.length > 0) {
-        const joinPenalty = pos > 0 ? -0.9 : 0;
-        const limit = Math.min(TOP_CANDS_PER_EDGE, effectiveCharCands.length);
-        for (const prev of curBeam) {
-          for (let ci = 0; ci < limit; ci++) {
-            const cand = effectiveCharCands[ci];
-            const bigramBonus = prev.chosenText
-              ? scoreChineseBigram(prev.chosenText, cand.text) +
-                this.userLexicon.getBigramBoost(prev.chosenText, code2, cand.text)
-              : 0;
-            const edgeScore = cand.score - CHAR_BASELINE + joinPenalty + bigramBonus;
-            // Compute best runner-up candidate score from the same edge for confidence margin
-            let secondEdgeScore = edgeScore - 8.0;
-            for (let cj = 0; cj < limit; cj++) {
-              if (cj === ci) continue;
-              const altCand = effectiveCharCands[cj];
-              const altBigram = prev.chosenText
-                ? scoreChineseBigram(prev.chosenText, altCand.text) +
-                  this.userLexicon.getBigramBoost(prev.chosenText, code2, altCand.text)
-                : 0;
-              const altScore = altCand.score - CHAR_BASELINE + joinPenalty + altBigram;
-              if (altScore > secondEdgeScore) secondEdgeScore = altScore;
+        if (effectiveCharCands.length > 0) {
+          matchedZhAtPos = true;
+          const joinPenalty = pos > 0 ? -0.9 : 0;
+          const limit = Math.min(TOP_CANDS_PER_EDGE, effectiveCharCands.length);
+          for (const prev of curBeam) {
+            for (let ci = 0; ci < limit; ci++) {
+              const cand = effectiveCharCands[ci];
+              const bigramBonus =
+                prev.chosenText && prev.lang === 'zh'
+                  ? scoreChineseBigram(prev.chosenText, cand.text) +
+                    this.userLexicon.getBigramBoost(prev.chosenText, code2, cand.text)
+                  : 0;
+              const edgeScore = cand.score - CHAR_BASELINE + joinPenalty + bigramBonus;
+              let secondEdgeScore = edgeScore - 8.0;
+              for (let cj = 0; cj < limit; cj++) {
+                if (cj === ci) continue;
+                const altCand = effectiveCharCands[cj];
+                const altBigram =
+                  prev.chosenText && prev.lang === 'zh'
+                    ? scoreChineseBigram(prev.chosenText, altCand.text) +
+                      this.userLexicon.getBigramBoost(prev.chosenText, code2, altCand.text)
+                    : 0;
+                const altScore = altCand.score - CHAR_BASELINE + joinPenalty + altBigram;
+                if (altScore > secondEdgeScore) secondEdgeScore = altScore;
+              }
+              insertBeam(pos + 2, {
+                score: prev.score + edgeScore,
+                prevNode: prev,
+                prevPos: pos,
+                sliceRaw: raw.slice(pos, pos + 2),
+                chosenText: cand.text,
+                lang: 'zh',
+                cands: effectiveCharCands,
+                edgeScore,
+                secondEdgeScore,
+                zhCount: prev.zhCount + 1,
+                skipCount: prev.skipCount,
+              });
             }
-            insertBeam(pos + 2, {
-              score: prev.score + edgeScore,
-              prevNode: prev,
-              prevPos: pos,
-              sliceRaw: raw.slice(pos, pos + 2),
-              chosenText: cand.text,
-              cands: effectiveCharCands,
-              edgeScore,
-              secondEdgeScore,
-            });
           }
         }
       }
@@ -504,6 +549,7 @@ export class JointDecoder {
         const phraseCands = this.getZhPhraseCandidates(phraseCode);
         if (phraseCands.length === 0) continue;
 
+        matchedZhAtPos = true;
         const charCount = edgeLen / 2;
         const bonus = (charCount - 2) * MULTI_CHAR_BONUS;
         const limit = Math.min(TOP_CANDS_PER_EDGE, phraseCands.length);
@@ -512,19 +558,21 @@ export class JointDecoder {
         for (const prev of curBeam) {
           for (let ci = 0; ci < limit; ci++) {
             const cand = phraseCands[ci];
-            const bigramBonus = prev.chosenText
-              ? scoreChineseBigram(prev.chosenText, cand.text) +
-                this.userLexicon.getBigramBoost(prev.chosenText, phraseCode, cand.text)
-              : 0;
+            const bigramBonus =
+              prev.chosenText && prev.lang === 'zh'
+                ? scoreChineseBigram(prev.chosenText, cand.text) +
+                  this.userLexicon.getBigramBoost(prev.chosenText, phraseCode, cand.text)
+                : 0;
             const edgeScore = cand.score - PHRASE_BASELINE + bonus + bigramBonus;
             let secondEdgeScore = edgeScore - 8.0;
             for (let cj = 0; cj < limit; cj++) {
               if (cj === ci) continue;
               const altCand = phraseCands[cj];
-              const altBigram = prev.chosenText
-                ? scoreChineseBigram(prev.chosenText, altCand.text) +
-                  this.userLexicon.getBigramBoost(prev.chosenText, phraseCode, altCand.text)
-                : 0;
+              const altBigram =
+                prev.chosenText && prev.lang === 'zh'
+                  ? scoreChineseBigram(prev.chosenText, altCand.text) +
+                    this.userLexicon.getBigramBoost(prev.chosenText, phraseCode, altCand.text)
+                  : 0;
               const altScore = altCand.score - PHRASE_BASELINE + bonus + altBigram;
               if (altScore > secondEdgeScore) secondEdgeScore = altScore;
             }
@@ -534,9 +582,55 @@ export class JointDecoder {
               prevPos: pos,
               sliceRaw: raw.slice(pos, pos + edgeLen),
               chosenText: cand.text,
+              lang: 'zh',
               cands: phraseCands,
               edgeScore,
               secondEdgeScore,
+              zhCount: prev.zhCount + charCount,
+              skipCount: prev.skipCount,
+            });
+          }
+        }
+      }
+
+      // 3. Fault-tolerant typo skip inside long Chinese streams (keeps all surrounding Chinese intact!)
+      if (hasIllegal) {
+        for (const prev of curBeam) {
+          if (prev.skipCount >= MAX_RAW_SKIPS) continue;
+          // 1-char slip skip (handles missing/extra keystroke phase shift or trailing single key)
+          const isFinalSingle = pos + 1 === evenLen;
+          if (isFinalSingle || !matchedZhAtPos || (pos >= 2 && pos + 3 <= evenLen && !hasIllegalXiaohePair(lower.slice(pos + 1, pos + 3)))) {
+            const ch = raw[pos];
+            const pen = isFinalSingle && isTrailing ? TRAILING_RAW_PENALTY : RAW_SKIP_1_PENALTY;
+            insertBeam(pos + 1, {
+              score: prev.score + pen,
+              prevNode: prev,
+              prevPos: pos,
+              sliceRaw: ch,
+              chosenText: ch,
+              lang: 'raw',
+              cands: [{ text: ch, score: pen }],
+              edgeScore: pen,
+              secondEdgeScore: pen - 5.0,
+              zhCount: prev.zhCount,
+              skipCount: isFinalSingle ? prev.skipCount : prev.skipCount + 1,
+            });
+          }
+          // 2-char illegal pair skip (e.g. mistyped "gb" in the middle of a long Chinese clause)
+          if (!matchedZhAtPos && pos + 2 <= evenLen) {
+            const pair = raw.slice(pos, pos + 2);
+            insertBeam(pos + 2, {
+              score: prev.score + RAW_SKIP_2_PENALTY,
+              prevNode: prev,
+              prevPos: pos,
+              sliceRaw: pair,
+              chosenText: pair,
+              lang: 'raw',
+              cands: [{ text: pair, score: RAW_SKIP_2_PENALTY }],
+              edgeScore: RAW_SKIP_2_PENALTY,
+              secondEdgeScore: RAW_SKIP_2_PENALTY - 5.0,
+              zhCount: prev.zhCount,
+              skipCount: prev.skipCount + 1,
             });
           }
         }
@@ -546,6 +640,10 @@ export class JointDecoder {
     const endBeam = beams[evenLen];
     if (endBeam.length === 0) return null;
     const endNode = endBeam[0];
+    // For fault-tolerant parses, require real Chinese majority (so English words like "prosemiror" never match)
+    if (hasIllegal && (endNode.zhCount < 2 || endNode.zhCount < endNode.skipCount * 2)) {
+      return null;
+    }
     const endSecondScore = endBeam.length > 1 ? endBeam[1].score : -Infinity;
 
     // Backtrack optimal segmentation
@@ -567,16 +665,18 @@ export class JointDecoder {
       }
       const stepTopScore = chain.length === 1 ? endNode.score : step.edgeScore;
 
-      // Ensure the Viterbi-chosen candidate sits at index 0 of alternatives
-      const orderedAlts = [
-        step.chosenText,
-        ...step.cands.slice(0, 14).map((c) => c.text).filter((t) => t !== step.chosenText),
-      ];
+      const orderedAlts =
+        step.lang === 'raw'
+          ? [step.chosenText]
+          : [
+              step.chosenText,
+              ...step.cands.slice(0, 14).map((c) => c.text).filter((t) => t !== step.chosenText),
+            ];
 
       segments.push({
         raw: step.sliceRaw,
         text: step.chosenText,
-        lang: 'zh',
+        lang: step.lang,
         alternatives: orderedAlts,
         score: stepTopScore,
         secondScore: stepSecond,
@@ -618,7 +718,8 @@ export class JointDecoder {
 
   private buildEnglishHypothesis(
     word: WordItem,
-    preferEnglish = false
+    preferEnglish = false,
+    preferEnglishAfterSpace = false
   ): (TokenHypothesis & { strongEn?: boolean }) | null {
     const { raw, lower, spaceBefore, isTrailing } = word;
 
@@ -646,7 +747,7 @@ export class JointDecoder {
 
     // Support common 1-letter English words ("i" / "I" / "a" / "A") so English sentences stay continuous
     if (lower.length === 1) {
-      if (lower === 'i' || lower === 'a' || preferEnglish) {
+      if (lower === 'i' || lower === 'a' || preferEnglish || preferEnglishAfterSpace) {
         const score = -2.2;
         return {
           lang: 'en',
@@ -702,7 +803,11 @@ export class JointDecoder {
         lower.length >= 4 && !homo && this.getZhPhraseCandidates(lower).length === 0 ? 3.0 : 0;
       const rawScore =
         exact.freq - EN_BASELINE + illegalBonus + oddExactBonus + noZhPhraseBonus + capBonus;
-      const score = preferEnglish ? Math.max(rawScore, 1.5) : rawScore;
+      const score = preferEnglishAfterSpace
+        ? Math.max(rawScore, 2.4)
+        : preferEnglish
+          ? Math.max(rawScore, 1.5)
+          : rawScore;
       const alts = [displayText];
       if (homo && homo.en !== displayText) {
         alts.push(homo.en);
@@ -775,7 +880,7 @@ export class JointDecoder {
       fro: 'for',
     };
     const shortFix = COMMON_SHORT_TYPOS[lower];
-    if (shortFix && (!isTrailing || preferEnglish)) {
+    if (shortFix && (!isTrailing || preferEnglish || preferEnglishAfterSpace)) {
       const score = -3.8 + illegalBonus;
       return {
         lang: 'en',
@@ -796,14 +901,14 @@ export class JointDecoder {
       };
     }
 
-    // 2. Live trailing English prefix while user is mid-word (e.g. "th", "typescri", "gith", "goo")
+    // 2. Live trailing English prefix while user is mid-word (e.g. "th", "typescri", "gith", "goo", "de" after Chinese+Space)
     const isPrefix = this.spellChecker.isValidPrefix(lower);
     if (isTrailing && isPrefix) {
-      // For 2-letter valid Xiaohe syllables (e.g. "li" = 里, "uh" = 上, "de" = 的), keep the prefix
-      // score conservative (-8.6) so high-frequency Chinese postpositions win at clause end ("cache 里"),
-      // while rare-Xiaohe Backspace fragments ("i th") stay raw English.
-      const score =
-        !illegalXiaohe && lower.length === 2 && !hasExplicitUpper
+      // When the user explicitly pressed Space right after Chinese (English-switch signal),
+      // keep live English prefixes like "de" (on the way to "dev"/"default") in English instead of flickering to "的".
+      const score = preferEnglishAfterSpace
+        ? 1.2 + (illegalXiaohe ? 1.5 : 0) + capBonus
+        : !illegalXiaohe && lower.length === 2 && !hasExplicitUpper
           ? -8.6
           : LIVE_PREFIX_SCORE + (illegalXiaohe ? 2.0 : 0.8) + capBonus;
       return {
@@ -824,19 +929,37 @@ export class JointDecoder {
       };
     }
 
-    // 3. Conservative, desktop-grade typo correction:
-    // Auto-replace high-confidence single-edit / single-transposition typos on words of length >= 5
-    // (treating a single adjacent transposition as effective edit distance 1 so "moduel"->"module" beats mixed splitting).
+    // 3. Calm, desktop-grade typo correction:
+    // - Never auto-replace <=4 letter unknown words (e.g. "jev", "mcp", "ctx").
+    // - For 5-letter unknown words, ONLY auto-replace unmistakable mechanical slips:
+    //   adjacent transposition ("raect"->"React", "chekc"->"check", "wierd"->"weird"),
+    //   triple repeat ("goood"->"good"), or single missing char into an ultra-high-freq word ("shoud"->"should", "simpl"->"simple").
+    //   Unknown 5-letter identifiers like "serde", "tokio", "gdocs", "tgeng" stay verbatim!
+    // - For >=6-letter unknown words, require edit-1/transposition into a real high-frequency word (freq >= 8.0).
     if (lower.length >= 5) {
       const suggestions = this.spellChecker.suggest(lower, 2);
       if (suggestions.length > 0) {
         const best = suggestions[0];
         const isTransposition = isSingleTransposition(lower, best.word.toLowerCase());
         const hasTripleRepeat = /(.)\1\1/.test(lower);
-        const isHighConfidenceTypo = best.distance === 1 || isTransposition;
+        const isKeyBounce =
+          best.distance === 1 &&
+          best.word.length === lower.length - 1 &&
+          /(.)\1/.test(lower);
+        const isHighFreqMissingChar5 =
+          lower.length === 5 &&
+          best.distance === 1 &&
+          best.word.length === 6 &&
+          best.freq >= 8.5;
+        const isCalmAutoCorrectEligible =
+          lower.length === 5
+            ? isTransposition || hasTripleRepeat || isHighFreqMissingChar5
+            : isTransposition || isKeyBounce || lower.length >= 7
+              ? (best.distance === 1 || isTransposition) && best.freq >= 5.0
+              : best.distance === 1 && best.freq >= 6.5;
         const allowAutoCorrect =
-          isHighConfidenceTypo &&
-          (!isTrailing || illegalXiaohe || preferEnglish || hasTripleRepeat || lower.length >= 6);
+          isCalmAutoCorrectEligible &&
+          (!isTrailing || illegalXiaohe || preferEnglish || preferEnglishAfterSpace || hasTripleRepeat || lower.length >= 6);
 
         if (allowAutoCorrect) {
           const effDist = isTransposition ? 1 : best.distance;
@@ -870,8 +993,8 @@ export class JointDecoder {
           };
         }
 
-        // Otherwise keep user's exact typed text and quietly offer suggestions in alternatives
-        if (illegalXiaohe || preferEnglish) {
+        // Otherwise keep user's exact typed text verbatim and quietly offer suggestions in alternatives
+        if (illegalXiaohe || preferEnglish || preferEnglishAfterSpace) {
           const score = LIVE_PREFIX_SCORE - 1.0 + illegalBonus + capBonus;
           const alts = [raw, ...suggestions.slice(0, 5).map((s) => s.word)];
           return {
@@ -995,7 +1118,7 @@ export class JointDecoder {
   private solveMixedTokenHypothesis(word: WordItem): TokenHypothesis | null {
     const { raw, lower, spaceBefore, isTrailing } = word;
     const len = lower.length;
-    if (len < 4 || len > 64) return null;
+    if (len < 4 || len > 160) return null;
 
     interface MixedDpNode {
       score: number;
@@ -1199,7 +1322,11 @@ export class JointDecoder {
             },
             TRAILING_RAW_PENALTY
           );
-        } else if (rem <= 12 && this.spellChecker.isValidPrefix(tailLower)) {
+        } else if (
+          rem <= 12 &&
+          (rem >= 4 || hasIllegalXiaohePair(tailLower)) &&
+          this.spellChecker.isValidPrefix(tailLower)
+        ) {
           const prefixScore = LIVE_PREFIX_SCORE + (hasIllegalXiaohePair(tailLower) ? 1.5 : 0);
           tryRelax(
             pos,
@@ -1242,7 +1369,11 @@ export class JointDecoder {
     };
   }
 
-  private buildTokenHypotheses(word: WordItem, preferEnglish = false): TokenHypothesis[] {
+  private buildTokenHypotheses(
+    word: WordItem,
+    preferEnglish = false,
+    preferEnglishAfterSpace = false
+  ): TokenHypothesis[] {
     const { raw, lower, spaceBefore } = word;
 
     // Non-ASCII or alphanumeric/symbol tokens stay raw (unless exact hotword like "next.js")
@@ -1294,7 +1425,7 @@ export class JointDecoder {
       hypotheses.push(zhHyp);
     }
 
-    const enHyp = this.buildEnglishHypothesis(word, preferEnglish);
+    const enHyp = this.buildEnglishHypothesis(word, preferEnglish, preferEnglishAfterSpace);
     if (enHyp) {
       hypotheses.push(enHyp);
     }
@@ -1353,11 +1484,13 @@ export class JointDecoder {
         }
         return EN_SAME_LANG_BONUS;
       }
-      // In VoidInput, Chinese flows continuously without Space. When a spaced multi-word clause
-      // consists entirely of valid English words (e.g. "name code", "path name", "he made me"),
-      // explicit Spaces strongly penalize accidental `zh [Space] zh` parses; in mixed clauses
-      // containing Chinese-only tokens (e.g. "womf he raect"), keep normal Chinese continuity.
-      return spaceBefore && allStrongEnSpaced ? ZH_SPACE_SAME_LANG_PENALTY : ZH_SAME_LANG_BONUS;
+      // In VoidInput, Chinese flows continuously without Space.
+      // Explicit Space never grants ZH_SAME_LANG_BONUS; when all spaced words are strong English
+      // (e.g. "he made a new file"), strongly penalize accidental `zh [Space] zh` parses.
+      if (spaceBefore) {
+        return allStrongEnSpaced ? ZH_SPACE_SAME_LANG_PENALTY : 0;
+      }
+      return ZH_SAME_LANG_BONUS;
     }
     return SWITCH_LANG_PENALTY;
   }
@@ -1367,6 +1500,7 @@ export class JointDecoder {
 
     const autoPunctuation = options.autoPunctuation ?? true;
     const preferEnglish = options.preferEnglish ?? false;
+    const preferEnglishAfterSpace = options.preferEnglishAfterSpace ?? false;
 
     const wordItems: WordItem[] = [];
     const punctItems: PunctItem[] = [];
@@ -1416,12 +1550,20 @@ export class JointDecoder {
       'func',
     ]);
 
-    // Build per-word hypotheses (first word inherits ASCII-glue `preferEnglish` signal;
-    // words immediately after a clause-initial code declaration keyword like `const re`, `let lo` also prefer English)
+    // Build per-word hypotheses (first word inherits ASCII-glue `preferEnglish` or `preferEnglishAfterSpace`;
+    // words immediately after a clause-initial code declaration keyword like `const re`, `let lo` also prefer English,
+    // except when the clause itself follows Chinese+Space like "这个 function 返回 null")
     const wordHypotheses: TokenHypothesis[][] = wordItems.map((w, idx) => {
       const afterCodeDecl =
-        idx === 1 && w.spaceBefore && CODE_DECL_KEYWORDS.has(wordItems[0].lower);
-      return this.buildTokenHypotheses(w, (preferEnglish && idx === 0) || afterCodeDecl);
+        !preferEnglishAfterSpace &&
+        idx === 1 &&
+        w.spaceBefore &&
+        CODE_DECL_KEYWORDS.has(wordItems[0].lower);
+      return this.buildTokenHypotheses(
+        w,
+        (preferEnglish && idx === 0) || afterCodeDecl,
+        preferEnglishAfterSpace && idx === 0
+      );
     });
 
     // Space-rhythm English signal: Chinese typing in VoidInput does not use Space between words.
@@ -1429,6 +1571,7 @@ export class JointDecoder {
     // (exact word, high-confidence typo fix, or ASCII-glued English), Spaces strongly signal English.
     const hasInterWordSpace = wordItems.some((w, idx) => idx > 0 && w.spaceBefore);
     const allStrongEnSpaced =
+      !preferEnglishAfterSpace &&
       wordItems.length >= 2 &&
       hasInterWordSpace &&
       wordHypotheses.every((hyps) => hyps.some((h) => h.lang === 'en' && h.strongEn));
@@ -1695,13 +1838,13 @@ export class JointDecoder {
       }
     }
     if (isZh && rawLower.length === 2) {
-      for (const c of this.getZhCharCandidates(rawLower).slice(0, 14)) {
+      for (const c of this.getZhCharCandidates(rawLower)) {
         if (!directTexts.includes(c.text) && c.text !== seg.text) {
           directTexts.push(c.text);
         }
       }
     } else if (isZh && rawLower.length >= 4 && rawLower.length % 2 === 0) {
-      for (const p of this.getZhPhraseCandidates(rawLower).slice(0, 14)) {
+      for (const p of this.getZhPhraseCandidates(rawLower)) {
         if (!directTexts.includes(p.text) && p.text !== seg.text) {
           directTexts.push(p.text);
         }
@@ -1721,7 +1864,7 @@ export class JointDecoder {
       const lower = combinedRaw.toLowerCase();
       if (lower.length < 4 || lower.length > 8 || lower.length % 2 !== 0) return;
       const cands = this.getZhPhraseCandidates(lower);
-      for (const c of cands.slice(0, 6)) {
+      for (const c of cands) {
         crossPhraseOpts.push({
           text: c.text,
           replacementText: c.text,
@@ -1742,7 +1885,7 @@ export class JointDecoder {
       tryCrossSpan(segIndex - 1, segIndex + 1);
     }
 
-    // 3. Collect single-char splice options when editing inside/at end of a multi-char zh segment
+    // 3. Collect ALL single-char splice options when editing inside/at end of a multi-char zh segment
     const charSpliceOpts: ReselectOption[] = [];
     if (isZh && segChars.length >= 2 && seg.raw.length === segChars.length * 2) {
       const chIdx =
@@ -1753,7 +1896,7 @@ export class JointDecoder {
       const charCands = this.getZhCharCandidates(syl);
       const prefix = segChars.slice(0, chIdx).join('');
       const suffix = segChars.slice(chIdx + 1).join('');
-      for (const c of charCands.slice(0, 10)) {
+      for (const c of charCands) {
         if (c.text === segChars[chIdx]) continue;
         const spliced = `${prefix}${c.text}${suffix}`;
         charSpliceOpts.push({
@@ -1770,8 +1913,7 @@ export class JointDecoder {
       }
     }
 
-    // 4. Interleave direct alternatives, cross-boundary phrases, and single-char splices cleanly
-    // Top 3 direct alternatives first
+    // 4. Interleave direct alternatives, cross-boundary phrases, and single-char splices cleanly (no truncation!)
     for (const t of directTexts.slice(0, 3)) {
       pushOpt({
         text: t,
@@ -1784,18 +1926,12 @@ export class JointDecoder {
         learnText: t,
       });
     }
-
-    // Top 3 cross-boundary phrases (great when a 2-char phrase was split into single chars)
     for (const opt of crossPhraseOpts.slice(0, 3)) {
       pushOpt(opt);
     }
-
-    // Top 4 single-char splices (great when 1 char in a 2-char phrase like 单子->单字 needs fixing)
     for (const opt of charSpliceOpts.slice(0, 4)) {
       pushOpt(opt);
     }
-
-    // Remaining direct alternatives, cross phrases, and char splices
     for (const t of directTexts.slice(3)) {
       pushOpt({
         text: t,
@@ -1829,6 +1965,272 @@ export class JointDecoder {
       });
     }
 
-    return options.slice(0, 24);
+    return options;
+  }
+
+  /**
+   * Build Slot-Machine (老虎机) reel candidates for `segments[segIndex]`:
+   * - Upper Wing (`0 .. centerIndex - 1`, press `↑`): English / raw / spell-check options,
+   *   with the closest/most likely English/raw option right above center (`centerIndex - 1`).
+   * - Center (`centerIndex`): the currently rendered text `seg.text`.
+   * - Lower Wing (`centerIndex + 1 .. N - 1`, press `↓`): ALL Chinese phrases, cross-boundary
+   *   merges, and single-char splices with ZERO artificial truncation cap.
+   */
+  getSlotMachineCandidatesForClause(
+    segments: DecodedSegment[],
+    segIndex: number,
+    charOffsetInSeg = 0
+  ): SlotMachineCandidates {
+    const seg = segments[segIndex];
+    if (!seg) {
+      return { options: [], centerIndex: 0, enCount: 0, zhCount: 0 };
+    }
+
+    const rawLower = seg.raw.toLowerCase();
+    const isAsciiWord = (text: string): boolean => /^[A-Za-z0-9_.'/-]+$/.test(text);
+    const classifyKind = (text: string): ReselectOption['kind'] => {
+      if (text === seg.raw && seg.lang !== 'en') return 'raw';
+      if (isAsciiWord(text)) return 'en';
+      return [...text].length >= 2 ? 'phrase' : 'char';
+    };
+
+    const centerOpt: ReselectOption = {
+      text: seg.text,
+      replacementText: seg.text,
+      startSegIndex: segIndex,
+      endSegIndex: segIndex,
+      raw: seg.raw,
+      kind: classifyKind(seg.text),
+      learnRaw: seg.raw,
+      learnText: seg.text,
+    };
+
+    const seen = new Set<string>([`${segIndex}:${segIndex}:${seg.text}`]);
+
+    // --- 1. Upper Wing (English / raw / spelling options, ordered closest-to-center first, then reversed) ---
+    const upperFromCenter: ReselectOption[] = [];
+    const pushUpper = (text: string, kind: 'en' | 'raw', detail?: string): void => {
+      if (!text) return;
+      const key = `${segIndex}:${segIndex}:${text}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      upperFromCenter.push({
+        text,
+        replacementText: text,
+        startSegIndex: segIndex,
+        endSegIndex: segIndex,
+        raw: seg.raw,
+        kind,
+        learnRaw: seg.raw,
+        learnText: text,
+        detail,
+      });
+    };
+
+    const homo = BILINGUAL_HOMOGRAPHS[rawLower];
+    const exactEn = /^[a-z]+$/.test(rawLower) ? this.spellChecker.lookupExact(rawLower) : null;
+
+    if (seg.lang === 'zh') {
+      // Closest above center: bilingual homograph / exact English word / raw original keystrokes
+      if (homo?.en) pushUpper(homo.en, 'en');
+      if (exactEn) pushUpper(exactEn.word, 'en');
+      if (seg.raw) pushUpper(seg.raw, exactEn ? 'en' : 'raw', exactEn ? undefined : '原文');
+    } else {
+      // Currently EN or raw: closest above center is literal raw (if auto-corrected/cased) or exact word
+      if (seg.raw && seg.raw !== seg.text) {
+        pushUpper(seg.raw, 'raw', '原文');
+      }
+      if (exactEn && exactEn.word !== seg.text) {
+        pushUpper(exactEn.word, 'en');
+      }
+    }
+
+    // Any other ASCII alternatives recorded on the segment
+    for (const alt of seg.alternatives) {
+      if (alt && isAsciiWord(alt)) {
+        pushUpper(alt, alt === seg.raw && !exactEn ? 'raw' : 'en');
+      }
+    }
+
+    // English spelling suggestions for alphabetic tokens (len >= 2)
+    if (/^[a-z]{2,20}$/.test(rawLower)) {
+      const suggestions = this.spellChecker.suggest(rawLower, 1);
+      for (const s of suggestions) {
+        pushUpper(s.word, 'en');
+      }
+      // Helpful case variants when user wants TitleCase or lowercase
+      if (rawLower.length >= 2) {
+        const cap = rawLower[0].toUpperCase() + rawLower.slice(1);
+        if (exactEn || seg.lang === 'en') {
+          pushUpper(rawLower, 'en');
+          pushUpper(cap, 'en');
+        }
+      }
+    }
+
+    // Reverse so the highest-priority EN/raw option sits at `centerIndex - 1` (1 tap of ↑!)
+    const upperWing = upperFromCenter.reverse();
+
+    // --- 2. Lower Wing (ALL Chinese candidates — phrases, cross-boundary merges, single-char splices) ---
+    const lowerWing: ReselectOption[] = [];
+    const pushLower = (opt: ReselectOption): void => {
+      const key = `${opt.startSegIndex}:${opt.endSegIndex}:${opt.replacementText}`;
+      if (!opt.replacementText || seen.has(key)) return;
+      seen.add(key);
+      lowerWing.push(opt);
+    };
+
+    const directZh: string[] = [];
+    const pushDirectZh = (text: string): void => {
+      if (!text || isAsciiWord(text) || text === seg.text || directZh.includes(text)) return;
+      directZh.push(text);
+    };
+
+    for (const alt of seg.alternatives) {
+      if (alt && !isAsciiWord(alt)) {
+        pushDirectZh(alt);
+      }
+    }
+
+    const canDecodeXiaohe =
+      /^[a-z]+$/.test(rawLower) &&
+      rawLower.length >= 2 &&
+      rawLower.length % 2 === 0 &&
+      !hasIllegalXiaohePair(rawLower);
+
+    if (canDecodeXiaohe) {
+      if (rawLower.length === 2) {
+        for (const c of this.getZhCharCandidates(rawLower)) {
+          pushDirectZh(c.text);
+        }
+      } else {
+        for (const p of this.getZhPhraseCandidates(rawLower)) {
+          pushDirectZh(p.text);
+        }
+        // If this segment is currently EN/raw (e.g. "name", "code"), also include Viterbi full-Chinese decode
+        if (seg.lang !== 'zh') {
+          const zhHyp = this.solveChineseHypothesis({
+            tokenIndex: 0,
+            raw: seg.raw,
+            lower: rawLower,
+            spaceBefore: false,
+            isTrailing: false,
+          });
+          if (zhHyp) {
+            for (const t of zhHyp.topTexts) {
+              pushDirectZh(t);
+            }
+          }
+        }
+      }
+    }
+
+    // Cross-boundary multi-char Chinese phrases
+    const crossPhraseOpts: ReselectOption[] = [];
+    const tryCrossSpan = (startIdx: number, endIdx: number): void => {
+      if (startIdx < 0 || endIdx >= segments.length || startIdx >= endIdx) return;
+      let combinedRaw = '';
+      for (let i = startIdx; i <= endIdx; i++) {
+        const s = segments[i];
+        if (!s || s.lang !== 'zh' || !/^[a-zA-Z]+$/.test(s.raw)) return;
+        combinedRaw += s.raw;
+      }
+      const lower = combinedRaw.toLowerCase();
+      if (lower.length < 4 || lower.length > 8 || lower.length % 2 !== 0) return;
+      for (const c of this.getZhPhraseCandidates(lower)) {
+        crossPhraseOpts.push({
+          text: c.text,
+          replacementText: c.text,
+          startSegIndex: startIdx,
+          endSegIndex: endIdx,
+          raw: combinedRaw,
+          kind: 'phrase',
+          learnRaw: combinedRaw,
+          learnText: c.text,
+          detail: '合并词组',
+        });
+      }
+    };
+
+    if (seg.lang === 'zh') {
+      tryCrossSpan(segIndex, segIndex + 1);
+      tryCrossSpan(segIndex - 1, segIndex);
+      tryCrossSpan(segIndex - 1, segIndex + 1);
+    }
+
+    // ALL single-char splice options when inside/at end of a multi-char zh segment
+    const charSpliceOpts: ReselectOption[] = [];
+    const segChars = [...seg.text];
+    if (seg.lang === 'zh' && segChars.length >= 2 && seg.raw.length === segChars.length * 2) {
+      const chIdx =
+        charOffsetInSeg > 0
+          ? Math.min(charOffsetInSeg - 1, segChars.length - 1)
+          : 0;
+      const syl = rawLower.slice(chIdx * 2, chIdx * 2 + 2);
+      const charCands = this.getZhCharCandidates(syl);
+      const prefix = segChars.slice(0, chIdx).join('');
+      const suffix = segChars.slice(chIdx + 1).join('');
+      for (const c of charCands) {
+        if (c.text === segChars[chIdx]) continue;
+        const spliced = `${prefix}${c.text}${suffix}`;
+        charSpliceOpts.push({
+          text: spliced,
+          replacementText: spliced,
+          startSegIndex: segIndex,
+          endSegIndex: segIndex,
+          raw: seg.raw,
+          kind: 'char',
+          learnRaw: seg.raw,
+          learnText: spliced,
+          detail: `改「${segChars[chIdx]}→${c.text}」`,
+        });
+      }
+    }
+
+    // Interleave top high-relevance Chinese candidates first, then append EVERY remaining candidate (unlimited!)
+    for (const t of directZh.slice(0, 4)) {
+      pushLower({
+        text: t,
+        replacementText: t,
+        startSegIndex: segIndex,
+        endSegIndex: segIndex,
+        raw: seg.raw,
+        kind: [...t].length >= 2 ? 'phrase' : 'char',
+        learnRaw: seg.raw,
+        learnText: t,
+      });
+    }
+    for (const opt of crossPhraseOpts.slice(0, 3)) {
+      pushLower(opt);
+    }
+    for (const opt of charSpliceOpts.slice(0, 4)) {
+      pushLower(opt);
+    }
+    for (const t of directZh.slice(4)) {
+      pushLower({
+        text: t,
+        replacementText: t,
+        startSegIndex: segIndex,
+        endSegIndex: segIndex,
+        raw: seg.raw,
+        kind: [...t].length >= 2 ? 'phrase' : 'char',
+        learnRaw: seg.raw,
+        learnText: t,
+      });
+    }
+    for (const opt of crossPhraseOpts.slice(3)) {
+      pushLower(opt);
+    }
+    for (const opt of charSpliceOpts.slice(4)) {
+      pushLower(opt);
+    }
+
+    const options = [...upperWing, centerOpt, ...lowerWing];
+    return {
+      options,
+      centerIndex: upperWing.length,
+      enCount: upperWing.length,
+      zhCount: lowerWing.length,
+    };
   }
 }

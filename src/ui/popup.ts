@@ -138,6 +138,10 @@ function renderBackendHealth(health: BackendHealthStatus, settings: VoidInputSet
 }
 
 async function initPopup(): Promise<void> {
+  const versionBadgeEl = document.getElementById('versionBadge');
+  if (versionBadgeEl && typeof chrome !== 'undefined' && chrome.runtime?.getManifest) {
+    versionBadgeEl.textContent = `v${chrome.runtime.getManifest().version}`;
+  }
   const settings = await loadSettings();
 
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true });

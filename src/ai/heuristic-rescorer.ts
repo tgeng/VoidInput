@@ -778,7 +778,13 @@ function scoreBilingualCandidate(
   const rule = BILINGUAL_RULES[rawLower];
   if (rule) {
     if (isCandEnglish && cand.toLowerCase() === rule.enWord.toLowerCase()) {
-      if (cand === rule.enWord) score += 0.2;
+      if (cand === rule.enWord) {
+        score +=
+          !isPureEnglishContext &&
+          (rule.enRight?.test(ctx.rightJoined) || rule.enAny?.test(combinedNeighbors))
+            ? 1.5
+            : 0.2;
+      }
       if (isImmediateCodeSyntaxLeft) score += 3.5;
       if (rule.enLeft?.test(ctx.leftJoined)) score += 3.2;
       if (rule.enRight?.test(ctx.rightJoined)) score += 3.2;

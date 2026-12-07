@@ -177,20 +177,24 @@ describe('EnglishSpellChecker, JointDecoder & renderSegmentsWithSpans', () => {
     expect(localChecker.isValidPrefix('antigrav')).toBe(true);
   });
 
-  it('decodes pure Chinese Xiaohe clauses (spaced, continuous, and punctuation)', () => {
-    const segs1 = decoder.decodeClause(tokenize('nihc, uijp!'));
+  it('decodes pure Chinese Xiaohe clauses (continuous, explicit spaces preserved, and punctuation)', () => {
+    const segs1 = decoder.decodeClause(tokenize('nihc,uijp!'));
     expect(renderSegmentsWithSpans(segs1, true).text).toBe('你好，世界！');
 
     const segs2 = decoder.decodeClause(tokenize('womfxihr'));
     expect(renderSegmentsWithSpans(segs2, true).text).toBe('我们喜欢');
 
-    const segs3 = decoder.decodeClause(tokenize('wo zd xpddma'));
+    const segs3 = decoder.decodeClause(tokenize('wozdxpddma'));
     expect(renderSegmentsWithSpans(segs3, true).text).toBe('我在写代码');
 
-    const segs4 = decoder.decodeClause(tokenize('wwufme bu keyi'));
+    const segs4 = decoder.decodeClause(tokenize('wwufmebukeyi'));
     expect(renderSegmentsWithSpans(segs4, true).text).toBe('为什么不可以');
 
-    const segs5 = decoder.decodeClause(tokenize('nihc, uijp!'), { autoPunctuation: false });
+    // Explicit Space typed between Chinese words is preserved verbatim (never eaten!)
+    const segsSpaced = decoder.decodeClause(tokenize('womf nihc'));
+    expect(renderSegmentsWithSpans(segsSpaced, true).text).toBe('我们 你好');
+
+    const segs5 = decoder.decodeClause(tokenize('nihc,uijp!'), { autoPunctuation: false });
     expect(renderSegmentsWithSpans(segs5, true).text).toBe('你好,世界!');
   });
 
@@ -214,34 +218,34 @@ describe('EnglishSpellChecker, JointDecoder & renderSegmentsWithSpans', () => {
   });
 
   it('decodes mixed Chinese + English clauses seamlessly without Shift', () => {
-    const tokens = tokenize('wo zd ys raect xpddma');
+    const tokens = tokenize('wozdys raect xpddma');
     const segs = decoder.decodeClause(tokens);
 
     expect(renderSegmentsWithSpans(segs, true).text).toBe('我在用 React 写代码');
     expect(renderSegmentsWithSpans(segs, false).text).toBe('我在用React写代码');
 
-    const mixedConj = decoder.decodeClause(tokenize('womf he raect zd chorme li ceui webgpu.'));
+    const mixedConj = decoder.decodeClause(tokenize('womfhe raect zd chorme liceui webgpu.'));
     expect(renderSegmentsWithSpans(mixedConj, true).text).toBe(
       '我们和 React 在 Chrome 里测试 WebGPU。'
     );
 
     // Glued numeric/version dot stays ASCII even in mixed Chinese sentence
-    const gluedDot = decoder.decodeClause(tokenize('wo zd ys nextjs v1.0!'));
+    const gluedDot = decoder.decodeClause(tokenize('wozdys nextjs v1.0!'));
     expect(renderSegmentsWithSpans(gluedDot, true).text).toBe('我在用 Next.js v1.0！');
   });
 
   it('handles live trailing English prefixes and odd-length Xiaohe keystrokes smoothly', () => {
-    // Odd-length trailing Xiaohe keystroke: 'ni' + 'h' without flickering CJK-Latin space
-    const liveZh = decoder.decodeClause(tokenize('wo nih'));
+    // Odd-length trailing Xiaohe keystroke: 'wo' + 'ni' + 'h' without flickering CJK-Latin space
+    const liveZh = decoder.decodeClause(tokenize('wonih'));
     const renderedLiveZh = renderSegmentsWithSpans(liveZh, true);
     expect(renderedLiveZh.text).toBe('我你h');
 
     // Live trailing English prefix: 'typescri' should not jump to another word mid-typing
-    const liveEn = decoder.decodeClause(tokenize('wo zd ys typescri'));
+    const liveEn = decoder.decodeClause(tokenize('wozdys typescri'));
     expect(renderSegmentsWithSpans(liveEn, true).text).toBe('我在用 typescri');
 
     // Once space ends the token, typo correction triggers immediately
-    const finishedEn = decoder.decodeClause(tokenize('wo zd ys typescrip '));
+    const finishedEn = decoder.decodeClause(tokenize('wozdys typescrip '));
     expect(renderSegmentsWithSpans(finishedEn, true).text).toBe('我在用 TypeScript');
   });
 
@@ -287,7 +291,7 @@ describe('EnglishSpellChecker, JointDecoder & renderSegmentsWithSpans', () => {
     };
     localDecoder.setHotwords(bundle);
 
-    const segs = localDecoder.decodeClause(tokenize('whqr he uijp ys antigravty'));
+    const segs = localDecoder.decodeClause(tokenize('whqrheuijpys antigravty'));
     expect(renderSegmentsWithSpans(segs, true).text).toBe(
       '忘筌和诗界用 Antigravity'
     );
@@ -305,7 +309,7 @@ describe('EnglishSpellChecker, JointDecoder & renderSegmentsWithSpans', () => {
       domainKind: 'generic',
       extractedAt: Date.now(),
     });
-    const afterSwitch = localDecoder.decodeClause(tokenize('uijp ys zustnad'));
+    const afterSwitch = localDecoder.decodeClause(tokenize('uijpys zustnad'));
     expect(renderSegmentsWithSpans(afterSwitch, true).text).toBe('世界用 Zustand');
   });
 

@@ -287,6 +287,10 @@ function ensureHighlightStyleInjected(doc: Document): void {
   (doc.head ?? doc.documentElement)?.appendChild(styleEl);
 }
 
+function normalizeNbsp(text: string): string {
+  return text.indexOf('\u00a0') === -1 ? text : text.replace(/\u00a0/g, ' ');
+}
+
 /**
  * Unified DOM editor adapter supporting:
  * - `<input>` and `<textarea>` (React/Vue controlled-input compatible)
@@ -356,7 +360,7 @@ export class EditorAdapter {
       if (range.startContainer === host || host.contains(range.startContainer)) {
         const block = getActiveBlockContainer(host, range.startContainer);
         const textNodes = collectTextNodes(block);
-        const text = textNodes.map((n) => n.data).join('');
+        const text = normalizeNbsp(textNodes.map((n) => n.data).join(''));
         const useFocus =
           !sel.isCollapsed &&
           sel.focusNode &&
@@ -370,7 +374,7 @@ export class EditorAdapter {
 
     if (doc?.activeElement === host || host.contains(doc?.activeElement ?? null)) {
       const textNodes = collectTextNodes(host);
-      const text = textNodes.map((n) => n.data).join('');
+      const text = normalizeNbsp(textNodes.map((n) => n.data).join(''));
       return { text, caretOffset: text.length };
     }
 
@@ -495,30 +499,34 @@ export class EditorAdapter {
 
     const sel = doc.getSelection?.() ?? doc.defaultView?.getSelection?.() ?? null;
     const activeAnchor =
-      sel && sel.rangeCount > 0 && (sel.getRangeAt(0).startContainer === host || host.contains(sel.getRangeAt(0).startContainer))
+      sel &&
+      sel.rangeCount > 0 &&
+      (sel.getRangeAt(0).startContainer === host || host.contains(sel.getRangeAt(0).startContainer))
         ? sel.getRangeAt(0).startContainer
         : null;
     const block = getActiveBlockContainer(host, activeAnchor);
     const textNodes = collectTextNodes(block);
-    const beforeText = textNodes.map((n) => n.data).join('');
+    // Normalize Chrome's NBSP (\u00A0) -> ASCII space so prefix/suffix diffs never break at English/CJK boundaries!
+    const beforeText = normalizeNbsp(textNodes.map((n) => n.data).join(''));
 
     const safeStart = Math.max(0, Math.min(start, beforeText.length));
     const safeEnd = Math.max(safeStart, Math.min(end, beforeText.length));
     const oldSlice = beforeText.slice(safeStart, safeEnd);
+    const normReplacement = normalizeNbsp(replacement);
     const expectedText =
-      beforeText.slice(0, safeStart) + replacement + beforeText.slice(safeEnd);
+      beforeText.slice(0, safeStart) + normReplacement + beforeText.slice(safeEnd);
     const targetCaret =
       newCaretOffset !== undefined
         ? Math.max(0, Math.min(newCaretOffset, expectedText.length))
-        : safeStart + replacement.length;
+        : safeStart + normReplacement.length;
 
     // Compute minimal common-prefix/suffix diff so modern rich editors (Lexical/ProseMirror/Slate)
     // only receive minimal edits instead of full-clause replacements on every keystroke!
     let commonPrefix = 0;
-    const minLen = Math.min(oldSlice.length, replacement.length);
+    const minLen = Math.min(oldSlice.length, normReplacement.length);
     while (
       commonPrefix < minLen &&
-      oldSlice.charCodeAt(commonPrefix) === replacement.charCodeAt(commonPrefix)
+      oldSlice.charCodeAt(commonPrefix) === normReplacement.charCodeAt(commonPrefix)
     ) {
       commonPrefix++;
     }
@@ -526,16 +534,16 @@ export class EditorAdapter {
     while (
       commonSuffix < minLen - commonPrefix &&
       oldSlice.charCodeAt(oldSlice.length - 1 - commonSuffix) ===
-        replacement.charCodeAt(replacement.length - 1 - commonSuffix)
+        normReplacement.charCodeAt(normReplacement.length - 1 - commonSuffix)
     ) {
       commonSuffix++;
     }
 
     const diffStart = safeStart + commonPrefix;
     const diffEnd = safeEnd - commonSuffix;
-    const diffReplacement = replacement.slice(
+    const diffReplacement = normReplacement.slice(
       commonPrefix,
-      replacement.length - commonSuffix
+      normReplacement.length - commonSuffix
     );
 
     if (diffStart === diffEnd && diffReplacement.length === 0) {
@@ -583,12 +591,23 @@ export class EditorAdapter {
     }
 
     let applied = false;
+    let liveBlock: HTMLElement = block;
     if (typeof doc.execCommand === 'function') {
       try {
         const ok = doc.execCommand('insertText', false, diffReplacement);
-        const afterText = collectTextNodes(block)
-          .map((n) => n.data)
-          .join('');
+        // Re-resolve active block if a rich editor (ProseMirror/Lexical/Quill) replaced the <p> node
+        const postAnchor =
+          sel &&
+          sel.rangeCount > 0 &&
+          (sel.getRangeAt(0).startContainer === host || host.contains(sel.getRangeAt(0).startContainer))
+            ? sel.getRangeAt(0).startContainer
+            : null;
+        liveBlock = block.isConnected ? block : getActiveBlockContainer(host, postAnchor);
+        const afterText = normalizeNbsp(
+          collectTextNodes(liveBlock)
+            .map((n) => n.data)
+            .join('')
+        );
         if (
           ok &&
           (afterText === expectedText ||
@@ -616,24 +635,31 @@ export class EditorAdapter {
         }
       }
       dispatchSafeInputEvent(host, diffReplacement);
+      liveBlock = block.isConnected ? block : host;
     }
 
-    // Only rewrite Selection manually if fallback ran OR targetCaret differs from natural insert end
-    const naturalInsertEnd = diffStart + diffReplacement.length;
-    const needsManualCaret = !applied || targetCaret !== naturalInsertEnd || (sel !== null && !sel.isCollapsed);
-    if (sel && needsManualCaret) {
-      const updatedNodes = collectTextNodes(block);
-      const caretPos = resolveOffsetPosition(
-        updatedNodes,
-        block,
-        targetCaret,
-        false
-      );
-      const caretRange = doc.createRange();
-      caretRange.setStart(caretPos.node, caretPos.offset);
-      caretRange.collapse(true);
-      sel.removeAllRanges();
-      sel.addRange(caretRange);
+    // Always verify actual caret position inside liveBlock so caret NEVER jumps back to a previous word
+    if (sel) {
+      const updatedNodes = collectTextNodes(liveBlock);
+      const actualCaret =
+        sel.rangeCount > 0 &&
+        (sel.getRangeAt(0).startContainer === liveBlock ||
+          liveBlock.contains(sel.getRangeAt(0).startContainer))
+          ? getFlatOffset(liveBlock, sel.getRangeAt(0).startContainer, sel.getRangeAt(0).startOffset)
+          : -1;
+      if (!applied || !sel.isCollapsed || actualCaret !== targetCaret) {
+        const caretPos = resolveOffsetPosition(
+          updatedNodes,
+          liveBlock,
+          targetCaret,
+          false
+        );
+        const caretRange = doc.createRange();
+        caretRange.setStart(caretPos.node, caretPos.offset);
+        caretRange.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(caretRange);
+      }
     }
 
     return true;

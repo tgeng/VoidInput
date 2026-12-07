@@ -309,6 +309,10 @@ export class CaretIndicator {
     return this.host;
   }
 
+  getGhostElement(): HTMLSpanElement | null {
+    return this.ghostEl;
+  }
+
   private ensureMounted(doc: Document): void {
     if (this.host && this.host.isConnected) {
       return;
@@ -423,28 +427,27 @@ export class CaretIndicator {
         position: fixed;
         top: 0;
         left: 0;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        min-width: 14px;
-        padding: 0 5px;
-        border-radius: 4px;
-        background: rgba(67, 56, 202, 0.94);
-        color: #ffffff;
-        border: 1px solid rgba(199, 210, 254, 0.85);
-        box-shadow: 0 2px 7px rgba(15, 23, 42, 0.28);
+        display: inline-block;
+        padding: 0;
+        margin: 0;
+        border: none;
+        border-radius: 0;
+        background: transparent;
+        box-shadow: none;
+        color: currentColor;
         opacity: 0;
         pointer-events: none;
         user-select: none;
         white-space: pre;
-        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        font-size: 13px;
-        font-weight: 600;
-        line-height: 1.3;
-        transition: opacity 70ms ease;
+        font-family: inherit;
+        font-size: inherit;
+        font-weight: inherit;
+        line-height: inherit;
+        letter-spacing: inherit;
+        transition: opacity 60ms ease;
       }
       .vi-ghost[data-visible="true"] {
-        opacity: 0.98;
+        opacity: 0.42;
       }
     `;
 
@@ -594,11 +597,26 @@ export class CaretIndicator {
     }
 
     if (this.ghostEl && this.ghostText) {
-      const cs = win?.getComputedStyle?.(el);
+      let styleTarget: Element = el;
+      if (el instanceof HTMLElement && el.isContentEditable) {
+        const sel = win?.getSelection?.();
+        const anchorNode = sel?.anchorNode;
+        const anchorEl =
+          anchorNode && anchorNode.nodeType === 1
+            ? (anchorNode as Element)
+            : anchorNode?.parentElement ?? null;
+        if (anchorEl && el.contains(anchorEl)) {
+          styleTarget = anchorEl;
+        }
+      }
+      const cs = win?.getComputedStyle?.(styleTarget);
       if (cs) {
         this.ghostEl.style.fontFamily = cs.fontFamily || 'inherit';
         this.ghostEl.style.fontSize = cs.fontSize || '14px';
+        this.ghostEl.style.fontWeight = cs.fontWeight || '400';
         this.ghostEl.style.lineHeight = cs.lineHeight || '1.2';
+        this.ghostEl.style.letterSpacing = cs.letterSpacing || 'normal';
+        this.ghostEl.style.color = cs.color || 'inherit';
       }
       const ghostLeft = Math.max(2, Math.min(rect.left + 1, vw - 24));
       const ghostTop = Math.max(2, Math.min(rect.top, vh - 24));

@@ -197,17 +197,17 @@ describe('Numbers, Decimals, Brackets, Backticks & Coding E2E Suite', () => {
     },
     {
       id: 'num-09',
-      typed: 'wo mdle 3.14 gsjb',
+      typed: 'womdle 3.14 gsjb',
       expected: '我买了 3.14 公斤',
     },
     {
       id: 'num-10',
-      typed: 'jbtm 10:30 kdhv,bp whji.',
+      typed: 'jbtm 10:30 kdhv,bpwhji.',
       expected: '今天 10:30 开会，别忘记。',
     },
     {
       id: 'num-11',
-      typed: 'womf zd v0.2.4 bjbf ba 3.14 xqfu le.',
+      typed: 'womfzd v0.2.4 bjbfba 3.14 xqfule.',
       expected: '我们在 v0.2.4 版本把 3.14 修复了。',
     },
   ];
@@ -273,7 +273,7 @@ describe('Numbers, Decimals, Brackets, Backticks & Coding E2E Suite', () => {
     },
     {
       id: 'bt-02',
-      typed: 'yyxk `npm run build` rjhz jmia `src/core/decoder.ts`',
+      typed: 'yyxk `npm run build` rjhzjmia `src/core/decoder.ts`',
       expected: '运行 `npm run build` 然后检查 `src/core/decoder.ts`',
     },
     {
@@ -289,7 +289,7 @@ describe('Numbers, Decimals, Brackets, Backticks & Coding E2E Suite', () => {
     {
       id: 'bt-05',
       typed:
-        'kj vedr ddma:\n```ts\nconst name = 3.14;\nfunction check(line: number): boolean { return line < 10; }\n```\nmkbd le ma?',
+        'kjvedrddma:\n```ts\nconst name = 3.14;\nfunction check(line: number): boolean { return line < 10; }\n```\nmkbdlema?',
       expected:
         '看这段代码：\n```ts\nconst name = 3.14;\nfunction check(line: number): boolean { return line < 10; }\n```\n明白了吗？',
     },
