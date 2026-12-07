@@ -84,8 +84,68 @@ function isLetterKey(key: string): boolean {
   return key.length === 1 && /^[a-zA-Z]$/.test(key);
 }
 
+const CODING_ASCII_AFTER_LATIN = new Set(['.', ':', '(', ')', '<', '>', ';', '\\']);
+
 function isBoundaryPunctuation(key: string): boolean {
   return key.length === 1 && Object.prototype.hasOwnProperty.call(CHINESE_PUNCTUATION_MAP, key);
+}
+
+/**
+ * Returns true when the caret is currently inside a Markdown fenced code block (``` ... ```)
+ * or an inline code span (` ... `) on the current line.
+ */
+export function isInsideMarkdownCode(textBeforeCaret: string): boolean {
+  let fenceCount = 0;
+  let searchPos = 0;
+  while (true) {
+    const idx = textBeforeCaret.indexOf('```', searchPos);
+    if (idx === -1) break;
+    fenceCount++;
+    searchPos = idx + 3;
+  }
+  if (fenceCount % 2 === 1) return true;
+
+  const lineStart = textBeforeCaret.lastIndexOf('\n') + 1;
+  const currentLine = textBeforeCaret.slice(lineStart).replace(/```/g, '');
+  let backtickCount = 0;
+  for (let i = 0; i < currentLine.length; i++) {
+    if (currentLine[i] === '`') backtickCount++;
+  }
+  return backtickCount % 2 === 1;
+}
+
+/**
+ * Scan backwards on the current line to match closing `)` or `>` with its nearest
+ * unclosed opener (`(` vs `（`, `<` vs `《`) so brackets never mismatch.
+ */
+export function findUnclosedBracketPair(
+  textBeforeCaret: string,
+  closeKey: ')' | '>'
+): 'ascii' | 'zh' | null {
+  const lineStart = textBeforeCaret.lastIndexOf('\n') + 1;
+  const line = textBeforeCaret.slice(Math.max(lineStart, textBeforeCaret.length - 160));
+  const asciiOpen = closeKey === ')' ? '(' : '<';
+  const asciiClose = closeKey;
+  const zhOpen = closeKey === ')' ? '（' : '《';
+  const zhClose = closeKey === ')' ? '）' : '》';
+
+  let asciiDepth = 0;
+  let zhDepth = 0;
+  for (let i = line.length - 1; i >= 0; i--) {
+    const ch = line[i];
+    if (ch === asciiClose) {
+      asciiDepth++;
+    } else if (ch === asciiOpen) {
+      if (asciiDepth === 0) return 'ascii';
+      asciiDepth--;
+    } else if (ch === zhClose) {
+      zhDepth++;
+    } else if (ch === zhOpen) {
+      if (zhDepth === 0) return 'zh';
+      zhDepth--;
+    }
+  }
+  return null;
 }
 
 function isDropdownExpanded(el: HTMLElement): boolean {
@@ -805,6 +865,18 @@ export class VoidInputController {
       return;
     }
 
+    // 5b. Inside Markdown inline code (`...`) or fenced code blocks (```...```),
+    // pass printable keys straight through as verbatim ASCII code (zero Chinese hijack / zero punctuation conversion).
+    if (e.key.length === 1 && this.isCaretInsideMarkdownCode(target)) {
+      if (this.previewSession) {
+        this.confirmPreviewSession();
+      }
+      if (this.activeClause) {
+        this.commitActiveClause();
+      }
+      return;
+    }
+
     // 6. Space separates tokens inside active clause (or confirms preview)
     if (e.key === ' ') {
       if (this.previewSession) {
@@ -837,7 +909,11 @@ export class VoidInputController {
         return;
       }
       if (this.activeClause) {
-        this.commitActiveClause();
+        if (e.key === ':') {
+          this.restoreGluedLowercaseIfAutoCased(this.activeClause);
+        }
+        const keepSpace = e.key === '(' || e.key === '<';
+        this.commitActiveClause(keepSpace);
       }
       return;
     }
@@ -853,16 +929,47 @@ export class VoidInputController {
       return;
     }
 
-    // 9. Any other printable char (digits, symbols) commits active clause first
+    // 9. Any other printable char (digits, backticks, brackets, operators) commits active clause first
+    //    while preserving any explicit Space the user typed before the digit/symbol (e.g. "圆周率是 3.14", "用 `name`").
     if (e.key.length === 1) {
       if (this.previewSession) {
         this.confirmPreviewSession();
       }
       if (this.activeClause) {
-        this.commitActiveClause();
+        if (/^[0-9/\-_]$/.test(e.key)) {
+          this.restoreGluedLowercaseIfAutoCased(this.activeClause);
+        }
+        this.commitActiveClause(true);
       }
     }
   };
+
+  /**
+   * When a user types a lowercase tech word (e.g. "http" -> "HTTP", "python" -> "Python", "docker" -> "Docker")
+   * and immediately glues it (no Space) to a URL/CLI/digit character (`:`, `/`, `-`, `_`, `0-9`),
+   * restore the user's literal lowercase spelling so `http://`, `python3`, `docker-compose` stay valid code.
+   */
+  private restoreGluedLowercaseIfAutoCased(clause: ActiveClause): void {
+    if (clause.ghostKey || clause.trailingSpace) return;
+    const lastTok = clause.tokens[clause.tokens.length - 1];
+    if (!lastTok || lastTok.kind !== 'word') return;
+    const lastSeg = clause.segments[clause.segments.length - 1];
+    const lastSpan = clause.spans[clause.spans.length - 1];
+    if (!lastSeg || !lastSpan || lastSeg.lang !== 'en') return;
+    if (lastSeg.raw === lastSeg.raw.toLowerCase() && lastSeg.text !== lastSeg.raw) {
+      const nextSegs = cloneSegments(clause.segments);
+      nextSegs[nextSegs.length - 1].text = lastSeg.raw;
+      const rendered = renderSegmentsWithSpans(nextSegs, this.settings.autoSpaceCjkLatin);
+      const nextCaret = clause.anchorOffset + rendered.text.length;
+      this.writeClauseToDom(clause, nextSegs, rendered.spans, rendered.text, nextCaret);
+    }
+  }
+
+  private isCaretInsideMarkdownCode(el: HTMLElement): boolean {
+    const pos = this.editorAdapter.getTextAndCaret(el);
+    if (!pos || pos.caretOffset === 0) return false;
+    return isInsideMarkdownCode(pos.text.slice(0, pos.caretOffset));
+  }
 
   private ensureClauseAtCaret(el: HTMLElement): ActiveClause | null {
     const pos = this.editorAdapter.getTextAndCaret(el);
@@ -908,8 +1015,26 @@ export class VoidInputController {
     if (clause.anchorOffset <= 0) return false;
     const pos = this.editorAdapter.getTextAndCaret(clause.element);
     if (!pos) return false;
-    const before = pos.text.slice(Math.max(0, clause.anchorOffset - 8), clause.anchorOffset);
-    return /[A-Za-z0-9]['/_.-]$/.test(before);
+    const beforeAll = pos.text.slice(0, clause.anchorOffset);
+    const before = beforeAll.slice(Math.max(0, beforeAll.length - 16));
+    if (
+      /[A-Za-z0-9]['/_.-]$/.test(before) ||
+      /[A-Za-z0-9][(\[{<]$/.test(before) ||
+      /(?:^|[\s])[{\[]\s*$/.test(before) ||
+      /(?:^|[\s(])(?:<\/?|--|@|\$)$/.test(before) ||
+      /[A-Za-z0-9_)\]}]\s*[=<>+\-*/&|]\s*$/.test(before)
+    ) {
+      return true;
+    }
+    // Continuation after comma inside ASCII parens/generics (e.g. "foo(a, name)", "Map<string, code>")
+    if (
+      /[A-Za-z0-9_'"\]})],\s*$/.test(before) &&
+      (findUnclosedBracketPair(beforeAll, ')') === 'ascii' ||
+        findUnclosedBracketPair(beforeAll, '>') === 'ascii')
+    ) {
+      return true;
+    }
+    return false;
   }
 
   private handleLetterKey(el: HTMLElement, key: string): void {
@@ -1036,16 +1161,33 @@ export class VoidInputController {
   }
 
   private shouldConvertPunctuation(key: string): boolean {
+    const pos = this.activeElement ? this.editorAdapter.getTextAndCaret(this.activeElement) : null;
+    const beforeCaret = pos ? pos.text.slice(0, pos.caretOffset) : '';
+
+    // 1. Inside Markdown code spans/blocks, punctuation is ALWAYS ASCII
+    if (beforeCaret && isInsideMarkdownCode(beforeCaret)) {
+      return false;
+    }
+
+    // 2. Match closing `)` or `>` with its nearest unclosed opener (`(` vs `（`, `<` vs `《`)
+    if (key === ')' || key === '>') {
+      const matched = findUnclosedBracketPair(beforeCaret, key);
+      if (matched === 'ascii') return false;
+      if (matched === 'zh') return true;
+    }
+
+    // 3. Outside an active clause (e.g. right after digits "3", symbols "]", or caret jump):
+    //    only convert if immediately preceded by a CJK character -> keeps "3.14", "10:30", "1,000" pure ASCII!
     if (!this.activeClause) {
-      if (!this.activeElement) return false;
-      const pos = this.editorAdapter.getTextAndCaret(this.activeElement);
-      if (!pos || pos.caretOffset === 0) return false;
-      const prevCh = pos.text[pos.caretOffset - 1] ?? '';
+      if (!beforeCaret) return false;
+      const prevCh = beforeCaret[beforeCaret.length - 1] ?? '';
       return /[\u4e00-\u9fff]/.test(prevCh);
     }
 
     const lastSeg = this.activeClause.segments[this.activeClause.segments.length - 1];
-    if (key === '.' && lastSeg && (lastSeg.lang === 'en' || lastSeg.lang === 'raw')) {
+    // 4. Immediately after an English/Latin/raw token, coding punctuation (`. : ( ) < > ; \`) stays ASCII
+    //    so `foo(bar)`, `Array<string>`, `http://localhost:8765`, `config.json`, `const x = 1;` work seamlessly.
+    if (CODING_ASCII_AFTER_LATIN.has(key) && lastSeg && (lastSeg.lang === 'en' || lastSeg.lang === 'raw')) {
       return false;
     }
     return this.activeClause.segments.some((s) => s.lang === 'zh');
@@ -1253,15 +1395,35 @@ export class VoidInputController {
     );
   }
 
-  private commitActiveClause(): void {
+  private commitActiveClause(preservePendingSpace = false): void {
     if (!this.activeClause) return;
     if (this.activeClause.ghostKey) {
       this.flushGhostKeyToClause();
     }
+    const hadUnrenderedSpace =
+      preservePendingSpace &&
+      !this.activeClause.trailingSpace &&
+      this.activeClause.tokens[this.activeClause.tokens.length - 1]?.kind === 'space' &&
+      this.isCaretAtActiveClauseEnd(this.activeClause.element);
+
     this.applyPendingPatchesIfAny();
     const committed = this.activeClause;
     this.recordClauseInHistory(committed);
     this.activeClause = null;
+
+    if (hadUnrenderedSpace) {
+      const pos = this.editorAdapter.getTextAndCaret(committed.element);
+      if (pos) {
+        this.editorAdapter.replaceRange(
+          committed.element,
+          pos.caretOffset,
+          pos.caretOffset,
+          ' ',
+          pos.caretOffset + 1
+        );
+        this.shiftSubsequentClauses(committed, 1);
+      }
+    }
 
     // Run an independent final async Layer 2 rescore for the committed clause so subsequent
     // typing in a new clause (e.g. after `_` or `.`) does not cancel disambiguation.

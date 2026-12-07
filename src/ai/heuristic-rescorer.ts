@@ -771,10 +771,15 @@ function scoreBilingualCandidate(
   const isTechDomain = TECH_DOMAINS.has(ctx.domainKind);
   const hasTechSummary = TECH_SUMMARY_CUES.test(ctx.pageSummary);
 
+  const isImmediateCodeSyntaxLeft =
+    /[A-Za-z0-9_'"\]})]\s*(?:[(\[{<:,=+\-*/&|]|=>|->)\s*$/.test(ctx.leftJoined) ||
+    /[{\[]\s*$/.test(ctx.leftJoined);
+
   const rule = BILINGUAL_RULES[rawLower];
   if (rule) {
     if (isCandEnglish && cand.toLowerCase() === rule.enWord.toLowerCase()) {
       if (cand === rule.enWord) score += 0.2;
+      if (isImmediateCodeSyntaxLeft) score += 3.5;
       if (rule.enLeft?.test(ctx.leftJoined)) score += 3.2;
       if (rule.enRight?.test(ctx.rightJoined)) score += 3.2;
       if (rule.enAny?.test(combinedNeighbors)) score += 2.2;
@@ -796,7 +801,7 @@ function scoreBilingualCandidate(
 
     const zhRule = rule.zhMap[cand];
     if (zhRule) {
-      if (isPureEnglishContext) {
+      if (isPureEnglishContext || isImmediateCodeSyntaxLeft) {
         score -= 2.5;
       }
       if (zhRule.baseBias) score += zhRule.baseBias;
@@ -806,7 +811,7 @@ function scoreBilingualCandidate(
       if (zhRule.clauseStartBoost && ctx.atClauseStart && ctx.rightHasChinese) {
         score += zhRule.clauseStartBoost;
       }
-      if (zhRule.clauseEndBoost && ctx.atClauseEnd && ctx.leftHasChinese) {
+      if (zhRule.clauseEndBoost && ctx.atClauseEnd && ctx.leftHasChinese && !isImmediateCodeSyntaxLeft) {
         score += zhRule.clauseEndBoost;
       }
       if (ctx.leftHasChinese && ctx.rightHasChinese && !ctx.leftHasEnglish && !ctx.rightHasEnglish) {

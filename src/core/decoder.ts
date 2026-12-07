@@ -731,6 +731,36 @@ export class JointDecoder {
       };
     }
 
+    // 1a. Explicit internal camelCase / PascalCase code identifiers (e.g. className, onClick, userName, getElementById)
+    //     whose camelCase subwords are all known English words are ALWAYS intentional verbatim identifiers —
+    //     while unspaced mixed Chinese+English streams (e.g. "woysReactxpqmdr" -> "我用 React 写前端") delegate to mixed DP.
+    if (/[a-z][A-Z]/.test(raw)) {
+      const parts = raw.split(/(?=[A-Z])/).filter(Boolean);
+      const isTrueCamelCase =
+        parts.length >= 2 &&
+        parts.every((p) => this.spellChecker.lookupExact(p.toLowerCase()) !== null);
+      if (isTrueCamelCase) {
+        const score = 2.0 + illegalBonus;
+        return {
+          lang: 'en',
+          totalScore: score,
+          strongEn: true,
+          segments: [
+            {
+              raw,
+              text: raw,
+              lang: 'en',
+              alternatives: [raw],
+              score,
+              secondScore: score - 6.0,
+              spaceBefore,
+            },
+          ],
+          topTexts: [raw],
+        };
+      }
+    }
+
     // 1b. Curated ultra-common 3-4 letter keyboard transpositions (only when word is completed or in English glue)
     const COMMON_SHORT_TYPOS: Record<string, string> = {
       teh: 'the',
@@ -1369,10 +1399,30 @@ export class JointDecoder {
       }
     }
 
-    // Build per-word hypotheses (first word inherits ASCII-glue `preferEnglish` signal)
-    const wordHypotheses: TokenHypothesis[][] = wordItems.map((w, idx) =>
-      this.buildTokenHypotheses(w, preferEnglish && idx === 0)
-    );
+    const CODE_DECL_KEYWORDS = new Set([
+      'const',
+      'let',
+      'var',
+      'function',
+      'interface',
+      'struct',
+      'enum',
+      'import',
+      'export',
+      'typeof',
+      'keyof',
+      'def',
+      'fn',
+      'func',
+    ]);
+
+    // Build per-word hypotheses (first word inherits ASCII-glue `preferEnglish` signal;
+    // words immediately after a clause-initial code declaration keyword like `const re`, `let lo` also prefer English)
+    const wordHypotheses: TokenHypothesis[][] = wordItems.map((w, idx) => {
+      const afterCodeDecl =
+        idx === 1 && w.spaceBefore && CODE_DECL_KEYWORDS.has(wordItems[0].lower);
+      return this.buildTokenHypotheses(w, (preferEnglish && idx === 0) || afterCodeDecl);
+    });
 
     // Space-rhythm English signal: Chinese typing in VoidInput does not use Space between words.
     // When a clause has >= 2 space-separated words and EVERY word has a strong English match
