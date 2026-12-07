@@ -83,7 +83,7 @@ const BILINGUAL_RULES: Record<string, BilingualRule> = {
   code: {
     enWord: 'code',
     enLeft:
-      /(?:写的|写|看|读|改|贴|发|跑|运行|调试|审查|重构|提交|这段|那段|这行|那行|这个|那个|源|伪|错误|状态|返回|示例|测试|vs|source|status|exit|error|clean|pseudo|qr|zip|area|hash|review)\s*$/i,
+      /(?:写的|写|看|读|改|贴|发|跑|运行|调试|审查|重构|提交|这段|那段|这行|那行|这个|那个|源|伪|错误|状态|返回|示例|测试|vs|source|status|exit|error|clean|pseudo|qr|zip|area|hash|review|my|your|our|his|her|their|the|this|that|some|any|good|bad|new|old|check|read|write|edit|fix|run|test|push|pull|see|view|share|copy|paste)\s*$/i,
     enRight:
       /^(?:有|里|中|写|写得|跑|运行|报错|挂了|规范|风格|质量|重构|片段|仓库|库|review|block|style|bug)/i,
     enAny:
@@ -91,7 +91,7 @@ const BILINGUAL_RULES: Record<string, BilingualRule> = {
     zhMap: {
       错的: {
         left: /(?:是|不是|都是|全是|就是|也是|好像是|其实是|明显是|原本是|肯定|绝对|完全|根本|搞|弄|选|判|猜|算|说|认为|觉得|发现|证明|答案|结果|方向|逻辑|判断|选择|做法|方法|步骤|结论)\s*$/,
-        right: /^(?:地方|部分|原因|话|事|决定|选择|方向|结果|答案|吧|啊|吗|呢|呀|[，。？！,.?!]|$)/,
+        right: /^(?:地方|部分|原因|话|事|决定|选择|方向|结果|答案|吧|啊|吗|呢|呀|[，。？！,.?!])/,
         clauseEndBoost: 1.5,
       },
       措辞: {
@@ -603,6 +603,12 @@ const CHINESE_HOMOPHONE_RULES: Record<string, HomophoneCandidateRule> = {
     left: /(?:的|错|选|改|单|汉|文|打|写|输|候|拼|每|这|那|一|两|三|多|生僻|常用)\s*$/,
     any: /(?:输入法|候选|词组|选字|选词|打错|弄错|拼音|双拼|字体|字号)/,
   },
+  改: {
+    right: /^(?:一下|成|为|掉|好|完|了|动|变|进|善|正|写|名|一改|过来|回去)/,
+  },
+  该: {
+    right: /^(?:怎么|如何|做|去|说|是|不|有的|走了|睡了|吃饭|休息)/,
+  },
 };
 
 function isWhitespaceOnly(text: string): boolean {
@@ -700,6 +706,32 @@ function buildNeighborContext(
   };
 }
 
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function summaryContainsEnglishWord(pageSummaryLower: string, wordLower: string): boolean {
+  if (!pageSummaryLower || wordLower.length < 3) return false;
+  return new RegExp(`(?<![a-z0-9])${escapeRegExp(wordLower)}(?![a-z0-9])`).test(pageSummaryLower);
+}
+
+/**
+ * `JointDecoder` appends `seg.raw` to the tail of Chinese segments via `ensureRawFallback`
+ * as a manual `Ctrl+Space` escape hatch. It is NOT a competing English word unless `seg.raw`
+ * is a known bilingual homograph.
+ */
+function isRawEscapeHatch(
+  seg: RescoreSegmentInput,
+  cand: string,
+  candIndex: number,
+  totalAlts: number
+): boolean {
+  if (seg.lang !== 'zh') return false;
+  const rawLower = seg.raw.toLowerCase();
+  if (BILINGUAL_HOMOGRAPHS[rawLower]) return false;
+  return cand === seg.raw && cand === rawLower && candIndex === totalAlts - 1;
+}
+
 function scoreBilingualCandidate(
   seg: RescoreSegmentInput,
   cand: string,
@@ -710,6 +742,8 @@ function scoreBilingualCandidate(
   const rawLower = seg.raw.toLowerCase();
   const isCandEnglish = ASCII_WORD_RE.test(cand);
   const isCandChinese = CHINESE_RE.test(cand);
+  const isPureEnglishContext =
+    !ctx.leftHasChinese && !ctx.rightHasChinese && (ctx.leftHasEnglish || ctx.rightHasEnglish);
 
   const combinedNeighbors = `${ctx.leftJoined} ${ctx.rightJoined}`;
   const isTechDomain = TECH_DOMAINS.has(ctx.domainKind);
@@ -724,7 +758,7 @@ function scoreBilingualCandidate(
       if (ctx.leftHasEnglish) score += 1.2;
       if (ctx.rightHasEnglish) score += 1.2;
       if (isTechDomain) score += 0.45;
-      if (hasTechSummary && ctx.pageSummaryLower.includes(rule.enWord.toLowerCase())) {
+      if (hasTechSummary && summaryContainsEnglishWord(ctx.pageSummaryLower, rule.enWord.toLowerCase())) {
         score += 0.9;
       }
       // Common Chinese-English code-switching frame: "的 <EN>" or "这个/那个 <EN>" when not a Chinese adjective phrase
@@ -739,6 +773,9 @@ function scoreBilingualCandidate(
 
     const zhRule = rule.zhMap[cand];
     if (zhRule) {
+      if (isPureEnglishContext) {
+        score -= 2.5;
+      }
       if (zhRule.baseBias) score += zhRule.baseBias;
       if (zhRule.left?.test(ctx.leftJoined)) score += 3.0;
       if (zhRule.right?.test(ctx.rightJoined)) score += 3.0;
@@ -752,6 +789,16 @@ function scoreBilingualCandidate(
       if (ctx.leftHasChinese && ctx.rightHasChinese && !ctx.leftHasEnglish && !ctx.rightHasEnglish) {
         score += 0.8;
       }
+      // In mixed Chinese+English sentences like "我们用 React he TypeScript 写代码",
+      // "he" between two English nouns without an English predicate verb on the right is Chinese "和".
+      if (
+        rawLower === 'he' &&
+        cand === '和' &&
+        (ctx.leftHasChinese || ctx.rightHasChinese) &&
+        !rule.enRight?.test(ctx.rightJoined)
+      ) {
+        score += 2.2;
+      }
       return score;
     }
   }
@@ -761,8 +808,9 @@ function scoreBilingualCandidate(
     if (ctx.leftHasEnglish) score += 1.3;
     if (ctx.rightHasEnglish) score += 1.3;
     if (isTechDomain) score += 0.3;
-    if (ctx.pageSummaryLower.includes(cand.toLowerCase())) score += 1.0;
+    if (summaryContainsEnglishWord(ctx.pageSummaryLower, cand.toLowerCase())) score += 1.0;
   } else if (isCandChinese) {
+    if (isPureEnglishContext) score -= 2.5;
     if (ctx.leftHasChinese) score += 0.7;
     if (ctx.rightHasChinese) score += 0.7;
   }
@@ -795,11 +843,13 @@ function scoreHomophoneCandidate(
   return score;
 }
 
-function isBilingualCandidateSet(seg: RescoreSegmentInput): boolean {
+function isBilingualCandidateSet(seg: RescoreSegmentInput, uniqueAlts: string[]): boolean {
   if (BILINGUAL_HOMOGRAPHS[seg.raw.toLowerCase()]) return true;
   let hasEn = false;
   let hasZh = false;
-  for (const alt of seg.alternatives) {
+  for (let idx = 0; idx < uniqueAlts.length; idx++) {
+    const alt = uniqueAlts[idx];
+    if (isRawEscapeHatch(seg, alt, idx, uniqueAlts.length)) continue;
     if (ASCII_WORD_RE.test(alt)) hasEn = true;
     if (CHINESE_RE.test(alt)) hasZh = true;
     if (hasEn && hasZh) return true;
@@ -834,7 +884,7 @@ export function rescoreHeuristically(req: RescoreRequest): RescorePatch[] {
       const uniqueAlts = Array.from(new Set(seg.alternatives)).filter((a) => a.length > 0);
       if (uniqueAlts.length <= 1) continue;
 
-      const bilingual = isBilingualCandidateSet(seg);
+      const bilingual = isBilingualCandidateSet(seg, uniqueAlts);
       const knownHomophone = hasKnownHomophoneRule(seg);
       if (!seg.uncertain && !bilingual && !knownHomophone) continue;
 
@@ -846,6 +896,9 @@ export function rescoreHeuristically(req: RescoreRequest): RescorePatch[] {
 
       for (let idx = 0; idx < uniqueAlts.length; idx++) {
         const cand = uniqueAlts[idx];
+        if (isRawEscapeHatch(seg, cand, idx, uniqueAlts.length) && cand !== workingTexts[i]) {
+          continue;
+        }
         const s = bilingual
           ? scoreBilingualCandidate(seg, cand, idx, ctx)
           : scoreHomophoneCandidate(cand, idx, ctx);

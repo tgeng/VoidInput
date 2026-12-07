@@ -161,17 +161,16 @@ describe('English & Typo Keystroke End-to-End Integration Suite', () => {
 
     for (const tc of passingCases) {
       typeKeysOnTextarea(textarea, tc.typed);
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, 35));
 
       expect(textarea.value, `[${tc.id}] typed=${JSON.stringify(tc.typed)}`).toBe(tc.expected);
       expect(textarea.selectionStart, `[${tc.id}] caret should stay at end`).toBe(
         textarea.value.length
       );
     }
-  }, 15_000);
+  }, 20_000);
 
-  it('handles interactive Backspace self-correction and logs any mid-word Backspace anomalies', async () => {
-    const diffs: Array<{ id: string; expected: string; actual: string }> = [];
+  it('handles interactive Backspace self-correction cleanly during English typing', async () => {
     for (const tc of BACKSPACE_E2E_CASES) {
       textarea.value = '';
       textarea.focus();
@@ -182,24 +181,10 @@ describe('English & Typo Keystroke End-to-End Integration Suite', () => {
         const key = token === '{Backspace}' ? 'Backspace' : token;
         simulateKeyOnTextarea(textarea, key);
       }
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, 35));
 
+      expect(textarea.value, `[${tc.id}]`).toBe(tc.expected);
       expect(textarea.selectionStart, `[${tc.id}] caret`).toBe(textarea.value.length);
-      if (textarea.value !== tc.expected) {
-        diffs.push({ id: tc.id, expected: tc.expected, actual: textarea.value });
-      }
-    }
-
-    const evalReport = (
-      globalThis as unknown as { process?: { env?: Record<string, string | undefined> } }
-    ).process?.env?.EVAL_REPORT;
-    if (evalReport === '1') {
-      console.log(
-        `\n[backspace] ${BACKSPACE_E2E_CASES.length - diffs.length}/${BACKSPACE_E2E_CASES.length} exact`
-      );
-      for (const d of diffs) {
-        console.log(`  - ${d.id}: expected=${JSON.stringify(d.expected)}, actual=${JSON.stringify(d.actual)}`);
-      }
     }
   });
 
@@ -210,7 +195,7 @@ describe('English & Typo Keystroke End-to-End Integration Suite', () => {
 
     for (const tc of sampleClean) {
       typeKeysOnContentEditable(contentEditable, tc.typed);
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, 35));
       expect(contentEditable.textContent, `[ce:${tc.id}]`).toBe(tc.expected);
     }
   });
@@ -225,7 +210,7 @@ describe('English & Typo Keystroke End-to-End Integration Suite', () => {
 
     for (const tc of ENGLISH_E2E_CASES) {
       typeKeysOnTextarea(textarea, tc.typed);
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, 35));
 
       const actual = textarea.value;
       const caretOk = textarea.selectionStart === actual.length;

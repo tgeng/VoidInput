@@ -60,7 +60,7 @@ export const ENGLISH_E2E_CASES: EnglishE2ECase[] = [
     category: 'clean',
     typed: 'he made a new file and put it in the folder',
     expected: 'he made a new file and put it in the folder',
-    baselinePassing: false,
+    baselinePassing: true,
     note: '"folder" missing from 12k movie lexicon -> hijacked to 佛来而',
   },
   {
@@ -96,7 +96,7 @@ export const ENGLISH_E2E_CASES: EnglishE2ECase[] = [
     category: 'clean',
     typed: 'please check line 42 in src/core/decoder.ts',
     expected: 'please check line 42 in src/core/decoder.ts',
-    baselinePassing: false,
+    baselinePassing: true,
     note: 'slash/dot splits clause; "src"->"算c", "decoder"->"的错的r。ts"',
   },
   {
@@ -104,7 +104,7 @@ export const ENGLISH_E2E_CASES: EnglishE2ECase[] = [
     category: 'clean',
     typed: 'what is the default path for this config file?',
     expected: 'what is the default path for this config file?',
-    baselinePassing: false,
+    baselinePassing: true,
     note: '"default"->"de fault" (mixed-token split) & fullwidth ？ triggered by zh segment',
   },
   {
@@ -126,7 +126,7 @@ export const ENGLISH_E2E_CASES: EnglishE2ECase[] = [
     category: 'clean',
     typed: "we're going to release v0.2.0 today",
     expected: "we're going to release v0.2.0 today",
-    baselinePassing: false,
+    baselinePassing: true,
     note: 'apostrophe commits clause; trailing "re" hijacked to 热',
   },
   {
@@ -150,7 +150,7 @@ export const ENGLISH_E2E_CASES: EnglishE2ECase[] = [
     category: 'identifiers',
     typed: 'check ctx req res btn cfg',
     expected: 'check ctx req res btn cfg',
-    baselinePassing: false,
+    baselinePassing: true,
     note: 'odd-len/short tech tokens req/res/cfg hijacked by Xiaohe (热q/热s/岑)',
   },
   {
@@ -158,7 +158,7 @@ export const ENGLISH_E2E_CASES: EnglishE2ECase[] = [
     category: 'identifiers',
     typed: 'fix pr in ci cd pipeline',
     expected: 'fix pr in ci cd pipeline',
-    baselinePassing: false,
+    baselinePassing: true,
     note: 'ci/cd hijacked to 此才; pr auto-uppercased to PR',
   },
   {
@@ -166,7 +166,7 @@ export const ENGLISH_E2E_CASES: EnglishE2ECase[] = [
     category: 'identifiers',
     typed: 'use git diff to check src dir',
     expected: 'use git diff to check src dir',
-    baselinePassing: false,
+    baselinePassing: true,
     note: 'diff/src/dir missing from 12k lexicon -> 地分/算c/地',
   },
   {
@@ -174,7 +174,7 @@ export const ENGLISH_E2E_CASES: EnglishE2ECase[] = [
     category: 'identifiers',
     typed: 'myVar fooBar baz_qux test123',
     expected: 'myVar fooBar baz_qux test123',
-    baselinePassing: false,
+    baselinePassing: true,
     note: 'underscore splits baz_qux -> 把z_去x',
   },
   {
@@ -182,7 +182,7 @@ export const ENGLISH_E2E_CASES: EnglishE2ECase[] = [
     category: 'identifiers',
     typed: 'ok thx pls lmk asap',
     expected: 'ok thx pls lmk asap',
-    baselinePassing: false,
+    baselinePassing: true,
     note: 'thx->堂x, lmk->联k, ok->OK',
   },
 
@@ -206,7 +206,7 @@ export const ENGLISH_E2E_CASES: EnglishE2ECase[] = [
     category: 'transposition',
     typed: 'teh quick brown fox',
     expected: 'the quick brown fox',
-    baselinePassing: false,
+    baselinePassing: true,
     note: '3-letter transposition "teh" hijacked to 特h instead of staying/fixing to "the"',
   },
   {
@@ -228,7 +228,7 @@ export const ENGLISH_E2E_CASES: EnglishE2ECase[] = [
     category: 'transposition',
     typed: 'the keybaord langauge setting',
     expected: 'the keyboard language setting',
-    baselinePassing: false,
+    baselinePassing: true,
     note: '"keyboard" missing from 12k movie lexicon',
   },
   {
@@ -236,7 +236,7 @@ export const ENGLISH_E2E_CASES: EnglishE2ECase[] = [
     category: 'transposition',
     typed: 'please improt the moduel',
     expected: 'please import the module',
-    baselinePassing: false,
+    baselinePassing: true,
     note: '"moduel" chopped by solveMixedTokenHypothesis into 模 duel',
   },
   {
@@ -244,7 +244,7 @@ export const ENGLISH_E2E_CASES: EnglishE2ECase[] = [
     category: 'transposition',
     typed: 'come wiht me to the office',
     expected: 'come with me to the office',
-    baselinePassing: false,
+    baselinePassing: true,
     note: '4-letter transposition "wiht" intentionally preserved raw (not overwritten) under len>=5 guard',
   },
 
@@ -282,7 +282,7 @@ export const ENGLISH_E2E_CASES: EnglishE2ECase[] = [
     category: 'missing-char',
     typed: 'check the enviroment config',
     expected: 'check the environment config',
-    baselinePassing: false,
+    baselinePassing: true,
     note: '"config" missing from 12k lexicon -> 错嫩成',
   },
   {
@@ -290,7 +290,7 @@ export const ENGLISH_E2E_CASES: EnglishE2ECase[] = [
     category: 'missing-char',
     typed: 'the keybord sentnce test',
     expected: 'the keyboard sentence test',
-    baselinePassing: false,
+    baselinePassing: true,
     note: '"keyboard" missing from 12k lexicon (sentnce -> sentence passed)',
   },
   {
@@ -321,7 +321,7 @@ export const ENGLISH_E2E_CASES: EnglishE2ECase[] = [
     category: 'extra-char',
     typed: 'click the buttton to commmit',
     expected: 'click the button to commit',
-    baselinePassing: false,
+    baselinePassing: true,
     note: '"commmit" chopped by solveMixedTokenHypothesis into 错面 mit',
   },
   {
@@ -338,7 +338,7 @@ export const ENGLISH_E2E_CASES: EnglishE2ECase[] = [
     category: 'mixed-with-typos',
     typed: 'womf ys raect he typescrpit xpddma',
     expected: '我们用 React 和 TypeScript 写代码',
-    baselinePassing: false,
+    baselinePassing: true,
     note: '"he" sandwiched between two EN words (React ... TypeScript) gets double EN transition bonus -> stays "he" instead of 和',
   },
   {
@@ -346,7 +346,7 @@ export const ENGLISH_E2E_CASES: EnglishE2ECase[] = [
     category: 'mixed-with-typos',
     typed: 'vege funciton yz yige bug',
     expected: '这个 function 有一个 bug',
-    baselinePassing: false,
+    baselinePassing: true,
     note: '"bu" decoded as 不 (zh) -> trailing "g" trapped in ghostKey ("有一个不" + ghost "g")',
   },
   {
@@ -354,7 +354,7 @@ export const ENGLISH_E2E_CASES: EnglishE2ECase[] = [
     category: 'mixed-with-typos',
     typed: 'ba user de name gd yixx',
     expected: '把 user 的 name 改一下',
-    baselinePassing: false,
+    baselinePassing: true,
     note: '"gd" decoded as 该 (instead of 改) and Layer 2 did not flip "name" because right cue expected 改一下',
   },
 ];

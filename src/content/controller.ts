@@ -165,6 +165,7 @@ export class VoidInputController {
   private readonly editorAdapter = new EditorAdapter();
   private readonly customTransport?: (req: RescoreRequest) => Promise<RescoreResponse>;
   private readonly idlePatchWindowMs: number;
+  private readonly initialSettingsOverride?: Partial<VoidInputSettings>;
   private readonly userLexicon = new UserLexicon();
 
   /** Persistent spell-check-like history of committed clauses per editable element */
@@ -193,6 +194,7 @@ export class VoidInputController {
 
   constructor(options: VoidInputControllerOptions = {}) {
     this.doc = options.doc ?? document;
+    this.initialSettingsOverride = options.settings;
     this.settings = { ...DEFAULT_SETTINGS, ...(options.settings ?? {}) };
     this.idlePatchWindowMs = options.idlePatchWindowMs ?? 120;
     this.customTransport = options.rescoreTransport;
@@ -245,7 +247,10 @@ export class VoidInputController {
       ]);
       this.userLexicon.load(storedUserLexicon);
       this.decoder.setUserLexicon(this.userLexicon);
-      this.applySettings(storedSettings);
+      this.applySettings({
+        ...storedSettings,
+        ...(this.initialSettingsOverride ?? {}),
+      });
     } catch {
       // Non-extension test context uses defaults
     }
@@ -894,6 +899,14 @@ export class VoidInputController {
     return pos.caretOffset === this.activeClause.anchorOffset + this.activeClause.renderedLength;
   }
 
+  private isClauseContinuingAsciiGlue(clause: ActiveClause): boolean {
+    if (clause.anchorOffset <= 0) return false;
+    const pos = this.editorAdapter.getTextAndCaret(clause.element);
+    if (!pos) return false;
+    const before = pos.text.slice(Math.max(0, clause.anchorOffset - 8), clause.anchorOffset);
+    return /[A-Za-z0-9]['/_.-]$/.test(before);
+  }
+
   private handleLetterKey(el: HTMLElement, key: string): void {
     this.lastKeystrokeAt = Date.now();
     this.lastNavWasVertical = false;
@@ -928,22 +941,26 @@ export class VoidInputController {
     }
 
     // If continuing an existing Chinese word of even length (e.g. "wo" -> "我"),
-    // hold the odd 1st keystroke of the next syllable in ghost badge unless it extends a valid English word!
+    // hold the odd 1st keystroke of the next syllable in ghost badge UNLESS appending forms an exact English word (e.g. "bu"+"g" -> "bug")!
     const lastSeg = clause.segments[clause.segments.length - 1];
     if (lastTok.kind === 'word' && lastSeg?.lang === 'zh' && lastTok.raw.length % 2 === 0) {
-      const trialTokens: ClauseToken[] = [
-        ...clause.tokens.slice(0, -1),
-        { kind: 'word', raw: lastTok.raw + lower },
-      ];
-      const trialSegs = this.decoder.decodeClause(trialTokens, {
-        autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
-        autoPunctuation: this.settings.autoPunctuation,
-      });
-      const trialLast = trialSegs[trialSegs.length - 1];
-      if (trialLast && trialLast.lang === 'raw' && trialLast.raw.length === 1) {
-        clause.ghostKey = ch;
-        this.caretIndicator.showGhostKey(el, ch);
-        return;
+      const candidateRaw = lastTok.raw + lower;
+      if (!this.decoder.isExactEnglishWord(candidateRaw)) {
+        const trialTokens: ClauseToken[] = [
+          ...clause.tokens.slice(0, -1),
+          { kind: 'word', raw: candidateRaw },
+        ];
+        const trialSegs = this.decoder.decodeClause(trialTokens, {
+          autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
+          autoPunctuation: this.settings.autoPunctuation,
+          preferEnglish: this.isClauseContinuingAsciiGlue(clause),
+        });
+        const trialLast = trialSegs[trialSegs.length - 1];
+        if (trialLast && trialLast.lang === 'raw' && trialLast.raw.length === 1) {
+          clause.ghostKey = ch;
+          this.caretIndicator.showGhostKey(el, ch);
+          return;
+        }
       }
     }
 
@@ -1083,7 +1100,9 @@ export class VoidInputController {
       clause.trailingSpace = false;
     } else if (lastTok.kind === 'word' && lastTok.raw.length > 1) {
       const lastSeg = clause.segments[clause.segments.length - 1];
-      const trimLen = lastSeg?.lang === 'zh' && lastTok.raw.length >= 2 ? 2 : 1;
+      const prevSeg = clause.segments.length >= 2 ? clause.segments[clause.segments.length - 2] : null;
+      const inEnglishContext = prevSeg?.lang === 'en' || this.isClauseContinuingAsciiGlue(clause);
+      const trimLen = !inEnglishContext && lastSeg?.lang === 'zh' && lastTok.raw.length >= 2 ? 2 : 1;
       lastTok.raw = lastTok.raw.slice(0, -trimLen);
       if (lastTok.raw.length === 0) {
         clause.tokens.pop();
@@ -1151,6 +1170,7 @@ export class VoidInputController {
     const decoded = this.decoder.decodeClause(clause.tokens, {
       autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
       autoPunctuation: this.settings.autoPunctuation,
+      preferEnglish: this.isClauseContinuingAsciiGlue(clause),
     });
 
     // Preserve any user-locked choices from earlier manual selection
@@ -1349,6 +1369,7 @@ export class VoidInputController {
       if (seg.text === patch.newText) continue;
 
       seg.text = patch.newText;
+      seg.lang = /^[\x00-\x7F]+$/.test(patch.newText) ? 'en' : 'zh';
       seg.selectedIndex = seg.alternatives.indexOf(patch.newText);
       seg.patched = true;
       changed = true;

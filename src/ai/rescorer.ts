@@ -14,13 +14,14 @@ import {
   parseAndValidatePatches,
 } from './prompt';
 
-const DEFAULT_CHROME_TIMEOUT_MS = 600;
-const DEFAULT_OLLAMA_TIMEOUT_MS = 800;
+const DEFAULT_CHROME_TIMEOUT_MS = 1800;
+const DEFAULT_OLLAMA_TIMEOUT_MS = 1200;
 const DEFAULT_HEALTH_TIMEOUT_MS = 600;
 const DEFAULT_OLLAMA_COOLDOWN_MS = 30_000;
 
 interface ChromeLanguageModelSession {
   prompt: (input: string, options?: { signal?: AbortSignal }) => Promise<string>;
+  clone?: (options?: { signal?: AbortSignal }) => Promise<ChromeLanguageModelSession>;
   destroy?: () => void;
 }
 
@@ -65,11 +66,16 @@ function markOllamaOnline(baseUrl: string): void {
 }
 
 function getChromeLanguageModel(): ChromeLanguageModelAPI | null {
-  const lm = (globalThis as Record<string, unknown>).LanguageModel as
-    | ChromeLanguageModelAPI
-    | undefined;
-  if (!lm || typeof lm.create !== 'function') return null;
-  return lm;
+  const g = globalThis as Record<string, unknown>;
+  const direct = g.LanguageModel as ChromeLanguageModelAPI | undefined;
+  if (direct && typeof direct.create === 'function') return direct;
+
+  // Fallback for Chrome builds exposing `self.ai.languageModel`
+  const aiNs = g.ai as { languageModel?: ChromeLanguageModelAPI } | undefined;
+  if (aiNs?.languageModel && typeof aiNs.languageModel.create === 'function') {
+    return aiNs.languageModel;
+  }
+  return null;
 }
 
 async function probeChromeBuiltin(): Promise<{ available: boolean; detail: string }> {
@@ -237,7 +243,7 @@ export async function checkBackendHealth(
 
 /**
  * Layer 2 Unified Semantic Rescorer with pluggable local backends:
- * - `chrome-builtin` (Chrome LanguageModel / Gemini Nano)
+ * - `chrome-builtin` (Chrome LanguageModel / Gemini Nano with stateless `clone()` reuse)
  * - `ollama` (local Ollama `/api/generate`)
  * - `heuristic` (zero-dependency instant bidirectional rules)
  */
@@ -279,6 +285,7 @@ export class SemanticRescorer {
     if (!probe.available || !lm) return null;
 
     const controller = new AbortController();
+    let clonedTurnSession: ChromeLanguageModelSession | null = null;
     try {
       if (!this.chromeSession || this.chromeSessionApi !== lm) {
         this.dispose();
@@ -290,8 +297,19 @@ export class SemanticRescorer {
         this.chromeSessionApi = lm;
       }
 
+      // Use stateless clone() when available so Gemini Nano does not accumulate multi-clause history bloat
+      let activeSession = this.chromeSession;
+      if (typeof this.chromeSession.clone === 'function') {
+        clonedTurnSession = await withTimeout(
+          this.chromeSession.clone({ signal: controller.signal }),
+          this.chromeTimeoutMs,
+          controller
+        );
+        activeSession = clonedTurnSession;
+      }
+
       const rawOutput = await withTimeout(
-        this.chromeSession.prompt(prompt, { signal: controller.signal }),
+        activeSession.prompt(prompt, { signal: controller.signal }),
         this.chromeTimeoutMs,
         controller
       );
@@ -301,9 +319,17 @@ export class SemanticRescorer {
       }
       return parseAndValidatePatches(rawOutput, req);
     } catch {
-      // Reset session on failure/timeout so next invocation creates a fresh session.
+      // Reset base session on failure/timeout so next invocation creates a fresh session.
       this.dispose();
       return null;
+    } finally {
+      if (clonedTurnSession) {
+        try {
+          clonedTurnSession.destroy?.();
+        } catch {
+          // ignore cleanup error
+        }
+      }
     }
   }
 

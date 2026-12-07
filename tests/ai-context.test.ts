@@ -515,6 +515,7 @@ describe('Layer 2: Prompt Builder & Zero-Hallucination Patch Validator', () => {
 describe('Layer 2: SemanticRescorer & Backend Health', () => {
   const originalFetch = globalThis.fetch;
   const originalLanguageModel = (globalThis as Record<string, unknown>).LanguageModel;
+  const originalAi = (globalThis as Record<string, unknown>).ai;
 
   beforeEach(() => {
     clearOllamaHealthCache();
@@ -526,6 +527,11 @@ describe('Layer 2: SemanticRescorer & Backend Health', () => {
       delete (globalThis as Record<string, unknown>).LanguageModel;
     } else {
       (globalThis as Record<string, unknown>).LanguageModel = originalLanguageModel;
+    }
+    if (originalAi === undefined) {
+      delete (globalThis as Record<string, unknown>).ai;
+    } else {
+      (globalThis as Record<string, unknown>).ai = originalAi;
     }
     clearOllamaHealthCache();
     vi.restoreAllMocks();
@@ -553,6 +559,65 @@ describe('Layer 2: SemanticRescorer & Backend Health', () => {
     expect(r2.backendUsed).toBe('chrome-builtin');
     expect(createSpy).toHaveBeenCalledTimes(1);
     expect(promptSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses stateless session.clone() + destroy() per request to prevent Gemini Nano context bloat', async () => {
+    const basePromptSpy = vi.fn(async () => '{"patches":[]}');
+    const clonedPromptSpy = vi.fn(async () => '{"patches":[{"segmentId":"s1","newText":"code"}]}');
+    const clonedDestroySpy = vi.fn();
+    const cloneSpy = vi.fn(async () => ({
+      prompt: clonedPromptSpy,
+      destroy: clonedDestroySpy,
+    }));
+    const createSpy = vi.fn(async () => ({
+      prompt: basePromptSpy,
+      clone: cloneSpy,
+      destroy: vi.fn(),
+    }));
+    (globalThis as Record<string, unknown>).LanguageModel = {
+      availability: vi.fn(async () => 'available'),
+      create: createSpy,
+    };
+
+    const rescorer = new SemanticRescorer();
+    const req = makeRequest([
+      { id: 's0', raw: 'vege', text: '这个', alternatives: ['这个'], uncertain: false, userLocked: false, lang: 'zh' },
+      { id: 's1', raw: 'code', text: '错的', alternatives: ['错的', 'code'], uncertain: true, userLocked: false, lang: 'zh' },
+    ]);
+
+    const r1 = await rescorer.rescore(req);
+    const r2 = await rescorer.rescore({ ...req, requestId: 'req-2' });
+
+    expect(r1.backendUsed).toBe('chrome-builtin');
+    expect(r1.patches).toEqual([{ segmentId: 's1', newText: 'code' }]);
+    expect(r2.backendUsed).toBe('chrome-builtin');
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(cloneSpy).toHaveBeenCalledTimes(2);
+    expect(clonedPromptSpy).toHaveBeenCalledTimes(2);
+    expect(clonedDestroySpy).toHaveBeenCalledTimes(2);
+    expect(basePromptSpy).not.toHaveBeenCalled();
+  });
+
+  it('falls back to globalThis.ai.languageModel when globalThis.LanguageModel is absent', async () => {
+    delete (globalThis as Record<string, unknown>).LanguageModel;
+    const promptSpy = vi.fn(async () => '{"patches":[{"segmentId":"s1","newText":"code"}]}');
+    (globalThis as Record<string, unknown>).ai = {
+      languageModel: {
+        capabilities: vi.fn(async () => ({ available: 'readily' })),
+        create: vi.fn(async () => ({ prompt: promptSpy })),
+      },
+    };
+
+    const rescorer = new SemanticRescorer();
+    const req = makeRequest([
+      { id: 's0', raw: 'vege', text: '这个', alternatives: ['这个'], uncertain: false, userLocked: false, lang: 'zh' },
+      { id: 's1', raw: 'code', text: '错的', alternatives: ['错的', 'code'], uncertain: true, userLocked: false, lang: 'zh' },
+    ]);
+
+    const r = await rescorer.rescore(req);
+    expect(r.backendUsed).toBe('chrome-builtin');
+    expect(r.patches).toEqual([{ segmentId: 's1', newText: 'code' }]);
+    expect(promptSpy).toHaveBeenCalledTimes(1);
   });
 
   it('calls Ollama with expected payload and applies negative-cache cooldown when offline', async () => {

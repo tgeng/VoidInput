@@ -18,6 +18,8 @@ export interface ClauseToken {
 export interface DecodeOptions {
   autoSpaceCjkLatin?: boolean;
   autoPunctuation?: boolean;
+  /** True when continuing immediately after an ASCII glue separator (e.g. we're, baz_qux, src/core/decoder.ts) */
+  preferEnglish?: boolean;
 }
 
 export interface RenderedSpan {
@@ -116,6 +118,8 @@ interface TokenHypothesis {
   segments: SegmentDraft[];
   /** Best non-selected alternative text(s) for cross-language merging */
   topTexts: string[];
+  /** True when the English hypothesis is an exact match, high-confidence typo fix, or explicit English glue */
+  strongEn?: boolean;
 }
 
 interface WordItem {
@@ -605,16 +609,47 @@ export class JointDecoder {
     };
   }
 
-  private buildEnglishHypothesis(word: WordItem): TokenHypothesis | null {
+  isExactEnglishWord(word: string): boolean {
+    if (!word) return false;
+    return Boolean(this.spellChecker.lookupExact(word.toLowerCase()));
+  }
+
+  private buildEnglishHypothesis(
+    word: WordItem,
+    preferEnglish = false
+  ): (TokenHypothesis & { strongEn?: boolean }) | null {
     const { raw, lower, spaceBefore, isTrailing } = word;
+
+    const CONTRACTION_SUFFIXES = new Set(['re', 'll', 've', 'm', 's', 't', 'd']);
+    if (preferEnglish && CONTRACTION_SUFFIXES.has(lower)) {
+      const score = -1.5;
+      return {
+        lang: 'en',
+        totalScore: score,
+        strongEn: true,
+        segments: [
+          {
+            raw,
+            text: raw,
+            lang: 'en',
+            alternatives: [raw],
+            score,
+            secondScore: score - 5.0,
+            spaceBefore,
+          },
+        ],
+        topTexts: [raw],
+      };
+    }
 
     // Support common 1-letter English words ("i" / "I" / "a" / "A") so English sentences stay continuous
     if (lower.length === 1) {
-      if (lower === 'i' || lower === 'a') {
+      if (lower === 'i' || lower === 'a' || preferEnglish) {
         const score = -2.2;
         return {
           lang: 'en',
           totalScore: score,
+          strongEn: true,
           segments: [
             {
               raw,
@@ -640,7 +675,7 @@ export class JointDecoder {
     if (exact) {
       let displayText = exact.word;
       if (!exact.isHotword && exact.word === exact.lower && raw !== lower) {
-        // Preserve user's intentional capitalization on standard lowercase English words (e.g. "Hello")
+        // Preserve user's intentional capitalization on standard lowercase English words (e.g. "Hello", "PR", "OK")
         displayText = raw;
       } else if (
         isTrailing &&
@@ -653,7 +688,11 @@ export class JointDecoder {
       }
 
       const homo = BILINGUAL_HOMOGRAPHS[lower];
-      const score = exact.freq - EN_BASELINE + illegalBonus;
+      // Odd-length exact English words (e.g. "bug", "src", "dir", "fix") cannot be complete Xiaohe;
+      // boost them above incomplete "zh + 1-char raw" so "有一个 bug" never gets stuck on "有一个不g".
+      const oddExactBonus = lower.length >= 3 && lower.length % 2 === 1 ? 5.5 : 0;
+      const rawScore = exact.freq - EN_BASELINE + illegalBonus + oddExactBonus;
+      const score = preferEnglish ? Math.max(rawScore, -2.0) : rawScore;
       const alts = [displayText];
       if (homo && homo.en !== displayText) {
         alts.push(homo.en);
@@ -673,6 +712,7 @@ export class JointDecoder {
       return {
         lang: 'en',
         totalScore: score,
+        strongEn: true,
         segments: [
           {
             raw,
@@ -688,10 +728,44 @@ export class JointDecoder {
       };
     }
 
+    // 1b. Curated ultra-common 3-4 letter keyboard transpositions (only when word is completed or in English glue)
+    const COMMON_SHORT_TYPOS: Record<string, string> = {
+      teh: 'the',
+      hte: 'the',
+      adn: 'and',
+      nad: 'and',
+      wiht: 'with',
+      taht: 'that',
+      waht: 'what',
+      jsut: 'just',
+      yuo: 'you',
+      fro: 'for',
+    };
+    const shortFix = COMMON_SHORT_TYPOS[lower];
+    if (shortFix && (!isTrailing || preferEnglish)) {
+      const score = -3.8 + illegalBonus;
+      return {
+        lang: 'en',
+        totalScore: score,
+        strongEn: true,
+        segments: [
+          {
+            raw,
+            text: shortFix,
+            lang: 'en',
+            alternatives: [shortFix, raw],
+            score,
+            secondScore: score - 4.0,
+            spaceBefore,
+          },
+        ],
+        topTexts: [shortFix, raw],
+      };
+    }
+
     // 2. Live trailing English prefix while user is mid-word (e.g. "th", "typescri", "gith", "goo")
     const isPrefix = this.spellChecker.isValidPrefix(lower);
     if (isTrailing && isPrefix) {
-      // Strong enough to stay English when preceded by English words ("i th", "a goo") without beating Chinese in zh context
       const score = LIVE_PREFIX_SCORE + (illegalXiaohe ? 2.0 : 0.8);
       return {
         lang: 'en',
@@ -712,20 +786,22 @@ export class JointDecoder {
     }
 
     // 3. Conservative, desktop-grade typo correction:
-    // Only auto-replace high-confidence single-edit / single-transposition typos on words of length >= 5
-    // (never aggressively mutating short words, abbreviations, or arbitrary identifiers like a phone keyboard).
+    // Auto-replace high-confidence single-edit / single-transposition typos on words of length >= 5
+    // (treating a single adjacent transposition as effective edit distance 1 so "moduel"->"module" beats mixed splitting).
     if (lower.length >= 5) {
       const suggestions = this.spellChecker.suggest(lower, 2);
       if (suggestions.length > 0) {
         const best = suggestions[0];
-        const isHighConfidenceTypo =
-          best.distance === 1 || isSingleTransposition(lower, best.word.toLowerCase());
+        const isTransposition = isSingleTransposition(lower, best.word.toLowerCase());
+        const hasTripleRepeat = /(.)\1\1/.test(lower);
+        const isHighConfidenceTypo = best.distance === 1 || isTransposition;
         const allowAutoCorrect =
-          isHighConfidenceTypo && (!isTrailing || illegalXiaohe);
+          isHighConfidenceTypo && (!isTrailing || illegalXiaohe || preferEnglish || hasTripleRepeat);
 
         if (allowAutoCorrect) {
+          const effDist = isTransposition ? 1 : best.distance;
           const score =
-            best.freq - EN_BASELINE - best.distance * TYPO_PENALTY_PER_EDIT + illegalBonus;
+            best.freq - EN_BASELINE - effDist * 4.5 + illegalBonus;
           const secondScore =
             suggestions.length > 1
               ? suggestions[1].freq -
@@ -738,6 +814,7 @@ export class JointDecoder {
           return {
             lang: 'en',
             totalScore: score,
+            strongEn: true,
             segments: [
               {
                 raw,
@@ -754,7 +831,7 @@ export class JointDecoder {
         }
 
         // Otherwise keep user's exact typed text and quietly offer suggestions in alternatives
-        if (illegalXiaohe) {
+        if (illegalXiaohe || preferEnglish) {
           const score = LIVE_PREFIX_SCORE - 1.0 + illegalBonus;
           const alts = [raw, ...suggestions.slice(0, 5).map((s) => s.word)];
           return {
@@ -767,7 +844,7 @@ export class JointDecoder {
                 lang: 'en',
                 alternatives: alts,
                 score,
-                secondScore: score - 0.8, // mark uncertain so spell-check underline appears gently
+                secondScore: score - 0.8,
                 spaceBefore,
               },
             ],
@@ -777,9 +854,74 @@ export class JointDecoder {
       }
     }
 
-    // Unknown illegal-Xiaohe English token (variable name, acronym, slang): keep exact raw as EN without rewriting
+    // 4. Raw English preservation for completed odd-length words, ASCII-glued tokens (we're, baz_qux, decoder.ts),
+    // illegal-Xiaohe identifiers, or unknown tokens inside an ongoing English context (prevents Backspace zh-flips).
+    if (preferEnglish) {
+      const score = -3.8 + illegalBonus;
+      return {
+        lang: 'en',
+        totalScore: score,
+        strongEn: true,
+        segments: [
+          {
+            raw,
+            text: raw,
+            lang: 'en',
+            alternatives: [raw],
+            score,
+            secondScore: score - 5.0,
+            spaceBefore,
+          },
+        ],
+        topTexts: [raw],
+      };
+    }
+
+    if (!isTrailing && lower.length >= 3 && lower.length % 2 === 1) {
+      // A completed odd-length word cannot be pure Xiaohe: preserve exact raw instead of "zh + 1-char raw"
+      const score = -6.2 + illegalBonus;
+      return {
+        lang: 'en',
+        totalScore: score,
+        segments: [
+          {
+            raw,
+            text: raw,
+            lang: 'en',
+            alternatives: [raw],
+            score,
+            secondScore: score - 5.0,
+            spaceBefore,
+          },
+        ],
+        topTexts: [raw],
+      };
+    }
+
     if (illegalXiaohe) {
       const score = NON_TRAILING_RAW_PENALTY + illegalBonus;
+      return {
+        lang: 'en',
+        totalScore: score,
+        segments: [
+          {
+            raw,
+            text: raw,
+            lang: 'en',
+            alternatives: [raw],
+            score,
+            secondScore: score - 5.0,
+            spaceBefore,
+          },
+        ],
+        topTexts: [raw],
+      };
+    }
+
+    // Mild English raw fallback for unknown mid-typing/backspace trailing fragments inside an English sentence
+    // (only while trailing so completed valid Xiaohe words like "React zd Chrome" still decode to "在")
+    if (isTrailing && lower.length >= 2) {
+      const score = -9.6;
       return {
         lang: 'en',
         totalScore: score,
@@ -1056,7 +1198,7 @@ export class JointDecoder {
     };
   }
 
-  private buildTokenHypotheses(word: WordItem): TokenHypothesis[] {
+  private buildTokenHypotheses(word: WordItem, preferEnglish = false): TokenHypothesis[] {
     const { raw, lower, spaceBefore } = word;
 
     // Non-ASCII or alphanumeric/symbol tokens stay raw (unless exact hotword like "next.js")
@@ -1108,13 +1250,15 @@ export class JointDecoder {
       hypotheses.push(zhHyp);
     }
 
-    const enHyp = this.buildEnglishHypothesis(word);
+    const enHyp = this.buildEnglishHypothesis(word, preferEnglish);
     if (enHyp) {
       hypotheses.push(enHyp);
     }
 
-    const isExactEnglish = Boolean(this.spellChecker.lookupExact(lower));
-    if (!isExactEnglish) {
+    // Do not chop strong English words or high-confidence English typos (like "moduel"->"module",
+    // "commmit"->"commit") into bogus mixed Chinese+English halves.
+    const skipMixed = Boolean(enHyp?.strongEn);
+    if (!skipMixed) {
       const mixedHyp = this.solveMixedTokenHypothesis(word);
       if (mixedHyp) {
         hypotheses.push(mixedHyp);
@@ -1156,6 +1300,7 @@ export class JointDecoder {
     if (!tokens || tokens.length === 0) return [];
 
     const autoPunctuation = options.autoPunctuation ?? true;
+    const preferEnglish = options.preferEnglish ?? false;
 
     const wordItems: WordItem[] = [];
     const punctItems: PunctItem[] = [];
@@ -1188,9 +1333,9 @@ export class JointDecoder {
       }
     }
 
-    // Build per-word hypotheses
-    const wordHypotheses: TokenHypothesis[][] = wordItems.map((w) =>
-      this.buildTokenHypotheses(w)
+    // Build per-word hypotheses (first word inherits ASCII-glue `preferEnglish` signal)
+    const wordHypotheses: TokenHypothesis[][] = wordItems.map((w, idx) =>
+      this.buildTokenHypotheses(w, preferEnglish && idx === 0)
     );
 
     // Clause-level Viterbi across wordItems
@@ -1208,7 +1353,8 @@ export class JointDecoder {
 
         if (t === 0) {
           for (let h = 0; h < hyps.length; h++) {
-            curScores[h] = hyps[h].totalScore;
+            const startBias = preferEnglish ? this.transitionScore('en', hyps[h].lang) : 0;
+            curScores[h] = hyps[h].totalScore + startBias;
           }
         } else {
           const prevHyps = wordHypotheses[t - 1];
@@ -1306,6 +1452,9 @@ export class JointDecoder {
           if (chosen.segments.length === 1) {
             for (const hyp of allHyps) {
               if (hyp === chosen) continue;
+              // Do not promote weak non-dictionary raw English fallbacks into top cross-alternatives;
+              // `ensureRawFallback` already appends `seg.raw` at the tail for manual Ctrl+Space selection.
+              if (hyp.lang === 'en' && !hyp.strongEn && hyp.totalScore < -7.0) continue;
               for (const t of hyp.topTexts) {
                 crossAlts.push(t);
               }
