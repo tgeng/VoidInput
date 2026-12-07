@@ -1,0 +1,107 @@
+name: Build & Release Chrome Extension
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Chrome extension
+        run: npm run build
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run tests
+        run: npm test
+
+      - name: Package dist/ into zip
+        run: |
+          (cd dist && zip -r ../VoidInput-chrome-dist.zip .)
+          ls -lh VoidInput-chrome-dist.zip
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoidInput-chrome-dist
+          path: VoidInput-chrome-dist.zip
+          if-no-files-found: error
+
+      - name: Update rolling latest-main release
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="latest-main"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          COMMIT_MSG="$(git log -1 --pretty=%s)"
+
+          cat <<EOF > release-notes.md
+          最新 \`main\` 分支自动构建产物（commit \`${SHORT_SHA}\`：${COMMIT_MSG}）。
+
+          ### 本地安装 / 升级步骤（无需 Node.js 与手动构建）
+          1. 下载下方 **\`VoidInput-chrome-dist.zip\`** 并解压到一个固定文件夹（如 \`~/VoidInput-dist\`，升级时直接覆盖解压）。
+          2. 在 Chrome 地址栏打开 \`chrome://extensions\`，打开右上角 **开发者模式**。
+          3. 首次安装：点击 **加载已解压的扩展程序**，选择该解压目录。
+          4. 后续升级：覆盖解压后，只需在 \`chrome://extensions\` 点一下忘筌卡片上的 **刷新** 图标即可生效。
+          EOF
+
+          git tag -f "$TAG" "$GITHUB_SHA"
+          git push -f origin "refs/tags/$TAG"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --title "VoidInput Latest (main @ ${SHORT_SHA})" \
+              --notes-file release-notes.md \
+              --prerelease
+            gh release upload "$TAG" VoidInput-chrome-dist.zip --clobber
+          else
+            gh release create "$TAG" VoidInput-chrome-dist.zip \
+              --title "VoidInput Latest (main @ ${SHORT_SHA})" \
+              --notes-file release-notes.md \
+              --prerelease
+          fi
+
+      - name: Publish versioned release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          cp VoidInput-chrome-dist.zip "VoidInput-${TAG}-chrome-dist.zip"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" VoidInput-chrome-dist.zip "VoidInput-${TAG}-chrome-dist.zip" --clobber
+          else
+            gh release create "$TAG" VoidInput-chrome-dist.zip "VoidInput-${TAG}-chrome-dist.zip" \
+              --title "忘筌 VoidInput ${TAG}" \
+              --generate-notes
+          fi
