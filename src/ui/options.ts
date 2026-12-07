@@ -27,6 +27,8 @@ const saveBadgeEl = byId<HTMLSpanElement>('saveBadge');
 const defaultActiveEl = byId<HTMLInputElement>('defaultActive');
 const toggleHotkeyEl = byId<HTMLSelectElement>('toggleHotkey');
 const secondaryHotkeyEl = byId<HTMLSelectElement>('secondaryHotkey');
+const reselectHotkeyEl = byId<HTMLInputElement>('reselectHotkey');
+const resetReselectHotkeyBtn = byId<HTMLButtonElement>('resetReselectHotkeyBtn');
 const caretIndicatorStyleEl = byId<HTMLSelectElement>('caretIndicatorStyle');
 const autoSpaceCjkLatinEl = byId<HTMLInputElement>('autoSpaceCjkLatin');
 const autoPunctuationEl = byId<HTMLInputElement>('autoPunctuation');
@@ -87,6 +89,7 @@ function populateSettingsForm(settings: VoidInputSettings): void {
   defaultActiveEl.checked = settings.defaultActive;
   toggleHotkeyEl.value = settings.toggleHotkey;
   secondaryHotkeyEl.value = settings.secondaryHotkey;
+  reselectHotkeyEl.value = settings.reselectHotkey || 'Ctrl+Space';
   caretIndicatorStyleEl.value = settings.caretIndicatorStyle;
   autoSpaceCjkLatinEl.checked = settings.autoSpaceCjkLatin;
   autoPunctuationEl.checked = settings.autoPunctuation;
@@ -264,6 +267,38 @@ function bindEvents(): void {
 
   secondaryHotkeyEl.addEventListener('change', () => {
     void persistPatch({ secondaryHotkey: secondaryHotkeyEl.value as ToggleHotkey });
+  });
+
+  reselectHotkeyEl.addEventListener('keydown', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === 'Control' || e.key === 'Shift' || e.key === 'Alt' || e.key === 'Meta') {
+      return;
+    }
+    const parts: string[] = [];
+    if (e.ctrlKey) parts.push('Ctrl');
+    if (e.altKey) parts.push('Alt');
+    if (e.shiftKey) parts.push('Shift');
+    if (e.metaKey) parts.push('Meta');
+
+    let keyName = e.code === 'Space' || e.key === ' ' ? 'Space' : e.key;
+    if (keyName.length === 1) {
+      keyName = keyName.toUpperCase();
+    }
+    // Require at least one modifier unless it's a function key (F1..F12)
+    if (parts.length === 0 && !/^F([1-9]|1[0-2])$/i.test(keyName)) {
+      showSavedToast('请配合 Ctrl/Alt/Meta 或功能键使用');
+      return;
+    }
+    parts.push(keyName);
+    const chord = parts.join('+');
+    reselectHotkeyEl.value = chord;
+    void persistPatch({ reselectHotkey: chord }, `已绑定 ${chord}`);
+  });
+
+  resetReselectHotkeyBtn.addEventListener('click', () => {
+    reselectHotkeyEl.value = 'Ctrl+Space';
+    void persistPatch({ reselectHotkey: 'Ctrl+Space' }, '已恢复默认 Ctrl+Space');
   });
 
   caretIndicatorStyleEl.addEventListener('change', () => {

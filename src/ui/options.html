@@ -471,10 +471,21 @@
             <div class="field-help">当网站拦截主热键时，可同时使用备用组合键切换。</div>
           </div>
           <select id="secondaryHotkey">
-            <option value="ctrl-space">Ctrl+Space</option>
             <option value="alt-shift-v">Alt+Shift+V</option>
+            <option value="ctrl-space">Ctrl+Space</option>
             <option value="shift-tap">Shift 轻按 (shift-tap)</option>
           </select>
+        </div>
+
+        <div class="field-row">
+          <div class="field-info">
+            <div class="field-label">强制弹出选词界面快捷键</div>
+            <div class="field-help">高置信度词默认不自动弹窗；点击右侧输入框直接按下新组合键即可自定义（默认 <code>Ctrl+Space</code>）。</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <input id="reselectHotkey" type="text" readonly placeholder="按下组合键..." style="width:160px;text-align:center;cursor:pointer;" />
+            <button id="resetReselectHotkeyBtn" type="button">默认</button>
+          </div>
         </div>
 
         <div class="field-row">

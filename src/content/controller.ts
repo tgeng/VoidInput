@@ -4,12 +4,14 @@ import {
   renderSegmentsWithSpans,
   type ClauseToken,
   type RenderedSpan,
+  type ReselectOption,
 } from '../core/decoder';
 import { createFallbackLexicon, loadLexiconFromUrl } from '../core/lexicon-loader';
+import { UserLexicon } from '../core/user-lexicon';
 import { extractWebpageContext } from '../context/extractor';
 import { CHINESE_PUNCTUATION_MAP, DEFAULT_SETTINGS } from '../shared/constants';
 import type { RuntimeMessage, TabImeStateSnapshot } from '../shared/messages';
-import { loadSettings } from '../shared/storage';
+import { loadSettings, loadUserLexicon, saveUserLexicon } from '../shared/storage';
 import type {
   DecodedSegment,
   HotwordBundle,
@@ -24,12 +26,19 @@ import { EditorAdapter } from './editor-adapter';
 import { ReselectBar } from './reselect-bar';
 import { AppStateManager, ShiftTapDetector } from './state';
 
+const MAX_HISTORY_CLAUSES_PER_ELEMENT = 50;
+const CONTEXT_REFRESH_COOLDOWN_MS = 4000;
+
 export interface ActiveClause {
   element: HTMLElement;
   /** UTF-16 offset inside element/active block where this clause starts */
   anchorOffset: number;
   /** Length of text currently written to DOM for this clause */
   renderedLength: number;
+  /** Exact last rendered string written to DOM for drift detection & re-anchoring */
+  renderedText: string;
+  /** Whether a visible trailing space is currently rendered after English/raw tokens */
+  trailingSpace: boolean;
   /** Raw token stream for the active clause */
   tokens: ClauseToken[];
   /** Latest decoded segments */
@@ -42,6 +51,22 @@ export interface ActiveClause {
   ghostKey: string;
   /** Monotonic revision counter to drop stale async Layer 2 responses */
   revision: number;
+}
+
+interface ReselectPreviewSession {
+  clause: ActiveClause;
+  targetSegIndex: number;
+  baseSegments: DecodedSegment[];
+  baseSpans: RenderedSpan[];
+  baseRenderedText: string;
+  baseRenderedLength: number;
+  baseTrailingSpace: boolean;
+  options: ReselectOption[];
+  previewIndex: number;
+  dirty: boolean;
+  /** Bounds (relative to clause.anchorOffset) currently covered by the previewed segment */
+  previewRelStart: number;
+  previewRelEnd: number;
 }
 
 export interface VoidInputControllerOptions {
@@ -73,11 +98,63 @@ function isDropdownExpanded(el: HTMLElement): boolean {
   return false;
 }
 
+function cloneSegments(segments: DecodedSegment[]): DecodedSegment[] {
+  return segments.map((s) => ({
+    ...s,
+    alternatives: [...s.alternatives],
+  }));
+}
+
+function cloneSpans(spans: RenderedSpan[]): RenderedSpan[] {
+  return spans.map((sp) => ({ ...sp }));
+}
+
+/**
+ * Match a user-configurable hotkey chord string such as:
+ * "Ctrl+Space", "Alt+Space", "Ctrl+/", "Alt+/", "Ctrl+Shift+Space", "F2", "Meta+."
+ */
+export function matchesHotkeyChord(e: KeyboardEvent, chord: string): boolean {
+  const clean = chord?.trim();
+  if (!clean) return false;
+
+  const parts = clean.split('+').map((p) => p.trim().toLowerCase()).filter(Boolean);
+  if (parts.length === 0) return false;
+
+  let wantCtrl = false;
+  let wantAlt = false;
+  let wantShift = false;
+  let wantMeta = false;
+  let keyToken = '';
+
+  for (const part of parts) {
+    if (part === 'ctrl' || part === 'control') wantCtrl = true;
+    else if (part === 'alt' || part === 'option') wantAlt = true;
+    else if (part === 'shift') wantShift = true;
+    else if (part === 'meta' || part === 'cmd' || part === 'command') wantMeta = true;
+    else keyToken = part;
+  }
+
+  if (!keyToken) return false;
+  if (e.ctrlKey !== wantCtrl) return false;
+  if (e.altKey !== wantAlt) return false;
+  if (e.shiftKey !== wantShift) return false;
+  if (e.metaKey !== wantMeta) return false;
+
+  if (keyToken === 'space') {
+    return e.code === 'Space' || e.key === ' ';
+  }
+  const evKey = (e.key || '').toLowerCase();
+  const evCode = (e.code || '').toLowerCase();
+  if (evKey === keyToken) return true;
+  if (keyToken.length === 1 && evCode === `key${keyToken}`) return true;
+  return false;
+}
+
 /**
  * Main Content-Script orchestrator for VoidInput (忘筌).
- * Connects Layer 0 (Webpage Context) -> Layer 1 (0ms Joint Decoder)
- * -> Layer 2 (Async SLM Rescorer) -> Layer 3 (Idle-Window Atomic DOM Patcher),
- * alongside Per-App Independent State and Top-Layer Caret Breathing Indicator.
+ * Connects Layer 0 (Webpage Context) -> Layer 1 (0ms Joint Decoder + Bigram + UserLexicon)
+ * -> Layer 2 (Async SLM Rescorer) -> Layer 3 (Minimal-Diff DOM Patcher + Persistent Clause History),
+ * alongside Per-App Independent State, Top-Layer Caret Breathing Indicator, and Vertical Reselect Menu.
  */
 export class VoidInputController {
   private readonly doc: Document;
@@ -88,20 +165,28 @@ export class VoidInputController {
   private readonly editorAdapter = new EditorAdapter();
   private readonly customTransport?: (req: RescoreRequest) => Promise<RescoreResponse>;
   private readonly idlePatchWindowMs: number;
+  private readonly userLexicon = new UserLexicon();
+
+  /** Persistent spell-check-like history of committed clauses per editable element */
+  private readonly clauseHistory = new WeakMap<HTMLElement, ActiveClause[]>();
 
   private settings: VoidInputSettings;
   private decoder: JointDecoder;
   private hotwords: HotwordBundle;
   private activeElement: HTMLElement | null = null;
   private activeClause: ActiveClause | null = null;
-  /** Keeps recently committed clause segments available for post-hoc caret reselection */
-  private recentClause: ActiveClause | null = null;
-  private activeReselectTarget: { clause: ActiveClause; segmentIndex: number } | null = null;
+  private previewSession: ReselectPreviewSession | null = null;
 
   private lastKeystrokeAt = 0;
+  private lastNavWasVertical = false;
+  private suppressSelectionSync = false;
+  private lastContextRefreshAt = 0;
+  private lastContextUrl = '';
+  private contextIdleHandle: number | null = null;
+
   private rescoreTimer: ReturnType<typeof setTimeout> | null = null;
   private idlePatchTimer: ReturnType<typeof setTimeout> | null = null;
-  private pendingPatches: { revision: number; patches: RescorePatch[] } | null = null;
+  private pendingPatches: { clause: ActiveClause; revision: number; patches: RescorePatch[] } | null = null;
   private lastBackendUsed?: string;
   private lastLatencyMs?: number;
   private mounted = false;
@@ -112,7 +197,7 @@ export class VoidInputController {
     this.idlePatchWindowMs = options.idlePatchWindowMs ?? 120;
     this.customTransport = options.rescoreTransport;
 
-    this.decoder = new JointDecoder(options.lexicon ?? createFallbackLexicon());
+    this.decoder = new JointDecoder(options.lexicon ?? createFallbackLexicon(), this.userLexicon);
     this.hotwords = {
       zhMap: {},
       enMap: {},
@@ -130,12 +215,9 @@ export class VoidInputController {
     this.caretIndicator = new CaretIndicator();
     this.reselectBar = new ReselectBar({
       onSelect: (candidateIndex) => {
-        if (this.activeReselectTarget) {
-          this.applyManualCandidateSelection(
-            this.activeReselectTarget.clause,
-            this.activeReselectTarget.segmentIndex,
-            candidateIndex
-          );
+        if (this.previewSession) {
+          this.applyPreviewOption(this.previewSession, candidateIndex);
+          this.confirmPreviewSession();
         }
       },
     });
@@ -157,14 +239,19 @@ export class VoidInputController {
     this.mounted = true;
 
     try {
-      const storedSettings = await loadSettings();
+      const [storedSettings, storedUserLexicon] = await Promise.all([
+        loadSettings(),
+        loadUserLexicon(),
+      ]);
+      this.userLexicon.load(storedUserLexicon);
+      this.decoder.setUserLexicon(this.userLexicon);
       this.applySettings(storedSettings);
     } catch {
       // Non-extension test context uses defaults
     }
 
     await this.stateManager.init(this.settings.defaultActive);
-    this.refreshWebpageContext(this.doc.activeElement);
+    this.refreshWebpageContextNow(this.doc.activeElement);
 
     // Attach DOM listeners in capture phase so we intercept cleanly before host frameworks
     this.doc.addEventListener('focusin', this.onFocusIn, true);
@@ -180,7 +267,6 @@ export class VoidInputController {
       chrome.runtime.onMessage.addListener(this.onRuntimeMessage);
     }
 
-    // If an editable element is already focused at init time, show pulse
     if (this.editorAdapter.isEditableElement(this.doc.activeElement)) {
       this.handleElementFocused(this.doc.activeElement);
     }
@@ -210,15 +296,19 @@ export class VoidInputController {
 
   async loadLexiconAsync(url: string): Promise<void> {
     const data = await loadLexiconFromUrl(url);
-    this.decoder = new JointDecoder(data);
+    this.decoder = new JointDecoder(data, this.userLexicon);
     this.decoder.setHotwords(this.hotwords);
   }
 
   applySettings(next: VoidInputSettings): void {
-    this.settings = { ...next };
-    this.stateManager.setDefaultActive(next.defaultActive);
-    this.shiftDetector.setEnabledHotkeys([next.toggleHotkey, next.secondaryHotkey]);
-    this.refreshWebpageContext(this.activeElement);
+    this.settings = { ...DEFAULT_SETTINGS, ...next };
+    this.stateManager.setDefaultActive(this.settings.defaultActive);
+    this.shiftDetector.setEnabledHotkeys([
+      this.settings.toggleHotkey,
+      this.settings.secondaryHotkey,
+    ]);
+    this.lastContextRefreshAt = 0; // force refresh on settings change (e.g. custom hotwords)
+    this.scheduleWebpageContextRefresh(this.activeElement, true);
   }
 
   getStateSnapshot(): TabImeStateSnapshot {
@@ -241,6 +331,22 @@ export class VoidInputController {
     return this.activeClause;
   }
 
+  getTrackedClauses(el: HTMLElement): ActiveClause[] {
+    const list: ActiveClause[] = [];
+    if (this.activeClause && this.activeClause.element === el) {
+      list.push(this.activeClause);
+    }
+    const hist = this.clauseHistory.get(el);
+    if (hist) {
+      for (let i = hist.length - 1; i >= 0; i--) {
+        if (hist[i] !== this.activeClause) {
+          list.push(hist[i]);
+        }
+      }
+    }
+    return list;
+  }
+
   getReselectBar(): ReselectBar {
     return this.reselectBar;
   }
@@ -253,7 +359,14 @@ export class VoidInputController {
     return this.stateManager;
   }
 
+  getDecoder(): JointDecoder {
+    return this.decoder;
+  }
+
   async handleToggleActivation(explicitActive?: boolean): Promise<TabImeStateSnapshot> {
+    if (this.previewSession) {
+      this.confirmPreviewSession();
+    }
     if (this.activeClause) {
       this.commitActiveClause();
     }
@@ -270,12 +383,57 @@ export class VoidInputController {
     return this.getStateSnapshot();
   }
 
-  private refreshWebpageContext(target: Element | null): void {
+  private refreshWebpageContextNow(target: Element | null): void {
     try {
       this.hotwords = extractWebpageContext(this.doc, target, this.settings.customHotwords);
       this.decoder.setHotwords(this.hotwords);
+      this.lastContextRefreshAt = Date.now();
+      this.lastContextUrl = this.doc.location?.href || this.doc.URL || '';
     } catch {
       // Ignore context extraction errors in partial DOMs
+    }
+  }
+
+  /**
+   * Schedule context extraction asynchronously in idle time with a 4s cooldown
+   * so focusing inputs on complex SPAs never causes input lag.
+   */
+  private scheduleWebpageContextRefresh(target: Element | null, force = false): void {
+    const currentUrl = this.doc.location?.href || this.doc.URL || '';
+    if (
+      !force &&
+      currentUrl === this.lastContextUrl &&
+      Date.now() - this.lastContextRefreshAt < CONTEXT_REFRESH_COOLDOWN_MS
+    ) {
+      return;
+    }
+
+    const win = this.doc.defaultView as
+      | (Window & {
+          requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+          cancelIdleCallback?: (id: number) => void;
+        })
+      | null;
+
+    if (this.contextIdleHandle !== null) {
+      if (win?.cancelIdleCallback) {
+        win.cancelIdleCallback(this.contextIdleHandle);
+      } else {
+        clearTimeout(this.contextIdleHandle);
+      }
+      this.contextIdleHandle = null;
+    }
+
+    const run = (): void => {
+      this.contextIdleHandle = null;
+      if (!this.mounted) return;
+      this.refreshWebpageContextNow(target);
+    };
+
+    if (win && typeof win.requestIdleCallback === 'function') {
+      this.contextIdleHandle = win.requestIdleCallback(run, { timeout: 500 });
+    } else {
+      this.contextIdleHandle = setTimeout(run, 0) as unknown as number;
     }
   }
 
@@ -288,19 +446,84 @@ export class VoidInputController {
       clearTimeout(this.idlePatchTimer);
       this.idlePatchTimer = null;
     }
+    if (this.contextIdleHandle !== null) {
+      const win = this.doc.defaultView as
+        | (Window & { cancelIdleCallback?: (id: number) => void })
+        | null;
+      if (win?.cancelIdleCallback) {
+        win.cancelIdleCallback(this.contextIdleHandle);
+      } else {
+        clearTimeout(this.contextIdleHandle);
+      }
+      this.contextIdleHandle = null;
+    }
+  }
+
+  private recordClauseInHistory(clause: ActiveClause): void {
+    if (clause.segments.length === 0 || clause.renderedLength === 0) return;
+    let hist = this.clauseHistory.get(clause.element);
+    if (!hist) {
+      hist = [];
+      this.clauseHistory.set(clause.element, hist);
+    }
+    if (!hist.includes(clause)) {
+      hist.push(clause);
+      if (hist.length > MAX_HISTORY_CLAUSES_PER_ELEMENT) {
+        hist.splice(0, hist.length - MAX_HISTORY_CLAUSES_PER_ELEMENT);
+      }
+    }
+  }
+
+  /** Shift anchorOffset of all tracked clauses after `editedClause` when its length changes */
+  private shiftSubsequentClauses(editedClause: ActiveClause, delta: number): void {
+    if (delta === 0) return;
+    const all = this.getTrackedClauses(editedClause.element);
+    for (const c of all) {
+      if (c === editedClause) continue;
+      if (c.anchorOffset > editedClause.anchorOffset) {
+        c.anchorOffset = Math.max(0, c.anchorOffset + delta);
+      }
+    }
+  }
+
+  /** Verify clause anchor matches current DOM text; attempt bounded re-anchor if user edited earlier text */
+  private ensureClauseSyncedWithDom(clause: ActiveClause, fullText: string): boolean {
+    if (!clause.renderedText) return clause.renderedLength === 0;
+    const expected = clause.renderedText;
+    const exactSlice = fullText.slice(clause.anchorOffset, clause.anchorOffset + expected.length);
+    if (exactSlice === expected) {
+      clause.renderedLength = expected.length;
+      return true;
+    }
+
+    // Bounded local search within ±96 chars to recover from native edits earlier in the box
+    const searchStart = Math.max(0, clause.anchorOffset - 96);
+    const searchEnd = Math.min(fullText.length, clause.anchorOffset + expected.length + 96);
+    const windowStr = fullText.slice(searchStart, searchEnd);
+    const foundIdx = windowStr.indexOf(expected);
+    if (foundIdx >= 0) {
+      clause.anchorOffset = searchStart + foundIdx;
+      clause.renderedLength = expected.length;
+      return true;
+    }
+
+    return false;
   }
 
   private handleElementFocused(el: HTMLElement): void {
     if (this.activeElement !== el) {
+      if (this.previewSession) {
+        this.confirmPreviewSession();
+      }
       this.commitActiveClause();
-      this.recentClause = null;
       this.reselectBar.hide();
       this.activeElement = el;
     }
 
-    this.refreshWebpageContext(el);
+    this.scheduleWebpageContextRefresh(el);
     const mode = this.stateManager.getEffectiveMode(el);
     this.caretIndicator.showPulse(el, mode, this.settings.caretIndicatorStyle);
+    this.updateHighlightsForElement(el);
   }
 
   private readonly onFocusIn = (e: FocusEvent): void => {
@@ -312,6 +535,9 @@ export class VoidInputController {
 
   private readonly onFocusOut = (e: FocusEvent): void => {
     if (e.target === this.activeElement) {
+      if (this.previewSession) {
+        this.confirmPreviewSession();
+      }
       this.commitActiveClause();
       this.reselectBar.hide();
       this.caretIndicator.hide();
@@ -321,8 +547,12 @@ export class VoidInputController {
 
   private readonly onMouseDown = (): void => {
     this.shiftDetector.cancel();
+    this.lastNavWasVertical = false;
     if (this.activeClause?.ghostKey) {
       this.flushGhostKeyToClause();
+    }
+    if (this.previewSession) {
+      this.confirmPreviewSession();
     }
   };
 
@@ -335,9 +565,27 @@ export class VoidInputController {
   };
 
   private readonly onSelectionChange = (): void => {
-    if (!this.activeElement) return;
+    if (this.suppressSelectionSync || !this.activeElement) return;
     this.caretIndicator.updatePosition(this.activeElement);
-    this.syncReselectBarWithCaret();
+
+    // If user moved caret outside the active preview span, auto-confirm the previewed choice!
+    if (this.previewSession) {
+      const pos = this.editorAdapter.getTextAndCaret(this.activeElement);
+      if (pos) {
+        const { clause, previewRelStart, previewRelEnd } = this.previewSession;
+        const rel = pos.caretOffset - clause.anchorOffset;
+        if (rel < previewRelStart || rel > previewRelEnd) {
+          this.confirmPreviewSession();
+        } else {
+          this.reselectBar.updatePosition(this.activeElement);
+          return;
+        }
+      }
+    }
+
+    if (!this.lastNavWasVertical) {
+      this.syncReselectBarWithCaret({ force: false });
+    }
   };
 
   private readonly onRuntimeMessage = (
@@ -365,15 +613,52 @@ export class VoidInputController {
 
   private readonly onKeyUp = (e: KeyboardEvent): void => {
     this.shiftDetector.handleKeyUp(e);
-    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
+      this.lastNavWasVertical = false;
       if (this.activeElement) {
         this.caretIndicator.updatePosition(this.activeElement);
-        this.syncReselectBarWithCaret();
+        this.syncReselectBarWithCaret({ force: false });
+      }
+    } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      if (this.activeElement) {
+        this.caretIndicator.updatePosition(this.activeElement);
+        if (this.reselectBar.isVisible()) {
+          this.reselectBar.updatePosition(this.activeElement);
+        }
       }
     }
   };
 
   private readonly onKeyDown = (e: KeyboardEvent): void => {
+    const target = this.editorAdapter.isEditableElement(e.target)
+      ? e.target
+      : this.activeElement;
+
+    // 0. Check custom force-reselect shortcut (default Ctrl+Space) BEFORE toggle hotkeys
+    // when IME is active on an editable target
+    if (
+      target &&
+      this.stateManager.getEffectiveMode(target) === 'active' &&
+      !e.repeat &&
+      matchesHotkeyChord(e, this.settings.reselectHotkey)
+    ) {
+      if (this.activeElement !== target) {
+        this.handleElementFocused(target);
+      }
+      if (this.activeClause?.ghostKey) {
+        this.flushGhostKeyToClause();
+      }
+      const opened = this.reselectBar.isVisible()
+        ? (this.confirmPreviewSession(), true)
+        : this.syncReselectBarWithCaret({ force: true });
+      if (opened) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.shiftDetector.cancel();
+        return;
+      }
+    }
+
     // Allow toggle hotkeys even if inactive/bypassed
     const toggledByKeyDown = this.shiftDetector.handleKeyDown(e);
     if (toggledByKeyDown) {
@@ -382,9 +667,6 @@ export class VoidInputController {
       return;
     }
 
-    const target = this.editorAdapter.isEditableElement(e.target)
-      ? e.target
-      : this.activeElement;
     if (!target) return;
     if (this.activeElement !== target) {
       this.handleElementFocused(target);
@@ -396,34 +678,50 @@ export class VoidInputController {
       return;
     }
 
-    // Never intercept OS/browser shortcut chords (Cmd/Ctrl/Alt), except Alt+ArrowUp/Down for multiline reselection
+    // Never intercept OS/browser shortcut chords (Cmd/Ctrl)
     if (e.metaKey || e.ctrlKey) {
+      if (this.previewSession) {
+        this.confirmPreviewSession();
+      }
       if (this.activeClause) {
         this.commitActiveClause();
       }
       return;
     }
 
-    // 1. Post-hoc 1% Reselection via ArrowUp / ArrowDown (single-line) or Alt+ArrowUp/Down (multiline)
+    // 1. Vertical candidate menu navigation with bare ↑/↓ (or Alt+↑/↓) when menu is visible!
+    // When menu is NOT visible, bare ↑/↓ is NEVER intercepted and sets `lastNavWasVertical = true`
+    // so normal multiline line-by-line scrolling never triggers popups.
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      const multiline = this.editorAdapter.isMultiline(target);
-      const wantsReselect = multiline
-        ? e.altKey
-        : !e.altKey && !isDropdownExpanded(target);
-
-      if (wantsReselect && this.activeReselectTarget && this.reselectBar.isVisible()) {
-        const { clause, segmentIndex } = this.activeReselectTarget;
-        const seg = clause.segments[segmentIndex];
-        if (seg && seg.alternatives.length > 1) {
+      if (this.previewSession && this.reselectBar.isVisible() && !isDropdownExpanded(target)) {
+        const opts = this.previewSession.options;
+        if (opts.length > 1) {
           e.preventDefault();
           e.stopPropagation();
           const delta = e.key === 'ArrowDown' ? 1 : -1;
-          const nextIdx = (seg.selectedIndex + delta + seg.alternatives.length) % seg.alternatives.length;
-          this.applyManualCandidateSelection(clause, segmentIndex, nextIdx);
+          const nextIdx = (this.previewSession.previewIndex + delta + opts.length) % opts.length;
+          this.applyPreviewOption(this.previewSession, nextIdx);
           return;
         }
       }
-      // Otherwise NEVER block ArrowUp / ArrowDown!
+
+      // Allow Alt+↑/↓ to force-open and cycle on any word as a bonus shortcut
+      if (e.altKey && !this.reselectBar.isVisible()) {
+        const opened = this.syncReselectBarWithCaret({ force: true });
+        if (opened && this.previewSession && this.previewSession.options.length > 1) {
+          e.preventDefault();
+          e.stopPropagation();
+          const delta = e.key === 'ArrowDown' ? 1 : -1;
+          const nextIdx =
+            (this.previewSession.previewIndex + delta + this.previewSession.options.length) %
+            this.previewSession.options.length;
+          this.applyPreviewOption(this.previewSession, nextIdx);
+          return;
+        }
+      }
+
+      // Native vertical navigation: NEVER call preventDefault()!
+      this.lastNavWasVertical = true;
       if (this.activeClause?.ghostKey) {
         this.flushGhostKeyToClause();
       }
@@ -435,12 +733,17 @@ export class VoidInputController {
     }
 
     // 2. NEVER block ArrowLeft / ArrowRight / Home / End — native cursor movement is sacred!
+    // Moving caret away auto-confirms any active candidate preview.
     if (
       e.key === 'ArrowLeft' ||
       e.key === 'ArrowRight' ||
       e.key === 'Home' ||
       e.key === 'End'
     ) {
+      this.lastNavWasVertical = false;
+      if (this.previewSession) {
+        this.confirmPreviewSession();
+      }
       if (this.activeClause?.ghostKey) {
         this.flushGhostKeyToClause();
       }
@@ -448,11 +751,13 @@ export class VoidInputController {
       return;
     }
 
-    // 3. Escape hides reselect bar or flushes raw ghost
+    // 3. Escape cancels live candidate preview & hides menu, or flushes raw ghost key
     if (e.key === 'Escape') {
-      if (this.reselectBar.isVisible()) {
-        this.reselectBar.hide();
-        this.activeReselectTarget = null;
+      if (this.previewSession || this.reselectBar.isVisible()) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.cancelPreviewSession();
+        return;
       }
       if (this.activeClause?.ghostKey) {
         this.flushGhostKeyToClause();
@@ -460,8 +765,18 @@ export class VoidInputController {
       return;
     }
 
-    // 4. Enter commits the active clause and lets the host handle submit/newline natively
+    // 4. Enter confirms active preview (preventing accidental form submit if user was actively previewing)
+    // or commits active clause and lets host handle submit/newline natively
     if (e.key === 'Enter') {
+      if (this.previewSession) {
+        const wasDirty = this.previewSession.dirty;
+        this.confirmPreviewSession();
+        if (wasDirty) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+      }
       if (this.activeClause) {
         this.commitActiveClause();
       }
@@ -470,6 +785,9 @@ export class VoidInputController {
 
     // 5. Backspace inside active clause (or clear ghost key)
     if (e.key === 'Backspace') {
+      if (this.previewSession) {
+        this.confirmPreviewSession();
+      }
       if (this.handleBackspace(target)) {
         e.preventDefault();
         e.stopPropagation();
@@ -477,20 +795,31 @@ export class VoidInputController {
       return;
     }
 
-    // 6. Space separates tokens inside active clause (or triggers natural English spacing)
+    // 6. Space separates tokens inside active clause (or confirms preview)
     if (e.key === ' ') {
+      if (this.previewSession) {
+        const wasDirty = this.previewSession.dirty;
+        this.confirmPreviewSession();
+        if (wasDirty) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+      }
       if (this.activeClause && this.isCaretAtActiveClauseEnd(target)) {
         e.preventDefault();
         e.stopPropagation();
         this.handleSpaceKey(target);
         return;
       }
-      // Outside active clause, let native space pass through
       return;
     }
 
     // 7. Punctuation commits/extends active clause with Chinese punctuation when in Chinese context
     if (isBoundaryPunctuation(e.key)) {
+      if (this.previewSession) {
+        this.confirmPreviewSession();
+      }
       if (this.settings.autoPunctuation && this.shouldConvertPunctuation(e.key)) {
         e.preventDefault();
         e.stopPropagation();
@@ -505,6 +834,9 @@ export class VoidInputController {
 
     // 8. Alphabetic keystrokes -> 0ms Layer 1 direct stream!
     if (isLetterKey(e.key)) {
+      if (this.previewSession) {
+        this.confirmPreviewSession();
+      }
       e.preventDefault();
       e.stopPropagation();
       this.handleLetterKey(target, e.key);
@@ -512,8 +844,13 @@ export class VoidInputController {
     }
 
     // 9. Any other printable char (digits, symbols) commits active clause first
-    if (e.key.length === 1 && this.activeClause) {
-      this.commitActiveClause();
+    if (e.key.length === 1) {
+      if (this.previewSession) {
+        this.confirmPreviewSession();
+      }
+      if (this.activeClause) {
+        this.commitActiveClause();
+      }
     }
   };
 
@@ -524,6 +861,7 @@ export class VoidInputController {
     if (
       this.activeClause &&
       this.activeClause.element === el &&
+      this.ensureClauseSyncedWithDom(this.activeClause, pos.text) &&
       pos.caretOffset === this.activeClause.anchorOffset + this.activeClause.renderedLength
     ) {
       return this.activeClause;
@@ -535,6 +873,8 @@ export class VoidInputController {
       element: el,
       anchorOffset: pos.caretOffset,
       renderedLength: 0,
+      renderedText: '',
+      trailingSpace: false,
       tokens: [],
       segments: [],
       spans: [],
@@ -550,23 +890,27 @@ export class VoidInputController {
     if (!this.activeClause || this.activeClause.element !== el) return false;
     const pos = this.editorAdapter.getTextAndCaret(el);
     if (!pos) return false;
+    if (!this.ensureClauseSyncedWithDom(this.activeClause, pos.text)) return false;
     return pos.caretOffset === this.activeClause.anchorOffset + this.activeClause.renderedLength;
   }
 
   private handleLetterKey(el: HTMLElement, key: string): void {
     this.lastKeystrokeAt = Date.now();
+    this.lastNavWasVertical = false;
     this.reselectBar.hide();
-    this.activeReselectTarget = null;
 
     const clause = this.ensureClauseAtCaret(el);
     if (!clause) return;
 
+    // Preserve capitalization for English words (e.g. "I", "Hello", "React") while Xiaohe uses lowercase internally
+    const ch = key;
     const lower = key.toLowerCase();
 
     // If there was a pending ghost key, combine it with the new letter and decode immediately
     if (clause.ghostKey) {
-      const combined = clause.ghostKey + lower;
+      const combined = clause.ghostKey + ch;
       clause.ghostKey = '';
+      clause.trailingSpace = false;
       this.caretIndicator.hideGhostKey();
       this.appendLettersToTokens(clause, combined);
       this.redecodeAndRenderClause(clause);
@@ -574,21 +918,19 @@ export class VoidInputController {
       return;
     }
 
-    // Decide whether to hold this single letter in top-layer ghost tail to prevent DOM churn:
-    // Hold when starting a brand new word token (1st keystroke of a potential 2-key Xiaohe syllable).
+    // Hold 1st keystroke of a brand new word in bright top-layer ghost badge to avoid DOM churn on Xiaohe syllables
     const lastTok = clause.tokens[clause.tokens.length - 1];
     const startingNewWord = !lastTok || lastTok.kind !== 'word';
     if (startingNewWord) {
-      clause.ghostKey = lower;
-      this.caretIndicator.showGhostKey(el, lower);
+      clause.ghostKey = ch;
+      this.caretIndicator.showGhostKey(el, ch);
       return;
     }
 
     // If continuing an existing Chinese word of even length (e.g. "wo" -> "我"),
-    // hold the odd 1st keystroke of the next syllable in ghost tail unless it extends a valid English word!
+    // hold the odd 1st keystroke of the next syllable in ghost badge unless it extends a valid English word!
     const lastSeg = clause.segments[clause.segments.length - 1];
     if (lastTok.kind === 'word' && lastSeg?.lang === 'zh' && lastTok.raw.length % 2 === 0) {
-      // Check tentatively if appending produces a pure 1-char trailing 'raw' segment
       const trialTokens: ClauseToken[] = [
         ...clause.tokens.slice(0, -1),
         { kind: 'word', raw: lastTok.raw + lower },
@@ -599,13 +941,14 @@ export class VoidInputController {
       });
       const trialLast = trialSegs[trialSegs.length - 1];
       if (trialLast && trialLast.lang === 'raw' && trialLast.raw.length === 1) {
-        clause.ghostKey = lower;
-        this.caretIndicator.showGhostKey(el, lower);
+        clause.ghostKey = ch;
+        this.caretIndicator.showGhostKey(el, ch);
         return;
       }
     }
 
-    this.appendLettersToTokens(clause, lower);
+    clause.trailingSpace = false;
+    this.appendLettersToTokens(clause, ch);
     this.redecodeAndRenderClause(clause);
     this.scheduleLayer2Rescore(clause);
   }
@@ -624,6 +967,7 @@ export class VoidInputController {
     if (!clause || !clause.ghostKey) return;
     const ch = clause.ghostKey;
     clause.ghostKey = '';
+    clause.trailingSpace = false;
     this.caretIndicator.hideGhostKey();
     this.appendLettersToTokens(clause, ch);
     this.redecodeAndRenderClause(clause);
@@ -641,15 +985,29 @@ export class VoidInputController {
     const lastTok = clause.tokens[clause.tokens.length - 1];
     if (!lastTok || lastTok.kind === 'space') {
       // Explicit double-space inserts a literal space and commits
+      const alreadyHadSpace = clause.trailingSpace;
       this.commitActiveClause();
-      const pos = this.editorAdapter.getTextAndCaret(el);
-      if (pos) {
-        this.editorAdapter.replaceRange(el, pos.caretOffset, pos.caretOffset, ' ', pos.caretOffset + 1);
+      if (!alreadyHadSpace) {
+        const pos = this.editorAdapter.getTextAndCaret(el);
+        if (pos) {
+          this.editorAdapter.replaceRange(
+            el,
+            pos.caretOffset,
+            pos.caretOffset,
+            ' ',
+            pos.caretOffset + 1
+          );
+          this.shiftSubsequentClauses(clause, 1);
+        }
       }
       return;
     }
 
     clause.tokens.push({ kind: 'space', raw: ' ' });
+    // Render visible trailing space immediately when typing English/raw words (e.g. "i think ")
+    const lastSeg = clause.segments[clause.segments.length - 1];
+    clause.trailingSpace = !lastSeg || lastSeg.lang === 'en' || lastSeg.lang === 'raw';
+
     this.redecodeAndRenderClause(clause);
     this.applyPendingPatchesIfAny();
     this.scheduleLayer2Rescore(clause, 40);
@@ -657,7 +1015,6 @@ export class VoidInputController {
 
   private shouldConvertPunctuation(key: string): boolean {
     if (!this.activeClause) {
-      // Check char right before caret: if CJK, convert punctuation to Chinese punctuation
       if (!this.activeElement) return false;
       const pos = this.editorAdapter.getTextAndCaret(this.activeElement);
       if (!pos || pos.caretOffset === 0) return false;
@@ -665,12 +1022,10 @@ export class VoidInputController {
       return /[\u4e00-\u9fff]/.test(prevCh);
     }
 
-    // If the clause currently ends with an English token and key is '.' (e.g. file.ts / v1.0), keep ASCII
     const lastSeg = this.activeClause.segments[this.activeClause.segments.length - 1];
     if (key === '.' && lastSeg && (lastSeg.lang === 'en' || lastSeg.lang === 'raw')) {
       return false;
     }
-    // If the clause contains any Chinese segment, use Chinese punctuation
     return this.activeClause.segments.some((s) => s.lang === 'zh');
   }
 
@@ -682,11 +1037,13 @@ export class VoidInputController {
       if (this.activeClause.ghostKey) {
         this.flushGhostKeyToClause();
       }
+      this.activeClause.trailingSpace = false;
       this.activeClause.tokens.push({ kind: 'punct', raw: mapped });
       this.redecodeAndRenderClause(this.activeClause);
-      // Trigger fast final rescore on clause boundary, then keep clause available as recentClause
-      this.scheduleLayer2Rescore(this.activeClause, 20);
-      this.recentClause = this.activeClause;
+      // Trigger fast final rescore on clause boundary, and persist clause in editor history
+      const finished = this.activeClause;
+      this.recordClauseInHistory(finished);
+      this.scheduleLayer2Rescore(finished, 20);
       this.activeClause = null;
       return;
     }
@@ -721,8 +1078,10 @@ export class VoidInputController {
 
     this.lastKeystrokeAt = Date.now();
     const lastTok = clause.tokens[clause.tokens.length - 1];
-    if (lastTok.kind === 'word' && lastTok.raw.length > 1) {
-      // Remove last Xiaohe syllable (2 chars) if last segment is zh, else 1 char for English
+    if (lastTok.kind === 'space') {
+      clause.tokens.pop();
+      clause.trailingSpace = false;
+    } else if (lastTok.kind === 'word' && lastTok.raw.length > 1) {
       const lastSeg = clause.segments[clause.segments.length - 1];
       const trimLen = lastSeg?.lang === 'zh' && lastTok.raw.length >= 2 ? 2 : 1;
       lastTok.raw = lastTok.raw.slice(0, -trimLen);
@@ -731,6 +1090,12 @@ export class VoidInputController {
       }
     } else {
       clause.tokens.pop();
+    }
+
+    // Re-sync trailingSpace if new last token is a space after English/raw
+    const newLastTok = clause.tokens[clause.tokens.length - 1];
+    if (newLastTok?.kind !== 'space') {
+      clause.trailingSpace = false;
     }
 
     this.redecodeAndRenderClause(clause);
@@ -742,6 +1107,45 @@ export class VoidInputController {
     return true;
   }
 
+  private writeClauseToDom(
+    clause: ActiveClause,
+    nextSegments: DecodedSegment[],
+    nextSpans: RenderedSpan[],
+    nextText: string,
+    nextCaret: number
+  ): boolean {
+    const pos = this.editorAdapter.getTextAndCaret(clause.element);
+    if (pos && clause.renderedLength > 0) {
+      if (!this.ensureClauseSyncedWithDom(clause, pos.text)) {
+        return false;
+      }
+    }
+
+    const start = clause.anchorOffset;
+    const prevLen = clause.renderedLength;
+    const end = start + prevLen;
+
+    this.suppressSelectionSync = true;
+    let ok = false;
+    try {
+      ok = this.editorAdapter.replaceRange(clause.element, start, end, nextText, nextCaret);
+    } finally {
+      this.suppressSelectionSync = false;
+    }
+
+    if (ok) {
+      const delta = nextText.length - prevLen;
+      clause.segments = nextSegments;
+      clause.spans = nextSpans;
+      clause.renderedLength = nextText.length;
+      clause.renderedText = nextText;
+      this.shiftSubsequentClauses(clause, delta);
+      this.updateHighlightsForElement(clause.element);
+      this.caretIndicator.updatePosition(clause.element);
+    }
+    return ok;
+  }
+
   private redecodeAndRenderClause(clause: ActiveClause): void {
     clause.revision += 1;
     const decoded = this.decoder.decodeClause(clause.tokens, {
@@ -749,13 +1153,16 @@ export class VoidInputController {
       autoPunctuation: this.settings.autoPunctuation,
     });
 
-    // Preserve any user-locked choices from earlier manual arrow reselection
+    // Preserve any user-locked choices from earlier manual selection
     for (let i = 0; i < decoded.length; i++) {
       const seg = decoded[i];
       const lockKey = `${i}:${seg.raw}`;
       const lockedText = clause.lockedChoices.get(lockKey);
-      if (lockedText && seg.alternatives.includes(lockedText)) {
+      if (lockedText) {
         seg.text = lockedText;
+        if (!seg.alternatives.includes(lockedText)) {
+          seg.alternatives.unshift(lockedText);
+        }
         seg.selectedIndex = seg.alternatives.indexOf(lockedText);
         seg.userLocked = true;
         seg.uncertain = false;
@@ -763,28 +1170,46 @@ export class VoidInputController {
     }
 
     const rendered = renderSegmentsWithSpans(decoded, this.settings.autoSpaceCjkLatin);
-    const start = clause.anchorOffset;
-    const end = clause.anchorOffset + clause.renderedLength;
-    const newCaret = start + rendered.text.length;
+    const lastSeg = decoded[decoded.length - 1];
+    const lastTok = clause.tokens[clause.tokens.length - 1];
+    const shouldRenderTrailingSpace =
+      clause.trailingSpace &&
+      lastTok?.kind === 'space' &&
+      (!lastSeg || lastSeg.lang === 'en' || lastSeg.lang === 'raw');
 
-    const ok = this.editorAdapter.replaceRange(clause.element, start, end, rendered.text, newCaret);
-    if (ok) {
-      clause.segments = decoded;
-      clause.spans = rendered.spans;
-      clause.renderedLength = rendered.text.length;
-      this.updateHighlightsForClause(clause);
-      this.caretIndicator.updatePosition(clause.element);
-    }
+    const finalText = shouldRenderTrailingSpace ? `${rendered.text} ` : rendered.text;
+    clause.trailingSpace = shouldRenderTrailingSpace;
+
+    const nextCaret = clause.anchorOffset + finalText.length;
+    this.writeClauseToDom(clause, decoded, rendered.spans, finalText, nextCaret);
   }
 
-  private updateHighlightsForClause(clause: ActiveClause): void {
-    const ranges = clause.spans
-      .filter((sp) => clause.segments[sp.index]?.uncertain)
-      .map((sp) => ({
-        start: clause.anchorOffset + sp.start,
-        end: clause.anchorOffset + sp.end,
-      }));
-    this.editorAdapter.updateUncertainHighlights(clause.element, ranges);
+  /**
+   * Paint CSS.highlights dotted underlines across ALL uncertain, unlocked segments
+   * in ALL valid tracked clauses of the editor (persistent spell-check experience).
+   */
+  private updateHighlightsForElement(el: HTMLElement): void {
+    const pos = this.editorAdapter.getTextAndCaret(el);
+    const fullText = pos?.text ?? '';
+    const clauses = this.getTrackedClauses(el);
+    const ranges: Array<{ start: number; end: number }> = [];
+
+    for (const clause of clauses) {
+      if (fullText && !this.ensureClauseSyncedWithDom(clause, fullText)) {
+        continue;
+      }
+      for (const sp of clause.spans) {
+        const seg = clause.segments[sp.index];
+        if (seg && seg.uncertain && !seg.userLocked && seg.alternatives.length > 1) {
+          ranges.push({
+            start: clause.anchorOffset + sp.start,
+            end: clause.anchorOffset + sp.end,
+          });
+        }
+      }
+    }
+
+    this.editorAdapter.updateUncertainHighlights(el, ranges);
   }
 
   private commitActiveClause(): void {
@@ -793,7 +1218,7 @@ export class VoidInputController {
       this.flushGhostKeyToClause();
     }
     this.applyPendingPatchesIfAny();
-    this.recentClause = this.activeClause;
+    this.recordClauseInHistory(this.activeClause);
     this.activeClause = null;
   }
 
@@ -819,8 +1244,11 @@ export class VoidInputController {
 
   private async executeLayer2Rescore(clause: ActiveClause, targetRevision: number): Promise<void> {
     if (clause.revision !== targetRevision) return;
+    if (this.previewSession?.clause === clause) return; // Don't interfere while user is previewing candidates
 
     const pos = this.editorAdapter.getTextAndCaret(clause.element);
+    if (pos && !this.ensureClauseSyncedWithDom(clause, pos.text)) return;
+
     const leftContext = pos
       ? pos.text.slice(Math.max(0, clause.anchorOffset - 120), clause.anchorOffset)
       : '';
@@ -858,7 +1286,7 @@ export class VoidInputController {
     if (sinceLastKey >= this.idlePatchWindowMs) {
       this.applyPatchesToClause(clause, res.patches);
     } else {
-      this.pendingPatches = { revision: targetRevision, patches: res.patches };
+      this.pendingPatches = { clause, revision: targetRevision, patches: res.patches };
       if (this.idlePatchTimer !== null) clearTimeout(this.idlePatchTimer);
       this.idlePatchTimer = setTimeout(() => {
         this.idlePatchTimer = null;
@@ -896,24 +1324,27 @@ export class VoidInputController {
 
   private applyPendingPatchesIfAny(): void {
     if (!this.pendingPatches) return;
-    const clause = this.activeClause ?? this.recentClause;
-    const { revision, patches } = this.pendingPatches;
+    const { clause, revision, patches } = this.pendingPatches;
     this.pendingPatches = null;
-    if (clause && clause.revision === revision) {
+    if (clause.revision === revision && this.previewSession?.clause !== clause) {
       this.applyPatchesToClause(clause, patches);
     }
   }
 
   private applyPatchesToClause(clause: ActiveClause, patches: RescorePatch[]): void {
+    if (this.previewSession?.clause === clause) return;
+
     const pos = this.editorAdapter.getTextAndCaret(clause.element);
     if (!pos) return;
+    if (!this.ensureClauseSyncedWithDom(clause, pos.text)) return;
 
     const currentCaret = pos.caretOffset;
+    const nextSegments = cloneSegments(clause.segments);
     let changed = false;
 
     for (const patch of patches) {
-      const seg = clause.segments.find((s) => s.id === patch.segmentId);
-      if (!seg || seg.userLocked) continue;
+      const seg = nextSegments.find((s) => s.id === patch.segmentId);
+      if (!seg || seg.userLocked) continue; // NEVER overwrite user-locked words!
       if (!seg.alternatives.includes(patch.newText)) continue; // 0% hallucination guard
       if (seg.text === patch.newText) continue;
 
@@ -926,106 +1357,235 @@ export class VoidInputController {
     if (!changed) return;
 
     const prevEnd = clause.anchorOffset + clause.renderedLength;
-    const rendered = renderSegmentsWithSpans(clause.segments, this.settings.autoSpaceCjkLatin);
-    const delta = rendered.text.length - clause.renderedLength;
+    const rendered = renderSegmentsWithSpans(nextSegments, this.settings.autoSpaceCjkLatin);
+    const finalText = clause.trailingSpace ? `${rendered.text} ` : rendered.text;
+    const delta = finalText.length - clause.renderedLength;
 
-    // Preserve caret accurately relative to patch edits
     const nextCaret =
       currentCaret >= prevEnd
-        ? clause.anchorOffset + rendered.text.length
-        : Math.max(clause.anchorOffset, Math.min(clause.anchorOffset + rendered.text.length, currentCaret + delta));
+        ? clause.anchorOffset + finalText.length
+        : Math.max(
+            clause.anchorOffset,
+            Math.min(clause.anchorOffset + finalText.length, currentCaret + delta)
+          );
 
-    const ok = this.editorAdapter.replaceRange(
-      clause.element,
-      clause.anchorOffset,
-      prevEnd,
-      rendered.text,
-      nextCaret
-    );
-    if (ok) {
-      clause.spans = rendered.spans;
-      clause.renderedLength = rendered.text.length;
-      this.updateHighlightsForClause(clause);
-      this.caretIndicator.updatePosition(clause.element);
-    }
+    this.writeClauseToDom(clause, nextSegments, rendered.spans, finalText, nextCaret);
   }
 
-  private syncReselectBarWithCaret(): void {
+  /**
+   * Locate the tracked segment under/adjacent to the caret and open the vertical candidate menu.
+   * - When `force === false` (automatic): ONLY opens for `uncertain && !userLocked` segments
+   *   so high-confidence words stay 100% distraction-free.
+   * - When `force === true` (user pressed `reselectHotkey`, default `Ctrl+Space`):
+   *   opens for ANY tracked word (including high-confidence or previously locked words).
+   */
+  private syncReselectBarWithCaret(opts: { force: boolean }): boolean {
     const el = this.activeElement;
-    if (!el) return;
+    if (!el) return false;
+
     const pos = this.editorAdapter.getTextAndCaret(el);
     if (!pos) {
       this.reselectBar.hide();
-      this.activeReselectTarget = null;
-      return;
+      this.previewSession = null;
+      return false;
     }
 
-    const clauses = [this.activeClause, this.recentClause].filter(
-      (c): c is ActiveClause => Boolean(c && c.element === el)
-    );
+    const clauses = this.getTrackedClauses(el);
 
     for (const clause of clauses) {
+      if (!this.ensureClauseSyncedWithDom(clause, pos.text)) {
+        continue;
+      }
+
       const relCaret = pos.caretOffset - clause.anchorOffset;
       if (relCaret < 0 || relCaret > clause.renderedLength) continue;
 
+      // Prefer the segment the caret is strictly inside; fall back to the segment ending right at caret
+      let matchedSpan: RenderedSpan | null = null;
       for (const sp of clause.spans) {
-        const seg = clause.segments[sp.index];
-        if (!seg || seg.alternatives.length <= 1) continue;
-        // Show bar when caret rests inside an uncertain token or explicitly stepped back into any multi-candidate token
-        const inside = relCaret >= sp.start && relCaret <= sp.end;
-        const steppedBack = relCaret < clause.renderedLength;
-        if (inside && (seg.uncertain || steppedBack)) {
-          this.activeReselectTarget = { clause, segmentIndex: sp.index };
-          this.reselectBar.show({
-            element: el,
-            segment: seg,
-            isMultiline: this.editorAdapter.isMultiline(el),
-          });
-          return;
+        if (relCaret > sp.start && relCaret <= sp.end) {
+          matchedSpan = sp;
+          break;
         }
       }
+      if (!matchedSpan) {
+        for (const sp of clause.spans) {
+          if (relCaret === sp.start && sp.end > sp.start) {
+            matchedSpan = sp;
+            break;
+          }
+        }
+      }
+
+      if (!matchedSpan) continue;
+      const seg = clause.segments[matchedSpan.index];
+      if (!seg || seg.lang === 'punct') continue;
+
+      // Confidence gating: auto-popup ONLY for uncertain, unlocked words;
+      // high-confidence or locked words require explicit `force` (`Ctrl+Space`).
+      const allowPopup = opts.force || (seg.uncertain && !seg.userLocked);
+      if (!allowPopup) {
+        continue;
+      }
+
+      const charOffsetInSeg = Math.max(0, relCaret - matchedSpan.start);
+      const mixedOptions = this.decoder.getMixedCandidatesForClause(
+        clause.segments,
+        matchedSpan.index,
+        charOffsetInSeg
+      );
+
+      if (mixedOptions.length <= 1) {
+        continue;
+      }
+
+      // If already open on the exact same clause/segment, just reposition without resetting preview
+      if (
+        this.previewSession &&
+        this.previewSession.clause === clause &&
+        this.previewSession.targetSegIndex === matchedSpan.index &&
+        this.reselectBar.isVisible()
+      ) {
+        this.reselectBar.updatePosition(el);
+        return true;
+      }
+
+      this.previewSession = {
+        clause,
+        targetSegIndex: matchedSpan.index,
+        baseSegments: cloneSegments(clause.segments),
+        baseSpans: cloneSpans(clause.spans),
+        baseRenderedText: clause.renderedText,
+        baseRenderedLength: clause.renderedLength,
+        baseTrailingSpace: clause.trailingSpace,
+        options: mixedOptions,
+        previewIndex: 0,
+        dirty: false,
+        previewRelStart: matchedSpan.start,
+        previewRelEnd: matchedSpan.end,
+      };
+
+      this.reselectBar.show({
+        element: el,
+        segment: seg,
+        options: mixedOptions,
+        selectedIndex: 0,
+        isMultiline: this.editorAdapter.isMultiline(el),
+      });
+      return true;
     }
 
     this.reselectBar.hide();
-    this.activeReselectTarget = null;
+    this.previewSession = null;
+    return false;
   }
 
-  private applyManualCandidateSelection(
-    clause: ActiveClause,
-    segmentIndex: number,
-    candidateIndex: number
-  ): void {
-    const seg = clause.segments[segmentIndex];
-    if (!seg || candidateIndex < 0 || candidateIndex >= seg.alternatives.length) return;
+  /**
+   * Apply a candidate option as a live in-editor preview (losslessly computed from `session.baseSegments`),
+   * keeping the vertical candidate menu open so the user can compare options with ↑/↓.
+   */
+  private applyPreviewOption(session: ReselectPreviewSession, optionIndex: number): void {
+    const opt = session.options[optionIndex];
+    if (!opt) return;
 
-    const chosen = seg.alternatives[candidateIndex];
-    seg.text = chosen;
-    seg.selectedIndex = candidateIndex;
-    seg.userLocked = true;
-    seg.uncertain = false;
-    clause.lockedChoices.set(`${segmentIndex}:${seg.raw}`, chosen);
+    const nextSegments = cloneSegments(session.baseSegments);
+    const firstReplaced = nextSegments[opt.startSegIndex];
+    if (!firstReplaced) return;
 
-    const prevEnd = clause.anchorOffset + clause.renderedLength;
-    const rendered = renderSegmentsWithSpans(clause.segments, this.settings.autoSpaceCjkLatin);
-    const updatedSpan = rendered.spans[segmentIndex];
+    const previewLang: DecodedSegment['lang'] =
+      opt.kind === 'en' ? 'en' : opt.kind === 'raw' ? 'raw' : 'zh';
+
+    const replacementSeg: DecodedSegment = {
+      ...firstReplaced,
+      raw: opt.raw,
+      text: opt.replacementText,
+      lang: previewLang,
+      alternatives: Array.from(
+        new Set([opt.replacementText, ...firstReplaced.alternatives, opt.raw])
+      ),
+      selectedIndex: 0,
+      uncertain: optionIndex === 0 ? firstReplaced.uncertain : false,
+      userLocked: optionIndex === 0 ? firstReplaced.userLocked : true,
+    };
+
+    const removeCount = opt.endSegIndex - opt.startSegIndex + 1;
+    nextSegments.splice(opt.startSegIndex, removeCount, replacementSeg);
+
+    const rendered = renderSegmentsWithSpans(nextSegments, this.settings.autoSpaceCjkLatin);
+    const finalText = session.baseTrailingSpace ? `${rendered.text} ` : rendered.text;
+    const updatedSpan = rendered.spans[opt.startSegIndex];
     const nextCaret = updatedSpan
-      ? clause.anchorOffset + updatedSpan.end
-      : clause.anchorOffset + rendered.text.length;
+      ? session.clause.anchorOffset + updatedSpan.end
+      : session.clause.anchorOffset + finalText.length;
 
-    const ok = this.editorAdapter.replaceRange(
-      clause.element,
-      clause.anchorOffset,
-      prevEnd,
-      rendered.text,
+    const ok = this.writeClauseToDom(
+      session.clause,
+      nextSegments,
+      rendered.spans,
+      finalText,
       nextCaret
     );
 
     if (ok) {
-      clause.spans = rendered.spans;
-      clause.renderedLength = rendered.text.length;
-      this.updateHighlightsForClause(clause);
-      this.reselectBar.updateSelection(candidateIndex);
-      this.caretIndicator.updatePosition(clause.element);
+      session.previewIndex = optionIndex;
+      session.dirty = optionIndex !== 0;
+      session.previewRelStart = updatedSpan?.start ?? 0;
+      session.previewRelEnd = updatedSpan?.end ?? finalText.length;
+      this.reselectBar.updateSelection(optionIndex);
+      this.reselectBar.updatePosition(session.clause.element);
     }
+  }
+
+  /**
+   * Auto-confirm the currently previewed candidate:
+   * locks the chosen segment permanently against Layer 2 overwrites, removes its uncertain underline,
+   * and records the choice in the local self-learning UserLexicon.
+   */
+  private confirmPreviewSession(): void {
+    const session = this.previewSession;
+    this.previewSession = null;
+    this.reselectBar.hide();
+
+    if (!session) return;
+
+    const opt = session.options[session.previewIndex];
+    if (session.dirty && opt) {
+      const chosenSeg = session.clause.segments[opt.startSegIndex];
+      if (chosenSeg) {
+        chosenSeg.userLocked = true;
+        chosenSeg.uncertain = false;
+        session.clause.lockedChoices.set(`${opt.startSegIndex}:${chosenSeg.raw}`, chosenSeg.text);
+        session.clause.revision += 1; // Drop any in-flight stale Layer 2 rescore for this clause
+
+        const prevSeg = opt.startSegIndex > 0 ? session.clause.segments[opt.startSegIndex - 1] : null;
+        this.decoder.recordUserSelection(opt.learnRaw, opt.learnText, prevSeg?.text);
+        void saveUserLexicon(this.userLexicon.exportData());
+      }
+      this.updateHighlightsForElement(session.clause.element);
+    }
+  }
+
+  /** Cancel preview on Esc: revert editor back to original segments before preview and hide menu. */
+  private cancelPreviewSession(): void {
+    const session = this.previewSession;
+    this.previewSession = null;
+    this.reselectBar.hide();
+
+    if (!session || !session.dirty) return;
+
+    const restoredSegs = cloneSegments(session.baseSegments);
+    const restoredSpans = cloneSpans(session.baseSpans);
+    const targetSpan = restoredSpans[session.targetSegIndex];
+    const nextCaret = targetSpan
+      ? session.clause.anchorOffset + targetSpan.end
+      : session.clause.anchorOffset + session.baseRenderedText.length;
+
+    this.writeClauseToDom(
+      session.clause,
+      restoredSegs,
+      restoredSpans,
+      session.baseRenderedText,
+      nextCaret
+    );
   }
 }

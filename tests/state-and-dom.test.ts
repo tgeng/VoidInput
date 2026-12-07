@@ -726,15 +726,16 @@ describe('CaretIndicator & ReselectBar', () => {
     });
     expect(bar.isVisible()).toBe(false);
 
-    // Multi-candidate single-line shows ↑/↓ hint
+    // Multi-candidate shows vertical layout and live-preview hint
     bar.show({
       element: input,
       segment: makeDecodedSegment(),
       isMultiline: false,
     });
     expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().layout).toBe('vertical');
     expect(capturedShadow!.querySelector('.vi-raw')!.textContent).toBe('[uhkl]');
-    expect(capturedShadow!.querySelector('.vi-hint')!.textContent).toBe('↑/↓');
+    expect(capturedShadow!.querySelector('.vi-hint')!.textContent).toContain('↑/↓');
 
     const cands = capturedShadow!.querySelectorAll('.vi-cand');
     expect(cands.length).toBe(3);
@@ -749,13 +750,13 @@ describe('CaretIndicator & ReselectBar', () => {
     expect(mousedown.defaultPrevented).toBe(true);
     expect(onSelect).toHaveBeenCalledWith(1, '爽平');
 
-    // Multiline shows Alt+↑/↓ hint
+    // Multiline also uses vertical ↑/↓ menu when open
     bar.show({
       element: input,
       segment: makeDecodedSegment(),
       isMultiline: true,
     });
-    expect(capturedShadow!.querySelector('.vi-hint')!.textContent).toBe('Alt+↑/↓');
+    expect(capturedShadow!.querySelector('.vi-hint')!.textContent).toContain('↑/↓');
 
     bar.destroy();
   });

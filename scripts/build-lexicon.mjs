@@ -19,8 +19,8 @@ const MOVIE_CHAR_TOTAL = 46841097;
 const BOOK_WORD_TOTAL = 16560059569;
 const MOVIE_WORD_TOTAL = 33546516;
 
-const MAX_CHARS = 3500;
-const MAX_PHRASES = 18000;
+const MAX_CHARS = 4000;
+const MAX_PHRASES = 42000;
 const MAX_ENGLISH = 12000;
 
 function round2(n) {
@@ -89,7 +89,7 @@ function buildCharTable(simpChars, bookCharFreq, movieCharFreq, pinyinFreq) {
     if (!/^[\u4e00-\u9fff]$/.test(ch) || !simpChars.has(ch)) continue;
     const bookCount = Number(bookCharFreq[ch]?.count || 0);
     const movieCount = Number(movieCharFreq[ch]?.count || 0);
-    const share = 0.4 * (bookCount / BOOK_CHAR_TOTAL) + 0.6 * (movieCount / MOVIE_CHAR_TOTAL);
+    const share = 0.72 * (bookCount / BOOK_CHAR_TOTAL) + 0.28 * (movieCount / MOVIE_CHAR_TOTAL);
     if (share > 0) {
       rankedChars.push([ch, share]);
     }
@@ -256,7 +256,168 @@ const CURATED_ZH_PHRASES = [
   ['中文', 1.8e-5],
   ['英文', 1.6e-5],
   ['写代码', 1.5e-5],
+  // Modern UI / IME / everyday conversational phrases missing or underrepresented in 2010 corpora
+  ['上屏', 2.2e-5],
+  ['下划线', 2.6e-5],
+  ['自定义', 2.8e-5],
+  ['正确率', 2.2e-5],
+  ['准确率', 2.2e-5],
+  ['命中率', 1.4e-5],
+  ['成功率', 1.6e-5],
+  ['选字', 2.0e-5],
+  ['选词', 2.2e-5],
+  ['候选', 2.4e-5],
+  ['候选字', 2.0e-5],
+  ['候选词', 2.2e-5],
+  ['单字', 2.4e-5],
+  ['词组', 2.8e-5],
+  ['短语', 1.6e-5],
+  ['挪到', 2.0e-5],
+  ['移到', 2.0e-5],
+  ['滑到', 1.6e-5],
+  ['弹出', 2.6e-5],
+  ['弹窗', 2.0e-5],
+  ['预览', 2.4e-5],
+  ['箭头', 2.0e-5],
+  ['方向键', 1.8e-5],
+  ['上下', 3.0e-5],
+  ['左右', 2.8e-5],
+  ['按你', 2.2e-5],
+  ['就像', 3.2e-5],
+  ['就想', 2.4e-5],
+  ['很高', 3.2e-5],
+  ['智能', 3.0e-5],
+  ['拼写', 2.0e-5],
+  ['拼写检查', 1.8e-5],
+  ['置信度', 1.6e-5],
+  ['高置信', 1.2e-5],
+  ['看不到', 2.2e-5],
+  ['看不清', 2.0e-5],
+  ['不太', 3.5e-5],
+  ['太暗', 1.4e-5],
+  ['太少', 1.6e-5],
+  ['太多', 2.2e-5],
+  ['看不太清', 1.5e-5],
+  ['输入框', 2.0e-5],
+  ['文本框', 1.5e-5],
+  ['多行', 1.8e-5],
+  ['单行', 1.8e-5],
+  ['换行', 1.8e-5],
+  ['强制', 2.2e-5],
+  ['界面', 2.6e-5],
+  ['页面', 2.6e-5],
+  ['网页', 2.2e-5],
+  ['复杂', 2.4e-5],
+  ['推荐', 2.6e-5],
+  ['做法', 2.2e-5],
+  ['基础', 2.4e-5],
+  ['之上', 2.0e-5],
+  ['加上', 2.6e-5],
+  ['显示', 2.8e-5],
+  ['隐藏', 2.0e-5],
+  ['默认', 2.4e-5],
+  ['手动', 2.0e-5],
+  ['自动', 2.8e-5],
+  ['锁定', 2.2e-5],
+  ['覆盖', 2.0e-5],
+  ['保留', 2.2e-5],
+  ['混合', 2.2e-5],
+  ['列表', 2.4e-5],
+  ['排列', 2.0e-5],
+  ['实时', 2.4e-5],
+  ['效果', 2.8e-5],
+  ['确认', 2.6e-5],
+  ['取消', 2.4e-5],
+  ['修改', 2.6e-5],
+  ['调整', 2.6e-5],
+  ['切换', 2.4e-5],
+  ['开启', 2.2e-5],
+  ['关闭', 2.4e-5],
+  ['设置', 2.6e-5],
+  ['配置', 2.4e-5],
+  ['附近', 2.4e-5],
+  ['故意', 2.0e-5],
+  ['弄错', 1.8e-5],
+  ['打错', 1.8e-5],
+  ['选好', 1.8e-5],
+  ['挪开', 1.6e-5],
+  ['移开', 1.6e-5],
+  ['点击', 2.4e-5],
+  ['双击', 1.6e-5],
+  ['下载', 2.4e-5],
+  ['解压', 1.8e-5],
+  ['安装', 2.4e-5],
+  ['刷新', 2.0e-5],
+  ['升级', 2.0e-5],
+  ['优化', 2.4e-5],
+  ['修复', 2.2e-5],
+  ['反馈', 2.0e-5],
+  ['迭代', 1.6e-5],
+  ['流畅', 1.8e-5],
+  ['卡顿', 1.6e-5],
+  ['离线', 1.8e-5],
+  ['本地', 2.4e-5],
+  ['云端', 1.8e-5],
+  ['端侧', 1.4e-5],
+  ['同步', 2.0e-5],
+  ['体验', 2.4e-5],
+  ['顺手', 1.6e-5],
+  ['搞定', 1.8e-5],
+  ['试一下', 2.0e-5],
+  ['看一下', 2.4e-5],
+  ['改一下', 2.0e-5],
+  ['测一下', 1.6e-5],
+  ['深色', 1.6e-5],
+  ['浅色', 1.6e-5],
+  ['高亮', 1.8e-5],
+  ['背景', 2.2e-5],
+  ['前景', 1.6e-5],
+  ['字体', 2.0e-5],
+  ['字号', 1.6e-5],
+  ['字符', 2.2e-5],
+  ['按钮', 2.2e-5],
+  ['菜单', 2.0e-5],
+  ['键盘', 2.2e-5],
+  ['鼠标', 2.2e-5],
+  ['滚动', 1.8e-5],
+  ['翻页', 1.6e-5],
+  ['截图', 1.8e-5],
+  ['粘贴', 1.8e-5],
+  ['复制', 2.2e-5],
+  ['撤销', 1.8e-5],
+  ['重做', 1.4e-5],
+  ['搜索', 2.4e-5],
+  ['过滤', 1.8e-5],
+  ['排序', 1.8e-5],
+  ['分页', 1.5e-5],
+  ['聚焦', 1.6e-5],
+  ['失焦', 1.3e-5],
+  ['聊天', 2.0e-5],
+  ['评论', 2.2e-5],
+  ['文档', 2.2e-5],
+  ['笔记', 2.0e-5],
+  ['邮件', 2.0e-5],
 ];
+
+// Translated foreign names heavily overrepresented in movie subtitles that hijack everyday Chinese syllables
+const MOVIE_NAME_DAMPEN = new Set([
+  '安妮',
+  '艾米',
+  '杰克',
+  '玛丽',
+  '比利',
+  '露西',
+  '汤姆',
+  '查理',
+  '萨姆',
+  '凯特',
+  '珍妮',
+  '丽莎',
+  '苏珊',
+  '托尼',
+  '丹尼',
+  '米奇',
+]);
 
 function buildPhraseTable(simpChars, bookWordFreq, movieWordFreq) {
   const allWords = new Set([
@@ -279,7 +440,10 @@ function buildPhraseTable(simpChars, bookWordFreq, movieWordFreq) {
 
     const bookCount = Number(bookWordFreq[word]?.count || 0);
     const movieCount = Number(movieWordFreq[word]?.count || 0);
-    const share = 0.4 * (bookCount / BOOK_WORD_TOTAL) + 0.6 * (movieCount / MOVIE_WORD_TOTAL);
+    let share = 0.72 * (bookCount / BOOK_WORD_TOTAL) + 0.28 * (movieCount / MOVIE_WORD_TOTAL);
+    if (MOVIE_NAME_DAMPEN.has(word)) {
+      share *= 0.08;
+    }
     if (share > 0) {
       wordShareMap.set(word, share);
     }
@@ -323,8 +487,8 @@ function buildPhraseTable(simpChars, bookWordFreq, movieWordFreq) {
 
   for (const code of Object.keys(phrases)) {
     phrases[code].sort((a, b) => b[1] - a[1]);
-    if (phrases[code].length > 12) {
-      phrases[code] = phrases[code].slice(0, 12);
+    if (phrases[code].length > 16) {
+      phrases[code] = phrases[code].slice(0, 16);
     }
   }
 

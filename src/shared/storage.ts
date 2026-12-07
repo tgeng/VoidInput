@@ -2,8 +2,15 @@ import {
   DEFAULT_SETTINGS,
   STORAGE_KEY_SETTINGS,
   STORAGE_KEY_SITE_STATES,
+  STORAGE_KEY_USER_LEXICON,
 } from './constants';
-import type { AppScopeKey, SiteStateEntry, SiteStateMap, VoidInputSettings } from './types';
+import type {
+  AppScopeKey,
+  SiteStateEntry,
+  SiteStateMap,
+  UserLexiconData,
+  VoidInputSettings,
+} from './types';
 
 function hasChromeStorage(): boolean {
   return typeof chrome !== 'undefined' && Boolean(chrome.storage?.local);
@@ -72,4 +79,33 @@ export async function deleteSiteState(scopeKey: AppScopeKey): Promise<SiteStateM
     await chrome.storage.local.set({ [STORAGE_KEY_SITE_STATES]: next });
   }
   return next;
+}
+
+export async function loadUserLexicon(): Promise<UserLexiconData> {
+  const empty: UserLexiconData = { unigrams: {}, bigrams: {}, updatedAt: 0 };
+  if (!hasChromeStorage()) {
+    return empty;
+  }
+  try {
+    const result = await chrome.storage.local.get(STORAGE_KEY_USER_LEXICON);
+    const raw = result[STORAGE_KEY_USER_LEXICON] as Partial<UserLexiconData> | undefined;
+    return {
+      unigrams: raw?.unigrams && typeof raw.unigrams === 'object' ? raw.unigrams : {},
+      bigrams: raw?.bigrams && typeof raw.bigrams === 'object' ? raw.bigrams : {},
+      updatedAt: typeof raw?.updatedAt === 'number' ? raw.updatedAt : 0,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+export async function saveUserLexicon(data: UserLexiconData): Promise<void> {
+  if (!hasChromeStorage()) {
+    return;
+  }
+  try {
+    await chrome.storage.local.set({ [STORAGE_KEY_USER_LEXICON]: data });
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
 }

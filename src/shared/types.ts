@@ -22,6 +22,8 @@ export interface VoidInputSettings {
   defaultActive: boolean;
   toggleHotkey: ToggleHotkey;
   secondaryHotkey: ToggleHotkey;
+  /** Shortcut chord to force-open the candidate menu on any word (default: 'Ctrl+Space') */
+  reselectHotkey: string;
   caretIndicatorStyle: CaretIndicatorStyle;
   autoSpaceCjkLatin: boolean;
   autoPunctuation: boolean;
@@ -30,6 +32,14 @@ export interface VoidInputSettings {
   ollamaModel: string;
   rescoreDelayMs: number;
   customHotwords: string[];
+}
+
+export interface UserLexiconData {
+  /** raw Xiaohe/EN code -> { chosenText: count } */
+  unigrams: Record<string, Record<string, number>>;
+  /** `${prevText}|${raw}` -> { chosenText: count } */
+  bigrams: Record<string, Record<string, number>>;
+  updatedAt: number;
 }
 
 export interface SiteStateEntry {

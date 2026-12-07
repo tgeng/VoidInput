@@ -495,16 +495,23 @@ function buildPageSummary(
   return `${rawSummary.slice(0, MAX_PAGE_SUMMARY_LEN - 3).trimEnd()}...`;
 }
 
+const MAX_EXTRACT_TIME_MS = 12.0;
+
 /**
  * Layer 0 Webpage Context & Hotword Extractor.
- * Safely harvests visible contextual text within ~2ms while strictly skipping
- * password inputs, scripts, styles, and hidden nodes.
+ * Safely harvests visible contextual text within a bounded ~12ms time budget while
+ * strictly skipping password inputs, scripts, styles, and hidden nodes.
  */
 export function extractWebpageContext(
   doc: Document,
   activeEl: Element | null,
   customHotwords: string[] = []
 ): HotwordBundle {
+  const startTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const isOverBudget = (): boolean =>
+    (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startTime >=
+    MAX_EXTRACT_TIME_MS;
+
   const urlStr = doc?.location?.href || doc?.URL || '';
   const domainKind = detectDomainKind(urlStr);
 
@@ -538,14 +545,30 @@ export function extractWebpageContext(
     extractChineseTermsFromText(title, 5, zhScoreMap);
   }
 
-  // 3. Main headings (h1, h2, h3)
+  // Prefer nearest landmark/main/dialog container when available so huge SPAs don't scan offscreen subtrees
+  const localRoot: ParentNode =
+    activeEl?.closest?.('main, article, [role="main"], [role="dialog"], section, form') ?? doc;
+
+  // 3. Main headings (h1, h2, h3) — always read at least first 3 headings before applying time budget
   const headings: string[] = [];
   if (doc?.querySelectorAll) {
-    const headingEls = doc.querySelectorAll('h1, h2, h3');
+    const headingEls =
+      localRoot !== doc
+        ? localRoot.querySelectorAll('h1, h2, h3')
+        : doc.querySelectorAll('h1, h2, h3');
+    const finalHeadingEls =
+      headingEls.length > 0 || localRoot === doc
+        ? headingEls
+        : doc.querySelectorAll('h1, h2, h3');
     let hCount = 0;
     let hChars = 0;
-    for (let i = 0; i < headingEls.length && hCount < MAX_HEADINGS && hChars < 600; i++) {
-      const el = headingEls[i];
+    for (
+      let i = 0;
+      i < finalHeadingEls.length && hCount < MAX_HEADINGS && hChars < 600;
+      i++
+    ) {
+      if (i >= 3 && isOverBudget()) break;
+      const el = finalHeadingEls[i];
       if (hasHiddenAncestor(el)) continue;
       const text = collectVisibleText(el, 160);
       if (!text) continue;
@@ -557,19 +580,28 @@ export function extractWebpageContext(
     }
   }
 
-  // 4. Nearby siblings / chat messages around activeEl
+  // 4. Nearby siblings / chat messages around activeEl (always bounded to 4 ancestor levels)
   const nearbyText = collectNearbyText(activeEl, 1200);
   if (nearbyText) {
     addEnglishCandidates(nearbyText, false, enMap, enCountRef);
     extractChineseTermsFromText(nearbyText, 3, zhScoreMap);
   }
 
-  // 5. <code> / <pre> identifiers
-  if (doc?.querySelectorAll) {
-    const codeEls = doc.querySelectorAll('code, pre');
+  // 5. <code> / <pre> identifiers (scoped to local container first; check budget after first 5 nodes)
+  if (localRoot?.querySelectorAll) {
+    const scopedCodeEls = localRoot.querySelectorAll('code, pre');
+    const codeEls =
+      scopedCodeEls.length > 0 || localRoot === doc
+        ? scopedCodeEls
+        : doc.querySelectorAll('code, pre');
     let cCount = 0;
     let cChars = 0;
-    for (let i = 0; i < codeEls.length && cCount < MAX_CODE_NODES && cChars < 2400; i++) {
+    for (
+      let i = 0;
+      i < codeEls.length && cCount < MAX_CODE_NODES && cChars < 2400;
+      i++
+    ) {
+      if (i >= 5 && isOverBudget()) break;
       const el = codeEls[i];
       if (hasHiddenAncestor(el)) continue;
       const text = collectVisibleText(el, 220);
@@ -582,9 +614,12 @@ export function extractWebpageContext(
   }
 
   // 6. @mentions in text / explicit mention selectors
-  if (doc?.querySelectorAll) {
-    const mentionEls = doc.querySelectorAll('[data-hovercard-type="user"], .user-mention, [data-qa="member_name"]');
+  if (localRoot?.querySelectorAll) {
+    const mentionEls = localRoot.querySelectorAll(
+      '[data-hovercard-type="user"], .user-mention, [data-qa="member_name"]'
+    );
     for (let i = 0; i < mentionEls.length && i < 20; i++) {
+      if (i >= 5 && isOverBudget()) break;
       const el = mentionEls[i];
       if (hasHiddenAncestor(el)) continue;
       const text = collectVisibleText(el, 48).replace(/^@/, '');
@@ -599,7 +634,7 @@ export function extractWebpageContext(
   // 7. Bounded visible body sample if context is sparse
   let bodySample = '';
   const gatheredLen = title.length + headings.join(' ').length + nearbyText.length;
-  if (gatheredLen < 400 && doc?.body) {
+  if (!isOverBudget() && gatheredLen < 400 && doc?.body) {
     bodySample = collectVisibleText(
       doc.body,
       Math.min(1800, MAX_TEXT_BUDGET - gatheredLen),

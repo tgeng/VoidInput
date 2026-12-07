@@ -330,4 +330,35 @@ describe('EnglishSpellChecker, JointDecoder & renderSegmentsWithSpans', () => {
     const avgMs = (performance.now() - t0) / runs;
     expect(avgMs).toBeLessThan(5);
   });
+
+  it('decodes real-world Chinese phrases and English sentences accurately without subtitle distortion or aggressive autocorrect', () => {
+    const cases: Array<[string, string]> = [
+      ['i think this is a good idea', 'i think this is a good idea'],
+      ['jqanniuode', '就按你说的'],
+      ['hfgc', '很高'],
+      ['xxhxxmbktjiu', '下划线并弹出'],
+      ['zidkyi', '自定义'],
+      ['nodczi', '挪到字'],
+      ['djzihecizu', '单字和词组'],
+      ['vingigdu', '智能程度'],
+      ['vgqtlv', '正确率'],
+      ['mwyzuhpk', '没有上屏'],
+    ];
+
+    for (const [input, expected] of cases) {
+      const segs = decoder.decodeClause(tokenize(input));
+      expect(renderSegmentsWithSpans(segs, true).text).toBe(expected);
+    }
+  });
+
+  it('generates rich mixed phrase + single-char splice candidates via getMixedCandidatesForClause', () => {
+    const segs = decoder.decodeClause(tokenize('djzi'));
+    const mixed = decoder.getMixedCandidatesForClause(segs, 0, 2);
+    const texts = mixed.map((o) => o.text);
+    expect(texts).toContain('单字');
+    expect(texts).toContain('单子');
+    expect(mixed.some((o) => o.kind === 'phrase')).toBe(true);
+    expect(mixed.some((o) => o.kind === 'char')).toBe(true);
+    expect(mixed.length).toBeGreaterThanOrEqual(8);
+  });
 });

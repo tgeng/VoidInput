@@ -405,6 +405,7 @@ export class EditorAdapter {
       const value = el.value ?? '';
       const safeStart = Math.max(0, Math.min(start, value.length));
       const safeEnd = Math.max(safeStart, Math.min(end, value.length));
+      const oldSlice = value.slice(safeStart, safeEnd);
       const expectedValue =
         value.slice(0, safeStart) + replacement + value.slice(safeEnd);
       const targetCaret =
@@ -412,12 +413,44 @@ export class EditorAdapter {
           ? Math.max(0, Math.min(newCaretOffset, expectedValue.length))
           : safeStart + replacement.length;
 
-      el.setSelectionRange?.(safeStart, safeEnd);
+      // Compute minimal prefix/suffix diff to avoid replacing unchanged prefix text
+      let commonPrefix = 0;
+      const minLen = Math.min(oldSlice.length, replacement.length);
+      while (
+        commonPrefix < minLen &&
+        oldSlice.charCodeAt(commonPrefix) === replacement.charCodeAt(commonPrefix)
+      ) {
+        commonPrefix++;
+      }
+      let commonSuffix = 0;
+      while (
+        commonSuffix < minLen - commonPrefix &&
+        oldSlice.charCodeAt(oldSlice.length - 1 - commonSuffix) ===
+          replacement.charCodeAt(replacement.length - 1 - commonSuffix)
+      ) {
+        commonSuffix++;
+      }
+
+      const diffStart = safeStart + commonPrefix;
+      const diffEnd = safeEnd - commonSuffix;
+      const diffReplacement = replacement.slice(
+        commonPrefix,
+        replacement.length - commonSuffix
+      );
+
+      if (diffStart === diffEnd && diffReplacement.length === 0) {
+        if (el.selectionStart !== targetCaret || el.selectionEnd !== targetCaret) {
+          el.setSelectionRange?.(targetCaret, targetCaret);
+        }
+        return true;
+      }
+
+      el.setSelectionRange?.(diffStart, diffEnd);
 
       let applied = false;
       if (typeof doc.execCommand === 'function') {
         try {
-          const ok = doc.execCommand('insertText', false, replacement);
+          const ok = doc.execCommand('insertText', false, diffReplacement);
           if (ok && el.value === expectedValue) {
             applied = true;
           }
@@ -438,10 +471,12 @@ export class EditorAdapter {
         } else {
           el.value = expectedValue;
         }
-        dispatchSafeInputEvent(el, replacement);
+        dispatchSafeInputEvent(el, diffReplacement);
       }
 
-      el.setSelectionRange?.(targetCaret, targetCaret);
+      if (el.selectionStart !== targetCaret || el.selectionEnd !== targetCaret) {
+        el.setSelectionRange?.(targetCaret, targetCaret);
+      }
       return true;
     }
 
@@ -469,6 +504,7 @@ export class EditorAdapter {
 
     const safeStart = Math.max(0, Math.min(start, beforeText.length));
     const safeEnd = Math.max(safeStart, Math.min(end, beforeText.length));
+    const oldSlice = beforeText.slice(safeStart, safeEnd);
     const expectedText =
       beforeText.slice(0, safeStart) + replacement + beforeText.slice(safeEnd);
     const targetCaret =
@@ -476,19 +512,72 @@ export class EditorAdapter {
         ? Math.max(0, Math.min(newCaretOffset, expectedText.length))
         : safeStart + replacement.length;
 
+    // Compute minimal common-prefix/suffix diff so modern rich editors (Lexical/ProseMirror/Slate)
+    // only receive minimal edits instead of full-clause replacements on every keystroke!
+    let commonPrefix = 0;
+    const minLen = Math.min(oldSlice.length, replacement.length);
+    while (
+      commonPrefix < minLen &&
+      oldSlice.charCodeAt(commonPrefix) === replacement.charCodeAt(commonPrefix)
+    ) {
+      commonPrefix++;
+    }
+    let commonSuffix = 0;
+    while (
+      commonSuffix < minLen - commonPrefix &&
+      oldSlice.charCodeAt(oldSlice.length - 1 - commonSuffix) ===
+        replacement.charCodeAt(replacement.length - 1 - commonSuffix)
+    ) {
+      commonSuffix++;
+    }
+
+    const diffStart = safeStart + commonPrefix;
+    const diffEnd = safeEnd - commonSuffix;
+    const diffReplacement = replacement.slice(
+      commonPrefix,
+      replacement.length - commonSuffix
+    );
+
+    if (diffStart === diffEnd && diffReplacement.length === 0) {
+      if (sel) {
+        const curCaret =
+          sel.rangeCount > 0
+            ? getFlatOffset(block, sel.getRangeAt(0).startContainer, sel.getRangeAt(0).startOffset)
+            : -1;
+        if (!sel.isCollapsed || curCaret !== targetCaret) {
+          const caretPos = resolveOffsetPosition(textNodes, block, targetCaret, false);
+          const caretRange = doc.createRange();
+          caretRange.setStart(caretPos.node, caretPos.offset);
+          caretRange.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(caretRange);
+        }
+      }
+      return true;
+    }
+
     const startPos = resolveOffsetPosition(
       textNodes,
       block,
-      safeStart,
-      safeStart < safeEnd
+      diffStart,
+      diffStart < diffEnd
     );
-    const endPos = resolveOffsetPosition(textNodes, block, safeEnd, false);
+    const endPos = resolveOffsetPosition(textNodes, block, diffEnd, false);
 
     const range = doc.createRange();
     range.setStart(startPos.node, startPos.offset);
     range.setEnd(endPos.node, endPos.offset);
 
-    if (sel) {
+    // Avoid unnecessary selection churn when selection is already collapsed at exact insertion offset
+    const alreadyCollapsedAtInsert =
+      diffStart === diffEnd &&
+      sel !== null &&
+      sel.isCollapsed &&
+      sel.rangeCount > 0 &&
+      getFlatOffset(block, sel.getRangeAt(0).startContainer, sel.getRangeAt(0).startOffset) ===
+        diffStart;
+
+    if (sel && !alreadyCollapsedAtInsert) {
       sel.removeAllRanges();
       sel.addRange(range);
     }
@@ -496,7 +585,7 @@ export class EditorAdapter {
     let applied = false;
     if (typeof doc.execCommand === 'function') {
       try {
-        const ok = doc.execCommand('insertText', false, replacement);
+        const ok = doc.execCommand('insertText', false, diffReplacement);
         const afterText = collectTextNodes(block)
           .map((n) => n.data)
           .join('');
@@ -504,7 +593,7 @@ export class EditorAdapter {
           ok &&
           (afterText === expectedText ||
             (afterText !== beforeText &&
-              (replacement !== '' || safeStart !== safeEnd)))
+              (diffReplacement !== '' || diffStart !== diffEnd)))
         ) {
           applied = true;
         }
@@ -518,18 +607,21 @@ export class EditorAdapter {
         (startPos.node as Text).replaceData(
           startPos.offset,
           endPos.offset - startPos.offset,
-          replacement
+          diffReplacement
         );
       } else {
         range.deleteContents();
-        if (replacement.length > 0) {
-          range.insertNode(doc.createTextNode(replacement));
+        if (diffReplacement.length > 0) {
+          range.insertNode(doc.createTextNode(diffReplacement));
         }
       }
-      dispatchSafeInputEvent(host, replacement);
+      dispatchSafeInputEvent(host, diffReplacement);
     }
 
-    if (sel && (!applied || newCaretOffset !== undefined || !sel.isCollapsed)) {
+    // Only rewrite Selection manually if fallback ran OR targetCaret differs from natural insert end
+    const naturalInsertEnd = diffStart + diffReplacement.length;
+    const needsManualCaret = !applied || targetCaret !== naturalInsertEnd || (sel !== null && !sel.isCollapsed);
+    if (sel && needsManualCaret) {
       const updatedNodes = collectTextNodes(block);
       const caretPos = resolveOffsetPosition(
         updatedNodes,

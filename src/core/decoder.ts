@@ -5,7 +5,9 @@ import type {
   LexiconData,
   SegmentLang,
 } from '../shared/types';
+import { scoreChineseBigram } from './bigram';
 import { EnglishSpellChecker } from './spell-correct';
+import { UserLexicon } from './user-lexicon';
 import { hasIllegalXiaohePair, XIAOHE_TO_PINYIN_MAP } from './xiaohe';
 
 export interface ClauseToken {
@@ -31,10 +33,26 @@ export interface RenderedClause {
   spans: RenderedSpan[];
 }
 
-const CHAR_BASELINE = 16.8;
-const PHRASE_BASELINE = 12.0;
+export interface ReselectOption {
+  /** Primary display text in the candidate list */
+  text: string;
+  /** Full text replacing segments[startSegIndex..endSegIndex] */
+  replacementText: string;
+  startSegIndex: number;
+  endSegIndex: number;
+  raw: string;
+  kind: 'phrase' | 'char' | 'en' | 'raw';
+  /** Raw code and chosen text to record into UserLexicon */
+  learnRaw: string;
+  learnText: string;
+  /** Optional subtle hint (e.g. which syllable was replaced) */
+  detail?: string;
+}
+
+const CHAR_BASELINE = 16.2;
+const PHRASE_BASELINE = 13.0;
 const MULTI_CHAR_BONUS = 3.0;
-const EN_BASELINE = 17.3;
+const EN_BASELINE = 16.8;
 const ILLEGAL_XIAOHE_EN_BONUS = 2.5;
 const LIVE_PREFIX_SCORE = -4.5;
 const TRAILING_RAW_PENALTY = -4.0;
@@ -45,10 +63,10 @@ const TYPO_PENALTY_PER_EDIT = 6.0;
 const ZH_SAME_LANG_BONUS = 2.6;
 const EN_SAME_LANG_BONUS = 2.4;
 const SWITCH_LANG_PENALTY = -2.5;
-const MARGIN_UNCERTAIN_THRESHOLD = 1.8;
+const MARGIN_UNCERTAIN_THRESHOLD = 1.6;
 
 const HOTWORD_ZH_CHAR_SCORE = 16.8;
-const HOTWORD_ZH_PHRASE_SCORE = 15.5;
+const HOTWORD_ZH_PHRASE_SCORE = 15.8;
 
 const CJK_PUNCT_REGEX = /^[，。？！；：（）《》、]$/;
 
@@ -57,7 +75,7 @@ function clampConfidence(margin: number): number {
   return Math.round(Math.min(0.99, Math.max(0.1, raw)) * 1000) / 1000;
 }
 
-function dedupeStrings(items: string[], maxCount = 10): string[] {
+function dedupeStrings(items: string[], maxCount = 16): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of items) {
@@ -186,28 +204,77 @@ export function renderSegmentsWithSpans(
   return { text, spans };
 }
 
+function isSingleTransposition(a: string, b: string): boolean {
+  if (a.length !== b.length || a.length < 4) return false;
+  let first = -1;
+  let second = -1;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      if (first === -1) {
+        first = i;
+      } else if (second === -1) {
+        second = i;
+      } else {
+        return false;
+      }
+    }
+  }
+  return (
+    first !== -1 &&
+    second === first + 1 &&
+    a[first] === b[second] &&
+    a[second] === b[first]
+  );
+}
+
 export class JointDecoder {
   private readonly lexicon: LexiconData;
   private readonly spellChecker: EnglishSpellChecker;
   private hotwords: HotwordBundle | null = null;
+  private userLexicon: UserLexicon = new UserLexicon();
   private maxPhraseKeyLen = 8;
 
-  constructor(lexicon: LexiconData) {
+  constructor(lexicon: LexiconData, userLexicon?: UserLexicon) {
     this.lexicon = lexicon;
     this.spellChecker = new EnglishSpellChecker(lexicon.english);
+    if (userLexicon) {
+      this.userLexicon = userLexicon;
+      this.recomputeMaxPhraseKeyLen();
+    }
+  }
+
+  setUserLexicon(userLexicon: UserLexicon): void {
+    this.userLexicon = userLexicon;
+    this.recomputeMaxPhraseKeyLen();
+  }
+
+  getUserLexicon(): UserLexicon {
+    return this.userLexicon;
+  }
+
+  recordUserSelection(raw: string, text: string, prevText?: string): void {
+    this.userLexicon.recordSelection(raw, text, prevText);
+    this.recomputeMaxPhraseKeyLen();
   }
 
   setHotwords(bundle: HotwordBundle): void {
     this.hotwords = bundle;
     this.spellChecker.setHotwords(bundle.enMap ?? {});
+    this.recomputeMaxPhraseKeyLen();
+  }
 
+  private recomputeMaxPhraseKeyLen(): void {
     let maxLen = 8;
-    if (bundle.zhMap) {
-      for (const key of Object.keys(bundle.zhMap)) {
+    if (this.hotwords?.zhMap) {
+      for (const key of Object.keys(this.hotwords.zhMap)) {
         if (key.length > maxLen && key.length <= 16 && key.length % 2 === 0) {
           maxLen = key.length;
         }
       }
+    }
+    const userMax = this.userLexicon.getMaxLearnedKeyLength();
+    if (userMax > maxLen) {
+      maxLen = userMax;
     }
     this.maxPhraseKeyLen = maxLen;
   }
@@ -246,6 +313,23 @@ export class JointDecoder {
       }
     }
 
+    // Inject & boost user-learned single-char preferences
+    const learned = this.userLexicon.getLearnedCandidates(code);
+    for (const item of learned) {
+      if ([...item.text].length !== 1 || !/[\u4e00-\u9fff]/.test(item.text)) continue;
+      const boost = this.userLexicon.getUnigramBoost(code, item.text);
+      const existing = out.find((c) => c.text === item.text);
+      if (existing) {
+        existing.score += boost;
+      } else {
+        out.push({ text: item.text, score: 11.5 + boost });
+      }
+    }
+
+    if (learned.length > 0) {
+      out.sort((a, b) => b.score - a.score);
+    }
+
     return out;
   }
 
@@ -278,9 +362,27 @@ export class JointDecoder {
         const term = homo.zh[i];
         if ([...term].length >= 2 && !seen.has(term)) {
           seen.add(term);
-          out.push({ text: term, score: 4.5 - i * 0.2 });
+          out.push({ text: term, score: 7.8 - i * 0.2 });
         }
       }
+    }
+
+    // Inject & boost user-learned phrase preferences
+    const expectedChars = code.length / 2;
+    const learned = this.userLexicon.getLearnedCandidates(code);
+    for (const item of learned) {
+      if ([...item.text].length !== expectedChars || !/^[\u4e00-\u9fff]+$/.test(item.text)) continue;
+      const boost = this.userLexicon.getUnigramBoost(code, item.text);
+      const existing = out.find((c) => c.text === item.text);
+      if (existing) {
+        existing.score += boost;
+      } else {
+        out.push({ text: item.text, score: 8.2 + boost });
+      }
+    }
+
+    if (learned.length > 0) {
+      out.sort((a, b) => b.score - a.score);
     }
 
     return out;
@@ -295,36 +397,57 @@ export class JointDecoder {
 
     const evenLen = len - (len % 2);
     const hasTrailingKey = len % 2 === 1;
+    const BEAM_WIDTH = 4;
+    const TOP_CANDS_PER_EDGE = 4;
 
-    interface DpNode {
+    interface BeamNode {
       score: number;
-      secondScore: number;
+      prevNode: BeamNode | null;
       prevPos: number;
       sliceRaw: string;
+      chosenText: string;
       cands: ScoredCandidate[];
       edgeScore: number;
       secondEdgeScore: number;
     }
 
-    const dp: Array<DpNode | null> = new Array(evenLen + 1).fill(null);
-    dp[0] = {
+    const beams: BeamNode[][] = Array.from({ length: evenLen + 1 }, () => []);
+    beams[0].push({
       score: 0,
-      secondScore: -Infinity,
+      prevNode: null,
       prevPos: -1,
       sliceRaw: '',
+      chosenText: '',
       cands: [],
       edgeScore: 0,
       secondEdgeScore: -Infinity,
+    });
+
+    const insertBeam = (targetPos: number, node: BeamNode): void => {
+      const bucket = beams[targetPos];
+      // Deduplicate by chosenText at the same position, keeping the highest score
+      const existingIdx = bucket.findIndex((b) => b.chosenText === node.chosenText);
+      if (existingIdx >= 0) {
+        if (node.score > bucket[existingIdx].score) {
+          bucket[existingIdx] = node;
+          bucket.sort((a, b) => b.score - a.score);
+        }
+        return;
+      }
+      bucket.push(node);
+      bucket.sort((a, b) => b.score - a.score);
+      if (bucket.length > BEAM_WIDTH) {
+        bucket.length = BEAM_WIDTH;
+      }
     };
 
     for (let pos = 0; pos < evenLen; pos += 2) {
-      const cur = dp[pos];
-      if (!cur) continue;
+      const curBeam = beams[pos];
+      if (curBeam.length === 0) continue;
 
       // 1. Single 2-key Xiaohe syllable
       const code2 = lower.slice(pos, pos + 2);
-      const charCands = this.getZhCharCandidates(code2);
-      let effectiveCharCands = charCands;
+      let effectiveCharCands = this.getZhCharCandidates(code2);
       if (effectiveCharCands.length === 0) {
         const pyFallback = XIAOHE_TO_PINYIN_MAP[code2]?.[0];
         if (pyFallback) {
@@ -332,33 +455,39 @@ export class JointDecoder {
         }
       }
       if (effectiveCharCands.length > 0) {
-        const joinPenalty = pos > 0 ? -1.5 : 0;
-        const edgeScore = effectiveCharCands[0].score - CHAR_BASELINE + joinPenalty;
-        const secondEdgeScore =
-          effectiveCharCands.length > 1
-            ? effectiveCharCands[1].score - CHAR_BASELINE + joinPenalty
-            : edgeScore - 8.0;
-        const nextScore = cur.score + edgeScore;
-        const existing = dp[pos + 2];
-        const candidateSecond = Math.max(
-          cur.secondScore + edgeScore,
-          cur.score + secondEdgeScore
-        );
-        if (!existing || nextScore > existing.score) {
-          const altScore = existing
-            ? Math.max(existing.score, candidateSecond)
-            : candidateSecond;
-          dp[pos + 2] = {
-            score: nextScore,
-            secondScore: altScore,
-            prevPos: pos,
-            sliceRaw: raw.slice(pos, pos + 2),
-            cands: effectiveCharCands,
-            edgeScore,
-            secondEdgeScore,
-          };
-        } else if (nextScore > existing.secondScore) {
-          existing.secondScore = nextScore;
+        const joinPenalty = pos > 0 ? -0.9 : 0;
+        const limit = Math.min(TOP_CANDS_PER_EDGE, effectiveCharCands.length);
+        for (const prev of curBeam) {
+          for (let ci = 0; ci < limit; ci++) {
+            const cand = effectiveCharCands[ci];
+            const bigramBonus = prev.chosenText
+              ? scoreChineseBigram(prev.chosenText, cand.text) +
+                this.userLexicon.getBigramBoost(prev.chosenText, code2, cand.text)
+              : 0;
+            const edgeScore = cand.score - CHAR_BASELINE + joinPenalty + bigramBonus;
+            // Compute best runner-up candidate score from the same edge for confidence margin
+            let secondEdgeScore = edgeScore - 8.0;
+            for (let cj = 0; cj < limit; cj++) {
+              if (cj === ci) continue;
+              const altCand = effectiveCharCands[cj];
+              const altBigram = prev.chosenText
+                ? scoreChineseBigram(prev.chosenText, altCand.text) +
+                  this.userLexicon.getBigramBoost(prev.chosenText, code2, altCand.text)
+                : 0;
+              const altScore = altCand.score - CHAR_BASELINE + joinPenalty + altBigram;
+              if (altScore > secondEdgeScore) secondEdgeScore = altScore;
+            }
+            insertBeam(pos + 2, {
+              score: prev.score + edgeScore,
+              prevNode: prev,
+              prevPos: pos,
+              sliceRaw: raw.slice(pos, pos + 2),
+              chosenText: cand.text,
+              cands: effectiveCharCands,
+              edgeScore,
+              secondEdgeScore,
+            });
+          }
         }
       }
 
@@ -371,71 +500,78 @@ export class JointDecoder {
 
         const charCount = edgeLen / 2;
         const bonus = (charCount - 2) * MULTI_CHAR_BONUS;
-        const edgeScore = phraseCands[0].score - PHRASE_BASELINE + bonus;
-        const secondEdgeScore =
-          phraseCands.length > 1
-            ? phraseCands[1].score - PHRASE_BASELINE + bonus
-            : edgeScore - 8.0;
-        const nextScore = cur.score + edgeScore;
-
+        const limit = Math.min(TOP_CANDS_PER_EDGE, phraseCands.length);
         const targetPos = pos + edgeLen;
-        const existing = dp[targetPos];
-        const candidateSecond = Math.max(
-          cur.secondScore + edgeScore,
-          cur.score + secondEdgeScore
-        );
-        if (!existing || nextScore > existing.score) {
-          const altScore = existing
-            ? Math.max(existing.score, candidateSecond)
-            : candidateSecond;
-          dp[targetPos] = {
-            score: nextScore,
-            secondScore: altScore,
-            prevPos: pos,
-            sliceRaw: raw.slice(pos, pos + edgeLen),
-            cands: phraseCands,
-            edgeScore,
-            secondEdgeScore,
-          };
-        } else if (nextScore > existing.secondScore) {
-          existing.secondScore = nextScore;
+
+        for (const prev of curBeam) {
+          for (let ci = 0; ci < limit; ci++) {
+            const cand = phraseCands[ci];
+            const bigramBonus = prev.chosenText
+              ? scoreChineseBigram(prev.chosenText, cand.text) +
+                this.userLexicon.getBigramBoost(prev.chosenText, phraseCode, cand.text)
+              : 0;
+            const edgeScore = cand.score - PHRASE_BASELINE + bonus + bigramBonus;
+            let secondEdgeScore = edgeScore - 8.0;
+            for (let cj = 0; cj < limit; cj++) {
+              if (cj === ci) continue;
+              const altCand = phraseCands[cj];
+              const altBigram = prev.chosenText
+                ? scoreChineseBigram(prev.chosenText, altCand.text) +
+                  this.userLexicon.getBigramBoost(prev.chosenText, phraseCode, altCand.text)
+                : 0;
+              const altScore = altCand.score - PHRASE_BASELINE + bonus + altBigram;
+              if (altScore > secondEdgeScore) secondEdgeScore = altScore;
+            }
+            insertBeam(targetPos, {
+              score: prev.score + edgeScore,
+              prevNode: prev,
+              prevPos: pos,
+              sliceRaw: raw.slice(pos, pos + edgeLen),
+              chosenText: cand.text,
+              cands: phraseCands,
+              edgeScore,
+              secondEdgeScore,
+            });
+          }
         }
       }
     }
 
-    const endNode = dp[evenLen];
-    if (!endNode) return null;
+    const endBeam = beams[evenLen];
+    if (endBeam.length === 0) return null;
+    const endNode = endBeam[0];
+    const endSecondScore = endBeam.length > 1 ? endBeam[1].score : -Infinity;
 
     // Backtrack optimal segmentation
-    const chain: DpNode[] = [];
-    let cursor = evenLen;
-    while (cursor > 0) {
-      const node = dp[cursor];
-      if (!node || node.prevPos < 0) return null;
-      chain.push(node);
-      cursor = node.prevPos;
+    const chain: BeamNode[] = [];
+    let cur: BeamNode | null = endNode;
+    while (cur && cur.prevPos >= 0) {
+      chain.push(cur);
+      cur = cur.prevNode;
     }
     chain.reverse();
+    if (chain.length === 0) return null;
 
     const segments: SegmentDraft[] = [];
     for (let i = 0; i < chain.length; i++) {
       const step = chain[i];
-      const top1 = step.cands[0];
       let stepSecond = step.secondEdgeScore;
-      // If a single whole-word edge beat a multi-step split at the final node, compare against split score
-      if (chain.length === 1 && endNode.secondScore > -Infinity) {
-        const splitMarginScore = endNode.secondScore;
-        if (splitMarginScore > stepSecond) {
-          stepSecond = splitMarginScore;
-        }
+      if (chain.length === 1 && endSecondScore > -Infinity && endSecondScore > stepSecond) {
+        stepSecond = endSecondScore;
       }
       const stepTopScore = chain.length === 1 ? endNode.score : step.edgeScore;
 
+      // Ensure the Viterbi-chosen candidate sits at index 0 of alternatives
+      const orderedAlts = [
+        step.chosenText,
+        ...step.cands.slice(0, 14).map((c) => c.text).filter((t) => t !== step.chosenText),
+      ];
+
       segments.push({
         raw: step.sliceRaw,
-        text: top1.text,
+        text: step.chosenText,
         lang: 'zh',
-        alternatives: step.cands.slice(0, 6).map((c) => c.text),
+        alternatives: orderedAlts,
         score: stepTopScore,
         secondScore: stepSecond,
         spaceBefore: i === 0 ? spaceBefore : false,
@@ -462,13 +598,39 @@ export class JointDecoder {
       lang: 'zh',
       totalScore,
       segments,
-      topTexts: chain.length === 1 ? chain[0].cands.slice(0, 4).map((c) => c.text) : [segments.map((s) => s.text).join('')],
+      topTexts:
+        chain.length === 1
+          ? segments[0].alternatives.slice(0, 4)
+          : [segments.map((s) => s.text).join('')],
     };
   }
 
   private buildEnglishHypothesis(word: WordItem): TokenHypothesis | null {
     const { raw, lower, spaceBefore, isTrailing } = word;
-    if (lower.length < 2) return null;
+
+    // Support common 1-letter English words ("i" / "I" / "a" / "A") so English sentences stay continuous
+    if (lower.length === 1) {
+      if (lower === 'i' || lower === 'a') {
+        const score = -2.2;
+        return {
+          lang: 'en',
+          totalScore: score,
+          segments: [
+            {
+              raw,
+              text: raw,
+              lang: 'en',
+              alternatives: lower === 'i' ? [raw, raw === 'i' ? 'I' : 'i'] : [raw],
+              score,
+              secondScore: score - 5.0,
+              spaceBefore,
+            },
+          ],
+          topTexts: [raw],
+        };
+      }
+      return null;
+    }
 
     const illegalXiaohe = hasIllegalXiaohePair(lower);
     const illegalBonus = illegalXiaohe ? ILLEGAL_XIAOHE_EN_BONUS : 0;
@@ -480,6 +642,14 @@ export class JointDecoder {
       if (!exact.isHotword && exact.word === exact.lower && raw !== lower) {
         // Preserve user's intentional capitalization on standard lowercase English words (e.g. "Hello")
         displayText = raw;
+      } else if (
+        isTrailing &&
+        exact.word === 'IDE' &&
+        raw === lower &&
+        this.spellChecker.isValidPrefix('idea')
+      ) {
+        // Avoid mid-word ALL-CAPS flicker while typing "idea" / "ideal"
+        displayText = raw;
       }
 
       const homo = BILINGUAL_HOMOGRAPHS[lower];
@@ -489,7 +659,6 @@ export class JointDecoder {
         alts.push(homo.en);
       }
 
-      // Check close distance-1 neighbors just in case user wants alternatives
       const near = this.spellChecker.suggest(lower, 1);
       for (const cand of near) {
         if (alts.length >= 4) break;
@@ -519,10 +688,11 @@ export class JointDecoder {
       };
     }
 
-    // 2. Live trailing English prefix while user is mid-word (e.g. "typescri", "gith")
+    // 2. Live trailing English prefix while user is mid-word (e.g. "th", "typescri", "gith", "goo")
     const isPrefix = this.spellChecker.isValidPrefix(lower);
     if (isTrailing && isPrefix) {
-      const score = LIVE_PREFIX_SCORE + (illegalXiaohe ? 1.5 : 0);
+      // Strong enough to stay English when preceded by English words ("i th", "a goo") without beating Chinese in zh context
+      const score = LIVE_PREFIX_SCORE + (illegalXiaohe ? 2.0 : 0.8);
       return {
         lang: 'en',
         totalScore: score,
@@ -541,36 +711,90 @@ export class JointDecoder {
       };
     }
 
-    // 3. SymSpell-style typo correction (edit distance <= 2)
-    const suggestions = this.spellChecker.suggest(lower, 2);
-    if (suggestions.length > 0) {
-      const best = suggestions[0];
-      const score =
-        best.freq - EN_BASELINE - best.distance * TYPO_PENALTY_PER_EDIT + illegalBonus;
-      const secondScore =
-        suggestions.length > 1
-          ? suggestions[1].freq -
-            EN_BASELINE -
-            suggestions[1].distance * TYPO_PENALTY_PER_EDIT +
-            illegalBonus
-          : score - 6.0;
-      const alts = suggestions.slice(0, 5).map((s) => s.word);
+    // 3. Conservative, desktop-grade typo correction:
+    // Only auto-replace high-confidence single-edit / single-transposition typos on words of length >= 5
+    // (never aggressively mutating short words, abbreviations, or arbitrary identifiers like a phone keyboard).
+    if (lower.length >= 5) {
+      const suggestions = this.spellChecker.suggest(lower, 2);
+      if (suggestions.length > 0) {
+        const best = suggestions[0];
+        const isHighConfidenceTypo =
+          best.distance === 1 || isSingleTransposition(lower, best.word.toLowerCase());
+        const allowAutoCorrect =
+          isHighConfidenceTypo && (!isTrailing || illegalXiaohe);
 
+        if (allowAutoCorrect) {
+          const score =
+            best.freq - EN_BASELINE - best.distance * TYPO_PENALTY_PER_EDIT + illegalBonus;
+          const secondScore =
+            suggestions.length > 1
+              ? suggestions[1].freq -
+                EN_BASELINE -
+                suggestions[1].distance * TYPO_PENALTY_PER_EDIT +
+                illegalBonus
+              : score - 6.0;
+          const alts = [best.word, ...suggestions.slice(1, 5).map((s) => s.word)];
+
+          return {
+            lang: 'en',
+            totalScore: score,
+            segments: [
+              {
+                raw,
+                text: best.word,
+                lang: 'en',
+                alternatives: alts,
+                score,
+                secondScore,
+                spaceBefore,
+              },
+            ],
+            topTexts: alts.slice(0, 3),
+          };
+        }
+
+        // Otherwise keep user's exact typed text and quietly offer suggestions in alternatives
+        if (illegalXiaohe) {
+          const score = LIVE_PREFIX_SCORE - 1.0 + illegalBonus;
+          const alts = [raw, ...suggestions.slice(0, 5).map((s) => s.word)];
+          return {
+            lang: 'en',
+            totalScore: score,
+            segments: [
+              {
+                raw,
+                text: raw,
+                lang: 'en',
+                alternatives: alts,
+                score,
+                secondScore: score - 0.8, // mark uncertain so spell-check underline appears gently
+                spaceBefore,
+              },
+            ],
+            topTexts: alts.slice(0, 3),
+          };
+        }
+      }
+    }
+
+    // Unknown illegal-Xiaohe English token (variable name, acronym, slang): keep exact raw as EN without rewriting
+    if (illegalXiaohe) {
+      const score = NON_TRAILING_RAW_PENALTY + illegalBonus;
       return {
         lang: 'en',
         totalScore: score,
         segments: [
           {
             raw,
-            text: best.word,
+            text: raw,
             lang: 'en',
-            alternatives: alts,
+            alternatives: [raw],
             score,
-            secondScore,
+            secondScore: score - 5.0,
             spaceBefore,
           },
         ],
-        topTexts: alts.slice(0, 3),
+        topTexts: [raw],
       };
     }
 
@@ -612,7 +836,12 @@ export class JointDecoder {
       if (prev && prev.seg.lang !== seg.lang && prev.seg.lang !== 'raw' && seg.lang !== 'raw') {
         switchPen = INTRA_SWITCH_PENALTY;
       }
-      const nextScore = (prev ? prev.score : 0) + edgeScore + switchPen;
+      const bigramBonus =
+        prev && prev.seg.lang === 'zh' && seg.lang === 'zh'
+          ? scoreChineseBigram(prev.seg.text, seg.text) +
+            this.userLexicon.getBigramBoost(prev.seg.text, seg.raw.toLowerCase(), seg.text)
+          : 0;
+      const nextScore = (prev ? prev.score : 0) + edgeScore + switchPen + bigramBonus;
       const existing = dp[toPos];
       if (!existing || nextScore > existing.score) {
         dp[toPos] = {
@@ -637,7 +866,7 @@ export class JointDecoder {
         if (edgeLen === 2) {
           const charCands = this.getZhCharCandidates(sub);
           if (charCands.length === 0) continue;
-          const joinPenalty = pos > 0 ? -1.5 : 0;
+          const joinPenalty = pos > 0 ? -0.9 : 0;
           const edgeScore = charCands[0].score - CHAR_BASELINE + joinPenalty;
           const secondEdgeScore =
             charCands.length > 1
@@ -650,7 +879,7 @@ export class JointDecoder {
               raw: raw.slice(pos, pos + 2),
               text: charCands[0].text,
               lang: 'zh',
-              alternatives: charCands.slice(0, 6).map((c) => c.text),
+              alternatives: charCands.slice(0, 12).map((c) => c.text),
               score: edgeScore,
               secondScore: secondEdgeScore,
               spaceBefore: pos === 0 ? spaceBefore : false,
@@ -674,7 +903,7 @@ export class JointDecoder {
               raw: raw.slice(pos, pos + edgeLen),
               text: phraseCands[0].text,
               lang: 'zh',
-              alternatives: phraseCands.slice(0, 6).map((c) => c.text),
+              alternatives: phraseCands.slice(0, 12).map((c) => c.text),
               score: edgeScore,
               secondScore: secondEdgeScore,
               spaceBefore: pos === 0 ? spaceBefore : false,
@@ -730,31 +959,36 @@ export class JointDecoder {
           continue;
         }
 
-        // Typo-corrected embedded English word (e.g. "raect" -> "React", "prosemiror" -> "ProseMirror")
-        if (edgeLen >= 4 && hasIllegalXiaohePair(sub)) {
-          const suggestions = this.spellChecker.suggest(sub, edgeLen >= 7 ? 2 : 1);
+        // Conservative typo-corrected embedded English word (single edit or transposition, len >= 5)
+        if (edgeLen >= 5 && hasIllegalXiaohePair(sub)) {
+          const suggestions = this.spellChecker.suggest(sub, 2);
           if (suggestions.length > 0 && suggestions[0].word.length >= 4) {
             const best = suggestions[0];
-            const edgeScore =
-              best.freq -
-              EN_BASELINE -
-              best.distance * TYPO_PENALTY_PER_EDIT +
-              ILLEGAL_XIAOHE_EN_BONUS +
-              (edgeLen >= 5 ? 1.2 : 0.3);
-            tryRelax(
-              pos,
-              pos + edgeLen,
-              {
-                raw: raw.slice(pos, pos + edgeLen),
-                text: best.word,
-                lang: 'en',
-                alternatives: suggestions.slice(0, 4).map((s) => s.word),
-                score: edgeScore,
-                secondScore: edgeScore - 4.0,
-                spaceBefore: pos === 0 ? spaceBefore : false,
-              },
-              edgeScore
-            );
+            if (
+              best.distance === 1 ||
+              isSingleTransposition(sub, best.word.toLowerCase())
+            ) {
+              const edgeScore =
+                best.freq -
+                EN_BASELINE -
+                best.distance * TYPO_PENALTY_PER_EDIT +
+                ILLEGAL_XIAOHE_EN_BONUS +
+                (edgeLen >= 5 ? 1.2 : 0.3);
+              tryRelax(
+                pos,
+                pos + edgeLen,
+                {
+                  raw: raw.slice(pos, pos + edgeLen),
+                  text: best.word,
+                  lang: 'en',
+                  alternatives: suggestions.slice(0, 4).map((s) => s.word),
+                  score: edgeScore,
+                  secondScore: edgeScore - 4.0,
+                  spaceBefore: pos === 0 ? spaceBefore : false,
+                },
+                edgeScore
+              );
+            }
           }
         }
       }
@@ -879,7 +1113,8 @@ export class JointDecoder {
       hypotheses.push(enHyp);
     }
 
-    if (!enHyp) {
+    const isExactEnglish = Boolean(this.spellChecker.lookupExact(lower));
+    if (!isExactEnglish) {
       const mixedHyp = this.solveMixedTokenHypothesis(word);
       if (mixedHyp) {
         hypotheses.push(mixedHyp);
@@ -1147,5 +1382,197 @@ export class JointDecoder {
     }
 
     return decoded;
+  }
+
+  /**
+   * Build a rich, deduplicated list of vertical candidate options mixing:
+   * 1. Direct phrase / word / bilingual alternatives for `segments[segIndex]`
+   * 2. Cross-boundary multi-char phrases combining adjacent Chinese segments
+   * 3. Single-char in-place splice candidates for the character under/before the caret
+   * 4. Raw keystroke fallback as the escape hatch at the bottom
+   */
+  getMixedCandidatesForClause(
+    segments: DecodedSegment[],
+    segIndex: number,
+    charOffsetInSeg = 0
+  ): ReselectOption[] {
+    const seg = segments[segIndex];
+    if (!seg) return [];
+
+    const options: ReselectOption[] = [];
+    const seen = new Set<string>();
+
+    const pushOpt = (opt: ReselectOption): void => {
+      const key = `${opt.startSegIndex}:${opt.endSegIndex}:${opt.replacementText}`;
+      if (!opt.replacementText || seen.has(key)) return;
+      seen.add(key);
+      options.push(opt);
+    };
+
+    const rawLower = seg.raw.toLowerCase();
+    const isZh = seg.lang === 'zh';
+    const segChars = [...seg.text];
+
+    const classifyKind = (text: string): ReselectOption['kind'] => {
+      if (text === seg.raw && seg.lang !== 'en') return 'raw';
+      if (/^[A-Za-z0-9_.-]+$/.test(text)) return 'en';
+      return [...text].length >= 2 ? 'phrase' : 'char';
+    };
+
+    // 0. Always put current text first
+    pushOpt({
+      text: seg.text,
+      replacementText: seg.text,
+      startSegIndex: segIndex,
+      endSegIndex: segIndex,
+      raw: seg.raw,
+      kind: classifyKind(seg.text),
+      learnRaw: seg.raw,
+      learnText: seg.text,
+    });
+
+    // 1. Collect direct phrase / char / bilingual alternatives for this segment
+    const directTexts: string[] = [];
+    for (const alt of seg.alternatives) {
+      if (alt && alt !== seg.text && alt !== seg.raw) {
+        directTexts.push(alt);
+      }
+    }
+    if (isZh && rawLower.length === 2) {
+      for (const c of this.getZhCharCandidates(rawLower).slice(0, 14)) {
+        if (!directTexts.includes(c.text) && c.text !== seg.text) {
+          directTexts.push(c.text);
+        }
+      }
+    } else if (isZh && rawLower.length >= 4 && rawLower.length % 2 === 0) {
+      for (const p of this.getZhPhraseCandidates(rawLower).slice(0, 14)) {
+        if (!directTexts.includes(p.text) && p.text !== seg.text) {
+          directTexts.push(p.text);
+        }
+      }
+    }
+
+    // 2. Collect cross-boundary phrase options (when caret is on a single char or short zh segment)
+    const crossPhraseOpts: ReselectOption[] = [];
+    const tryCrossSpan = (startIdx: number, endIdx: number): void => {
+      if (startIdx < 0 || endIdx >= segments.length || startIdx >= endIdx) return;
+      let combinedRaw = '';
+      for (let i = startIdx; i <= endIdx; i++) {
+        const s = segments[i];
+        if (!s || s.lang !== 'zh' || !/^[a-zA-Z]+$/.test(s.raw)) return;
+        combinedRaw += s.raw;
+      }
+      const lower = combinedRaw.toLowerCase();
+      if (lower.length < 4 || lower.length > 8 || lower.length % 2 !== 0) return;
+      const cands = this.getZhPhraseCandidates(lower);
+      for (const c of cands.slice(0, 6)) {
+        crossPhraseOpts.push({
+          text: c.text,
+          replacementText: c.text,
+          startSegIndex: startIdx,
+          endSegIndex: endIdx,
+          raw: combinedRaw,
+          kind: 'phrase',
+          learnRaw: combinedRaw,
+          learnText: c.text,
+          detail: '合并词组',
+        });
+      }
+    };
+
+    if (isZh) {
+      tryCrossSpan(segIndex, segIndex + 1);
+      tryCrossSpan(segIndex - 1, segIndex);
+      tryCrossSpan(segIndex - 1, segIndex + 1);
+    }
+
+    // 3. Collect single-char splice options when editing inside/at end of a multi-char zh segment
+    const charSpliceOpts: ReselectOption[] = [];
+    if (isZh && segChars.length >= 2 && seg.raw.length === segChars.length * 2) {
+      const chIdx =
+        charOffsetInSeg > 0
+          ? Math.min(charOffsetInSeg - 1, segChars.length - 1)
+          : 0;
+      const syl = rawLower.slice(chIdx * 2, chIdx * 2 + 2);
+      const charCands = this.getZhCharCandidates(syl);
+      const prefix = segChars.slice(0, chIdx).join('');
+      const suffix = segChars.slice(chIdx + 1).join('');
+      for (const c of charCands.slice(0, 10)) {
+        if (c.text === segChars[chIdx]) continue;
+        const spliced = `${prefix}${c.text}${suffix}`;
+        charSpliceOpts.push({
+          text: spliced,
+          replacementText: spliced,
+          startSegIndex: segIndex,
+          endSegIndex: segIndex,
+          raw: seg.raw,
+          kind: 'char',
+          learnRaw: seg.raw,
+          learnText: spliced,
+          detail: `改「${segChars[chIdx]}→${c.text}」`,
+        });
+      }
+    }
+
+    // 4. Interleave direct alternatives, cross-boundary phrases, and single-char splices cleanly
+    // Top 3 direct alternatives first
+    for (const t of directTexts.slice(0, 3)) {
+      pushOpt({
+        text: t,
+        replacementText: t,
+        startSegIndex: segIndex,
+        endSegIndex: segIndex,
+        raw: seg.raw,
+        kind: classifyKind(t),
+        learnRaw: seg.raw,
+        learnText: t,
+      });
+    }
+
+    // Top 3 cross-boundary phrases (great when a 2-char phrase was split into single chars)
+    for (const opt of crossPhraseOpts.slice(0, 3)) {
+      pushOpt(opt);
+    }
+
+    // Top 4 single-char splices (great when 1 char in a 2-char phrase like 单子->单字 needs fixing)
+    for (const opt of charSpliceOpts.slice(0, 4)) {
+      pushOpt(opt);
+    }
+
+    // Remaining direct alternatives, cross phrases, and char splices
+    for (const t of directTexts.slice(3)) {
+      pushOpt({
+        text: t,
+        replacementText: t,
+        startSegIndex: segIndex,
+        endSegIndex: segIndex,
+        raw: seg.raw,
+        kind: classifyKind(t),
+        learnRaw: seg.raw,
+        learnText: t,
+      });
+    }
+    for (const opt of crossPhraseOpts.slice(3)) {
+      pushOpt(opt);
+    }
+    for (const opt of charSpliceOpts.slice(4)) {
+      pushOpt(opt);
+    }
+
+    // 5. Escape hatch: raw keystroke string at the bottom
+    if (seg.raw && seg.raw !== seg.text) {
+      pushOpt({
+        text: seg.raw,
+        replacementText: seg.raw,
+        startSegIndex: segIndex,
+        endSegIndex: segIndex,
+        raw: seg.raw,
+        kind: 'raw',
+        learnRaw: seg.raw,
+        learnText: seg.raw,
+      });
+    }
+
+    return options.slice(0, 24);
   }
 }

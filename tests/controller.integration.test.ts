@@ -144,43 +144,109 @@ describe('VoidInputController end-to-end integration', () => {
     expect(input.value).toContain('我们');
   });
 
-  it('supports 1% post-hoc reselection on single-line input (ArrowDown) and preserves bare ArrowDown on multiline textarea', () => {
-    // 1. Single-line input: ArrowDown cycles candidate when caret rests inside uncertain token
-    const input = document.getElementById('single-input') as HTMLInputElement;
-    input.focus();
-    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
-
-    typeString(input, 'name');
-    const clause = controller.getActiveClause();
-    expect(clause).not.toBeNull();
-    const initialVal = input.value;
-
-    // Move caret inside the uncertain 'name' token
-    input.setSelectionRange(1, 1);
-    document.dispatchEvent(new Event('selectionchange'));
-    expect(controller.getReselectBar().isVisible()).toBe(true);
-
-    const downEv = fireKey(input, 'ArrowDown');
-    expect(downEv.defaultPrevented).toBe(true);
-    expect(input.value).not.toBe(initialVal);
-    expect(clause!.segments[0].userLocked).toBe(true);
-
-    // 2. Multiline textarea: bare ArrowDown is NEVER blocked; Alt+ArrowDown cycles candidate!
+  it('supports vertical live-preview reselection via ↑/↓, Esc cancel, auto-confirm on caret move away, and preserves bare ↑/↓ when menu is closed', () => {
     const area = document.getElementById('multi-area') as HTMLTextAreaElement;
     area.focus();
     area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
 
+    // When menu is closed, bare ArrowDown is NEVER blocked (preserves native multiline navigation)
     typeString(area, 'name');
+    const closedDown = fireKey(area, 'ArrowDown');
+    expect(closedDown.defaultPrevented).toBe(false);
+    expect(controller.getReselectBar().isVisible()).toBe(false);
+
     const initialAreaVal = area.value;
+
+    // Moving caret horizontally into the uncertain 'name' token auto-opens vertical candidate menu
     area.setSelectionRange(1, 1);
+    fireKey(area, 'ArrowLeft');
     document.dispatchEvent(new Event('selectionchange'));
     expect(controller.getReselectBar().isVisible()).toBe(true);
+    expect(controller.getReselectBar().getState().layout).toBe('vertical');
 
-    const bareDown = fireKey(area, 'ArrowDown');
-    expect(bareDown.defaultPrevented).toBe(false);
+    // Pressing bare ArrowDown previews the next candidate directly in the textarea
+    const previewDown = fireKey(area, 'ArrowDown');
+    expect(previewDown.defaultPrevented).toBe(true);
+    const previewedVal = area.value;
+    expect(previewedVal).not.toBe(initialAreaVal);
+    expect(controller.getReselectBar().isVisible()).toBe(true);
 
-    const altDown = fireKey(area, 'ArrowDown', { altKey: true });
-    expect(altDown.defaultPrevented).toBe(true);
-    expect(area.value).not.toBe(initialAreaVal);
+    // Pressing Esc cancels preview and reverts original text, closing menu
+    const escEv = fireKey(area, 'Escape');
+    expect(escEv.defaultPrevented).toBe(true);
+    expect(area.value).toBe(initialAreaVal);
+    expect(controller.getReselectBar().isVisible()).toBe(false);
+
+    // Re-open with Ctrl+Space, preview with ArrowDown, then move caret away with ArrowRight -> auto-confirms & locks!
+    area.setSelectionRange(1, 1);
+    const forceEv = fireKey(area, ' ', { ctrlKey: true, code: 'Space' });
+    expect(forceEv.defaultPrevented).toBe(true);
+    expect(controller.getReselectBar().isVisible()).toBe(true);
+
+    fireKey(area, 'ArrowDown');
+    const confirmedVal = area.value;
+    expect(confirmedVal).not.toBe(initialAreaVal);
+
+    const rightEv = fireKey(area, 'ArrowRight');
+    expect(rightEv.defaultPrevented).toBe(false); // ArrowRight is NEVER blocked!
+    expect(controller.getReselectBar().isVisible()).toBe(false);
+    expect(area.value).toBe(confirmedVal);
+
+    const clauses = controller.getTrackedClauses(area);
+    expect(clauses[0].segments[0].userLocked).toBe(true);
+  });
+
+  it('types full English sentences with visible spaces, zero caret jumps, and calm non-aggressive spell checking', () => {
+    const area = document.getElementById('multi-area') as HTMLTextAreaElement;
+    area.focus();
+    area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(area, 'i think this is a good idea');
+    expect(area.value).toBe('i think this is a good idea');
+    expect(area.selectionStart).toBe(area.value.length);
+
+    // Unknown identifiers / short tokens are NOT aggressively overwritten
+    area.value = '';
+    area.setSelectionRange(0, 0);
+    typeString(area, 'mycfg btn ctx ');
+    expect(area.value).toBe('mycfg btn ctx ');
+  });
+
+  it('keeps candidate history across multiple completed sentences (spell-check-like) and supports Ctrl+Space on high-confidence words', () => {
+    const area = document.getElementById('multi-area') as HTMLTextAreaElement;
+    area.focus();
+    area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // Sentence 1 (finished with period), then Sentence 2 (finished with period)
+    typeString(area, 'womf.');
+    typeString(area, 'nihc.');
+    expect(area.value).toBe('我们。你好。');
+    expect(controller.getTrackedClauses(area).length).toBe(2);
+
+    // High-confidence "我们" in sentence 1 does NOT auto-popup when moving caret onto it
+    area.setSelectionRange(1, 1);
+    fireKey(area, 'ArrowLeft');
+    document.dispatchEvent(new Event('selectionchange'));
+    expect(controller.getReselectBar().isVisible()).toBe(false);
+
+    // Pressing Ctrl+Space force-opens vertical candidate menu even on completed sentence 1!
+    const forceEv = fireKey(area, ' ', { ctrlKey: true, code: 'Space' });
+    expect(forceEv.defaultPrevented).toBe(true);
+    expect(controller.getReselectBar().isVisible()).toBe(true);
+    expect(controller.getReselectBar().getState().candidates.length).toBeGreaterThan(2);
+  });
+
+  it('decodes real-world Chinese sentences accurately and learns user corrections via UserLexicon', () => {
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input, 'xxhxxmbktjiu');
+    expect(input.value).toBe('下划线并弹出');
+
+    // User self-learning: record a manual preference and verify immediate boost on next decode
+    controller.getDecoder().recordUserSelection('uhpk', '上平');
+    const learnedSegs = controller.getDecoder().decodeClause([{ kind: 'word', raw: 'uhpk' }]);
+    expect(learnedSegs[0].text).toBe('上平');
   });
 });

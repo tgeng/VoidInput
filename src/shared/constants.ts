@@ -2,11 +2,13 @@ import type { VoidInputSettings } from './types';
 
 export const STORAGE_KEY_SETTINGS = 'voidinput:settings:v1';
 export const STORAGE_KEY_SITE_STATES = 'voidinput:siteStates:v1';
+export const STORAGE_KEY_USER_LEXICON = 'voidinput:userLexicon:v1';
 
 export const DEFAULT_SETTINGS: VoidInputSettings = {
   defaultActive: true,
   toggleHotkey: 'shift-tap',
-  secondaryHotkey: 'ctrl-space',
+  secondaryHotkey: 'alt-shift-v',
+  reselectHotkey: 'Ctrl+Space',
   caretIndicatorStyle: 'pill-dot',
   autoSpaceCjkLatin: true,
   autoPunctuation: true,

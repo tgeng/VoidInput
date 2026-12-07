@@ -423,20 +423,28 @@ export class CaretIndicator {
         position: fixed;
         top: 0;
         left: 0;
-        display: inline-block;
-        padding: 0 1px;
-        color: ${this.accentColor};
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 14px;
+        padding: 0 5px;
+        border-radius: 4px;
+        background: rgba(67, 56, 202, 0.94);
+        color: #ffffff;
+        border: 1px solid rgba(199, 210, 254, 0.85);
+        box-shadow: 0 2px 7px rgba(15, 23, 42, 0.28);
         opacity: 0;
         pointer-events: none;
         user-select: none;
         white-space: pre;
-        border-bottom: 1.5px dashed rgba(99, 102, 241, 0.65);
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-        font-size: 14px;
-        line-height: 1.2;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 13px;
+        font-weight: 600;
+        line-height: 1.3;
+        transition: opacity 70ms ease;
       }
       .vi-ghost[data-visible="true"] {
-        opacity: 0.62;
+        opacity: 0.98;
       }
     `;
 
