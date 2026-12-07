@@ -1,0 +1,698 @@
+import { createRequire } from 'node:module';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { pinyin, polyphonic, convert } from 'pinyin-pro';
+import {
+  pinyinSyllableToXiaohe,
+  pinyinListToXiaohe,
+  VALID_XIAOHE_CODES,
+} from '../src/core/xiaohe.ts';
+
+const require = createRequire(import.meta.url);
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const ROOT_DIR = resolve(__dirname, '..');
+const OUTPUT_PATH = resolve(ROOT_DIR, 'src/data/lexicon.generated.json');
+
+const BOOK_CHAR_TOTAL = 193504018;
+const MOVIE_CHAR_TOTAL = 46841097;
+const BOOK_WORD_TOTAL = 16560059569;
+const MOVIE_WORD_TOTAL = 33546516;
+
+const MAX_CHARS = 3500;
+const MAX_PHRASES = 18000;
+const MAX_ENGLISH = 12000;
+
+function round2(n) {
+  return Math.round(n * 100) / 100;
+}
+
+function shareToLogFreq(share) {
+  return round2(Math.log(share * 1e8 + 1));
+}
+
+function buildSimplifiedCharSet(dictEntries) {
+  const simpChars = new Set();
+  for (const entry of dictEntries) {
+    if (entry.simp) {
+      for (const ch of entry.simp) {
+        if (/^[\u4e00-\u9fff]$/.test(ch)) {
+          simpChars.add(ch);
+        }
+      }
+    }
+  }
+  return simpChars;
+}
+
+function normalizePinyinSyllable(rawPy) {
+  let norm = convert(rawPy, { format: 'toneNone' })
+    .trim()
+    .toLowerCase()
+    .replace(/ü/g, 'v')
+    .replace(/u:/g, 'v');
+  if (norm === 'ng' || norm === 'n' || norm === 'm') {
+    return 'en';
+  }
+  return norm;
+}
+
+function buildCharTable(simpChars, bookCharFreq, movieCharFreq, pinyinFreq) {
+  // Map single char -> Map<xiaoheCode, empiricalReadingWeight>
+  const pfMap = new Map();
+  for (const [key, rawCount] of Object.entries(pinyinFreq)) {
+    if (key.length < 2) continue;
+    const ch = key[0];
+    if (!simpChars.has(ch)) continue;
+    const rawPy = key.slice(1);
+    const norm = normalizePinyinSyllable(rawPy);
+    if (norm === 'r') continue; // erhua suffix, not standalone char reading
+    const code = pinyinSyllableToXiaohe(norm);
+    if (!code) continue;
+    const count = Number(rawCount) || 0;
+    if (count <= 0) continue;
+    let map = pfMap.get(ch);
+    if (!map) {
+      map = new Map();
+      pfMap.set(ch, map);
+    }
+    map.set(code, (map.get(code) || 0) + count);
+  }
+
+  // Combine book + movie char relative frequencies
+  const allCharKeys = new Set([
+    ...Object.keys(bookCharFreq),
+    ...Object.keys(movieCharFreq),
+  ]);
+  const rankedChars = [];
+  for (const ch of allCharKeys) {
+    if (!/^[\u4e00-\u9fff]$/.test(ch) || !simpChars.has(ch)) continue;
+    const bookCount = Number(bookCharFreq[ch]?.count || 0);
+    const movieCount = Number(movieCharFreq[ch]?.count || 0);
+    const share = 0.4 * (bookCount / BOOK_CHAR_TOTAL) + 0.6 * (movieCount / MOVIE_CHAR_TOTAL);
+    if (share > 0) {
+      rankedChars.push([ch, share]);
+    }
+  }
+  rankedChars.sort((a, b) => b[1] - a[1]);
+  const topChars = rankedChars.slice(0, MAX_CHARS);
+
+  // Colloquial secondary readings that improve real-world Shuangpin typing
+  const COLLOQUIAL_EXTRA_CODES = {
+    谁: [['uw', 0.15]], // shei alongside shui (uv)
+    嗯: [['en', 1.0]],  // en instead of ng
+    啥: [['ua', 1.0]],
+  };
+
+  const chars = {};
+  const addEntry = (code, ch, logFreq) => {
+    if (!chars[code]) chars[code] = [];
+    const existing = chars[code].find((item) => item[0] === ch);
+    if (existing) {
+      if (logFreq > existing[1]) existing[1] = logFreq;
+    } else {
+      chars[code].push([ch, logFreq]);
+    }
+  };
+
+  for (const [ch, share] of topChars) {
+    const empirical = pfMap.get(ch);
+    if (empirical && empirical.size > 0) {
+      let totalWeight = 0;
+      for (const w of empirical.values()) totalWeight += w;
+      const primary = pinyin(ch, { toneType: 'none', type: 'array', v: true })[0];
+      const primaryCode = primary ? pinyinSyllableToXiaohe(normalizePinyinSyllable(primary)) : null;
+      if (primaryCode && !empirical.has(primaryCode)) {
+        // Empirical classical/corpus table omitted the modern primary reading (e.g. 佛 fo, 嗨 hei)
+        empirical.set(primaryCode, totalWeight);
+        totalWeight *= 2;
+      }
+      for (const [code, w] of empirical.entries()) {
+        const weightedShare = share * (w / totalWeight);
+        addEntry(code, ch, shareToLogFreq(weightedShare));
+      }
+      if (COLLOQUIAL_EXTRA_CODES[ch]) {
+        for (const [extraCode, factor] of COLLOQUIAL_EXTRA_CODES[ch]) {
+          addEntry(extraCode, ch, shareToLogFreq(share * factor));
+        }
+      }
+    } else {
+      const primary = pinyin(ch, { toneType: 'none', type: 'array', v: true })[0];
+      const polyList = polyphonic(ch, { toneType: 'none', type: 'array', v: true })[0] || [];
+      const primaryCode = primary ? pinyinSyllableToXiaohe(normalizePinyinSyllable(primary)) : null;
+      const otherCodes = [];
+      for (const py of polyList) {
+        const c = pinyinSyllableToXiaohe(normalizePinyinSyllable(py));
+        if (c && c !== primaryCode && !otherCodes.includes(c)) {
+          otherCodes.push(c);
+        }
+      }
+      if (primaryCode) {
+        const primaryFactor = otherCodes.length > 0 ? 0.85 : 1.0;
+        addEntry(primaryCode, ch, shareToLogFreq(share * primaryFactor));
+        if (otherCodes.length > 0) {
+          const perOther = (0.15 * share) / otherCodes.length;
+          for (const oc of otherCodes) {
+            addEntry(oc, ch, shareToLogFreq(perOther));
+          }
+        }
+      } else if (COLLOQUIAL_EXTRA_CODES[ch]) {
+        for (const [extraCode, factor] of COLLOQUIAL_EXTRA_CODES[ch]) {
+          addEntry(extraCode, ch, shareToLogFreq(share * factor));
+        }
+      }
+    }
+  }
+
+  // Ensure every valid Xiaohe syllable has deterministic descending sort
+  for (const code of Object.keys(chars)) {
+    chars[code].sort((a, b) => b[1] - a[1]);
+  }
+  return chars;
+}
+
+// Curated modern Chinese tech / IME / daily conversational phrases (2..4 chars)
+// ensuring coverage even when absent from 2010 book/subtitle corpora.
+const CURATED_ZH_PHRASES = [
+  ['输入法', 1.8e-5],
+  ['浏览器', 1.8e-5],
+  ['程序员', 1.6e-5],
+  ['上下文', 1.5e-5],
+  ['不知道', 4.0e-5],
+  ['没关系', 3.0e-5],
+  ['没问题', 2.5e-5],
+  ['怎么样', 3.5e-5],
+  ['为什么', 5.0e-5],
+  ['是不是', 2.5e-5],
+  ['对不对', 1.5e-5],
+  ['有没有', 2.0e-5],
+  ['能不能', 2.0e-5],
+  ['好不好', 1.5e-5],
+  ['要不要', 1.5e-5],
+  ['差不多', 2.5e-5],
+  ['看起来', 1.8e-5],
+  ['说实话', 1.5e-5],
+  ['实际上', 1.5e-5],
+  ['大概率', 1.2e-5],
+  ['大模型', 1.8e-5],
+  ['智能体', 1.2e-5],
+  ['提示词', 1.2e-5],
+  ['知识库', 1.2e-5],
+  ['代码库', 1.2e-5],
+  ['工作区', 1.2e-5],
+  ['版本号', 1.0e-5],
+  ['依赖项', 1.0e-5],
+  ['快捷键', 1.5e-5],
+  ['输入框', 1.2e-5],
+  ['选词框', 1.2e-5],
+  ['候选框', 1.2e-5],
+  ['小鹤', 1.5e-5],
+  ['双拼', 1.5e-5],
+  ['混输', 1.5e-5],
+  ['忘筌', 1.2e-5],
+  ['开源', 1.8e-5],
+  ['后端', 1.8e-5],
+  ['前端', 1.8e-5],
+  ['插件', 1.8e-5],
+  ['扩展', 1.6e-5],
+  ['组件', 1.6e-5],
+  ['接口', 1.8e-5],
+  ['框架', 1.8e-5],
+  ['调试', 1.6e-5],
+  ['部署', 1.8e-5],
+  ['重构', 1.5e-5],
+  ['编译', 1.5e-5],
+  ['打包', 1.5e-5],
+  ['构建', 1.5e-5],
+  ['缓存', 1.5e-5],
+  ['并发', 1.5e-5],
+  ['异步', 1.5e-5],
+  ['线程', 1.4e-5],
+  ['协程', 1.2e-5],
+  ['内存', 1.6e-5],
+  ['性能', 1.6e-5],
+  ['延迟', 1.6e-5],
+  ['报错', 1.5e-5],
+  ['日志', 1.4e-5],
+  ['文档', 1.5e-5],
+  ['注释', 1.3e-5],
+  ['分支', 1.4e-5],
+  ['提交', 1.4e-5],
+  ['合并', 1.4e-5],
+  ['推送', 1.3e-5],
+  ['拉取', 1.2e-5],
+  ['仓库', 1.4e-5],
+  ['显卡', 1.3e-5],
+  ['算力', 1.3e-5],
+  ['向量', 1.2e-5],
+  ['语义', 1.4e-5],
+  ['微调', 1.2e-5],
+  ['推理', 1.4e-5],
+  ['光标', 1.2e-5],
+  ['你好', 3.0e-5],
+  ['谢谢', 5.0e-5],
+  ['好了', 2.5e-5],
+  ['重写', 1.2e-5],
+  ['中文', 1.8e-5],
+  ['英文', 1.6e-5],
+  ['写代码', 1.5e-5],
+];
+
+function buildPhraseTable(simpChars, bookWordFreq, movieWordFreq) {
+  const allWords = new Set([
+    ...Object.keys(bookWordFreq),
+    ...Object.keys(movieWordFreq),
+  ]);
+
+  const wordShareMap = new Map();
+  for (const word of allWords) {
+    if (word.length < 2 || word.length > 4) continue;
+    if (!/^[\u4e00-\u9fff]{2,4}$/.test(word)) continue;
+    let isSimp = true;
+    for (const ch of word) {
+      if (!simpChars.has(ch)) {
+        isSimp = false;
+        break;
+      }
+    }
+    if (!isSimp) continue;
+
+    const bookCount = Number(bookWordFreq[word]?.count || 0);
+    const movieCount = Number(movieWordFreq[word]?.count || 0);
+    const share = 0.4 * (bookCount / BOOK_WORD_TOTAL) + 0.6 * (movieCount / MOVIE_WORD_TOTAL);
+    if (share > 0) {
+      wordShareMap.set(word, share);
+    }
+  }
+
+  for (const [word, minShare] of CURATED_ZH_PHRASES) {
+    const existing = wordShareMap.get(word) || 0;
+    if (minShare > existing) {
+      wordShareMap.set(word, minShare);
+    }
+  }
+
+  const ranked = [...wordShareMap.entries()].sort((a, b) => b[1] - a[1]);
+  const topPhrases = ranked.slice(0, MAX_PHRASES);
+
+  // Also ensure curated phrases are always present even if ranked past cutoff
+  const topSet = new Set(topPhrases.map(([w]) => w));
+  for (const [word] of CURATED_ZH_PHRASES) {
+    if (!topSet.has(word) && wordShareMap.has(word)) {
+      topPhrases.push([word, wordShareMap.get(word)]);
+    }
+  }
+
+  const phrases = {};
+  for (const [word, share] of topPhrases) {
+    const syllables = pinyin(word, { toneType: 'none', type: 'array', v: true });
+    if (!syllables || syllables.length !== word.length) continue;
+    const normalized = syllables.map(normalizePinyinSyllable);
+    const code = pinyinListToXiaohe(normalized);
+    if (!code) continue;
+
+    const score = shareToLogFreq(share);
+    if (!phrases[code]) phrases[code] = [];
+    const existing = phrases[code].find((item) => item[0] === word);
+    if (existing) {
+      if (score > existing[1]) existing[1] = score;
+    } else {
+      phrases[code].push([word, score]);
+    }
+  }
+
+  for (const code of Object.keys(phrases)) {
+    phrases[code].sort((a, b) => b[1] - a[1]);
+    if (phrases[code].length > 12) {
+      phrases[code] = phrases[code].slice(0, 12);
+    }
+  }
+
+  return phrases;
+}
+
+// Curated ~150+ tech/programming words with canonical casing.
+// Note: 2-letter acronyms that collide with common Xiaohe codes (e.g. ts/js/ci/cd/pr)
+// are omitted here unless explicitly in BILINGUAL_HOMOGRAPHS (UI/AI) or illegal in Xiaohe (OS/IP/DB/ML/OK).
+const CURATED_TECH_WORDS = [
+  ['react', 'React', 10.6],
+  ['reactjs', 'React.js', 9.6],
+  ['typescript', 'TypeScript', 10.6],
+  ['javascript', 'JavaScript', 10.6],
+  ['prosemirror', 'ProseMirror', 10.2],
+  ['chrome', 'Chrome', 10.8],
+  ['chromium', 'Chromium', 9.8],
+  ['github', 'GitHub', 10.8],
+  ['gitlab', 'GitLab', 9.8],
+  ['bitbucket', 'Bitbucket', 9.4],
+  ['webgpu', 'WebGPU', 10.2],
+  ['webgl', 'WebGL', 9.8],
+  ['webassembly', 'WebAssembly', 9.8],
+  ['wasm', 'Wasm', 9.8],
+  ['webrtc', 'WebRTC', 9.8],
+  ['websocket', 'WebSocket', 9.8],
+  ['llm', 'LLM', 10.6],
+  ['llms', 'LLMs', 10.0],
+  ['slm', 'SLM', 9.8],
+  ['api', 'API', 11.2],
+  ['apis', 'APIs', 10.2],
+  ['pwa', 'PWA', 10.0],
+  ['ollama', 'Ollama', 10.2],
+  ['dom', 'DOM', 10.4],
+  ['shadowdom', 'ShadowDOM', 9.6],
+  ['docker', 'Docker', 10.6],
+  ['kubernetes', 'Kubernetes', 10.0],
+  ['python', 'Python', 10.6],
+  ['rust', 'Rust', 10.4],
+  ['linux', 'Linux', 10.6],
+  ['ubuntu', 'Ubuntu', 10.0],
+  ['debian', 'Debian', 9.6],
+  ['macos', 'macOS', 10.2],
+  ['ios', 'iOS', 10.2],
+  ['android', 'Android', 10.2],
+  ['windows', 'Windows', 10.4],
+  ['tailwind', 'Tailwind', 10.2],
+  ['tailwindcss', 'TailwindCSS', 9.8],
+  ['vscode', 'VSCode', 10.4],
+  ['nextjs', 'Next.js', 10.4],
+  ['nodejs', 'Node.js', 10.4],
+  ['vuejs', 'Vue.js', 9.8],
+  ['nuxtjs', 'Nuxt.js', 9.6],
+  ['vue', 'Vue', 10.2],
+  ['angular', 'Angular', 10.0],
+  ['svelte', 'Svelte', 10.0],
+  ['vite', 'Vite', 10.2],
+  ['vitest', 'Vitest', 10.2],
+  ['webpack', 'Webpack', 10.0],
+  ['esbuild', 'esbuild', 10.0],
+  ['rollup', 'Rollup', 9.6],
+  ['playwright', 'Playwright', 9.8],
+  ['jest', 'Jest', 9.8],
+  ['eslint', 'ESLint', 9.8],
+  ['prettier', 'Prettier', 9.8],
+  ['biome', 'Biome', 9.6],
+  ['tsconfig', 'tsconfig', 9.6],
+  ['npm', 'npm', 10.4],
+  ['pnpm', 'pnpm', 10.2],
+  ['yarn', 'yarn', 10.0],
+  ['bun', 'Bun', 9.8],
+  ['deno', 'Deno', 9.8],
+  ['cargo', 'Cargo', 9.8],
+  ['git', 'git', 10.6],
+  ['html', 'HTML', 10.6],
+  ['css', 'CSS', 10.6],
+  ['scss', 'SCSS', 9.6],
+  ['svg', 'SVG', 10.2],
+  ['json', 'JSON', 10.8],
+  ['yaml', 'YAML', 10.0],
+  ['toml', 'TOML', 9.6],
+  ['xml', 'XML', 10.0],
+  ['csv', 'CSV', 10.0],
+  ['sql', 'SQL', 10.6],
+  ['sqlite', 'SQLite', 10.0],
+  ['postgresql', 'PostgreSQL', 10.0],
+  ['postgres', 'Postgres', 10.0],
+  ['mysql', 'MySQL', 10.0],
+  ['mongodb', 'MongoDB', 10.0],
+  ['redis', 'Redis', 10.2],
+  ['prisma', 'Prisma', 9.8],
+  ['drizzle', 'Drizzle', 9.6],
+  ['graphql', 'GraphQL', 10.2],
+  ['grpc', 'gRPC', 9.8],
+  ['rest', 'REST', 10.0],
+  ['http', 'HTTP', 10.6],
+  ['https', 'HTTPS', 10.6],
+  ['url', 'URL', 10.8],
+  ['urls', 'URLs', 10.0],
+  ['uri', 'URI', 9.8],
+  ['dns', 'DNS', 10.2],
+  ['ssh', 'SSH', 10.4],
+  ['ssl', 'SSL', 10.0],
+  ['tls', 'TLS', 10.0],
+  ['tcp', 'TCP', 10.0],
+  ['udp', 'UDP', 9.8],
+  ['cdn', 'CDN', 10.0],
+  ['cors', 'CORS', 10.0],
+  ['oauth', 'OAuth', 10.0],
+  ['jwt', 'JWT', 10.2],
+  ['sdk', 'SDK', 10.4],
+  ['cli', 'CLI', 10.4],
+  ['ide', 'IDE', 10.4],
+  ['gui', 'GUI', 9.8],
+  ['ssr', 'SSR', 9.8],
+  ['spa', 'SPA', 9.8],
+  ['mvp', 'MVP', 10.0],
+  ['cpu', 'CPU', 10.4],
+  ['gpu', 'GPU', 10.6],
+  ['npu', 'NPU', 9.8],
+  ['vram', 'VRAM', 9.8],
+  ['cuda', 'CUDA', 10.0],
+  ['ssd', 'SSD', 10.0],
+  ['ram', 'RAM', 10.2],
+  ['aws', 'AWS', 10.4],
+  ['gcp', 'GCP', 10.0],
+  ['azure', 'Azure', 10.0],
+  ['vercel', 'Vercel', 10.0],
+  ['cloudflare', 'Cloudflare', 10.0],
+  ['supabase', 'Supabase', 9.8],
+  ['firebase', 'Firebase', 9.8],
+  ['nginx', 'Nginx', 10.0],
+  ['terraform', 'Terraform', 9.8],
+  ['openai', 'OpenAI', 10.6],
+  ['anthropic', 'Anthropic', 10.2],
+  ['claude', 'Claude', 10.4],
+  ['gemini', 'Gemini', 10.4],
+  ['gpt', 'GPT', 10.6],
+  ['deepmind', 'DeepMind', 10.0],
+  ['huggingface', 'HuggingFace', 9.8],
+  ['pytorch', 'PyTorch', 10.2],
+  ['tensorflow', 'TensorFlow', 10.0],
+  ['rag', 'RAG', 10.0],
+  ['lora', 'LoRA', 9.8],
+  ['nlp', 'NLP', 10.0],
+  ['golang', 'Golang', 10.0],
+  ['kotlin', 'Kotlin', 10.0],
+  ['swift', 'Swift', 10.0],
+  ['ruby', 'Ruby', 10.0],
+  ['php', 'PHP', 10.0],
+  ['scala', 'Scala', 9.6],
+  ['zig', 'Zig', 9.6],
+  ['bash', 'Bash', 10.0],
+  ['zsh', 'Zsh', 9.8],
+  ['vim', 'Vim', 10.0],
+  ['neovim', 'Neovim', 10.0],
+  ['figma', 'Figma', 10.2],
+  ['notion', 'Notion', 10.2],
+  ['slack', 'Slack', 10.2],
+  ['discord', 'Discord', 10.2],
+  ['linear', 'Linear', 10.0],
+  ['obsidian', 'Obsidian', 9.8],
+  ['markdown', 'Markdown', 10.2],
+  ['codemirror', 'CodeMirror', 9.8],
+  ['tiptap', 'Tiptap', 9.6],
+  ['monaco', 'Monaco', 9.8],
+  ['contenteditable', 'contentEditable', 9.8],
+  ['indexeddb', 'IndexedDB', 9.8],
+  ['localstorage', 'localStorage', 9.8],
+  ['serviceworker', 'ServiceWorker', 9.6],
+  ['devtools', 'DevTools', 10.0],
+  ['localhost', 'localhost', 10.4],
+  ['latency', 'latency', 10.2],
+  ['throughput', 'throughput', 9.8],
+  ['benchmark', 'benchmark', 10.0],
+  ['async', 'async', 10.4],
+  ['await', 'await', 10.4],
+  ['regex', 'regex', 10.2],
+  ['middleware', 'middleware', 10.0],
+  ['webhook', 'webhook', 10.0],
+  ['payload', 'payload', 10.0],
+  ['schema', 'schema', 10.2],
+  ['tokenizer', 'tokenizer', 9.8],
+  ['embedding', 'embedding', 10.0],
+  ['embeddings', 'embeddings', 9.8],
+  ['refactor', 'refactor', 10.0],
+  ['debugger', 'debugger', 9.8],
+  ['profiler', 'profiler', 9.6],
+  ['viewport', 'viewport', 9.8],
+  ['frontend', 'frontend', 10.2],
+  ['backend', 'backend', 10.2],
+  ['fullstack', 'fullstack', 9.8],
+  ['serverless', 'serverless', 9.8],
+  ['microservice', 'microservice', 9.6],
+  ['microservices', 'microservices', 9.6],
+  ['viterbi', 'Viterbi', 9.6],
+  ['symspell', 'SymSpell', 9.6],
+  ['shuangpin', 'Shuangpin', 9.6],
+  ['xiaohe', 'Xiaohe', 9.6],
+  ['pinyin', 'Pinyin', 9.8],
+  ['voidinput', 'VoidInput', 10.0],
+  ['node', 'node', 10.4],
+  ['code', 'code', 10.6],
+  ['data', 'data', 10.6],
+  ['mode', 'mode', 10.2],
+  ['page', 'page', 10.2],
+  ['path', 'path', 10.2],
+  ['role', 'role', 10.0],
+  ['rule', 'rule', 10.0],
+  // Safe 2-letter acronyms (illegal in Xiaohe or in BILINGUAL_HOMOGRAPHS)
+  ['ui', 'UI', 9.0],
+  ['ai', 'AI', 9.0],
+  ['os', 'OS', 10.0],
+  ['ip', 'IP', 10.0],
+  ['db', 'DB', 10.0],
+  ['ml', 'ML', 10.0],
+  ['pr', 'PR', 9.8],
+  ['vm', 'VM', 9.8],
+  ['qa', 'QA', 9.8],
+  ['ok', 'OK', 10.5],
+];
+
+// Proper nouns from SUBTLEX that legitimately retain capitalization
+const PROPER_CASE_OVERRIDES = new Map([
+  ['monday', 'Monday'],
+  ['tuesday', 'Tuesday'],
+  ['wednesday', 'Wednesday'],
+  ['thursday', 'Thursday'],
+  ['friday', 'Friday'],
+  ['saturday', 'Saturday'],
+  ['sunday', 'Sunday'],
+  ['january', 'January'],
+  ['february', 'February'],
+  ['march', 'March'],
+  ['april', 'April'],
+  ['june', 'June'],
+  ['july', 'July'],
+  ['august', 'August'],
+  ['september', 'September'],
+  ['october', 'October'],
+  ['november', 'November'],
+  ['december', 'December'],
+  ['english', 'English'],
+  ['chinese', 'Chinese'],
+  ['japanese', 'Japanese'],
+  ['korean', 'Korean'],
+  ['french', 'French'],
+  ['german', 'German'],
+  ['spanish', 'Spanish'],
+  ['america', 'America'],
+  ['american', 'American'],
+  ['china', 'China'],
+  ['japan', 'Japan'],
+  ['europe', 'Europe'],
+  ['london', 'London'],
+  ['paris', 'Paris'],
+  ['google', 'Google'],
+  ['apple', 'Apple'],
+  ['microsoft', 'Microsoft'],
+  ['amazon', 'Amazon'],
+  ['youtube', 'YouTube'],
+  ['twitter', 'Twitter'],
+  ['facebook', 'Facebook'],
+  ['wikipedia', 'Wikipedia'],
+  ['christmas', 'Christmas'],
+  ['usa', 'USA'],
+  ['nasa', 'NASA'],
+  ['fbi', 'FBI'],
+  ['cia', 'CIA'],
+  ['nyc', 'NYC'],
+  ['tv', 'TV'],
+  ['pdf', 'PDF'],
+  ['usb', 'USB'],
+  ['dvd', 'DVD'],
+  ['phd', 'PhD'],
+  ['ceo', 'CEO'],
+  ['cto', 'CTO'],
+  ['cfo', 'CFO'],
+]);
+
+const CONTRACTION_FRAGMENTS = new Set([
+  'll',
+  're',
+  've',
+  'don',
+  'didn',
+  'doesn',
+  'isn',
+  'aren',
+  'wasn',
+  'weren',
+  'hasn',
+  'haven',
+  'hadn',
+  'wouldn',
+  'couldn',
+  'shouldn',
+  'mustn',
+  'needn',
+  'shan',
+  'ain',
+]);
+
+function buildEnglishTable(subtlexEntries) {
+  let subtlexTotal = 0;
+  for (const entry of subtlexEntries) {
+    subtlexTotal += entry.count || 0;
+  }
+
+  const english = {};
+  let added = 0;
+  for (const entry of subtlexEntries) {
+    if (added >= MAX_ENGLISH) break;
+    const raw = entry.word;
+    if (!raw || raw.length < 2) continue;
+    if (!/^[a-zA-Z]+$/.test(raw)) continue;
+    const lower = raw.toLowerCase();
+    if (CONTRACTION_FRAGMENTS.has(lower)) continue;
+
+    const canonical = PROPER_CASE_OVERRIDES.get(lower) ?? lower;
+    const logFreq = shareToLogFreq(entry.count / subtlexTotal);
+    english[lower] = [canonical, logFreq];
+    added++;
+  }
+
+  for (const [lower, canonical, minScore] of CURATED_TECH_WORDS) {
+    const existing = english[lower];
+    const score = existing ? round2(Math.max(existing[1], minScore)) : minScore;
+    english[lower] = [canonical, score];
+  }
+
+  return english;
+}
+
+function main() {
+  const start = performance.now();
+
+  const dictEntries = require('chinese-lexicon/dictionary');
+  const bookCharFreq = require('chinese-lexicon/statistics/bookCharFrequency.js');
+  const movieCharFreq = require('chinese-lexicon/statistics/movieCharFrequency.js');
+  const { bookWordFrequencies } = require('chinese-lexicon/statistics/bookWordFrequency.js');
+  const { movieWordFrequencies } = require('chinese-lexicon/statistics/movieWordFrequency.js');
+  const pinyinFreq = require('chinese-lexicon/statistics/pinyinFrequency.js');
+  const subtlexEntries = require('subtlex-word-frequencies/index.json');
+
+  const simpChars = buildSimplifiedCharSet(dictEntries);
+  const chars = buildCharTable(simpChars, bookCharFreq, movieCharFreq, pinyinFreq);
+  const phrases = buildPhraseTable(simpChars, bookWordFrequencies, movieWordFrequencies);
+  const english = buildEnglishTable(subtlexEntries);
+
+  const lexicon = { chars, phrases, english };
+  const json = JSON.stringify(lexicon);
+
+  mkdirSync(dirname(OUTPUT_PATH), { recursive: true });
+  writeFileSync(OUTPUT_PATH, json, 'utf8');
+
+  const elapsedMs = Math.round(performance.now() - start);
+  const charEntries = Object.values(chars).reduce((sum, list) => sum + list.length, 0);
+  const phraseEntries = Object.values(phrases).reduce((sum, list) => sum + list.length, 0);
+  const enEntries = Object.keys(english).length;
+  const sizeKB = (Buffer.byteLength(json, 'utf8') / 1024).toFixed(1);
+
+  console.log(
+    `[build-lexicon] Built ${OUTPUT_PATH} (${sizeKB} KB) in ${elapsedMs}ms: ` +
+      `${Object.keys(chars).length} char keys (${charEntries} entries, ${VALID_XIAOHE_CODES.size} valid Xiaohe syllables), ` +
+      `${Object.keys(phrases).length} phrase keys (${phraseEntries} entries), ` +
+      `${enEntries} English entries.`
+  );
+}
+
+main();
