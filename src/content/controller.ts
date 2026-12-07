@@ -635,6 +635,11 @@ export class VoidInputController {
   };
 
   private readonly onKeyDown = (e: KeyboardEvent): void => {
+    // Never fight an active native OS IME composition (e.g. if user forgot to switch OS keyboard to ABC)
+    if (e.isComposing || e.keyCode === 229) {
+      return;
+    }
+
     const target = this.editorAdapter.isEditableElement(e.target)
       ? e.target
       : this.activeElement;

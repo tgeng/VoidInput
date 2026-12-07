@@ -168,7 +168,7 @@ describe('English & Typo Keystroke End-to-End Integration Suite', () => {
         textarea.value.length
       );
     }
-  }, 20_000);
+  }, 40_000);
 
   it('handles interactive Backspace self-correction cleanly during English typing', async () => {
     for (const tc of BACKSPACE_E2E_CASES) {
@@ -186,21 +186,21 @@ describe('English & Typo Keystroke End-to-End Integration Suite', () => {
       expect(textarea.value, `[${tc.id}]`).toBe(tc.expected);
       expect(textarea.selectionStart, `[${tc.id}] caret`).toBe(textarea.value.length);
     }
-  });
+  }, 20_000);
 
   it('maintains contenteditable parity on clean English sentences with zero scrambling', async () => {
     const sampleClean = ENGLISH_E2E_CASES.filter(
-      (c) => c.category === 'clean' && c.baselinePassing
-    ).slice(0, 6);
+      (c) => (c.category === 'clean' || c.category === 'technical-prose') && c.baselinePassing
+    ).slice(0, 10);
 
     for (const tc of sampleClean) {
       typeKeysOnContentEditable(contentEditable, tc.typed);
       await new Promise((r) => setTimeout(r, 35));
       expect(contentEditable.textContent, `[ce:${tc.id}]`).toBe(tc.expected);
     }
-  });
+  }, 20_000);
 
-  it('collects full benchmark telemetry across all 43 cases (caret integrity = 100%, optional report via EVAL_REPORT=1)', async () => {
+  it('collects full benchmark telemetry across all 95 cases (caret integrity = 100%, optional report via EVAL_REPORT=1)', async () => {
     const byCategory = new Map<
       EnglishCaseCategory,
       { total: number; passed: number; chineseHijacks: number; diffs: Array<{ id: string; typed: string; expected: string; actual: string }> }
@@ -266,5 +266,5 @@ describe('English & Typo Keystroke End-to-End Integration Suite', () => {
         `\nTOTAL: ${passedAll}/${totalAll} exact (${Math.round((passedAll / totalAll) * 100)}%), caret mismatches: ${caretMismatches}, Chinese hijacks on EN: ${hijacksAll}\n`
       );
     }
-  }, 20_000);
+  }, 40_000);
 });

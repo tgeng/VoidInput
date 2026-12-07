@@ -4,6 +4,11 @@ export type EnglishCaseCategory =
   | 'transposition'
   | 'missing-char'
   | 'extra-char'
+  | 'technical-prose'
+  | 'workplace-everyday'
+  | 'rare-word-protection'
+  | 'extended-typos'
+  | 'space-signal'
   | 'mixed-with-typos';
 
 export interface EnglishE2ECase {
@@ -332,7 +337,381 @@ export const ENGLISH_E2E_CASES: EnglishE2ECase[] = [
     baselinePassing: true,
   },
 
-  // === F. Mixed Chinese + English with Typos ===
+  // === F. Pure English Technical & Engineering Prose (12) ===
+  {
+    id: 'tech-01',
+    category: 'technical-prose',
+    typed: 'Please validate the database schema before deploying the migration.',
+    expected: 'Please validate the database schema before deploying the migration.',
+    baselinePassing: true,
+  },
+  {
+    id: 'tech-02',
+    category: 'technical-prose',
+    typed: 'Our asynchronous middleware makes every webhook endpoint idempotent.',
+    expected: 'Our asynchronous middleware makes every webhook endpoint idempotent.',
+    baselinePassing: true,
+  },
+  {
+    id: 'tech-03',
+    category: 'technical-prose',
+    typed: 'We migrated the monorepo to Kubernetes with automated rollback and telemetry.',
+    expected: 'We migrated the monorepo to Kubernetes with automated rollback and telemetry.',
+    baselinePassing: true,
+  },
+  {
+    id: 'tech-04',
+    category: 'technical-prose',
+    typed: 'Deterministic serialization avoids flaky benchmarks across distributed runtimes.',
+    expected: 'Deterministic serialization avoids flaky benchmarks across distributed runtimes.',
+    baselinePassing: true,
+  },
+  {
+    id: 'tech-05',
+    category: 'technical-prose',
+    typed: 'Add debouncing and pagination to eliminate rendering bottlenecks.',
+    expected: 'Add debouncing and pagination to eliminate rendering bottlenecks.',
+    baselinePassing: true,
+  },
+  {
+    id: 'tech-06',
+    category: 'technical-prose',
+    typed: 'After refactoring the codebase, observability and maintainability improved.',
+    expected: 'After refactoring the codebase, observability and maintainability improved.',
+    baselinePassing: true,
+  },
+  {
+    id: 'tech-07',
+    category: 'technical-prose',
+    typed: 'Quantization reduces memory footprint during local inference without hurting logits.',
+    expected: 'Quantization reduces memory footprint during local inference without hurting logits.',
+    baselinePassing: true,
+  },
+  {
+    id: 'tech-08',
+    category: 'technical-prose',
+    typed: 'Immutable snapshots and checksums protect persisted payloads from corruption.',
+    expected: 'Immutable snapshots and checksums protect persisted payloads from corruption.',
+    baselinePassing: true,
+  },
+  {
+    id: 'tech-09',
+    category: 'technical-prose',
+    typed: 'The orchestrator handles failover and autoscaling for stateless microservices.',
+    expected: 'The orchestrator handles failover and autoscaling for stateless microservices.',
+    baselinePassing: true,
+  },
+  {
+    id: 'tech-10',
+    category: 'technical-prose',
+    typed: 'Heuristics alone cannot prevent hallucinations, so we calibrate softmax confidence.',
+    expected: 'Heuristics alone cannot prevent hallucinations, so we calibrate softmax confidence.',
+    baselinePassing: true,
+  },
+  {
+    id: 'tech-11',
+    category: 'technical-prose',
+    typed: 'Deprecation warnings help downstream teams migrate away from legacy polyfills.',
+    expected: 'Deprecation warnings help downstream teams migrate away from legacy polyfills.',
+    baselinePassing: true,
+  },
+  {
+    id: 'tech-12',
+    category: 'technical-prose',
+    typed: 'Check the Dockerfile, lockfile, and changelog before cutting a prerelease.',
+    expected: 'Check the Dockerfile, lockfile, and changelog before cutting a prerelease.',
+    baselinePassing: true,
+  },
+
+  // === G. Pure English Workplace, Email & Everyday Writing (12) ===
+  {
+    id: 'work-01',
+    category: 'workplace-everyday',
+    typed: "I've shared the updated roadmap with all stakeholders before Monday's standup.",
+    expected: "I've shared the updated roadmap with all stakeholders before Monday's standup.",
+    baselinePassing: true,
+  },
+  {
+    id: 'work-02',
+    category: 'workplace-everyday',
+    typed: "They're streamlining onboarding workflows so new teammates can ramp up faster.",
+    expected: "They're streamlining onboarding workflows so new teammates can ramp up faster.",
+    baselinePassing: true,
+  },
+  {
+    id: 'work-03',
+    category: 'workplace-everyday',
+    typed: "It shouldn't take more than 15 minutes to review the quarterly deliverables.",
+    expected: "It shouldn't take more than 15 minutes to review the quarterly deliverables.",
+    baselinePassing: true,
+  },
+  {
+    id: 'work-04',
+    category: 'workplace-everyday',
+    typed: "Let's schedule a brief retrospective to discuss tradeoffs and key takeaways.",
+    expected: "Let's schedule a brief retrospective to discuss tradeoffs and key takeaways.",
+    baselinePassing: true,
+  },
+  {
+    id: 'work-05',
+    category: 'workplace-everyday',
+    typed: "That's a pragmatic mitigation plan; we can prioritize the remaining blockers tomorrow.",
+    expected: "That's a pragmatic mitigation plan; we can prioritize the remaining blockers tomorrow.",
+    baselinePassing: true,
+  },
+  {
+    id: 'work-06',
+    category: 'workplace-everyday',
+    typed: "He doesn't think the committee will reach a unanimous decision without more data.",
+    expected: "He doesn't think the committee will reach a unanimous decision without more data.",
+    baselinePassing: true,
+  },
+  {
+    id: 'work-07',
+    category: 'workplace-everyday',
+    typed: 'Can we accommodate both remote and hybrid coworkers for the afternoon workshop?',
+    expected: 'Can we accommodate both remote and hybrid coworkers for the afternoon workshop?',
+    baselinePassing: true,
+  },
+  {
+    id: 'work-08',
+    category: 'workplace-everyday',
+    typed: 'The postmortem highlighted several discrepancies in our incident triage playbook.',
+    expected: 'The postmortem highlighted several discrepancies in our incident triage playbook.',
+    baselinePassing: true,
+  },
+  {
+    id: 'work-09',
+    category: 'workplace-everyday',
+    typed: "What's the feasibility of reducing bureaucracy while keeping audit logs traceable?",
+    expected: "What's the feasibility of reducing bureaucracy while keeping audit logs traceable?",
+    baselinePassing: true,
+  },
+  {
+    id: 'work-10',
+    category: 'workplace-everyday',
+    typed: 'As an entrepreneur, she cares deeply about usability, accessibility, and ergonomics.',
+    expected: 'As an entrepreneur, she cares deeply about usability, accessibility, and ergonomics.',
+    baselinePassing: true,
+  },
+  {
+    id: 'work-11',
+    category: 'workplace-everyday',
+    typed: "We wouldn't ignore intermittent fluctuations in infrastructure uptime or latency.",
+    expected: "We wouldn't ignore intermittent fluctuations in infrastructure uptime or latency.",
+    baselinePassing: true,
+  },
+  {
+    id: 'work-12',
+    category: 'workplace-everyday',
+    typed: 'Please double-check the terminology in section 3 (pages 12-18) before publishing.',
+    expected: 'Please double-check the terminology in section 3 (pages 12-18) before publishing.',
+    baselinePassing: true,
+  },
+
+  // === H. Rare & Specialized Valid English Word Protection (8) ===
+  {
+    id: 'rare-01',
+    category: 'rare-word-protection',
+    typed: 'Each ephemeral container mounts a canonical read-only volume.',
+    expected: 'Each ephemeral container mounts a canonical read-only volume.',
+    baselinePassing: true,
+  },
+  {
+    id: 'rare-02',
+    category: 'rare-word-protection',
+    typed: 'Keep the schema separate from the color scheme on every line.',
+    expected: 'Keep the schema separate from the color scheme on every line.',
+    baselinePassing: true,
+  },
+  {
+    id: 'rare-03',
+    category: 'rare-word-protection',
+    typed: 'After recuperating from the outage, the team tightened security and kept striving.',
+    expected: 'After recuperating from the outage, the team tightened security and kept striving.',
+    baselinePassing: true,
+  },
+  {
+    id: 'rare-04',
+    category: 'rare-word-protection',
+    typed: 'These two modules are orthogonal, so decoupling them is straightforward.',
+    expected: 'These two modules are orthogonal, so decoupling them is straightforward.',
+    baselinePassing: true,
+  },
+  {
+    id: 'rare-05',
+    category: 'rare-word-protection',
+    typed: 'Provenance tracking guarantees reproducible reconciliation across heterogeneous nodes.',
+    expected: 'Provenance tracking guarantees reproducible reconciliation across heterogeneous nodes.',
+    baselinePassing: true,
+  },
+  {
+    id: 'rare-06',
+    category: 'rare-word-protection',
+    typed: 'Ubiquitous mobile devices changed how people write succinctly every day.',
+    expected: 'Ubiquitous mobile devices changed how people write succinctly every day.',
+    baselinePassing: true,
+  },
+  {
+    id: 'rare-07',
+    category: 'rare-word-protection',
+    typed: 'The scaffolding propagates invariants transitively through every subpackage.',
+    expected: 'The scaffolding propagates invariants transitively through every subpackage.',
+    baselinePassing: true,
+  },
+  {
+    id: 'rare-08',
+    category: 'rare-word-protection',
+    typed: 'Empirical ablation studies substantiate our claims without idiosyncratic caveats.',
+    expected: 'Empirical ablation studies substantiate our claims without idiosyncratic caveats.',
+    baselinePassing: true,
+  },
+
+  // === I. Extended Realistic English Typos (10) ===
+  {
+    id: 'etypo-01',
+    category: 'extended-typos',
+    typed: 'we will definately seperate these two files',
+    expected: 'we will definitely separate these two files',
+    baselinePassing: true,
+  },
+  {
+    id: 'etypo-02',
+    category: 'extended-typos',
+    typed: 'wait untill this wierd error disappears',
+    expected: 'wait until this weird error disappears',
+    baselinePassing: true,
+  },
+  {
+    id: 'etypo-03',
+    category: 'extended-typos',
+    typed: 'a sudden crash occured in the enviroment',
+    expected: 'a sudden crash occurred in the environment',
+    baselinePassing: true,
+  },
+  {
+    id: 'etypo-04',
+    category: 'extended-typos',
+    typed: 'this room can accomodate all guests',
+    expected: 'this room can accommodate all guests',
+    baselinePassing: true,
+  },
+  {
+    id: 'etypo-05',
+    category: 'extended-typos',
+    typed: 'it is necesary to make it availble today',
+    expected: 'it is necessary to make it available today',
+    baselinePassing: true,
+  },
+  {
+    id: 'etypo-06',
+    category: 'extended-typos',
+    typed: 'our asyncronous worker is determnistic',
+    expected: 'our asynchronous worker is deterministic',
+    baselinePassing: true,
+  },
+  {
+    id: 'etypo-07',
+    category: 'extended-typos',
+    typed: 'my freind is comming to the office soon',
+    expected: 'my friend is coming to the office soon',
+    baselinePassing: true,
+  },
+  {
+    id: 'etypo-08',
+    category: 'extended-typos',
+    typed: 'an independnt audit of goverment records',
+    expected: 'an independent audit of government records',
+    baselinePassing: true,
+  },
+  {
+    id: 'etypo-09',
+    category: 'extended-typos',
+    typed: 'great user experiance with zero friction',
+    expected: 'great user experience with zero friction',
+    baselinePassing: true,
+  },
+  {
+    id: 'etypo-10',
+    category: 'extended-typos',
+    typed: 'check the databse scheam and endponit',
+    expected: 'check the database schema and endpoint',
+    baselinePassing: true,
+  },
+
+  // === J. Space-Signaled Xiaohe-Colliding English Phrases (10) ===
+  {
+    id: 'space-01',
+    category: 'space-signal',
+    typed: 'name code',
+    expected: 'name code',
+    baselinePassing: true,
+  },
+  {
+    id: 'space-02',
+    category: 'space-signal',
+    typed: 'mode line',
+    expected: 'mode line',
+    baselinePassing: true,
+  },
+  {
+    id: 'space-03',
+    category: 'space-signal',
+    typed: 'path name',
+    expected: 'path name',
+    baselinePassing: true,
+  },
+  {
+    id: 'space-04',
+    category: 'space-signal',
+    typed: 'data lake',
+    expected: 'data lake',
+    baselinePassing: true,
+  },
+  {
+    id: 'space-05',
+    category: 'space-signal',
+    typed: 'go live',
+    expected: 'go live',
+    baselinePassing: true,
+  },
+  {
+    id: 'space-06',
+    category: 'space-signal',
+    typed: 'so so',
+    expected: 'so so',
+    baselinePassing: true,
+  },
+  {
+    id: 'space-07',
+    category: 'space-signal',
+    typed: 'he made me go home',
+    expected: 'he made me go home',
+    baselinePassing: true,
+  },
+  {
+    id: 'space-08',
+    category: 'space-signal',
+    typed: 'she gave me some lime',
+    expected: 'she gave me some lime',
+    baselinePassing: true,
+  },
+  {
+    id: 'space-09',
+    category: 'space-signal',
+    typed: 'he likes to bake cake at home',
+    expected: 'he likes to bake cake at home',
+    baselinePassing: true,
+  },
+  {
+    id: 'space-10',
+    category: 'space-signal',
+    typed: 'we need to move the base case to the top',
+    expected: 'we need to move the base case to the top',
+    baselinePassing: true,
+  },
+
+  // === K. Mixed Chinese + English with Typos ===
   {
     id: 'mixed-01',
     category: 'mixed-with-typos',
@@ -402,5 +781,46 @@ export const BACKSPACE_E2E_CASES: BackspaceE2ECase[] = [
       ...'my code',
     ],
     expected: 'check my code',
+  },
+  {
+    id: 'bs-05',
+    keys: [
+      ...'asynchronous ',
+      ...'midle',
+      '{Backspace}',
+      '{Backspace}',
+      ...'dleware',
+    ],
+    expected: 'asynchronous middleware',
+  },
+  {
+    id: 'bs-06',
+    keys: [
+      ...'update the schem',
+      '{Backspace}',
+      ...'ma file',
+    ],
+    expected: 'update the schema file',
+  },
+  {
+    id: 'bs-07',
+    keys: [
+      ..."don't forgte",
+      '{Backspace}',
+      '{Backspace}',
+      ...'et to save.',
+    ],
+    expected: "don't forget to save.",
+  },
+  {
+    id: 'bs-08',
+    keys: [
+      ...'deterministic ',
+      ...'benchmrk',
+      '{Backspace}',
+      '{Backspace}',
+      ...'ark results',
+    ],
+    expected: 'deterministic benchmark results',
   },
 ];

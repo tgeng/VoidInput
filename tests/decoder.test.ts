@@ -124,7 +124,7 @@ describe('EnglishSpellChecker, JointDecoder & renderSegmentsWithSpans', () => {
   it('has expected lexicon scale and curated tech casing', () => {
     expect(Object.keys(lexicon.chars).length).toBeGreaterThanOrEqual(390);
     expect(Object.keys(lexicon.phrases).length).toBeGreaterThanOrEqual(10000);
-    expect(Object.keys(lexicon.english).length).toBeGreaterThanOrEqual(12000);
+    expect(Object.keys(lexicon.english).length).toBeGreaterThanOrEqual(60000);
 
     expect(lexicon.english.react?.[0]).toBe('React');
     expect(lexicon.english.typescript?.[0]).toBe('TypeScript');
@@ -134,6 +134,21 @@ describe('EnglishSpellChecker, JointDecoder & renderSegmentsWithSpans', () => {
     expect(lexicon.english.nextjs?.[0]).toBe('Next.js');
     expect(lexicon.english.webgpu?.[0]).toBe('WebGPU');
     expect(lexicon.english.ollama?.[0]).toBe('Ollama');
+    expect(lexicon.english.schema?.[0]).toBe('schema');
+    expect(lexicon.english.idempotent?.[0]).toBe('idempotent');
+    expect(lexicon.english.terminology?.[0]).toBe('terminology');
+    // Subtitle typos must stay blocked from exact dictionary
+    expect(lexicon.english.untill).toBeUndefined();
+    expect(lexicon.english.wierd).toBeUndefined();
+
+    // Exact typed English words must never be polluted with unrelated edit-1 English words
+    const schemaSeg = decoder.decodeClause(tokenize('schema'))[0];
+    expect(schemaSeg.text).toBe('schema');
+    expect(schemaSeg.alternatives).not.toContain('scheme');
+
+    const lineSeg = decoder.decodeClause(tokenize('check line 42')).find((s) => s.raw === 'line')!;
+    expect(lineSeg.text).toBe('line');
+    expect(lineSeg.alternatives).not.toContain('like');
   });
 
   it('corrects transpositions and edit-distance <= 2 English typos', () => {

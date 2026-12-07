@@ -40,9 +40,17 @@ function cleanOptionsForSlot(seg: RescoreSegmentInput): string[] {
   const isHomograph = Boolean(BILINGUAL_HOMOGRAPHS[rawLower]);
   const deduped: string[] = [];
 
+  const isExactTypedEnglish =
+    seg.lang === 'en' && rawLower.length > 0 && rawLower === seg.text.toLowerCase();
+
   for (let i = 0; i < seg.alternatives.length; i++) {
     const alt = seg.alternatives[i];
     if (!alt || seen.has(alt)) continue;
+    // Never let Layer 2 replace an exact typed English dictionary word with a different English word
+    // (only keep the exact English word itself plus any CJK bilingual-homograph candidates).
+    if (isExactTypedEnglish && !CJK_RE.test(alt) && alt.toLowerCase() !== rawLower) {
+      continue;
+    }
     // Skip raw Xiaohe manual escape hatch at tail of Chinese segments so OpenJev scores real words only
     if (
       seg.lang === 'zh' &&

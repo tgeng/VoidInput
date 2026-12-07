@@ -21,7 +21,7 @@ const MOVIE_WORD_TOTAL = 33546516;
 
 const MAX_CHARS = 4000;
 const MAX_PHRASES = 42000;
-const MAX_ENGLISH = 25000;
+const MAX_ENGLISH = 62000;
 
 function round2(n) {
   return Math.round(n * 100) / 100;
@@ -985,7 +985,128 @@ const ALLOWED_TWO_LETTER_ENGLISH = new Set([
   'we',
 ]);
 
-function buildEnglishTable(subtlexEntries) {
+// Known misspellings that appear in movie subtitles and must never become exact matches
+const SUBTLEX_TYPO_BLOCKLIST = new Set([
+  'untill',
+  'wierd',
+  'definately',
+  'seperate',
+  'occured',
+  'recieve',
+  'becuase',
+  'freind',
+  'comming',
+  'goverment',
+  'enviroment',
+  'langauge',
+  'teh',
+  'wiht',
+  'shoud',
+  'diffrent',
+  'accomodate',
+  'necesary',
+  'experiance',
+  'availble',
+]);
+
+// Curated modern software, AI/ML, product, workplace & academic English vocabulary
+// that post-dates or is underrepresented in 2009 SUBTLEX movie subtitles.
+const CURATED_MODERN_ENGLISH = [
+  // Software engineering, systems, web & architecture
+  'schemas', 'endpoint', 'endpoints', 'webhooks', 'payloads', 'monorepo', 'monorepos',
+  'polyfill', 'polyfills', 'hydration', 'debounce', 'debounced', 'debouncing', 'throttling',
+  'pagination', 'paginated', 'refactoring', 'refactored', 'refactors', 'deprecated',
+  'deprecation', 'instantiate', 'instantiated', 'instantiation', 'serialization',
+  'deserialization', 'serialize', 'deserialize', 'polymorphism', 'encapsulation',
+  'concurrency', 'concurrent', 'asynchronous', 'synchronous', 'deterministic',
+  'nondeterministic', 'idempotent', 'idempotency', 'heuristic', 'heuristics',
+  'telemetry', 'observability', 'scalability', 'maintainability', 'interoperability',
+  'granularity', 'ephemeral', 'resilient', 'resilience', 'orchestrator', 'orchestration',
+  'containerize', 'containerized', 'dockerfile', 'helm', 'ansible', 'prometheus',
+  'grafana', 'kafka', 'elasticsearch', 'snowflake', 'databricks', 'langchain',
+  'openjev', 'quantization', 'quantized', 'finetune', 'finetuned', 'finetuning',
+  'inference', 'logits', 'softmax', 'backpropagation', 'transformers', 'hallucination',
+  'hallucinations', 'tokenization', 'tokenizers', 'autocomplete', 'autocorrect',
+  'autosave', 'autofill', 'backfill', 'backoff', 'hotfix', 'hotfixes', 'rollout',
+  'rollback', 'failover', 'sharding', 'benchmarking', 'benchmarks', 'bottlenecks',
+  'workaround', 'workarounds', 'boilerplate', 'codebase', 'codebases', 'changelog',
+  'changelogs', 'lockfile', 'monolith', 'composable', 'declarative', 'imperative',
+  'immutable', 'immutability', 'stateless', 'stateful', 'typecheck', 'typechecking',
+  'linter', 'linters', 'formatter', 'bundler', 'transpiler', 'runtime', 'runtimes',
+  'sandboxed', 'sandboxing', 'cryptographic', 'checksum', 'checksums', 'plaintext',
+  'ciphertext', 'passkey', 'passkeys', 'cronjob', 'daemons', 'stdout', 'stderr', 'stdin',
+  'symlink', 'symlinks', 'dotfiles', 'readme', 'roadmaps', 'backlog', 'standup',
+  'standups', 'retrospective', 'retrospectives', 'onboarding', 'offboarding',
+  'stakeholder', 'stakeholders', 'deliverable', 'deliverables', 'actionable',
+  'syncing', 'synced', 'unblock', 'unblocked', 'prioritize', 'prioritized',
+  'prioritization', 'deprioritize', 'workflow', 'workflows', 'playbook', 'playbooks',
+  'runbook', 'runbooks', 'postmortem', 'postmortems', 'mitigate', 'mitigated',
+  'mitigation', 'triage', 'triaged', 'triaging', 'takeaway', 'takeaways', 'tradeoff',
+  'tradeoffs', 'blocker', 'blockers', 'upskill', 'prototyping', 'wireframe',
+  'wireframes', 'mockup', 'mockups', 'usability', 'accessibility', 'localization',
+  'internationalization', 'breakpoints', 'flexbox', 'keyframes', 'popover', 'popovers',
+  'snackbar', 'breadcrumbs', 'checkbox', 'checkboxes', 'textarea', 'combobox', 'listbox',
+  'menubar', 'toolbar', 'statusbar', 'scrollbar', 'scrollbars', 'keystroke', 'keystrokes',
+  'hotkey', 'hotkeys', 'shortcuts', 'clipboard', 'typeahead', 'substring', 'substrings',
+  'wildcard', 'wildcards', 'delimiter', 'delimiters', 'whitespace', 'newline', 'newlines',
+  'unicode', 'ascii', 'emoji', 'emojis', 'frontmatter', 'permalink', 'permalinks',
+  'metadata', 'canonical', 'paradigms', 'ubiquitous', 'pragmatic', 'disambiguate',
+  'disambiguation', 'verbosity', 'ergonomic', 'ergonomics', 'frictionless', 'seamlessly',
+  'granular', 'holistic', 'ecosystem', 'ecosystems', 'cadence', 'misalignment', 'realign',
+  'incentivize', 'incentivized', 'baselines', 'ablation', 'holdout', 'dataset', 'datasets',
+  'corpora', 'lexicon', 'lexicons', 'bigram', 'bigrams', 'trigram', 'trigrams', 'unigram',
+  'unigrams', 'stochastic', 'bayesian', 'calibrated', 'calibration', 'overfit',
+  'overfitting', 'underfit', 'generalization', 'percentile', 'percentiles', 'histogram',
+  'histograms', 'dashboards', 'alerting', 'uptime', 'downtime', 'startups', 'cofounder',
+  'cofounders', 'freelancer', 'coworker', 'coworkers', 'teammate', 'teammates',
+  'mentorship', 'podcast', 'podcasts', 'newsletter', 'newsletters', 'webinar', 'webinars',
+  'livestream', 'screenshot', 'screenshots', 'screencast', 'algorithmic', 'curation',
+  'bookmarks', 'bookmarking', 'unsubscribe', 'unsubscribed', 'cherrypick', 'rebasing',
+  'worktree', 'worktrees', 'reflog', 'upstream', 'downstream', 'prerelease', 'semver',
+  'tarball', 'kubectl', 'sidecar', 'namespaces', 'replicas', 'autoscaling', 'autoscale',
+  'deadlocks', 'mutex', 'semaphore', 'coroutine', 'coroutines', 'goroutine', 'goroutines',
+  'destructuring', 'memoize', 'memoized', 'memoization', 'currying', 'functor',
+  'generics', 'tuple', 'tuples', 'enum', 'enums', 'struct', 'structs', 'mixin', 'mixins',
+  'metaprogramming', 'bytecode', 'rasterization', 'framebuffer', 'bitrate', 'framerate',
+  'hidpi', 'websockets', 'worklet', 'sessionstorage', 'turnstile', 'netlify',
+  'planetscale', 'upstash', 'posthog', 'datadog', 'pagerduty', 'airtable', 'webflow',
+  'substack', 'arxiv', 'pypi', 'duckdb', 'clickhouse', 'memcached', 'dynamodb',
+  'firestore', 'qdrant', 'pgvector', 'meilisearch', 'algolia', 'mistral', 'deepseek',
+  'qwen', 'llama', 'gemma', 'chatgpt', 'copilot', 'vllm', 'numpy', 'scipy', 'pandas',
+  'polars', 'matplotlib', 'jupyter', 'wandb', 'mlflow', 'parquet', 'jsonl', 'ndjson',
+  'restful', 'jsonrpc', 'base64', 'brotli', 'zstd',
+  // High-value formal / workplace / academic English
+  'accommodate', 'accommodation', 'bureaucracy', 'bureaucratic', 'entrepreneur',
+  'unanimous', 'terminology', 'traceable', 'conflate', 'conflated', 'caveats',
+  'decouple', 'decoupled', 'decoupling', 'delineate', 'delineated', 'discrepancy',
+  'discrepancies', 'empirical', 'empirically', 'erroneous', 'erroneously', 'exacerbate',
+  'exacerbated', 'extensible', 'extensibility', 'extrapolate', 'extrapolation',
+  'feasibility', 'fluctuate', 'fluctuation', 'fluctuations', 'heterogeneous',
+  'homogeneous', 'idiosyncratic', 'inadvertent', 'inadvertently', 'inconsistent',
+  'inconsistency', 'inconsistencies', 'incremental', 'incrementally', 'indispensable',
+  'inevitable', 'inevitably', 'infrastructure', 'inherent', 'inherently', 'initialize',
+  'initialized', 'initializing', 'initialization', 'intermittent', 'intermittently',
+  'interpolate', 'interpolation', 'intrinsic', 'intrinsically', 'invalidate',
+  'invalidated', 'invalidation', 'invariant', 'invariants', 'isomorphic', 'irrelevant',
+  'irrespective', 'lifecycle', 'lifecycles', 'malformed', 'nonblocking', 'orthogonal',
+  'orthogonality', 'parameterize', 'parameterized', 'performant', 'persisted',
+  'persistence', 'pluggable', 'predominant', 'predominantly', 'prerequisite',
+  'prerequisites', 'proactive', 'proactively', 'propagate', 'propagated', 'propagating',
+  'propagation', 'provenance', 'reconcile', 'reconciliation', 'recursively', 'redundancy',
+  'redundant', 'regression', 'regressions', 'remediate', 'remediation', 'reproducible',
+  'reproducibility', 'retroactive', 'retroactively', 'robustness', 'scaffolding',
+  'semantics', 'semantic', 'semantically', 'speculative', 'speculatively', 'streamline',
+  'streamlined', 'streamlining', 'subsequent', 'subsequently', 'substantiate', 'succinct',
+  'succinctly', 'supersede', 'superseded', 'syntactic', 'syntactically', 'taxonomy',
+  'transient', 'transitively', 'traversal', 'traverse', 'traversed', 'traversing',
+  'trivial', 'trivially', 'unambiguous', 'unambiguously', 'unbounded', 'unhandled',
+  'unidirectional', 'bidirectional', 'unintended', 'unpredictable', 'unresponsive',
+  'unstructured', 'untrusted', 'validate', 'validated', 'validating', 'validation',
+  'validator', 'validators', 'variadic', 'vectorized', 'verifiable', 'versatile',
+  'versatility', 'viability', 'volatility', 'vulnerability', 'vulnerabilities',
+];
+
+function buildEnglishTable(subtlexEntries, phrases) {
   let subtlexTotal = 0;
   for (const entry of subtlexEntries) {
     subtlexTotal += entry.count || 0;
@@ -995,17 +1116,35 @@ function buildEnglishTable(subtlexEntries) {
   let added = 0;
   for (const entry of subtlexEntries) {
     if (added >= MAX_ENGLISH) break;
+    if ((entry.count || 0) < 2) continue;
     const raw = entry.word;
     if (!raw || raw.length < 2) continue;
     if (!/^[a-zA-Z]+$/.test(raw)) continue;
     const lower = raw.toLowerCase();
     if (CONTRACTION_FRAGMENTS.has(lower)) continue;
+    if (SUBTLEX_TYPO_BLOCKLIST.has(lower)) continue;
     if (lower.length === 2 && !ALLOWED_TWO_LETTER_ENGLISH.has(lower)) continue;
+    // Guard against obscure low-frequency 4-letter subtitle words colliding with common 2-char Chinese Xiaohe phrases
+    // (e.g. "bung"=不能, "vill"=质量, "ziti"=字体, "haha"=哈哈, "yule"=娱乐)
+    if (lower.length === 4 && entry.count < 25 && phrases[lower]?.[0]?.[1] >= 7.0) {
+      continue;
+    }
 
     const canonical = PROPER_CASE_OVERRIDES.get(lower) ?? lower;
     const logFreq = shareToLogFreq(entry.count / subtlexTotal);
     english[lower] = [canonical, logFreq];
     added++;
+  }
+
+  for (const word of CURATED_MODERN_ENGLISH) {
+    const lower = word.toLowerCase();
+    const existing = english[lower];
+    const minScore = 8.4;
+    if (!existing) {
+      english[lower] = [lower, minScore];
+    } else if (existing[1] < minScore) {
+      english[lower] = [existing[0], minScore];
+    }
   }
 
   for (const [lower, canonical, minScore] of CURATED_TECH_WORDS) {
@@ -1031,7 +1170,7 @@ function main() {
   const simpChars = buildSimplifiedCharSet(dictEntries);
   const chars = buildCharTable(simpChars, bookCharFreq, movieCharFreq, pinyinFreq);
   const phrases = buildPhraseTable(simpChars, bookWordFrequencies, movieWordFrequencies);
-  const english = buildEnglishTable(subtlexEntries);
+  const english = buildEnglishTable(subtlexEntries, phrases);
 
   const lexicon = { chars, phrases, english };
   const json = JSON.stringify(lexicon);

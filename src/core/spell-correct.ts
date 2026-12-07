@@ -109,7 +109,7 @@ export class EnglishSpellChecker {
   private readonly entries: LexiconWordEntry[] = [];
   private readonly exactMap = new Map<string, number>();
   private readonly deleteIndex = new Map<string, number[]>();
-  private readonly prefixSet = new Set<string>();
+  private readonly sortedLowers: string[] = [];
 
   private readonly hotwordMap = new Map<string, LexiconWordEntry>();
   private readonly hotwordDeleteIndex = new Map<string, string[]>();
@@ -123,24 +123,32 @@ export class EnglishSpellChecker {
       const [word, freq] = value;
       this.entries.push({ lower, word, freq });
       this.exactMap.set(lower, id);
+      this.sortedLowers.push(lower);
 
-      for (let k = 1; k <= lower.length; k++) {
-        this.prefixSet.add(lower.slice(0, k));
-      }
-
-      const maxDel = lower.length <= 3 ? 1 : 2;
-      const deletes = generateDeletes(lower, maxDel);
-      for (const del of deletes) {
-        let bucket = this.deleteIndex.get(del);
-        if (!bucket) {
-          bucket = [];
-          this.deleteIndex.set(del, bucket);
+      // Tiered SymSpell indexing:
+      // - All 60k+ words get O(1) exact lookup and O(log N) prefix protection so valid rare words are never mangled.
+      // - Top common & curated modern/tech words (freq >= 7.2) get full edit-distance-2 typo correction.
+      // - Mid-frequency words (3.8 <= freq < 7.2) get fast edit-distance-1 typo correction
+      //   (which covers single insertions, deletions, substitutions, AND adjacent transpositions!).
+      // - Tail specialized words (freq < 3.8) stay exact/prefix-only so typos never jump to obscure words.
+      const maxDel =
+        freq >= 7.2 ? (lower.length <= 3 ? 1 : 2) : freq >= 3.8 ? 1 : 0;
+      if (maxDel > 0) {
+        const deletes = generateDeletes(lower, maxDel);
+        for (const del of deletes) {
+          let bucket = this.deleteIndex.get(del);
+          if (!bucket) {
+            bucket = [];
+            this.deleteIndex.set(del, bucket);
+          }
+          bucket.push(id);
         }
-        bucket.push(id);
       }
 
       id++;
     }
+
+    this.sortedLowers.sort();
   }
 
   lookupExact(word: string): SpellCandidate | null {
@@ -178,7 +186,20 @@ export class EnglishSpellChecker {
   isValidPrefix(prefix: string): boolean {
     const lower = prefix.toLowerCase();
     if (!lower) return false;
-    return this.hotwordPrefixSet.has(lower) || this.prefixSet.has(lower);
+    if (this.hotwordPrefixSet.has(lower)) return true;
+
+    const arr = this.sortedLowers;
+    let lo = 0;
+    let hi = arr.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (arr[mid] < lower) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return lo < arr.length && arr[lo].startsWith(lower);
   }
 
   addHotwords(enMap: Record<string, string>): void {

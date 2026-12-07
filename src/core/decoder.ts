@@ -63,7 +63,9 @@ const UNMATCHED_RAW_SCORE = -25.0;
 const TYPO_PENALTY_PER_EDIT = 6.0;
 
 const ZH_SAME_LANG_BONUS = 2.6;
+const ZH_SPACE_SAME_LANG_PENALTY = -1.6;
 const EN_SAME_LANG_BONUS = 2.4;
+const EN_SPACE_SAME_LANG_BONUS = 4.2;
 const SWITCH_LANG_PENALTY = -2.5;
 const MARGIN_UNCERTAIN_THRESHOLD = 1.6;
 
@@ -706,16 +708,9 @@ export class JointDecoder {
         alts.push(homo.en);
       }
 
-      const near = this.spellChecker.suggest(lower, 1);
-      for (const cand of near) {
-        if (alts.length >= 4) break;
-        if (!alts.includes(cand.word)) alts.push(cand.word);
-      }
-
-      const secondScore =
-        near.length > 1
-          ? near[1].freq - EN_BASELINE - near[1].distance * TYPO_PENALTY_PER_EDIT + illegalBonus
-          : score - 6.0;
+      // Exact English dictionary matches are high-confidence as typed; do NOT pollute alternatives
+      // with unrelated edit-1 English neighbors (e.g. "schema"->"scheme", "line"->"like").
+      const secondScore = score - 6.0;
 
       return {
         lang: 'en',
@@ -810,7 +805,8 @@ export class JointDecoder {
         const hasTripleRepeat = /(.)\1\1/.test(lower);
         const isHighConfidenceTypo = best.distance === 1 || isTransposition;
         const allowAutoCorrect =
-          isHighConfidenceTypo && (!isTrailing || illegalXiaohe || preferEnglish || hasTripleRepeat);
+          isHighConfidenceTypo &&
+          (!isTrailing || illegalXiaohe || preferEnglish || hasTripleRepeat || lower.length >= 6);
 
         if (allowAutoCorrect) {
           const effDist = isTransposition ? 1 : best.distance;
@@ -1306,10 +1302,32 @@ export class JointDecoder {
     return hypotheses;
   }
 
-  private transitionScore(prevLang: SegmentLang, curLang: SegmentLang): number {
+  private transitionScore(
+    prevHyp: TokenHypothesis | SegmentLang,
+    curHyp: TokenHypothesis | SegmentLang,
+    spaceBefore = false,
+    allStrongEnSpaced = false
+  ): number {
+    const prevLang = typeof prevHyp === 'string' ? prevHyp : prevHyp.lang;
+    const curLang = typeof curHyp === 'string' ? curHyp : curHyp.lang;
     if (prevLang === 'raw' || curLang === 'raw') return 0;
+
     if (prevLang === curLang) {
-      return curLang === 'zh' ? ZH_SAME_LANG_BONUS : EN_SAME_LANG_BONUS;
+      if (curLang === 'en') {
+        const bothStrongEn =
+          typeof prevHyp !== 'string' &&
+          typeof curHyp !== 'string' &&
+          Boolean(prevHyp.strongEn && curHyp.strongEn);
+        if (spaceBefore && allStrongEnSpaced && bothStrongEn) {
+          return EN_SPACE_SAME_LANG_BONUS;
+        }
+        return EN_SAME_LANG_BONUS;
+      }
+      // In VoidInput, Chinese flows continuously without Space. When a spaced multi-word clause
+      // consists entirely of valid English words (e.g. "name code", "path name", "he made me"),
+      // explicit Spaces strongly penalize accidental `zh [Space] zh` parses; in mixed clauses
+      // containing Chinese-only tokens (e.g. "womf he raect"), keep normal Chinese continuity.
+      return spaceBefore && allStrongEnSpaced ? ZH_SPACE_SAME_LANG_PENALTY : ZH_SAME_LANG_BONUS;
     }
     return SWITCH_LANG_PENALTY;
   }
@@ -1356,6 +1374,15 @@ export class JointDecoder {
       this.buildTokenHypotheses(w, preferEnglish && idx === 0)
     );
 
+    // Space-rhythm English signal: Chinese typing in VoidInput does not use Space between words.
+    // When a clause has >= 2 space-separated words and EVERY word has a strong English match
+    // (exact word, high-confidence typo fix, or ASCII-glued English), Spaces strongly signal English.
+    const hasInterWordSpace = wordItems.some((w, idx) => idx > 0 && w.spaceBefore);
+    const allStrongEnSpaced =
+      wordItems.length >= 2 &&
+      hasInterWordSpace &&
+      wordHypotheses.every((hyps) => hyps.some((h) => h.lang === 'en' && h.strongEn));
+
     // Clause-level Viterbi across wordItems
     const chosenHypotheses: TokenHypothesis[] = new Array(wordItems.length);
     const runnerUpEffectiveScores: number[] = new Array(wordItems.length).fill(-Infinity);
@@ -1371,15 +1398,23 @@ export class JointDecoder {
 
         if (t === 0) {
           for (let h = 0; h < hyps.length; h++) {
-            const startBias = preferEnglish ? this.transitionScore('en', hyps[h].lang) : 0;
+            const startBias = preferEnglish
+              ? this.transitionScore('en', hyps[h], wordItems[t].spaceBefore, allStrongEnSpaced)
+              : 0;
             curScores[h] = hyps[h].totalScore + startBias;
           }
         } else {
           const prevHyps = wordHypotheses[t - 1];
           const prevScores = scores[t - 1];
+          const hasSpaceBetween = wordItems[t].spaceBefore;
           for (let h = 0; h < hyps.length; h++) {
             for (let p = 0; p < prevHyps.length; p++) {
-              const trans = this.transitionScore(prevHyps[p].lang, hyps[h].lang);
+              const trans = this.transitionScore(
+                prevHyps[p],
+                hyps[h],
+                hasSpaceBetween,
+                allStrongEnSpaced
+              );
               const candidate = prevScores[p] + trans + hyps[h].totalScore;
               if (candidate > curScores[h]) {
                 curScores[h] = candidate;
@@ -1419,14 +1454,16 @@ export class JointDecoder {
           if (h === winIdx) continue;
           let eff = hyps[h].totalScore - hyps[winIdx].totalScore;
           if (t > 0) {
+            const leftSpace = wordItems[t].spaceBefore;
             eff +=
-              this.transitionScore(chosenHypotheses[t - 1].lang, hyps[h].lang) -
-              this.transitionScore(chosenHypotheses[t - 1].lang, hyps[winIdx].lang);
+              this.transitionScore(chosenHypotheses[t - 1], hyps[h], leftSpace, allStrongEnSpaced) -
+              this.transitionScore(chosenHypotheses[t - 1], hyps[winIdx], leftSpace, allStrongEnSpaced);
           }
           if (t + 1 < wordItems.length) {
+            const rightSpace = wordItems[t + 1].spaceBefore;
             eff +=
-              this.transitionScore(hyps[h].lang, chosenHypotheses[t + 1].lang) -
-              this.transitionScore(hyps[winIdx].lang, chosenHypotheses[t + 1].lang);
+              this.transitionScore(hyps[h], chosenHypotheses[t + 1], rightSpace, allStrongEnSpaced) -
+              this.transitionScore(hyps[winIdx], chosenHypotheses[t + 1], rightSpace, allStrongEnSpaced);
           }
           const otherAbs = chosenHypotheses[t].totalScore + eff;
           if (otherAbs > bestOther) bestOther = otherAbs;
