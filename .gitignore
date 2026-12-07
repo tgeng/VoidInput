@@ -4,3 +4,5 @@ src/data/lexicon.generated.json
 public/icons/*.png
 *.log
 .DS_Store
+__pycache__/
+*.pyc

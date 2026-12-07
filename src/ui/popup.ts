@@ -47,6 +47,8 @@ function formatBackendName(name?: string): string {
   switch (name) {
     case 'chrome-builtin':
       return 'Gemini Nano';
+    case 'openjev':
+      return '本地 OpenJev';
     case 'ollama':
       return '本地 Ollama';
     case 'heuristic':
@@ -123,6 +125,9 @@ function renderBackendHealth(health: BackendHealthStatus, settings: VoidInputSet
   if (preferred === 'chrome-builtin') {
     backendDotEl.dataset.state = health.chromeBuiltinAvailable ? 'ok' : 'warn';
     backendDetailEl.textContent = health.chromeBuiltinDetail || 'Chrome 内置 AI';
+  } else if (preferred === 'openjev') {
+    backendDotEl.dataset.state = health.openjevReachable ? 'ok' : 'warn';
+    backendDetailEl.textContent = health.openjevDetail || settings.openjevModel;
   } else if (preferred === 'ollama') {
     backendDotEl.dataset.state = health.ollamaReachable ? 'ok' : 'warn';
     backendDetailEl.textContent = health.ollamaDetail || settings.ollamaModel;
@@ -183,6 +188,8 @@ async function initPopup(): Promise<void> {
       payload: {
         ollamaUrl: settings.ollamaUrl,
         ollamaModel: settings.ollamaModel,
+        openjevUrl: settings.openjevUrl,
+        openjevModel: settings.openjevModel,
       },
     });
     renderBackendHealth(health, settings);

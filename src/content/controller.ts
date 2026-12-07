@@ -1232,6 +1232,22 @@ export class VoidInputController {
     this.editorAdapter.updateUncertainHighlights(el, ranges);
   }
 
+  private clauseHasLayer2Targets(clause: ActiveClause): boolean {
+    if (this.settings.aiBackend === 'openjev') {
+      return clause.segments.some(
+        (s) =>
+          !s.userLocked &&
+          s.lang !== 'punct' &&
+          s.lang !== 'raw' &&
+          s.alternatives.length > 1 &&
+          (s.uncertain || s.lang === 'zh')
+      );
+    }
+    return clause.segments.some(
+      (s) => !s.userLocked && s.alternatives.length > 1 && s.uncertain
+    );
+  }
+
   private commitActiveClause(): void {
     if (!this.activeClause) return;
     if (this.activeClause.ghostKey) {
@@ -1244,10 +1260,7 @@ export class VoidInputController {
 
     // Run an independent final async Layer 2 rescore for the committed clause so subsequent
     // typing in a new clause (e.g. after `_` or `.`) does not cancel disambiguation.
-    const hasUncertain = committed.segments.some(
-      (s) => !s.userLocked && s.alternatives.length > 1 && s.uncertain
-    );
-    if (hasUncertain) {
+    if (this.clauseHasLayer2Targets(committed)) {
       const targetRev = committed.revision;
       setTimeout(() => {
         if (this.mounted) {
@@ -1263,10 +1276,7 @@ export class VoidInputController {
       this.rescoreTimer = null;
     }
 
-    const hasUncertain = clause.segments.some(
-      (s) => !s.userLocked && s.alternatives.length > 1 && s.uncertain
-    );
-    if (!hasUncertain) return;
+    if (!this.clauseHasLayer2Targets(clause)) return;
 
     const delay = overrideDelayMs ?? this.settings.rescoreDelayMs;
     const targetRevision = clause.revision;
@@ -1304,6 +1314,9 @@ export class VoidInputController {
       })),
       settings: {
         aiBackend: this.settings.aiBackend,
+        openjevUrl: this.settings.openjevUrl,
+        openjevModel: this.settings.openjevModel,
+        openjevMinConfidence: this.settings.openjevMinConfidence,
         ollamaUrl: this.settings.ollamaUrl,
         ollamaModel: this.settings.ollamaModel,
       },

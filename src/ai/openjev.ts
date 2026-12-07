@@ -1,0 +1,283 @@
+import { BILINGUAL_HOMOGRAPHS } from '../shared/constants';
+import type { RescorePatch, RescoreRequest, RescoreSegmentInput } from '../shared/types';
+import { getAmbiguousSegments } from './prompt';
+
+const MAX_OPENJEV_OPTIONS = 4;
+const MAX_STATE_SUMMARY_LEN = 180;
+const MAX_STATE_LEFT_LEN = 80;
+const CJK_RE = /[\u4e00-\u9fff]/;
+const ASCII_WORD_RE = /^[A-Za-z0-9_.-]+$/;
+
+export interface OpenJevChoiceQuestion {
+  type: 'choice';
+  instructions: string;
+  options: string[];
+  /** Optional prefix/suffix around this slot for shared-prefix direct log-likelihood scoring */
+  prefix?: string;
+  suffix?: string;
+  /** Currently selected text from Layer 1 */
+  current?: string;
+}
+
+export interface OpenJevSystemOneRequest {
+  model: string;
+  state: string;
+  questions: Record<string, OpenJevChoiceQuestion>;
+}
+
+export interface OpenJevChoiceAnswer {
+  type?: string;
+  answer?: string;
+  choice?: string;
+  value?: string;
+  confidence?: number;
+  probabilities?: Record<string, number>;
+}
+
+function cleanOptionsForSlot(seg: RescoreSegmentInput): string[] {
+  const seen = new Set<string>();
+  const rawLower = seg.raw.toLowerCase();
+  const isHomograph = Boolean(BILINGUAL_HOMOGRAPHS[rawLower]);
+  const deduped: string[] = [];
+
+  for (let i = 0; i < seg.alternatives.length; i++) {
+    const alt = seg.alternatives[i];
+    if (!alt || seen.has(alt)) continue;
+    // Skip raw Xiaohe manual escape hatch at tail of Chinese segments so OpenJev scores real words only
+    if (
+      seg.lang === 'zh' &&
+      !isHomograph &&
+      alt === seg.raw &&
+      alt === rawLower &&
+      i === seg.alternatives.length - 1
+    ) {
+      continue;
+    }
+    // Skip incomplete "zh + trailing ASCII letter" hybrid artifacts (e.g. "提么欧t")
+    if (CJK_RE.test(alt) && /[A-Za-z]/.test(alt)) {
+      continue;
+    }
+    seen.add(alt);
+    deduped.push(alt);
+    if (deduped.length >= MAX_OPENJEV_OPTIONS) break;
+  }
+
+  // Always ensure Layer 1's current text is present so OpenJev can keep it if best
+  if (seg.text && !deduped.includes(seg.text)) {
+    if (deduped.length >= MAX_OPENJEV_OPTIONS) {
+      deduped[deduped.length - 1] = seg.text;
+    } else {
+      deduped.push(seg.text);
+    }
+  }
+  return deduped;
+}
+
+function joinSegmentsNatural(parts: string[]): string {
+  let out = '';
+  for (const tok of parts) {
+    if (!tok) continue;
+    if (!out) {
+      out = tok;
+      continue;
+    }
+    const prevLast = out[out.length - 1];
+    const nextFirst = tok[0];
+    const prevAscii = /[A-Za-z0-9_]/.test(prevLast);
+    const nextAscii = /[A-Za-z0-9_]/.test(nextFirst);
+    const prevZh = CJK_RE.test(prevLast);
+    const nextZh = CJK_RE.test(nextFirst);
+    const needSpace =
+      (prevAscii && nextAscii) ||
+      (prevAscii && nextZh) ||
+      (prevZh && nextAscii);
+    out += needSpace ? ` ${tok}` : tok;
+  }
+  return out;
+}
+
+/**
+ * Collect candidate slots for OpenJev System One direct-readout.
+ * Uses all unlocked uncertain segments with >= 2 clean options; when `broadenToMultiAlt`
+ * is true (explicit `openjev` mode), also includes unlocked non-punct Chinese/bilingual
+ * segments with >= 2 real options so OpenJev can catch confident Layer 1 homophone misses.
+ */
+export function getOpenJevTargetSlots(
+  req: RescoreRequest,
+  broadenToMultiAlt = false
+): Array<{ seg: RescoreSegmentInput; index: number; options: string[] }> {
+  const uncertainIds = new Set(getAmbiguousSegments(req).map((s) => s.id));
+  const out: Array<{ seg: RescoreSegmentInput; index: number; options: string[] }> = [];
+
+  for (let i = 0; i < req.segments.length; i++) {
+    const seg = req.segments[i];
+    if (seg.userLocked || seg.lang === 'punct' || seg.lang === 'raw') continue;
+
+    const options = cleanOptionsForSlot(seg);
+    if (options.length < 2) continue;
+
+    const isUncertain = uncertainIds.has(seg.id);
+    const isHomograph = Boolean(BILINGUAL_HOMOGRAPHS[seg.raw.toLowerCase()]);
+    // In explicit OpenJev mode, also evaluate unlocked Chinese segments that have real homophone choices
+    // (avoiding pure-English tokens that are already exact dictionary words unless uncertain/homograph).
+    const isBroadCandidate =
+      broadenToMultiAlt &&
+      (seg.lang === 'zh' || isHomograph) &&
+      options.some((o) => CJK_RE.test(o));
+
+    if (isUncertain || isHomograph || isBroadCandidate) {
+      out.push({ seg, index: i, options });
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Build a TypeSafe Jev / OpenJev `/v1/systemone` request payload.
+ * Wire-compatible with external OpenJev servers (`razorback16/openjev`, TypeSafe Jev)
+ * while supplying `prefix`/`suffix` per slot for zero-generation shared-prefix logprob readout.
+ */
+export function buildOpenJevRequest(
+  req: RescoreRequest,
+  model: string,
+  broadenToMultiAlt = false
+): OpenJevSystemOneRequest | null {
+  const slots = getOpenJevTargetSlots(req, broadenToMultiAlt);
+  if (slots.length === 0) return null;
+
+  const summary = (req.pageSummary || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_STATE_SUMMARY_LEN);
+  const leftRaw = (req.leftContext || '').replace(/\s+/g, ' ').trim();
+  const left =
+    leftRaw.length > MAX_STATE_LEFT_LEN
+      ? leftRaw.slice(-MAX_STATE_LEFT_LEN).trimStart()
+      : leftRaw;
+
+  const slotIdSet = new Set(slots.map((s) => s.seg.id));
+  const renderedStateParts = req.segments.map((seg) =>
+    slotIdSet.has(seg.id) ? `[${seg.id}]` : seg.text
+  );
+  const sentenceWithPlaceholders = joinSegmentsNatural(renderedStateParts);
+
+  const stateLines = [
+    summary ? `Page(${req.domainKind}): ${summary}` : `Page(${req.domainKind})`,
+    left ? `Left: ${left}` : '',
+    `Sentence: ${sentenceWithPlaceholders}`,
+  ].filter(Boolean);
+
+  const questions: Record<string, OpenJevChoiceQuestion> = {};
+  for (const { seg, index, options } of slots) {
+    const leftSegTexts = req.segments.slice(0, index).map((s) => s.text);
+    const rightSegTexts = req.segments.slice(index + 1).map((s) => s.text);
+    const clausePrefix = joinSegmentsNatural(leftSegTexts);
+    const fullPrefix = left
+      ? joinSegmentsNatural([left, clausePrefix])
+      : clausePrefix;
+    const suffix = joinSegmentsNatural(rightSegTexts);
+
+    // Add natural boundary spacing hints around the slot when joining Latin/CJK
+    const prefixHasAsciiTail = fullPrefix.length > 0 && ASCII_WORD_RE.test(fullPrefix[fullPrefix.length - 1]);
+    const suffixHasAsciiHead = suffix.length > 0 && ASCII_WORD_RE.test(suffix[0]);
+
+    questions[seg.id] = {
+      type: 'choice',
+      instructions: `Pick the most natural Chinese/English option for [${seg.id}] in this input sentence.`,
+      options,
+      prefix: prefixHasAsciiTail ? `${fullPrefix} ` : fullPrefix,
+      suffix: suffixHasAsciiHead ? ` ${suffix}` : suffix,
+      current: seg.text,
+    };
+  }
+
+  return {
+    model,
+    state: stateLines.join('\n'),
+    questions,
+  };
+}
+
+/**
+ * Parse an OpenJev / TypeSafe Jev `/v1/systemone` (or `/v1/decisions`) response
+ * with strict 0%-hallucination validation and calibrated confidence gating.
+ */
+export function parseOpenJevResponse(
+  rawJson: unknown,
+  req: RescoreRequest,
+  minConfidence = 0.55
+): RescorePatch[] | null {
+  if (!rawJson || typeof rawJson !== 'object') return null;
+
+  const obj = rawJson as Record<string, unknown>;
+  const answersMap =
+    (obj.answers && typeof obj.answers === 'object' ? (obj.answers as Record<string, unknown>) : null) ??
+    (obj.results && typeof obj.results === 'object' ? (obj.results as Record<string, unknown>) : null) ??
+    obj;
+
+  const segById = new Map<string, RescoreSegmentInput>();
+  for (const seg of req.segments) {
+    segById.set(seg.id, seg);
+  }
+
+  const patches: RescorePatch[] = [];
+  let sawAnyValidAnswerObj = false;
+
+  for (const [segId, rawAnswer] of Object.entries(answersMap)) {
+    const seg = segById.get(segId);
+    if (!seg) continue;
+
+    let chosen: string | null = null;
+    let confidence: number | undefined;
+
+    if (typeof rawAnswer === 'string') {
+      chosen = rawAnswer;
+      sawAnyValidAnswerObj = true;
+    } else if (rawAnswer && typeof rawAnswer === 'object') {
+      const a = rawAnswer as OpenJevChoiceAnswer;
+      const candidate =
+        typeof a.answer === 'string'
+          ? a.answer
+          : typeof a.choice === 'string'
+            ? a.choice
+            : typeof a.value === 'string'
+              ? a.value
+              : null;
+      if (candidate !== null) {
+        chosen = candidate;
+        sawAnyValidAnswerObj = true;
+      }
+      if (typeof a.confidence === 'number' && Number.isFinite(a.confidence)) {
+        confidence = a.confidence;
+      } else if (candidate && a.probabilities && typeof a.probabilities[candidate] === 'number') {
+        confidence = a.probabilities[candidate];
+      }
+    }
+
+    if (!chosen) continue;
+    if (seg.userLocked) continue; // NEVER overwrite user-locked words
+    if (!seg.alternatives.includes(chosen)) continue; // 0% hallucination guard
+    if (chosen === seg.text) continue; // No-op
+
+    // Confidence gating: if calibrated probability is below threshold, keep Layer 1 choice
+    // (and leave dotted underline visible so the user stays in control).
+    if (confidence !== undefined && confidence < minConfidence) {
+      continue;
+    }
+
+    patches.push({
+      segmentId: segId,
+      newText: chosen,
+      reason: 'openjev-direct-readout',
+      ...(confidence !== undefined ? { confidence: Math.round(confidence * 1000) / 1000 } : {}),
+    });
+  }
+
+  // If the server returned an unrecognized schema with zero matching question keys, treat as failure
+  if (!sawAnyValidAnswerObj && Object.keys(answersMap).length > 0 && !obj.answers && !obj.results) {
+    return null;
+  }
+
+  return patches;
+}

@@ -8,6 +8,11 @@ import type {
 } from '../shared/types';
 import { rescoreHeuristically } from './heuristic-rescorer';
 import {
+  buildOpenJevRequest,
+  getOpenJevTargetSlots,
+  parseOpenJevResponse,
+} from './openjev';
+import {
   buildRescorePrompt,
   extractJsonFromModelOutput,
   hasAmbiguousSegments,
@@ -15,9 +20,11 @@ import {
 } from './prompt';
 
 const DEFAULT_CHROME_TIMEOUT_MS = 1800;
+const DEFAULT_OPENJEV_TIMEOUT_MS = 3000;
 const DEFAULT_OLLAMA_TIMEOUT_MS = 1200;
 const DEFAULT_HEALTH_TIMEOUT_MS = 600;
 const DEFAULT_OLLAMA_COOLDOWN_MS = 30_000;
+const DEFAULT_OPENJEV_COOLDOWN_MS = 30_000;
 
 interface ChromeLanguageModelSession {
   prompt: (input: string, options?: { signal?: AbortSignal }) => Promise<string>;
@@ -33,19 +40,27 @@ interface ChromeLanguageModelAPI {
 
 export interface SemanticRescorerOptions {
   chromeTimeoutMs?: number;
+  openjevTimeoutMs?: number;
+  openjevCooldownMs?: number;
   ollamaTimeoutMs?: number;
   ollamaCooldownMs?: number;
 }
 
-/** Shared negative-cache map: normalized ollama base URL -> cooldown expiry timestamp (ms). */
+/** Shared negative-cache maps: normalized base URL -> cooldown expiry timestamp (ms). */
 const ollamaNegativeCache = new Map<string, number>();
+const openjevNegativeCache = new Map<string, number>();
 
 export function clearOllamaHealthCache(): void {
   ollamaNegativeCache.clear();
+  openjevNegativeCache.clear();
 }
 
-function normalizeBaseUrl(url?: string): string {
-  const raw = (url || DEFAULT_SETTINGS.ollamaUrl).trim();
+export function clearOpenJevHealthCache(): void {
+  openjevNegativeCache.clear();
+}
+
+function normalizeBaseUrl(url?: string, fallback: string = DEFAULT_SETTINGS.ollamaUrl): string {
+  const raw = (url || fallback).trim();
   return raw.replace(/\/+$/, '');
 }
 
@@ -63,6 +78,22 @@ function markOllamaOffline(baseUrl: string, cooldownMs: number): void {
 
 function markOllamaOnline(baseUrl: string): void {
   ollamaNegativeCache.delete(baseUrl);
+}
+
+function isOpenJevInCooldown(baseUrl: string): boolean {
+  const until = openjevNegativeCache.get(baseUrl);
+  if (until === undefined) return false;
+  if (Date.now() < until) return true;
+  openjevNegativeCache.delete(baseUrl);
+  return false;
+}
+
+function markOpenJevOffline(baseUrl: string, cooldownMs: number): void {
+  openjevNegativeCache.set(baseUrl, Date.now() + cooldownMs);
+}
+
+function markOpenJevOnline(baseUrl: string): void {
+  openjevNegativeCache.delete(baseUrl);
 }
 
 function getChromeLanguageModel(): ChromeLanguageModelAPI | null {
@@ -167,17 +198,18 @@ function doesModelMatch(installedName: string, targetModel: string): boolean {
 }
 
 /**
- * Probe Chrome Built-in Gemini Nano (`LanguageModel`) and local Ollama server health.
- * Populates the Ollama negative cache when Ollama is unreachable so `auto` mode
- * incurs zero delay on subsequent clauses.
+ * Probe Chrome Built-in Gemini Nano (`LanguageModel`), local OpenJev System One server,
+ * and local Ollama server health. Populates negative caches when servers are unreachable.
  */
 export async function checkBackendHealth(
   ollamaUrl: string = DEFAULT_SETTINGS.ollamaUrl,
-  ollamaModel: string = DEFAULT_SETTINGS.ollamaModel
+  ollamaModel: string = DEFAULT_SETTINGS.ollamaModel,
+  openjevUrl: string = DEFAULT_SETTINGS.openjevUrl
 ): Promise<BackendHealthStatus> {
-  const baseUrl = normalizeBaseUrl(ollamaUrl);
+  const baseOllamaUrl = normalizeBaseUrl(ollamaUrl, DEFAULT_SETTINGS.ollamaUrl);
+  const baseOpenJevUrl = normalizeBaseUrl(openjevUrl, DEFAULT_SETTINGS.openjevUrl);
 
-  const [chromeProbe, ollamaProbe] = await Promise.all([
+  const [chromeProbe, openjevProbe, ollamaProbe] = await Promise.all([
     probeChromeBuiltin(),
     (async (): Promise<{ reachable: boolean; detail: string }> => {
       if (typeof fetch !== 'function') {
@@ -186,7 +218,7 @@ export async function checkBackendHealth(
       const controller = new AbortController();
       try {
         const res = await withTimeout(
-          fetch(`${baseUrl}/api/tags`, {
+          fetch(`${baseOpenJevUrl}/health`, {
             method: 'GET',
             signal: controller.signal,
           }),
@@ -194,13 +226,57 @@ export async function checkBackendHealth(
           controller
         );
         if (!res.ok) {
-          markOllamaOffline(baseUrl, DEFAULT_OLLAMA_COOLDOWN_MS);
+          markOpenJevOffline(baseOpenJevUrl, DEFAULT_OPENJEV_COOLDOWN_MS);
+          return { reachable: false, detail: `HTTP ${res.status}` };
+        }
+        const data = (await res.json()) as {
+          status?: string;
+          service?: string;
+          model?: string;
+          mode?: string;
+          ready?: boolean;
+        };
+        const isOpenJev =
+          data?.service === 'openjev' ||
+          data?.status === 'ok' ||
+          data?.ready === true;
+        if (!isOpenJev) {
+          return { reachable: false, detail: 'Not an OpenJev endpoint' };
+        }
+        markOpenJevOnline(baseOpenJevUrl);
+        const modelLabel = data.model ? `${data.model}` : 'ready';
+        const modeLabel = data.mode ? ` · ${data.mode}` : '';
+        return { reachable: true, detail: `OpenJev ready (${modelLabel}${modeLabel})` };
+      } catch (err) {
+        markOpenJevOffline(baseOpenJevUrl, DEFAULT_OPENJEV_COOLDOWN_MS);
+        return {
+          reachable: false,
+          detail: err instanceof Error ? err.message : 'Unreachable',
+        };
+      }
+    })(),
+    (async (): Promise<{ reachable: boolean; detail: string }> => {
+      if (typeof fetch !== 'function') {
+        return { reachable: false, detail: 'fetch unavailable' };
+      }
+      const controller = new AbortController();
+      try {
+        const res = await withTimeout(
+          fetch(`${baseOllamaUrl}/api/tags`, {
+            method: 'GET',
+            signal: controller.signal,
+          }),
+          DEFAULT_HEALTH_TIMEOUT_MS,
+          controller
+        );
+        if (!res.ok) {
+          markOllamaOffline(baseOllamaUrl, DEFAULT_OLLAMA_COOLDOWN_MS);
           return { reachable: false, detail: `HTTP ${res.status}` };
         }
         const data = (await res.json()) as {
           models?: Array<{ name?: string; model?: string }>;
         };
-        markOllamaOnline(baseUrl);
+        markOllamaOnline(baseOllamaUrl);
         const models = data?.models ?? [];
         const hasModel = models.some((m) =>
           doesModelMatch(m.name || m.model || '', ollamaModel)
@@ -216,7 +292,7 @@ export async function checkBackendHealth(
         }
         return { reachable: true, detail: 'Reachable (no models installed)' };
       } catch (err) {
-        markOllamaOffline(baseUrl, DEFAULT_OLLAMA_COOLDOWN_MS);
+        markOllamaOffline(baseOllamaUrl, DEFAULT_OLLAMA_COOLDOWN_MS);
         return {
           reachable: false,
           detail: err instanceof Error ? err.message : 'Unreachable',
@@ -228,6 +304,8 @@ export async function checkBackendHealth(
   let activePreferred: AIBackendUsed = 'heuristic';
   if (chromeProbe.available) {
     activePreferred = 'chrome-builtin';
+  } else if (openjevProbe.reachable) {
+    activePreferred = 'openjev';
   } else if (ollamaProbe.reachable) {
     activePreferred = 'ollama';
   }
@@ -235,6 +313,8 @@ export async function checkBackendHealth(
   return {
     chromeBuiltinAvailable: chromeProbe.available,
     chromeBuiltinDetail: chromeProbe.detail,
+    openjevReachable: openjevProbe.reachable,
+    openjevDetail: openjevProbe.detail,
     ollamaReachable: ollamaProbe.reachable,
     ollamaDetail: ollamaProbe.detail,
     activePreferred,
@@ -244,11 +324,14 @@ export async function checkBackendHealth(
 /**
  * Layer 2 Unified Semantic Rescorer with pluggable local backends:
  * - `chrome-builtin` (Chrome LanguageModel / Gemini Nano with stateless `clone()` reuse)
+ * - `openjev` (local OpenJev System One direct-readout `/v1/systemone` with calibrated confidence)
  * - `ollama` (local Ollama `/api/generate`)
  * - `heuristic` (zero-dependency instant bidirectional rules)
  */
 export class SemanticRescorer {
   private readonly chromeTimeoutMs: number;
+  private readonly openjevTimeoutMs: number;
+  private readonly openjevCooldownMs: number;
   private readonly ollamaTimeoutMs: number;
   private readonly ollamaCooldownMs: number;
   private chromeSession: ChromeLanguageModelSession | null = null;
@@ -256,12 +339,15 @@ export class SemanticRescorer {
 
   constructor(options: SemanticRescorerOptions = {}) {
     this.chromeTimeoutMs = options.chromeTimeoutMs ?? DEFAULT_CHROME_TIMEOUT_MS;
+    this.openjevTimeoutMs = options.openjevTimeoutMs ?? DEFAULT_OPENJEV_TIMEOUT_MS;
+    this.openjevCooldownMs = options.openjevCooldownMs ?? DEFAULT_OPENJEV_COOLDOWN_MS;
     this.ollamaTimeoutMs = options.ollamaTimeoutMs ?? DEFAULT_OLLAMA_TIMEOUT_MS;
     this.ollamaCooldownMs = options.ollamaCooldownMs ?? DEFAULT_OLLAMA_COOLDOWN_MS;
   }
 
   resetNegativeCache(): void {
     clearOllamaHealthCache();
+    clearOpenJevHealthCache();
   }
 
   dispose(): void {
@@ -388,9 +474,83 @@ export class SemanticRescorer {
     }
   }
 
+  private async runOpenJev(
+    req: RescoreRequest,
+    bypassCooldown: boolean,
+    broadenToMultiAlt: boolean
+  ): Promise<RescorePatch[] | null> {
+    if (typeof fetch !== 'function') return null;
+
+    const baseUrl = normalizeBaseUrl(req.settings?.openjevUrl, DEFAULT_SETTINGS.openjevUrl);
+    const model = req.settings?.openjevModel || DEFAULT_SETTINGS.openjevModel;
+    const minConfidence =
+      typeof req.settings?.openjevMinConfidence === 'number'
+        ? req.settings.openjevMinConfidence
+        : DEFAULT_SETTINGS.openjevMinConfidence;
+
+    if (!bypassCooldown && isOpenJevInCooldown(baseUrl)) {
+      return null;
+    }
+
+    const payload = buildOpenJevRequest(req, model, broadenToMultiAlt);
+    if (!payload) return [];
+
+    const controller = new AbortController();
+    try {
+      const response = await withTimeout(
+        fetch(`${baseUrl}/v1/systemone`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify(payload),
+        }),
+        this.openjevTimeoutMs,
+        controller
+      );
+
+      if (!response.ok) {
+        markOpenJevOffline(baseUrl, this.openjevCooldownMs);
+        return null;
+      }
+
+      const data = (await response.json()) as unknown;
+      markOpenJevOnline(baseUrl);
+      return parseOpenJevResponse(data, req, minConfidence);
+    } catch {
+      markOpenJevOffline(baseUrl, this.openjevCooldownMs);
+      return null;
+    }
+  }
+
   async rescore(req: RescoreRequest): Promise<RescoreResponse> {
     const start = performance.now();
     const preference = req.settings?.aiBackend ?? 'auto';
+
+    if (preference === 'openjev') {
+      if (getOpenJevTargetSlots(req, true).length === 0) {
+        return {
+          requestId: req.requestId,
+          backendUsed: 'openjev',
+          latencyMs: Math.max(0, Math.round(performance.now() - start)),
+          patches: [],
+        };
+      }
+      const openjevPatches = await this.runOpenJev(req, true, true);
+      if (openjevPatches !== null) {
+        return {
+          requestId: req.requestId,
+          backendUsed: 'openjev',
+          latencyMs: Math.max(0, Math.round(performance.now() - start)),
+          patches: openjevPatches,
+        };
+      }
+      return {
+        requestId: req.requestId,
+        backendUsed: 'heuristic',
+        latencyMs: Math.max(0, Math.round(performance.now() - start)),
+        patches: rescoreHeuristically(req),
+      };
+    }
 
     // Fast path: if no unlocked uncertain slots exist, avoid SLM latency completely.
     if (!hasAmbiguousSegments(req) || preference === 'heuristic') {
@@ -441,7 +601,7 @@ export class SemanticRescorer {
       };
     }
 
-    // 'auto': chrome-builtin -> ollama (skip if in negative cooldown) -> heuristic
+    // 'auto': chrome-builtin -> openjev (when configured & online) -> ollama -> heuristic
     const chromePatches = await this.runChromeBuiltin(prompt, req);
     if (chromePatches !== null) {
       return {
@@ -450,6 +610,18 @@ export class SemanticRescorer {
         latencyMs: Math.max(0, Math.round(performance.now() - start)),
         patches: chromePatches,
       };
+    }
+
+    if (req.settings?.openjevUrl) {
+      const openjevPatches = await this.runOpenJev(req, false, false);
+      if (openjevPatches !== null) {
+        return {
+          requestId: req.requestId,
+          backendUsed: 'openjev',
+          latencyMs: Math.max(0, Math.round(performance.now() - start)),
+          patches: openjevPatches,
+        };
+      }
     }
 
     const ollamaPatches = await this.runOllama(prompt, req, false);

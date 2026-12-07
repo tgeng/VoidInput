@@ -90,14 +90,30 @@ npm run build:icons # 仅重新生成 PNG 图标
 - 页面上方内置 **GitHub PR / Slack 群聊 / 法务邮件** 三张语境卡片，Layer 0 会自动从中提取热词；
 - 下方提供 **标准单行框、多行文本域、模拟 React 受控组件、富文本编辑器、密码框** 五类输入框，并附带可直接对照盲打的测试用例。
 
-### 4. 可选：启用端侧小模型（Chrome Built-in AI 或 Ollama）
+### 4. 可选：启用端侧小模型（Chrome Built-in AI / 本地 OpenJev / Ollama）
 
 - **方式 A：Chrome 内置 AI（Gemini Nano）**
   1. 使用支持 Prompt API 的 Chrome（128+ Canary/Dev 或已开启对应实验标志）。
   2. 在 `chrome://flags` 中启用 `#optimization-guide-on-device-model`（设为 Enabled BypassPerfRequirement）和 `#prompt-api-for-gemini-nano`。
   3. 重启浏览器待模型就绪后，在忘筌设置页点击 **「检测后端连通性」** 即可。
 
-- **方式 B：本地 Ollama（推荐 `qwen2.5:0.5b`）**
+- **方式 B：本地 OpenJev（推荐 · System One 概率直读，零生成幻觉）**
+  1. 安装本地轻量 Python 依赖（支持 Apple Silicon Metal / CUDA / CPU）：
+     ```bash
+     pip install fastapi uvicorn llama-cpp-python huggingface-hub
+     ```
+  2. 一键启动本地 OpenJev 概率直读服务（首次自动下载 `Qwen2.5-0.5B-Instruct` Q4_K_M ~390MB，也可指定 `--preset qwen2.5-1.5b`）：
+     ```bash
+     npm run openjev:serve
+     # 或：python3 scripts/openjev-server.py --preset qwen2.5-0.5b --port 8765
+     ```
+  3. 在忘筌设置页将 AI 后端选为 **「本地 OpenJev (System One 直读概率)」**（默认地址 `http://127.0.0.1:8765`，默认置信度阈值 `0.55`），点击 **「检测后端连通性」** 验证绿色「已连接」。
+  4. 可运行 60 句完全未见 Holdout 集消融评估实测效果：
+     ```bash
+     OPENJEV_URL=http://127.0.0.1:8765 npm run eval:openjev
+     ```
+
+- **方式 C：本地 Ollama（推荐 `qwen2.5:0.5b`）**
   1. 安装 [Ollama](https://ollama.com/) 并拉取轻量模型：
      ```bash
      ollama pull qwen2.5:0.5b

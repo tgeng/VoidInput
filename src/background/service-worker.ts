@@ -56,12 +56,14 @@ export async function handleRuntimeMessage(
     case 'GET_BACKEND_STATUS': {
       let ollamaUrl = message.payload?.ollamaUrl;
       let ollamaModel = message.payload?.ollamaModel;
-      if (!ollamaUrl || !ollamaModel) {
+      let openjevUrl = message.payload?.openjevUrl;
+      if (!ollamaUrl || !ollamaModel || !openjevUrl) {
         const settings = await loadSettings();
         ollamaUrl = ollamaUrl || settings.ollamaUrl;
         ollamaModel = ollamaModel || settings.ollamaModel;
+        openjevUrl = openjevUrl || settings.openjevUrl;
       }
-      return checkBackendHealth(ollamaUrl, ollamaModel);
+      return checkBackendHealth(ollamaUrl, ollamaModel, openjevUrl);
     }
 
     case 'SETTINGS_UPDATED': {

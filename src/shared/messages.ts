@@ -9,7 +9,15 @@ import type {
 
 export type RuntimeMessage =
   | { type: 'RESCORE_CLAUSE'; payload: RescoreRequest }
-  | { type: 'GET_BACKEND_STATUS'; payload?: { ollamaUrl?: string; ollamaModel?: string } }
+  | {
+      type: 'GET_BACKEND_STATUS';
+      payload?: {
+        ollamaUrl?: string;
+        ollamaModel?: string;
+        openjevUrl?: string;
+        openjevModel?: string;
+      };
+    }
   | { type: 'GET_TAB_IME_STATE' }
   | { type: 'TOGGLE_TAB_IME_STATE'; payload?: { active?: boolean } }
   | { type: 'SETTINGS_UPDATED'; payload: VoidInputSettings };

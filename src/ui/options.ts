@@ -33,6 +33,9 @@ const caretIndicatorStyleEl = byId<HTMLSelectElement>('caretIndicatorStyle');
 const autoSpaceCjkLatinEl = byId<HTMLInputElement>('autoSpaceCjkLatin');
 const autoPunctuationEl = byId<HTMLInputElement>('autoPunctuation');
 const aiBackendEl = byId<HTMLSelectElement>('aiBackend');
+const openjevUrlEl = byId<HTMLInputElement>('openjevUrl');
+const openjevModelEl = byId<HTMLInputElement>('openjevModel');
+const openjevMinConfidenceEl = byId<HTMLInputElement>('openjevMinConfidence');
 const ollamaUrlEl = byId<HTMLInputElement>('ollamaUrl');
 const ollamaModelEl = byId<HTMLInputElement>('ollamaModel');
 const rescoreDelayMsEl = byId<HTMLInputElement>('rescoreDelayMs');
@@ -41,6 +44,8 @@ const saveHotwordsBtn = byId<HTMLButtonElement>('saveHotwordsBtn');
 const checkBackendBtn = byId<HTMLButtonElement>('checkBackendBtn');
 const chromeAiBadgeEl = byId<HTMLSpanElement>('chromeAiBadge');
 const chromeAiDetailEl = byId<HTMLDivElement>('chromeAiDetail');
+const openjevBadgeEl = byId<HTMLSpanElement>('openjevBadge');
+const openjevDetailEl = byId<HTMLDivElement>('openjevDetail');
 const ollamaBadgeEl = byId<HTMLSpanElement>('ollamaBadge');
 const ollamaDetailEl = byId<HTMLDivElement>('ollamaDetail');
 const refreshSitesBtn = byId<HTMLButtonElement>('refreshSitesBtn');
@@ -94,6 +99,9 @@ function populateSettingsForm(settings: VoidInputSettings): void {
   autoSpaceCjkLatinEl.checked = settings.autoSpaceCjkLatin;
   autoPunctuationEl.checked = settings.autoPunctuation;
   aiBackendEl.value = settings.aiBackend;
+  openjevUrlEl.value = settings.openjevUrl;
+  openjevModelEl.value = settings.openjevModel;
+  openjevMinConfidenceEl.value = String(settings.openjevMinConfidence);
   ollamaUrlEl.value = settings.ollamaUrl;
   ollamaModelEl.value = settings.ollamaModel;
   rescoreDelayMsEl.value = String(settings.rescoreDelayMs);
@@ -208,6 +216,8 @@ async function checkBackendConnectivity(): Promise<void> {
   checkBackendBtn.textContent = '检测中...';
   chromeAiBadgeEl.className = 'pill';
   chromeAiBadgeEl.textContent = '检测中';
+  openjevBadgeEl.className = 'pill';
+  openjevBadgeEl.textContent = '检测中';
   ollamaBadgeEl.className = 'pill';
   ollamaBadgeEl.textContent = '检测中';
 
@@ -215,6 +225,8 @@ async function checkBackendConnectivity(): Promise<void> {
     const msg: Extract<RuntimeMessage, { type: 'GET_BACKEND_STATUS' }> = {
       type: 'GET_BACKEND_STATUS',
       payload: {
+        openjevUrl: openjevUrlEl.value.trim(),
+        openjevModel: openjevModelEl.value.trim(),
         ollamaUrl: ollamaUrlEl.value.trim(),
         ollamaModel: ollamaModelEl.value.trim(),
       },
@@ -233,6 +245,9 @@ async function checkBackendConnectivity(): Promise<void> {
     chromeAiBadgeEl.className = 'pill';
     chromeAiBadgeEl.textContent = '不可用';
     chromeAiDetailEl.textContent = message;
+    openjevBadgeEl.className = 'pill';
+    openjevBadgeEl.textContent = '不可用';
+    openjevDetailEl.textContent = message;
     ollamaBadgeEl.className = 'pill';
     ollamaBadgeEl.textContent = '不可用';
     ollamaDetailEl.textContent = message;
@@ -248,6 +263,12 @@ function renderBackendHealth(health: BackendHealthStatus): void {
   chromeAiDetailEl.textContent =
     health.chromeBuiltinDetail ||
     (health.chromeBuiltinAvailable ? 'Gemini Nano 已就绪' : '当前浏览器未开启 Prompt API');
+
+  openjevBadgeEl.className = health.openjevReachable ? 'pill ok' : 'pill';
+  openjevBadgeEl.textContent = health.openjevReachable ? '已连接' : '未连接';
+  openjevDetailEl.textContent =
+    health.openjevDetail ||
+    (health.openjevReachable ? '本地 OpenJev 服务响应正常' : '未检测到本地 OpenJev 服务');
 
   ollamaBadgeEl.className = health.ollamaReachable ? 'pill ok' : 'pill';
   ollamaBadgeEl.textContent = health.ollamaReachable ? '已连接' : '未连接';
@@ -317,6 +338,27 @@ function bindEvents(): void {
 
   aiBackendEl.addEventListener('change', () => {
     void persistPatch({ aiBackend: aiBackendEl.value as AIBackendPreference });
+  });
+
+  openjevUrlEl.addEventListener('change', () => {
+    const val = openjevUrlEl.value.trim() || 'http://127.0.0.1:8765';
+    openjevUrlEl.value = val;
+    void persistPatch({ openjevUrl: val });
+  });
+
+  openjevModelEl.addEventListener('change', () => {
+    const val = openjevModelEl.value.trim() || 'openjev-local';
+    openjevModelEl.value = val;
+    void persistPatch({ openjevModel: val });
+  });
+
+  openjevMinConfidenceEl.addEventListener('change', () => {
+    const num = Number(openjevMinConfidenceEl.value);
+    const clamped = Number.isFinite(num)
+      ? Math.round(Math.min(0.99, Math.max(0.1, num)) * 100) / 100
+      : 0.55;
+    openjevMinConfidenceEl.value = String(clamped);
+    void persistPatch({ openjevMinConfidence: clamped });
   });
 
   ollamaUrlEl.addEventListener('change', () => {

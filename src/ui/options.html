@@ -537,14 +537,34 @@
         <div class="field-row">
           <div class="field-info">
             <div class="field-label">推理后端选择</div>
-            <div class="field-help">「自动」模式优先使用 Chrome 内置 Gemini Nano，其次本地 Ollama，最后回退本地启发式。</div>
+            <div class="field-help">「自动」模式优先 Chrome 内置 Gemini Nano，其次本地 OpenJev（System One 直读概率），再其次 Ollama，最后回退启发式。</div>
           </div>
           <select id="aiBackend">
-            <option value="auto">自动（内置 AI → Ollama → 启发式）</option>
+            <option value="auto">自动（内置 AI → OpenJev → Ollama → 启发式）</option>
+            <option value="openjev">本地 OpenJev (System One 直读概率)</option>
             <option value="chrome-builtin">Chrome 内置 AI (Gemini Nano)</option>
             <option value="ollama">本地 Ollama</option>
             <option value="heuristic">仅本地启发式</option>
           </select>
+        </div>
+
+        <div class="field-row">
+          <div class="field-info">
+            <div class="field-label">OpenJev 服务地址</div>
+            <div class="field-help">兼容 TypeSafe Jev / OpenJev <code>/v1/systemone</code> 协议（默认 <code>http://127.0.0.1:8765</code>，可用 <code>npm run openjev:serve</code> 启动）。</div>
+          </div>
+          <input id="openjevUrl" type="text" placeholder="http://127.0.0.1:8765" />
+        </div>
+
+        <div class="field-row">
+          <div class="field-info">
+            <div class="field-label">OpenJev 模型名称 &amp; 置信度门控</div>
+            <div class="field-help">仅当 OpenJev 返回的校准概率 ≥ 门控阈值（默认 <code>0.55</code>）时自动静默纠偏，否则保留下划线由用户决定。</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <input id="openjevModel" type="text" placeholder="openjev-local" style="width:165px;" />
+            <input id="openjevMinConfidence" type="number" min="0.1" max="0.99" step="0.05" style="width:85px;" title="置信度门控阈值 (0.10 - 0.99)" />
+          </div>
         </div>
 
         <div class="field-row">
@@ -579,6 +599,14 @@
             <span id="chromeAiBadge" class="pill">未检测</span>
           </div>
           <div id="chromeAiDetail" class="status-detail">点击右上角「检测后端连通性」查看可用性</div>
+        </div>
+
+        <div class="status-card">
+          <div class="status-head">
+            <span>本地 OpenJev (System One)</span>
+            <span id="openjevBadge" class="pill">未检测</span>
+          </div>
+          <div id="openjevDetail" class="status-detail">点击右上角「检测后端连通性」测试本地 OpenJev 服务</div>
         </div>
 
         <div class="status-card">

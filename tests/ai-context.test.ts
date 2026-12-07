@@ -6,7 +6,9 @@ import {
   SemanticRescorer,
   checkBackendHealth,
   clearOllamaHealthCache,
+  clearOpenJevHealthCache,
 } from '../src/ai/rescorer';
+import { buildOpenJevRequest, parseOpenJevResponse } from '../src/ai/openjev';
 import { handleCommand, handleRuntimeMessage } from '../src/background/service-worker';
 import {
   chineseTermToXiaohe,
@@ -763,8 +765,103 @@ describe('Layer 2: SemanticRescorer & Backend Health', () => {
 
     const status = await checkBackendHealth('http://127.0.0.1:11434', 'qwen2.5:0.5b');
     expect(status.chromeBuiltinAvailable).toBe(false);
+    expect(status.openjevReachable).toBe(false);
     expect(status.ollamaReachable).toBe(true);
     expect(status.activePreferred).toBe('ollama');
+  });
+
+  it('builds OpenJev /v1/systemone payload, enforces 0% hallucination, and applies calibrated confidence gating', () => {
+    const req = makeRequest([
+      { id: 's0', raw: 'ba', text: '把', alternatives: ['把', 'ba'], uncertain: false, userLocked: false, lang: 'zh' },
+      { id: 's1', raw: 'user', text: 'user', alternatives: ['user'], uncertain: false, userLocked: false, lang: 'en' },
+      { id: 's2', raw: 'de', text: '的', alternatives: ['的', '得', 'de'], uncertain: false, userLocked: false, lang: 'zh' },
+      { id: 's3', raw: 'name', text: '那么', alternatives: ['那么', 'name', '那没'], uncertain: true, userLocked: false, lang: 'zh' },
+      { id: 's4', raw: 'gd', text: '该', alternatives: ['该', '改', '盖', 'gd'], uncertain: true, userLocked: false, lang: 'zh' },
+      { id: 's5', raw: 'yixx', text: '一下', alternatives: ['一下', 'yixx'], uncertain: false, userLocked: true, lang: 'zh' },
+    ]);
+
+    const payload = buildOpenJevRequest(req, 'openjev-local', false);
+    expect(payload).not.toBeNull();
+    expect(Object.keys(payload!.questions)).toEqual(['s3', 's4']);
+    // Raw Xiaohe escape hatch 'gd' stripped from Chinese slot options
+    expect(payload!.questions.s4.options).toEqual(['该', '改', '盖']);
+    expect(payload!.questions.s3.prefix).toContain('把 user 的');
+    expect(payload!.questions.s3.suffix).toContain('该一下');
+
+    const patches = parseOpenJevResponse(
+      {
+        answers: {
+          s3: { type: 'choice', answer: 'name', confidence: 0.91, probabilities: { 那么: 0.07, name: 0.91, 那没: 0.02 } },
+          s4: { type: 'choice', answer: '改', confidence: 0.42, probabilities: { 该: 0.41, 改: 0.42, 盖: 0.17 } },
+          s5: { type: 'choice', answer: 'yixx', confidence: 0.99 }, // locked -> must skip
+          s0: { type: 'choice', answer: 'hallucinated', confidence: 0.99 }, // not in alternatives -> must skip
+        },
+      },
+      req,
+      0.55
+    );
+
+    // s3 passes (>=0.55), s4 filtered by confidence gate (<0.55), s5 locked, s0 hallucinated
+    expect(patches).toEqual([
+      { segmentId: 's3', newText: 'name', reason: 'openjev-direct-readout', confidence: 0.91 },
+    ]);
+  });
+
+  it('calls local OpenJev /v1/systemone backend and reports health when OpenJev is reachable', async () => {
+    delete (globalThis as Record<string, unknown>).LanguageModel;
+    clearOpenJevHealthCache();
+
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith('/health')) {
+        return {
+          ok: true,
+          json: async () => ({ status: 'ok', service: 'openjev', model: 'qwen2.5-0.5b', mode: 'logprob' }),
+        };
+      }
+      if (url.endsWith('/v1/systemone')) {
+        return {
+          ok: true,
+          json: async () => ({
+            model: 'qwen2.5-0.5b',
+            mode: 'logprob',
+            answers: {
+              s1: { type: 'choice', answer: '反映', confidence: 0.88, probabilities: { 反应: 0.12, 反映: 0.88 } },
+            },
+          }),
+        };
+      }
+      throw new Error('offline');
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const health = await checkBackendHealth('http://127.0.0.1:11434', 'qwen2.5:0.5b', 'http://127.0.0.1:8765');
+    expect(health.openjevReachable).toBe(true);
+    expect(health.activePreferred).toBe('openjev');
+
+    const rescorer = new SemanticRescorer();
+    const req = makeRequest(
+      [
+        { id: 's0', raw: 'ruui', text: '如实', alternatives: ['如实'], uncertain: false, userLocked: false, lang: 'zh' },
+        { id: 's1', raw: 'fjyk', text: '反应', alternatives: ['反应', '反映'], uncertain: false, userLocked: false, lang: 'zh' },
+        { id: 's2', raw: 'wfti', text: '问题', alternatives: ['问题'], uncertain: false, userLocked: false, lang: 'zh' },
+      ],
+      {
+        settings: {
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          openjevModel: 'openjev-local',
+          openjevMinConfidence: 0.55,
+          ollamaUrl: DEFAULT_SETTINGS.ollamaUrl,
+          ollamaModel: DEFAULT_SETTINGS.ollamaModel,
+        },
+      }
+    );
+
+    const res = await rescorer.rescore(req);
+    expect(res.backendUsed).toBe('openjev');
+    expect(res.patches).toEqual([
+      { segmentId: 's1', newText: '反映', reason: 'openjev-direct-readout', confidence: 0.88 },
+    ]);
   });
 });
 

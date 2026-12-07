@@ -8,9 +8,9 @@ export type AppScopeKey = string;
 
 export type ActivationMode = 'active' | 'inactive' | 'bypassed';
 
-export type AIBackendPreference = 'auto' | 'chrome-builtin' | 'ollama' | 'heuristic';
+export type AIBackendPreference = 'auto' | 'chrome-builtin' | 'openjev' | 'ollama' | 'heuristic';
 
-export type AIBackendUsed = 'chrome-builtin' | 'ollama' | 'heuristic';
+export type AIBackendUsed = 'chrome-builtin' | 'openjev' | 'ollama' | 'heuristic';
 
 export type CaretIndicatorStyle = 'pill-dot' | 'pill-caret-color' | 'pill-only';
 
@@ -28,6 +28,10 @@ export interface VoidInputSettings {
   autoSpaceCjkLatin: boolean;
   autoPunctuation: boolean;
   aiBackend: AIBackendPreference;
+  openjevUrl: string;
+  openjevModel: string;
+  /** Minimum calibrated probability (0..1) required for OpenJev to auto-patch a segment */
+  openjevMinConfidence: number;
   ollamaUrl: string;
   ollamaModel: string;
   rescoreDelayMs: number;
@@ -109,13 +113,16 @@ export interface RescoreRequest {
   domainKind: DomainKind;
   leftContext: string;
   segments: RescoreSegmentInput[];
-  settings: Pick<VoidInputSettings, 'aiBackend' | 'ollamaUrl' | 'ollamaModel'>;
+  settings: Pick<VoidInputSettings, 'aiBackend' | 'ollamaUrl' | 'ollamaModel'> &
+    Partial<Pick<VoidInputSettings, 'openjevUrl' | 'openjevModel' | 'openjevMinConfidence'>>;
 }
 
 export interface RescorePatch {
   segmentId: string;
   newText: string;
   reason?: string;
+  /** Optional calibrated probability (0..1) reported by OpenJev direct-readout */
+  confidence?: number;
 }
 
 export interface RescoreResponse {
@@ -128,6 +135,8 @@ export interface RescoreResponse {
 export interface BackendHealthStatus {
   chromeBuiltinAvailable: boolean;
   chromeBuiltinDetail: string;
+  openjevReachable: boolean;
+  openjevDetail: string;
   ollamaReachable: boolean;
   ollamaDetail: string;
   activePreferred: AIBackendUsed;
