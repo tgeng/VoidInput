@@ -38,11 +38,26 @@ export interface VoidInputSettings {
   customHotwords: string[];
 }
 
+export interface UserLexiconEntryMeta {
+  /** Positive manual confirmation count */
+  count: number;
+  /** Effective learned weight (rises on confirmations, drops sharply on accidental demotion) */
+  weight: number;
+  /** Timestamp (ms) of last positive confirmation */
+  lastConfirmedAt: number;
+  /** Timestamp (ms) when this learned word last surfaced in Layer 1 output */
+  lastAppearedAt: number;
+  /** Number of times this entry was modified/rejected right after appearing */
+  demotions: number;
+}
+
 export interface UserLexiconData {
-  /** raw Xiaohe/EN code -> { chosenText: count } */
+  /** raw Xiaohe/EN code -> { chosenText: effectiveWeight } */
   unigrams: Record<string, Record<string, number>>;
   /** `${prevText}|${raw}` -> { chosenText: count } */
   bigrams: Record<string, Record<string, number>>;
+  /** Per-entry rich metadata keyed by `${rawLower}|${text}` */
+  meta?: Record<string, UserLexiconEntryMeta>;
   updatedAt: number;
 }
 

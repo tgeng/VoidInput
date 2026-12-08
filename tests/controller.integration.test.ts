@@ -813,4 +813,92 @@ describe('VoidInputController end-to-end integration', () => {
     const pass2Req = receivedReqs.find((r) => r.skipSpanResegment === true)!;
     expect(pass2Req.segments.map((s) => s.text)).toEqual(['直接', '点', '复制', '调试']);
   });
+
+  it('remembers ONLY the final edit when user modifies the same word multiple times (including across flushes)', () => {
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // Type "womf" -> "我们"
+    typeString(input, 'womf');
+    expect(input.value).toBe('我们');
+
+    // Edit #1: Tap Shift on "们" -> pick "门" ("我门"), confirm
+    fireKey(input, 'Shift');
+    let pickedFirst = false;
+    for (let step = 0; step < 10; step++) {
+      fireKey(input, 'ArrowDown');
+      if (input.value === '我门') {
+        pickedFirst = true;
+        break;
+      }
+    }
+    expect(pickedFirst).toBe(true);
+    fireKey(input, 'Enter');
+    expect(input.value).toBe('我门');
+
+    // Simulate idle flush committing the tentative first edit ("门")
+    controller.flushPendingLearnings();
+    expect(controller.getDecoder().getUserLexicon().hasLearnedWord('mf', '门')).toBe(true);
+
+    // Edit #2: User changes mind on the SAME word -> tap Shift on "门" and pick "闷" ("我闷")
+    fireKey(input, 'Shift');
+    let pickedSecond = false;
+    for (let step = 0; step < 12; step++) {
+      fireKey(input, 'ArrowDown');
+      if (input.value === '我闷') {
+        pickedSecond = true;
+        break;
+      }
+    }
+    expect(pickedSecond).toBe(true);
+    fireKey(input, 'Enter');
+    expect(input.value).toBe('我闷');
+
+    // Flush again: intermediate "门" MUST be completely rewound; ONLY final "闷" is remembered!
+    controller.flushPendingLearnings();
+    const ulex = controller.getDecoder().getUserLexicon();
+    expect(ulex.hasLearnedWord('mf', '门')).toBe(false);
+    expect(ulex.hasLearnedWord('mf', '闷')).toBe(true);
+    // Unedited char "我" was never learned
+    expect(ulex.hasLearnedWord('wo', '我')).toBe(false);
+  });
+
+  it('demotes a low-count accidental user word when it surfaces in Layer 1 and is immediately modified by the user', () => {
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // Seed a low-count (count=1) accidental user word: "uhpk" -> "上平"
+    const dec = controller.getDecoder();
+    dec.recordUserSelection('uhpk', '上平');
+    expect(dec.getUserLexicon().hasLearnedWord('uhpk', '上平')).toBe(true);
+
+    // User types "uhpk" -> Layer 1 surfaces the accidental user word "上平"
+    typeString(input, 'uhpk');
+    expect(input.value).toBe('上平');
+
+    // User notices it's wrong, taps Shift on "平" and fixes it back to "屏" ("上屏")
+    fireKey(input, 'Shift');
+    let fixedBack = false;
+    for (let step = 0; step < 15; step++) {
+      fireKey(input, 'ArrowDown');
+      if (input.value === '上屏') {
+        fixedBack = true;
+        break;
+      }
+    }
+    expect(fixedBack).toBe(true);
+    fireKey(input, 'Enter');
+    expect(input.value).toBe('上屏');
+
+    // Flush learning -> low-count accidental "上平" MUST be demoted/evicted!
+    controller.flushPendingLearnings();
+    expect(dec.getUserLexicon().hasLearnedWord('uhpk', '上平')).toBe(false);
+    expect(dec.getUserLexicon().getUnigramBoost('uhpk', '上平')).toBe(0);
+
+    // Next time user types "uhpk", Layer 1 cleanly outputs "上屏" instead of accidental "上平"!
+    const nextDecoded = dec.decodeClause([{ kind: 'word', raw: 'uhpk' }]);
+    expect(nextDecoded.map((s) => s.text).join('')).toBe('上屏');
+  });
 });

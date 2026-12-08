@@ -94,7 +94,7 @@ export async function deleteSiteState(scopeKey: AppScopeKey): Promise<SiteStateM
 }
 
 export async function loadUserLexicon(): Promise<UserLexiconData> {
-  const empty: UserLexiconData = { unigrams: {}, bigrams: {}, updatedAt: 0 };
+  const empty: UserLexiconData = { unigrams: {}, bigrams: {}, meta: {}, updatedAt: 0 };
   if (!hasChromeStorage()) {
     return empty;
   }
@@ -104,6 +104,7 @@ export async function loadUserLexicon(): Promise<UserLexiconData> {
     return {
       unigrams: raw?.unigrams && typeof raw.unigrams === 'object' ? raw.unigrams : {},
       bigrams: raw?.bigrams && typeof raw.bigrams === 'object' ? raw.bigrams : {},
+      meta: raw?.meta && typeof raw.meta === 'object' ? raw.meta : {},
       updatedAt: typeof raw?.updatedAt === 'number' ? raw.updatedAt : 0,
     };
   } catch {

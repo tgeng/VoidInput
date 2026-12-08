@@ -2,9 +2,12 @@ import { rescoreHeuristically } from '../ai/heuristic-rescorer';
 import {
   JointDecoder,
   renderSegmentsWithSpans,
+  type ClauseInitialSegmentSnapshot,
   type ClauseToken,
+  type EditedClauseLearnItem,
   type RenderedSpan,
   type ReselectOption,
+  type SurfacedUserWord,
 } from '../core/decoder';
 import { createFallbackLexicon, loadLexiconFromUrl } from '../core/lexicon-loader';
 import { UserLexicon } from '../core/user-lexicon';
@@ -55,6 +58,14 @@ export interface ActiveClause {
   preferEnglishAfterSpace?: boolean;
   /** Monotonic revision counter to drop stale async Layer 2 responses */
   revision: number;
+  /** Pre-edit segment snapshot captured ONCE before the first manual correction on this clause */
+  initialSnapshot?: ClauseInitialSegmentSnapshot[];
+  /** Learned UserLexicon words that surfaced in Layer 1 on this clause (for mistake demotion) */
+  surfacedUserWords?: SurfacedUserWord[];
+  /** True when this clause has pending manual edits awaiting debounced final-state learning */
+  learningDirty?: boolean;
+  /** Last learnings committed from THIS clause so subsequent re-edits rewind intermediate drafts */
+  lastCommittedLearnings?: EditedClauseLearnItem[];
 }
 
 interface ReselectPreviewSession {
@@ -86,8 +97,10 @@ export interface VoidInputControllerOptions {
   settings?: Partial<VoidInputSettings>;
   /** Optional custom Layer 2 transport (defaults to chrome.runtime.sendMessage -> local heuristic) */
   rescoreTransport?: (req: RescoreRequest) => Promise<RescoreResponse>;
-  /** Idle window threshold before applying Layer 2 DOM patches (default 120ms) */
+  /** Idle window threshold before applying Layer 2 DOM patches (default 450ms) */
   idlePatchWindowMs?: number;
+  /** Debounce delay before flushing manual-edit self-learning for a clause (default 1500ms) */
+  learningFlushDelayMs?: number;
 }
 
 function isLetterKey(key: string): boolean {
@@ -237,11 +250,14 @@ export class VoidInputController {
   private readonly editorAdapter = new EditorAdapter();
   private readonly customTransport?: (req: RescoreRequest) => Promise<RescoreResponse>;
   private readonly idlePatchWindowMs: number;
+  private readonly learningFlushDelayMs: number;
   private readonly initialSettingsOverride?: Partial<VoidInputSettings>;
   private readonly userLexicon = new UserLexicon();
 
   /** Persistent spell-check-like history of committed clauses per editable element */
   private readonly clauseHistory = new WeakMap<HTMLElement, ActiveClause[]>();
+  /** Clauses with manual edits awaiting debounced final-state self-learning */
+  private readonly pendingLearningClauses = new Set<ActiveClause>();
 
   private settings: VoidInputSettings;
   private decoder: JointDecoder;
@@ -263,6 +279,7 @@ export class VoidInputController {
 
   private rescoreTimer: ReturnType<typeof setTimeout> | null = null;
   private idlePatchTimer: ReturnType<typeof setTimeout> | null = null;
+  private learningFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingPatches: {
     clause: ActiveClause;
     revision: number;
@@ -281,6 +298,7 @@ export class VoidInputController {
     this.initialSettingsOverride = options.settings;
     this.settings = { ...DEFAULT_SETTINGS, ...(options.settings ?? {}) };
     this.idlePatchWindowMs = options.idlePatchWindowMs ?? 450;
+    this.learningFlushDelayMs = options.learningFlushDelayMs ?? 1500;
     this.customTransport = options.rescoreTransport;
 
     this.decoder = new JointDecoder(options.lexicon ?? createFallbackLexicon(), this.userLexicon);
@@ -413,6 +431,7 @@ export class VoidInputController {
     if (!this.mounted) return;
     this.mounted = false;
 
+    this.flushPendingLearnings(true);
     this.clearTimers();
     this.doc.removeEventListener('focusin', this.onFocusIn, true);
     this.doc.removeEventListener('focusout', this.onFocusOut, true);
@@ -614,6 +633,10 @@ export class VoidInputController {
       clearTimeout(this.idlePatchTimer);
       this.idlePatchTimer = null;
     }
+    if (this.learningFlushTimer !== null) {
+      clearTimeout(this.learningFlushTimer);
+      this.learningFlushTimer = null;
+    }
     if (this.contextIdleHandle !== null) {
       const win = this.doc.defaultView as
         | (Window & { cancelIdleCallback?: (id: number) => void })
@@ -629,6 +652,7 @@ export class VoidInputController {
 
   private recordClauseInHistory(clause: ActiveClause): void {
     if (clause.segments.length === 0 || clause.renderedLength === 0) return;
+    this.markClauseSurfacedUserWords(clause);
     let hist = this.clauseHistory.get(clause.element);
     if (!hist) {
       hist = [];
@@ -685,6 +709,7 @@ export class VoidInputController {
         this.confirmPreviewSession();
       }
       this.commitActiveClause();
+      this.flushPendingLearnings();
       this.reselectBar.hide();
       this.activeElement = el;
     }
@@ -708,6 +733,7 @@ export class VoidInputController {
         this.confirmPreviewSession();
       }
       this.commitActiveClause();
+      this.flushPendingLearnings();
       this.reselectBar.hide();
       this.caretIndicator.hide();
       this.activeElement = null;
@@ -1052,6 +1078,7 @@ export class VoidInputController {
       if (this.activeClause) {
         this.commitActiveClause();
       }
+      this.flushPendingLearnings();
       return;
     }
 
@@ -1483,11 +1510,13 @@ export class VoidInputController {
       // Trigger fast final rescore on clause boundary, and persist clause in editor history
       const finished = this.activeClause;
       this.recordClauseInHistory(finished);
+      this.flushPendingLearnings();
       this.scheduleLayer2Rescore(finished, 20);
       this.activeClause = null;
       return;
     }
 
+    this.flushPendingLearnings();
     const pos = this.editorAdapter.getTextAndCaret(el);
     if (pos) {
       this.editorAdapter.replaceRange(
@@ -2097,6 +2126,8 @@ export class VoidInputController {
         runStartSpan.start +
         (centerOpt.highlightRangeInReplacement?.end ?? centerOpt.replacementText.length);
 
+      this.captureInitialLearningState(clause);
+
       this.previewSession = {
         clause,
         targetSegIndex: matchedSpan.index,
@@ -2232,7 +2263,8 @@ export class VoidInputController {
    * Auto-confirm the currently previewed candidate:
    * locks the chosen segment permanently against Layer 2 overwrites, removes its uncertain underline,
    * commits the active clause so subsequent typing never re-decodes or overwrites the user's choice,
-   * and records the choice (plus any dynamically adjusted neighbor phrase) in UserLexicon.
+   * and schedules debounced final-state self-learning for the edited clause (only remembering the
+   * user's LAST edit after auto-segmentation, and demoting any low-count accidental user words).
    */
   private confirmPreviewSession(): void {
     const session = this.previewSession;
@@ -2243,19 +2275,15 @@ export class VoidInputController {
 
     const opt = session.options[session.previewIndex];
     if (session.dirty && opt) {
+      this.captureInitialLearningState(session.clause, session.baseSegments);
+
       const chosenSeg = session.clause.segments[opt.startSegIndex];
       if (chosenSeg) {
         chosenSeg.userLocked = true;
         chosenSeg.uncertain = false;
         session.clause.lockedChoices.set(`${opt.startSegIndex}:${chosenSeg.raw}`, chosenSeg.text);
         session.clause.revision += 1; // Drop any in-flight stale Layer 2 rescore for this clause
-
-        const prevSeg = opt.startSegIndex > 0 ? session.clause.segments[opt.startSegIndex - 1] : null;
-        this.decoder.recordUserSelection(opt.learnRaw, opt.learnText, prevSeg?.text);
-        if (opt.extraLearn) {
-          this.decoder.recordUserSelection(opt.extraLearn.raw, opt.extraLearn.text, prevSeg?.text);
-        }
-        void saveUserLexicon(this.userLexicon.exportData());
+        this.scheduleClauseLearningFlush(session.clause);
       }
 
       if (this.pendingPatches?.clause === session.clause) {
@@ -2285,6 +2313,201 @@ export class VoidInputController {
     } else {
       this.logDebug('previewConfirm', 'dirty=false');
     }
+  }
+
+  /**
+   * Capture a clause's initial pre-edit segment snapshot ONCE (before any manual edits mutate it)
+   * and record any UserLexicon words that surfaced in Layer 1 output on this clause.
+   */
+  private captureInitialLearningState(
+    clause: ActiveClause,
+    sourceSegments: DecodedSegment[] = clause.segments
+  ): void {
+    if (!clause.initialSnapshot) {
+      clause.initialSnapshot = sourceSegments.map((s) => ({
+        raw: s.raw,
+        text: s.text,
+        lang: s.lang,
+      }));
+    }
+    this.markClauseSurfacedUserWords(clause, sourceSegments);
+  }
+
+  /**
+   * Mark any already-learned UserLexicon words present in `sourceSegments` as having recently
+   * surfaced in Layer 1 output (used later to detect low-count accidental words when edited).
+   */
+  private markClauseSurfacedUserWords(
+    clause: ActiveClause,
+    sourceSegments: DecodedSegment[] = clause.segments
+  ): void {
+    if (clause.surfacedUserWords) return;
+    const surfaced = this.decoder.findSurfacedUserWords(sourceSegments);
+    clause.surfacedUserWords = surfaced;
+    if (surfaced.length > 0) {
+      const now = Date.now();
+      for (const sw of surfaced) {
+        this.decoder.markUserWordAppeared(sw.raw, sw.text, now);
+      }
+    }
+  }
+
+  /**
+   * Schedule debounced final-state learning for a manually edited clause.
+   * Multiple edits on the same word/clause reset the timer so only the LAST edit is learned.
+   */
+  private scheduleClauseLearningFlush(clause: ActiveClause): void {
+    clause.learningDirty = true;
+    this.pendingLearningClauses.add(clause);
+
+    if (this.learningFlushTimer !== null) {
+      clearTimeout(this.learningFlushTimer);
+      this.learningFlushTimer = null;
+    }
+
+    this.learningFlushTimer = setTimeout(() => {
+      this.learningFlushTimer = null;
+      this.flushPendingLearnings(false);
+    }, this.learningFlushDelayMs);
+  }
+
+  /**
+   * Flush all pending manually edited clauses into UserLexicon.
+   * Skips any clause currently mid-preview unless `force === true` (e.g. during destroy).
+   */
+  flushPendingLearnings(force = false): void {
+    if (this.learningFlushTimer !== null) {
+      clearTimeout(this.learningFlushTimer);
+      this.learningFlushTimer = null;
+    }
+    if (this.pendingLearningClauses.size === 0) return;
+
+    for (const clause of Array.from(this.pendingLearningClauses)) {
+      if (!force && this.previewSession?.clause === clause) {
+        continue;
+      }
+      this.pendingLearningClauses.delete(clause);
+      this.flushClauseLearning(clause);
+    }
+  }
+
+  private flushClauseLearning(clause: ActiveClause): void {
+    if (!clause.learningDirty || !clause.initialSnapshot) return;
+
+    // 1. Rewind any tentative learnings previously committed from THIS same clause
+    //    so if the user revised a word multiple times (even across pauses), ONLY the
+    //    final edited result remains in UserLexicon!
+    if (clause.lastCommittedLearnings && clause.lastCommittedLearnings.length > 0) {
+      for (const prev of clause.lastCommittedLearnings) {
+        this.decoder.revertUserSelection(prev.raw, prev.text, prev.prevText);
+      }
+      clause.lastCommittedLearnings = [];
+    }
+
+    // 2. Automatically segment the final edited clause and extract ONLY words overlapping
+    //    the user's manual modifications (plus the original pre-edit words that were replaced).
+    const { toLearn, rejected } = this.decoder.extractLearnedWordsFromEditedClause(
+      clause.segments,
+      clause.initialSnapshot
+    );
+
+    const now = Date.now();
+    const demotedLabels: string[] = [];
+
+    // 3. Demote any low-count learned user words that surfaced on this clause and were then
+    //    modified away by the user (likely earlier accidental selections).
+    if (clause.surfacedUserWords && clause.surfacedUserWords.length > 0) {
+      const finalFullText = clause.segments.map((s) => s.text).join('');
+      for (const sw of clause.surfacedUserWords) {
+        // Compute current text at sw's raw slice (or check if sw.text disappeared from edited clause)
+        const stillIntact = this.isRawSpanTextUnchanged(clause.segments, sw.rawStart, sw.rawEnd, sw.text);
+        if (!stillIntact && !finalFullText.includes(sw.text)) {
+          if (
+            this.decoder.demoteRejectedUserWord(sw.raw, sw.text, sw.prevText, {
+              appearedInSameClause: true,
+              now,
+            })
+          ) {
+            demotedLabels.push(`${sw.raw}:${sw.text}`);
+          }
+        }
+      }
+    }
+
+    for (const rej of rejected) {
+      if (
+        this.decoder.demoteRejectedUserWord(rej.raw, rej.text, rej.prevText, {
+          appearedInSameClause: true,
+          now,
+        })
+      ) {
+        demotedLabels.push(`${rej.raw}:${rej.text}`);
+      }
+    }
+
+    // 4. Commit ONLY the final edited words/characters (and demote competing recent low-count words)
+    const committed: EditedClauseLearnItem[] = [];
+    for (const item of toLearn) {
+      const competing = this.decoder.demoteCompetingRecentLowCountWords(
+        item.raw,
+        item.text,
+        item.prevText,
+        now
+      );
+      for (const comp of competing) {
+        demotedLabels.push(`${item.raw}:${comp}`);
+      }
+      this.decoder.recordUserSelection(item.raw, item.text, item.prevText, now);
+      committed.push(item);
+    }
+
+    clause.lastCommittedLearnings = committed;
+    clause.learningDirty = false;
+
+    if (committed.length > 0 || demotedLabels.length > 0) {
+      void saveUserLexicon(this.userLexicon.exportData());
+      this.logDebug(
+        'userLearn',
+        `learned=[${committed.map((c) => `${c.raw}->${c.text}`).join(',')}] demoted=[${demotedLabels.join(',')}]`
+      );
+    }
+  }
+
+  private isRawSpanTextUnchanged(
+    segments: DecodedSegment[],
+    rawStart: number,
+    rawEnd: number,
+    expectedText: string
+  ): boolean {
+    let cursor = 0;
+    let out = '';
+    let covered = rawStart;
+    for (const seg of segments) {
+      const segStart = cursor;
+      const segEnd = cursor + seg.raw.length;
+      cursor = segEnd;
+      if (segEnd <= rawStart) continue;
+      if (segStart >= rawEnd) break;
+      if (segStart === covered && segEnd <= rawEnd) {
+        out += seg.text;
+        covered = segEnd;
+      } else if (
+        seg.lang === 'zh' &&
+        seg.raw.length === [...seg.text].length * 2 &&
+        covered >= segStart &&
+        (covered - segStart) % 2 === 0
+      ) {
+        const sliceEnd = Math.min(rawEnd, segEnd);
+        if ((sliceEnd - covered) % 2 !== 0) return false;
+        const cStart = (covered - segStart) / 2;
+        const cEnd = (sliceEnd - segStart) / 2;
+        out += [...seg.text].slice(cStart, cEnd).join('');
+        covered = sliceEnd;
+      } else {
+        return false;
+      }
+    }
+    return covered === rawEnd && out === expectedText;
   }
 
   /** Cancel preview on Esc: revert editor back to original segments before preview and hide menu. */

@@ -285,9 +285,49 @@ export class JointDecoder {
     return this.userLexicon;
   }
 
-  recordUserSelection(raw: string, text: string, prevText?: string): void {
-    this.userLexicon.recordSelection(raw, text, prevText);
+  recordUserSelection(raw: string, text: string, prevText?: string, now?: number): void {
+    this.userLexicon.recordSelection(raw, text, prevText, now);
     this.recomputeMaxPhraseKeyLen();
+  }
+
+  revertUserSelection(raw: string, text: string, prevText?: string): void {
+    this.userLexicon.revertSelection(raw, text, prevText);
+    this.recomputeMaxPhraseKeyLen();
+  }
+
+  markUserWordAppeared(raw: string, text: string, now?: number): void {
+    this.userLexicon.markAppeared(raw, text, now);
+  }
+
+  demoteRejectedUserWord(
+    raw: string,
+    rejectedText: string,
+    prevText?: string,
+    opts?: { appearedInSameClause?: boolean; now?: number }
+  ): boolean {
+    const changed = this.userLexicon.demoteIfLowCountAndRecent(raw, rejectedText, prevText, opts);
+    if (changed) {
+      this.recomputeMaxPhraseKeyLen();
+    }
+    return changed;
+  }
+
+  demoteCompetingRecentLowCountWords(
+    raw: string,
+    chosenText: string,
+    prevText?: string,
+    now?: number
+  ): string[] {
+    const demoted = this.userLexicon.demoteCompetingRecentLowCountWords(
+      raw,
+      chosenText,
+      prevText,
+      now
+    );
+    if (demoted.length > 0) {
+      this.recomputeMaxPhraseKeyLen();
+    }
+    return demoted;
   }
 
   setHotwords(bundle: HotwordBundle): void {
@@ -410,7 +450,7 @@ export class JointDecoder {
       if (existing) {
         existing.score += boost;
       } else {
-        out.push({ text: item.text, score: 8.2 + boost });
+        out.push({ text: item.text, score: 9.4 + boost });
       }
     }
 
@@ -3025,4 +3065,546 @@ export class JointDecoder {
       patched: true,
     };
   }
+
+  /**
+   * Detect all previously learned UserLexicon words that surfaced in Layer 1 output
+   * for a decoded clause (both direct segments and 2..4-char Chinese spans).
+   */
+  findSurfacedUserWords(segments: DecodedSegment[]): SurfacedUserWord[] {
+    const found: SurfacedUserWord[] = [];
+    const seen = new Set<string>();
+    let rawOffset = 0;
+
+    // 1. Direct segment matches (covers zh chars/phrases and EN/raw user overrides)
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      const rawLower = seg.raw.toLowerCase();
+      const prevText = i > 0 ? segments[i - 1].text : undefined;
+      if (this.userLexicon.hasLearnedWord(rawLower, seg.text)) {
+        const key = `${rawOffset}:${rawLower}:${seg.text}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          found.push({
+            raw: rawLower,
+            text: seg.text,
+            prevText,
+            rawStart: rawOffset,
+            rawEnd: rawOffset + seg.raw.length,
+          });
+        }
+      }
+      rawOffset += seg.raw.length;
+    }
+
+    // 2. Contiguous 2..4-char pure-Xiaohe spans (catches user phrases that appeared across segments)
+    let segIdx = 0;
+    let curRawOffset = 0;
+    while (segIdx < segments.length) {
+      const seg = segments[segIdx];
+      const rl = seg.raw.toLowerCase();
+      const isPureZh =
+        seg.lang === 'zh' &&
+        /^[a-z]+$/.test(rl) &&
+        rl.length >= 2 &&
+        rl.length === [...seg.text].length * 2;
+      if (!isPureZh) {
+        curRawOffset += seg.raw.length;
+        segIdx++;
+        continue;
+      }
+
+      const runRawStart = curRawOffset;
+      const runPrevText = segIdx > 0 ? segments[segIdx - 1].text : undefined;
+      let runRaw = rl;
+      let runText = seg.text;
+      curRawOffset += seg.raw.length;
+      segIdx++;
+
+      while (segIdx < segments.length && !segments[segIdx].spaceBefore) {
+        const nextSeg = segments[segIdx];
+        const nrl = nextSeg.raw.toLowerCase();
+        if (
+          nextSeg.lang !== 'zh' ||
+          !/^[a-z]+$/.test(nrl) ||
+          nrl.length < 2 ||
+          nrl.length !== [...nextSeg.text].length * 2
+        ) {
+          break;
+        }
+        runRaw += nrl;
+        runText += nextSeg.text;
+        curRawOffset += nextSeg.raw.length;
+        segIdx++;
+      }
+
+      const chars = [...runText];
+      const maxChars = Math.min(4, Math.floor(this.maxPhraseKeyLen / 2));
+      for (let c = 0; c < chars.length; c++) {
+        for (let len = 2; len <= maxChars && c + len <= chars.length; len++) {
+          const subRaw = runRaw.slice(c * 2, (c + len) * 2);
+          const subText = chars.slice(c, c + len).join('');
+          if (this.userLexicon.hasLearnedWord(subRaw, subText)) {
+            const absStart = runRawStart + c * 2;
+            const key = `${absStart}:${subRaw}:${subText}`;
+            if (!seen.has(key)) {
+              seen.add(key);
+              const prevCtx = c > 0 ? chars.slice(Math.max(0, c - 2), c).join('') : runPrevText;
+              found.push({
+                raw: subRaw,
+                text: subText,
+                prevText: prevCtx,
+                rawStart: absStart,
+                rawEnd: absStart + len * 2,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    return found;
+  }
+
+  /**
+   * Automatic exact-character DP word segmentation over a pure-Xiaohe Chinese run.
+   * Because the final characters are already known, this snaps cleanly to built-in lexicon
+   * phrases, webpage hotwords, user-learned words, and strong bigram collocations.
+   */
+  segmentFinalChineseRun(raw: string, text: string): SegmentedChineseWord[] {
+    const rawLower = raw.toLowerCase();
+    const chars = [...text];
+    const n = chars.length;
+    if (n === 0 || rawLower.length !== n * 2) return [];
+
+    interface SegNode {
+      score: number;
+      prev: number;
+      word: SegmentedChineseWord;
+    }
+
+    const dp: Array<SegNode | null> = new Array(n + 1).fill(null);
+    const maxWordChars = Math.min(4, Math.max(4, Math.floor(this.maxPhraseKeyLen / 2)));
+
+    const lookupExactPhrase = (subRaw: string, subText: string): number | null => {
+      let best: number | null = null;
+      const lexEntries = this.lexicon.phrases[subRaw];
+      if (lexEntries) {
+        for (const [pText, freq] of lexEntries) {
+          if (pText === subText) {
+            best = best === null ? freq : Math.max(best, freq);
+          }
+        }
+      }
+      const hwList = this.hotwords?.zhMap[subRaw];
+      if (hwList && hwList.includes(subText)) {
+        const hwScore = 11.5;
+        best = best === null ? hwScore : Math.max(best, hwScore);
+      }
+      const uBoost = this.userLexicon.getUnigramBoost(subRaw, subText);
+      if (uBoost > 0) {
+        const uScore = 8.8 + uBoost;
+        best = best === null ? uScore : Math.max(best, uScore);
+      }
+      return best;
+    };
+
+    const lookupExactChar = (syl: string, ch: string): number => {
+      const entries = this.lexicon.chars[syl];
+      if (entries) {
+        for (const [cText, freq] of entries) {
+          if (cText === ch) return freq;
+        }
+      }
+      return 4.0;
+    };
+
+    const CHAR_SEG_BASE = 13.8;
+    const PHRASE_SEG_BASE = 10.2;
+
+    for (let i = 0; i < n; i++) {
+      const prevNode = i === 0 ? null : dp[i];
+      if (i > 0 && !prevNode) continue;
+      const baseScore = prevNode ? prevNode.score : 0;
+      const prevText = prevNode ? prevNode.word.text : '';
+
+      // 1-char edge
+      const syl = rawLower.slice(i * 2, i * 2 + 2);
+      const ch = chars[i];
+      const cScore = lookupExactChar(syl, ch);
+      const cBigram = prevText
+        ? scoreChineseBigram(prevText, ch) + this.userLexicon.getBigramBoost(prevText, syl, ch)
+        : 0;
+      const next1Score = baseScore + (cScore - CHAR_SEG_BASE) + (i > 0 ? -1.2 : 0) + cBigram;
+      if (!dp[i + 1] || next1Score > dp[i + 1]!.score) {
+        dp[i + 1] = {
+          score: next1Score,
+          prev: i,
+          word: {
+            startChar: i,
+            endChar: i + 1,
+            raw: syl,
+            text: ch,
+            inDict: false,
+          },
+        };
+      }
+
+      // 2..maxWordChars phrase edges (only exact known phrases or strong 2-char collocations)
+      for (let len = 2; len <= maxWordChars && i + len <= n; len++) {
+        const subRaw = rawLower.slice(i * 2, (i + len) * 2);
+        const subText = chars.slice(i, i + len).join('');
+        let pScore = lookupExactPhrase(subRaw, subText);
+        let inDict = pScore !== null;
+
+        if (pScore === null && len === 2) {
+          const bg = scoreChineseBigram(chars[i], chars[i + 1]);
+          if (bg >= 1.8) {
+            pScore = 8.8 + bg;
+            inDict = true;
+          }
+        }
+        if (pScore === null) continue;
+
+        const pBigram = prevText
+          ? scoreChineseBigram(prevText, subText) +
+            this.userLexicon.getBigramBoost(prevText, subRaw, subText)
+          : 0;
+        // Cohesion bonus favors natural dictionary multi-char words over split singletons
+        const cohesion = (len - 1) * 2.4;
+        const nextPScore = baseScore + (pScore - PHRASE_SEG_BASE) + cohesion + pBigram;
+        if (!dp[i + len] || nextPScore > dp[i + len]!.score) {
+          dp[i + len] = {
+            score: nextPScore,
+            prev: i,
+            word: {
+              startChar: i,
+              endChar: i + len,
+              raw: subRaw,
+              text: subText,
+              inDict,
+            },
+          };
+        }
+      }
+    }
+
+    const tokens: SegmentedChineseWord[] = [];
+    let cur = n;
+    while (cur > 0 && dp[cur]) {
+      tokens.push(dp[cur]!.word);
+      cur = dp[cur]!.prev;
+    }
+    tokens.reverse();
+    return tokens;
+  }
+
+  /**
+   * Extract clean words/characters to learn (and original pre-edit words that were rejected)
+   * strictly focusing on the user's manual corrections in a clause.
+   *
+   * - Unedited words are NEVER learned.
+   * - Final Chinese runs are automatically segmented via `segmentFinalChineseRun` + OOV
+   *   non-particle cohesion (2..4 chars, e.g. `忘筌`, `张小明`) so multi-char user terms
+   *   are learned as whole words instead of fractured chars or whole sentences.
+   * - If the user edited a word and later reverted it back to the original pre-edit text,
+   *   nothing is learned.
+   */
+  extractLearnedWordsFromEditedClause(
+    finalSegments: DecodedSegment[],
+    initialSnapshot: ClauseInitialSegmentSnapshot[]
+  ): EditedClauseExtractionResult {
+    const toLearn: EditedClauseLearnItem[] = [];
+    const rejected: EditedClauseLearnItem[] = [];
+    if (finalSegments.length === 0 || initialSnapshot.length === 0) {
+      return { toLearn, rejected };
+    }
+
+    // Build an initial-clause map from raw offset -> character/segment text so we can align
+    // accurately even when segments split, merge, or switch languages (zh <-> en).
+    interface RawAlignedEntry {
+      rawStart: number;
+      rawEnd: number;
+      raw: string;
+      text: string;
+      lang: DecodedSegment['lang'];
+    }
+    const initAligned: RawAlignedEntry[] = [];
+    let initRawCursor = 0;
+    for (const s of initialSnapshot) {
+      initAligned.push({
+        rawStart: initRawCursor,
+        rawEnd: initRawCursor + s.raw.length,
+        raw: s.raw.toLowerCase(),
+        text: s.text,
+        lang: s.lang,
+      });
+      initRawCursor += s.raw.length;
+    }
+
+    const getInitialTextForRawRange = (rawStart: number, rawEnd: number): string | null => {
+      let out = '';
+      let covered = rawStart;
+      for (const entry of initAligned) {
+        if (entry.rawEnd <= rawStart) continue;
+        if (entry.rawStart >= rawEnd) break;
+        if (entry.rawStart === covered && entry.rawEnd <= rawEnd) {
+          out += entry.text;
+          covered = entry.rawEnd;
+        } else if (
+          entry.lang === 'zh' &&
+          entry.raw.length === [...entry.text].length * 2 &&
+          covered >= entry.rawStart &&
+          (covered - entry.rawStart) % 2 === 0
+        ) {
+          const sliceEnd = Math.min(rawEnd, entry.rawEnd);
+          if ((sliceEnd - covered) % 2 !== 0) return null;
+          const cStart = (covered - entry.rawStart) / 2;
+          const cEnd = (sliceEnd - entry.rawStart) / 2;
+          out += [...entry.text].slice(cStart, cEnd).join('');
+          covered = sliceEnd;
+        } else {
+          return null;
+        }
+      }
+      return covered === rawEnd ? out : null;
+    };
+
+    const isPureZhSeg = (seg: DecodedSegment): boolean => {
+      const rl = seg.raw.toLowerCase();
+      return (
+        seg.lang === 'zh' &&
+        /^[a-z]+$/.test(rl) &&
+        rl.length >= 2 &&
+        rl.length === [...seg.text].length * 2 &&
+        !hasIllegalXiaohePair(rl)
+      );
+    };
+
+    let idx = 0;
+    let rawCursor = 0;
+    let prevTokenText: string | undefined;
+
+    while (idx < finalSegments.length) {
+      const seg = finalSegments[idx];
+
+      if (!isPureZhSeg(seg)) {
+        const segRawStart = rawCursor;
+        const segRawEnd = rawCursor + seg.raw.length;
+        rawCursor = segRawEnd;
+        idx++;
+
+        if (seg.userLocked && seg.lang !== 'punct') {
+          const initText = getInitialTextForRawRange(segRawStart, segRawEnd);
+          if (initText !== null && initText !== seg.text) {
+            const rawLower = seg.raw.toLowerCase();
+            toLearn.push({ raw: rawLower, text: seg.text, prevText: prevTokenText });
+            rejected.push({ raw: rawLower, text: initText, prevText: prevTokenText });
+          }
+        }
+        if (seg.lang !== 'punct') {
+          prevTokenText = seg.text;
+        }
+        continue;
+      }
+
+      // Collect contiguous pure-Xiaohe Chinese run (without spaceBefore breaks)
+      const runRawStart = rawCursor;
+      const runPrevText = prevTokenText;
+      let runRaw = '';
+      let runText = '';
+      const editedCharIndices = new Set<number>();
+
+      while (idx < finalSegments.length) {
+        const curSeg = finalSegments[idx];
+        if (runRaw.length > 0 && curSeg.spaceBefore) break;
+        if (!isPureZhSeg(curSeg)) break;
+
+        const segCharBase = [...runText].length;
+        const segChars = [...curSeg.text];
+        if (curSeg.pinnedChars) {
+          for (const key of Object.keys(curSeg.pinnedChars)) {
+            const localIdx = Number(key);
+            if (Number.isInteger(localIdx) && localIdx >= 0 && localIdx < segChars.length) {
+              editedCharIndices.add(segCharBase + localIdx);
+            }
+          }
+        }
+        // Also compare each character against initialSnapshot in case user locked without pinnedChars
+        const segInit = getInitialTextForRawRange(rawCursor, rawCursor + curSeg.raw.length);
+        if (segInit !== null) {
+          const initChars = [...segInit];
+          if (initChars.length === segChars.length) {
+            for (let c = 0; c < segChars.length; c++) {
+              if (segChars[c] !== initChars[c]) {
+                editedCharIndices.add(segCharBase + c);
+              }
+            }
+          } else if (curSeg.userLocked && segInit !== curSeg.text) {
+            for (let c = 0; c < segChars.length; c++) {
+              editedCharIndices.add(segCharBase + c);
+            }
+          }
+        }
+
+        runRaw += curSeg.raw.toLowerCase();
+        runText += curSeg.text;
+        rawCursor += curSeg.raw.length;
+        idx++;
+      }
+
+      const runChars = [...runText];
+      if (editedCharIndices.size === 0) {
+        prevTokenText = runChars.slice(-2).join('');
+        continue;
+      }
+
+      // Step 1: Automatic exact-character DP word segmentation over the final Chinese run
+      const baseTokens = this.segmentFinalChineseRun(runRaw, runText);
+
+      // Step 2: OOV user-coined term cohesion — merge contiguous non-boundary 1-char orphans
+      // (length 2..4) that contain at least 1 manually edited character (e.g. `忘筌`, `张小明`).
+      const mergedTokens: SegmentedChineseWord[] = [];
+      let t = 0;
+      while (t < baseTokens.length) {
+        const tok = baseTokens[t];
+        const isMergeableSingle =
+          tok.endChar - tok.startChar === 1 && !OOV_MERGE_BOUNDARY_CHARS.has(tok.text);
+
+        if (!isMergeableSingle) {
+          mergedTokens.push(tok);
+          t++;
+          continue;
+        }
+
+        let u = t;
+        let hasEditedInRun = false;
+        while (
+          u < baseTokens.length &&
+          u - t < 4 &&
+          baseTokens[u].endChar - baseTokens[u].startChar === 1 &&
+          !OOV_MERGE_BOUNDARY_CHARS.has(baseTokens[u].text)
+        ) {
+          if (editedCharIndices.has(baseTokens[u].startChar)) {
+            hasEditedInRun = true;
+          }
+          u++;
+        }
+
+        if (u - t >= 2 && hasEditedInRun) {
+          const startChar = baseTokens[t].startChar;
+          const endChar = baseTokens[u - 1].endChar;
+          mergedTokens.push({
+            startChar,
+            endChar,
+            raw: runRaw.slice(startChar * 2, endChar * 2),
+            text: runChars.slice(startChar, endChar).join(''),
+            inDict: false,
+          });
+        } else {
+          for (let k = t; k < u; k++) {
+            mergedTokens.push(baseTokens[k]);
+          }
+        }
+        t = u;
+      }
+
+      // Step 3: Emit ONLY tokens overlapping at least 1 manually edited char whose final text
+      // actually differs from the initial pre-edit text!
+      for (let m = 0; m < mergedTokens.length; m++) {
+        const tok = mergedTokens[m];
+        let touchesEdit = false;
+        for (let c = tok.startChar; c < tok.endChar; c++) {
+          if (editedCharIndices.has(c)) {
+            touchesEdit = true;
+            break;
+          }
+        }
+        if (!touchesEdit) continue;
+
+        const tokRawStart = runRawStart + tok.startChar * 2;
+        const tokRawEnd = runRawStart + tok.endChar * 2;
+        const initText = getInitialTextForRawRange(tokRawStart, tokRawEnd);
+        if (initText !== null && initText === tok.text) {
+          // User edited back to original text -> nothing changed, do NOT learn
+          continue;
+        }
+
+        const ctxPrev = m > 0 ? mergedTokens[m - 1].text : runPrevText;
+        toLearn.push({
+          raw: tok.raw,
+          text: tok.text,
+          prevText: ctxPrev,
+        });
+        if (initText && initText !== tok.text) {
+          rejected.push({
+            raw: tok.raw,
+            text: initText,
+            prevText: ctxPrev,
+          });
+        }
+      }
+
+      prevTokenText = mergedTokens.length > 0 ? mergedTokens[mergedTokens.length - 1].text : runPrevText;
+    }
+
+    return { toLearn, rejected };
+  }
 }
+
+export interface ClauseInitialSegmentSnapshot {
+  raw: string;
+  text: string;
+  lang: DecodedSegment['lang'];
+}
+
+export interface SegmentedChineseWord {
+  startChar: number;
+  endChar: number;
+  raw: string;
+  text: string;
+  inDict: boolean;
+}
+
+export interface SurfacedUserWord {
+  raw: string;
+  text: string;
+  prevText?: string;
+  rawStart: number;
+  rawEnd: number;
+}
+
+export interface EditedClauseLearnItem {
+  raw: string;
+  text: string;
+  prevText?: string;
+}
+
+export interface EditedClauseExtractionResult {
+  toLearn: EditedClauseLearnItem[];
+  rejected: EditedClauseLearnItem[];
+}
+
+/**
+ * Pure grammatical particles, pronouns, numbers, measure words, and high-frequency glue verbs
+ * that act as natural boundaries so OOV user-coined term cohesion (`忘筌`, `张小明`) never
+ * accidentally swallows adjacent sentence glue.
+ */
+const OOV_MERGE_BOUNDARY_CHARS = new Set([
+  // Structural particles & sentence-final particles
+  '的', '了', '得', '地', '着', '过', '吗', '呢', '吧', '啊', '哦', '嗯', '呀', '嘛', '啦',
+  // Prepositions, conjunctions, adverbs
+  '在', '是', '和', '与', '或', '跟', '把', '将', '被', '让', '给', '对', '从', '向', '往',
+  '到', '为', '因', '但', '却', '而', '就', '才', '也', '都', '很', '太', '挺', '真', '更',
+  '最', '不', '没', '别', '莫', '再', '又', '还', '已', '正', '只', '先', '刚', '常',
+  // Pronouns & demonstratives
+  '我', '你', '他', '她', '它', '们', '这', '那', '哪', '谁', '啥', '每', '各', '某', '几',
+  // Common single-char standalone glue verbs
+  '叫', '去', '来', '做', '打', '买', '吃', '写', '发', '看', '听', '问', '找', '开', '关',
+  '点', '按', '删', '改', '选', '放', '拿', '说', '想', '要', '能', '会', '可', '用', '有',
+  '无', '像', '比', '等',
+  // Numbers & common measure words
+  '一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '百', '千', '万', '两', '零',
+  '个', '条', '段', '句', '字', '词', '次', '遍', '下', '种', '件', '份', '位', '天', '年',
+  '月', '日',
+]);
+

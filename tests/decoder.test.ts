@@ -10,6 +10,7 @@ import {
   loadLexiconFromUrl,
 } from '../src/core/lexicon-loader';
 import { EnglishSpellChecker } from '../src/core/spell-correct';
+import { RECENT_APPEARANCE_WINDOW_MS, UserLexicon } from '../src/core/user-lexicon';
 import {
   hasIllegalXiaohePair,
   isCompleteXiaoheSequence,
@@ -18,7 +19,7 @@ import {
   pinyinSyllableToXiaohe,
 } from '../src/core/xiaohe';
 import { BILINGUAL_HOMOGRAPHS } from '../src/shared/constants';
-import type { HotwordBundle, LexiconData } from '../src/shared/types';
+import type { DecodedSegment, HotwordBundle, LexiconData } from '../src/shared/types';
 
 function tokenize(input: string): ClauseToken[] {
   const tokens: ClauseToken[] = [];
@@ -404,5 +405,160 @@ describe('EnglishSpellChecker, JointDecoder & renderSegmentsWithSpans', () => {
     const viiuSegs = decoder.decodeClause(tokenize('viiu'));
     expect(viiuSegs[0].alternatives).toContain('指出');
     expect(viiuSegs[0].alternatives).toContain('直出');
+  });
+
+  it('auto-segments manually edited Chinese runs, learns ONLY edited words + OOV coined terms, and skips unchanged words', () => {
+    const localDecoder = new JointDecoder(lexicon);
+
+    // Case 1: Dictionary phrase inside a longer sentence — user fixes 因->音 and 子->字 in "我们测试同因子功能"
+    const initDict = [
+      { raw: 'womf', text: '我们', lang: 'zh' as const },
+      { raw: 'ceui', text: '测试', lang: 'zh' as const },
+      { raw: 'ts', text: '同', lang: 'zh' as const },
+      { raw: 'ybzi', text: '因子', lang: 'zh' as const },
+      { raw: 'gsnf', text: '功能', lang: 'zh' as const },
+    ];
+    const finalDict: DecodedSegment[] = [
+      {
+        id: 'seg-0',
+        raw: 'womfceuitsybzigsnf',
+        text: '我们测试同音字功能',
+        lang: 'zh',
+        alternatives: ['我们测试同音字功能'],
+        selectedIndex: 0,
+        confidence: 1,
+        uncertain: false,
+        userLocked: true,
+        pinnedChars: { 5: '音', 6: '字' },
+        spaceBefore: false,
+      },
+    ];
+    const res1 = localDecoder.extractLearnedWordsFromEditedClause(finalDict, initDict);
+    expect(res1.toLearn).toEqual([{ raw: 'tsybzi', text: '同音字', prevText: '测试' }]);
+    expect(res1.rejected).toEqual([{ raw: 'tsybzi', text: '同因子', prevText: '测试' }]);
+
+    // Case 2: OOV user-coined 2-char term ("忘筌") between dictionary words ("测试" & "输入法")
+    const initOov2 = [
+      { raw: 'ceui', text: '测试', lang: 'zh' as const },
+      { raw: 'wh', text: '忘', lang: 'zh' as const },
+      { raw: 'qr', text: '全', lang: 'zh' as const },
+      { raw: 'uurufa', text: '输入法', lang: 'zh' as const },
+    ];
+    const finalOov2: DecodedSegment[] = [
+      {
+        id: 'seg-0',
+        raw: 'ceuiwhqruurufa',
+        text: '测试忘筌输入法',
+        lang: 'zh',
+        alternatives: ['测试忘筌输入法'],
+        selectedIndex: 0,
+        confidence: 1,
+        uncertain: false,
+        userLocked: true,
+        pinnedChars: { 3: '筌' },
+        spaceBefore: false,
+      },
+    ];
+    const res2 = localDecoder.extractLearnedWordsFromEditedClause(finalOov2, initOov2);
+    expect(res2.toLearn).toEqual([{ raw: 'whqr', text: '忘筌', prevText: '测试' }]);
+    expect(res2.rejected).toEqual([{ raw: 'whqr', text: '忘全', prevText: '测试' }]);
+
+    // Case 3: OOV 3-char person name ("张小明") stops cleanly at glue verb "叫" and dict word "今天"
+    const initName = [
+      { raw: 'wo', text: '我', lang: 'zh' as const },
+      { raw: 'jn', text: '叫', lang: 'zh' as const },
+      { raw: 'vh', text: '张', lang: 'zh' as const },
+      { raw: 'xn', text: '晓', lang: 'zh' as const },
+      { raw: 'mk', text: '明', lang: 'zh' as const },
+      { raw: 'jbtm', text: '今天', lang: 'zh' as const },
+    ];
+    const finalName: DecodedSegment[] = [
+      {
+        id: 'seg-0',
+        raw: 'wojnvhxnmkjbtm',
+        text: '我叫张小明今天',
+        lang: 'zh',
+        alternatives: ['我叫张小明今天'],
+        selectedIndex: 0,
+        confidence: 1,
+        uncertain: false,
+        userLocked: true,
+        pinnedChars: { 3: '小' },
+        spaceBefore: false,
+      },
+    ];
+    const res3 = localDecoder.extractLearnedWordsFromEditedClause(finalName, initName);
+    expect(res3.toLearn).toEqual([{ raw: 'vhxnmk', text: '张小明', prevText: '叫' }]);
+    expect(res3.rejected).toEqual([{ raw: 'vhxnmk', text: '张晓明', prevText: '叫' }]);
+
+    // Case 4: User edited back to original text -> ZERO learnings
+    const reverted: DecodedSegment[] = [
+      {
+        ...finalDict[0],
+        text: '我们测试同因子功能',
+        pinnedChars: { 5: '因', 6: '子' },
+      },
+    ];
+    const res4 = localDecoder.extractLearnedWordsFromEditedClause(reverted, initDict);
+    expect(res4.toLearn).toEqual([]);
+    expect(res4.rejected).toEqual([]);
+  });
+
+  it('supports idempotent revertSelection and demotes low-count user words modified right after appearing while protecting frequent words', () => {
+    const ulex = new UserLexicon();
+    const t0 = 1_700_000_000_000;
+
+    // 1. Multi-edit rollback: revert intermediate choice A, commit only final choice B
+    ulex.recordSelection('whqr', '王权', '测试', t0);
+    expect(ulex.hasLearnedWord('whqr', '王权')).toBe(true);
+    ulex.revertSelection('whqr', '王权', '测试');
+    ulex.recordSelection('whqr', '忘筌', '测试', t0 + 500);
+    expect(ulex.hasLearnedWord('whqr', '王权')).toBe(false);
+    expect(ulex.hasLearnedWord('whqr', '忘筌')).toBe(true);
+
+    // 2. Single-occurrence accidental word (count=1) surfaced recently and modified -> evicted!
+    ulex.recordSelection('tsybzi', '同因子', '测试', t0);
+    ulex.markAppeared('tsybzi', '同因子', t0 + 1000);
+    const demoted1 = ulex.demoteIfLowCountAndRecent('tsybzi', '同因子', '测试', {
+      appearedInSameClause: true,
+      now: t0 + 2000,
+    });
+    expect(demoted1).toBe(true);
+    expect(ulex.hasLearnedWord('tsybzi', '同因子')).toBe(false);
+    expect(ulex.getUnigramBoost('tsybzi', '同因子')).toBe(0);
+
+    // 3. Low-count word (count=2) surfaced recently and modified -> sharply loses weight
+    ulex.recordSelection('vhxnmk', '张晓明', undefined, t0);
+    ulex.recordSelection('vhxnmk', '张晓明', undefined, t0 + 100);
+    const boostBefore = ulex.getUnigramBoost('vhxnmk', '张晓明');
+    ulex.markAppeared('vhxnmk', '张晓明', t0 + 1000);
+    const demoted2 = ulex.demoteIfLowCountAndRecent('vhxnmk', '张晓明', undefined, {
+      appearedInSameClause: true,
+      now: t0 + 2000,
+    });
+    expect(demoted2).toBe(true);
+    expect(ulex.getUnigramBoost('vhxnmk', '张晓明')).toBeLessThan(boostBefore * 0.5);
+
+    // 4. Stale low-count word that did NOT appear recently -> not demoted without recency
+    ulex.recordSelection('oldraw', '旧词', undefined, t0);
+    const demotedStale = ulex.demoteIfLowCountAndRecent('oldraw', '旧词', undefined, {
+      appearedInSameClause: false,
+      now: t0 + RECENT_APPEARANCE_WINDOW_MS + 60_000,
+    });
+    expect(demotedStale).toBe(false);
+    expect(ulex.hasLearnedWord('oldraw', '旧词')).toBe(true);
+
+    // 5. Frequent established user word (count=5 > 3) modified once -> protected!
+    for (let i = 0; i < 5; i++) {
+      ulex.recordSelection('frec', '高频词', undefined, t0 + i * 100);
+    }
+    const freqBoostBefore = ulex.getUnigramBoost('frec', '高频词');
+    ulex.markAppeared('frec', '高频词', t0 + 1000);
+    const demotedFreq = ulex.demoteIfLowCountAndRecent('frec', '高频词', undefined, {
+      appearedInSameClause: true,
+      now: t0 + 2000,
+    });
+    expect(demotedFreq).toBe(false);
+    expect(ulex.getUnigramBoost('frec', '高频词')).toBe(freqBoostBefore);
   });
 });
