@@ -380,4 +380,25 @@ describe('EnglishSpellChecker, JointDecoder & renderSegmentsWithSpans', () => {
     expect(mixed.some((o) => o.kind === 'char')).toBe(true);
     expect(mixed.length).toBeGreaterThanOrEqual(8);
   });
+
+  it('decodes everyday 3-char phrases, novel X-一-X verb reduplications, and enriches 2-char phrases with compositional alternatives for OpenJev', () => {
+    const exactCases: Array<[string, string]> = [
+      ['uiyiui', '试一试'],
+      ['vejuhx', '这句话'],
+      ['tsybzi', '同音字'],
+      ['kjdeds', '看得懂'],
+      ['xrxl', '选项'],
+      ['uxyiuxyemm', '刷一刷页面'],
+      ['csvejuhxkduiwojqbuuzdsgduurufazijixrzedetsybzile', '从这句话开始我就不手动改输入法自己选择的同音字了'],
+    ];
+    for (const [raw, expected] of exactCases) {
+      const segs = decoder.decodeClause(tokenize(raw));
+      expect(renderSegmentsWithSpans(segs, true).text, raw).toBe(expected);
+    }
+
+    // 2-char Chinese phrases include compositional char1+char2 alternatives so OpenJev can choose e.g. 直出 alongside 指出
+    const viiuSegs = decoder.decodeClause(tokenize('viiu'));
+    expect(viiuSegs[0].alternatives).toContain('指出');
+    expect(viiuSegs[0].alternatives).toContain('直出');
+  });
 });

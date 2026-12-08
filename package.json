@@ -1,6 +1,6 @@
 {
   "name": "voidinput",
-  "version": "0.2.10",
+  "version": "0.2.11",
   "description": "忘筌 (VoidInput) — 后 LLM 时代零选词框小鹤双拼与英文语义混输 Chrome 扩展",
   "private": true,
   "type": "module",

@@ -1642,7 +1642,11 @@ export class VoidInputController {
   }
 
   private clauseHasLayer2Targets(clause: ActiveClause): boolean {
-    if (this.settings.aiBackend === 'openjev') {
+    const openjevLikelyActive =
+      this.settings.aiBackend === 'openjev' ||
+      this.lastBackendUsed === 'openjev' ||
+      (this.settings.aiBackend === 'auto' && Boolean(this.settings.openjevUrl));
+    if (openjevLikelyActive) {
       return clause.segments.some(
         (s) =>
           !s.userLocked &&
@@ -1756,6 +1760,10 @@ export class VoidInputController {
 
     this.lastBackendUsed = res.backendUsed;
     this.lastLatencyMs = res.latencyMs;
+    this.logDebug(
+      'layer2Res',
+      `backend=${res.backendUsed} ms=${res.latencyMs} patches=${res.patches.length}`
+    );
     if (res.patches.length === 0) return;
 
     // Layer 3 Idle-Window Patching: avoid mutating DOM mid-burst keystrokes

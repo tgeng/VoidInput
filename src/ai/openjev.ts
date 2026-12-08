@@ -2,7 +2,8 @@ import { BILINGUAL_HOMOGRAPHS } from '../shared/constants';
 import type { RescorePatch, RescoreRequest, RescoreSegmentInput } from '../shared/types';
 import { getAmbiguousSegments } from './prompt';
 
-const MAX_OPENJEV_OPTIONS = 4;
+const MAX_OPENJEV_OPTIONS = 8;
+const MAX_OPENJEV_SLOTS = 10;
 const MAX_STATE_SUMMARY_LEN = 180;
 const MAX_STATE_LEFT_LEN = 80;
 const CJK_RE = /[\u4e00-\u9fff]/;
@@ -107,15 +108,21 @@ function joinSegmentsNatural(parts: string[]): string {
 /**
  * Collect candidate slots for OpenJev System One direct-readout.
  * Uses all unlocked uncertain segments with >= 2 clean options; when `broadenToMultiAlt`
- * is true (explicit `openjev` mode), also includes unlocked non-punct Chinese/bilingual
- * segments with >= 2 real options so OpenJev can catch confident Layer 1 homophone misses.
+ * is true (OpenJev active), also includes unlocked non-punct Chinese/bilingual segments
+ * with >= 2 real options (up to MAX_OPENJEV_SLOTS prioritized by ambiguity) so OpenJev
+ * can catch confident Layer 1 homophone misses without timing out on long sentences.
  */
 export function getOpenJevTargetSlots(
   req: RescoreRequest,
   broadenToMultiAlt = false
 ): Array<{ seg: RescoreSegmentInput; index: number; options: string[] }> {
   const uncertainIds = new Set(getAmbiguousSegments(req).map((s) => s.id));
-  const out: Array<{ seg: RescoreSegmentInput; index: number; options: string[] }> = [];
+  const candidates: Array<{
+    seg: RescoreSegmentInput;
+    index: number;
+    options: string[];
+    priority: number;
+  }> = [];
 
   for (let i = 0; i < req.segments.length; i++) {
     const seg = req.segments[i];
@@ -126,7 +133,7 @@ export function getOpenJevTargetSlots(
 
     const isUncertain = uncertainIds.has(seg.id);
     const isHomograph = Boolean(BILINGUAL_HOMOGRAPHS[seg.raw.toLowerCase()]);
-    // In explicit OpenJev mode, also evaluate unlocked Chinese segments that have real homophone choices
+    // In OpenJev mode, also evaluate unlocked Chinese segments that have real homophone choices
     // (avoiding pure-English tokens that are already exact dictionary words unless uncertain/homograph).
     const isBroadCandidate =
       broadenToMultiAlt &&
@@ -134,11 +141,26 @@ export function getOpenJevTargetSlots(
       options.some((o) => CJK_RE.test(o));
 
     if (isUncertain || isHomograph || isBroadCandidate) {
-      out.push({ seg, index: i, options });
+      // Priority: 0 = uncertain/homograph, 1 = 2-char zh phrase (often compositional), 2 = single-char zh, 3 = other
+      const priority =
+        isUncertain || isHomograph
+          ? 0
+          : seg.raw.length === 4
+            ? 1
+            : seg.raw.length === 2
+              ? 2
+              : 3;
+      candidates.push({ seg, index: i, options, priority });
     }
   }
 
-  return out;
+  if (candidates.length > MAX_OPENJEV_SLOTS) {
+    candidates.sort((a, b) => a.priority - b.priority || b.index - a.index);
+    candidates.length = MAX_OPENJEV_SLOTS;
+    candidates.sort((a, b) => a.index - b.index);
+  }
+
+  return candidates.map(({ seg, index, options }) => ({ seg, index, options }));
 }
 
 /**
@@ -238,6 +260,7 @@ export function parseOpenJevResponse(
 
     let chosen: string | null = null;
     let confidence: number | undefined;
+    let currentProb: number | undefined;
 
     if (typeof rawAnswer === 'string') {
       chosen = rawAnswer;
@@ -261,6 +284,9 @@ export function parseOpenJevResponse(
       } else if (candidate && a.probabilities && typeof a.probabilities[candidate] === 'number') {
         confidence = a.probabilities[candidate];
       }
+      if (a.probabilities && typeof a.probabilities[seg.text] === 'number') {
+        currentProb = a.probabilities[seg.text];
+      }
     }
 
     if (!chosen) continue;
@@ -268,9 +294,14 @@ export function parseOpenJevResponse(
     if (!seg.alternatives.includes(chosen)) continue; // 0% hallucination guard
     if (chosen === seg.text) continue; // No-op
 
-    // Confidence gating: if calibrated probability is below threshold, keep Layer 1 choice
-    // (and leave dotted underline visible so the user stays in control).
-    if (confidence !== undefined && confidence < minConfidence) {
+    // Confidence gating: accept if calibrated posterior >= minConfidence, OR when choosing among
+    // 5-8 options and the winner beats Layer 1's current text by >= 2.5x with >= 0.40 posterior.
+    const strongRelativeWin =
+      confidence !== undefined &&
+      currentProb !== undefined &&
+      confidence >= Math.min(minConfidence, 0.40) &&
+      confidence >= currentProb * 2.5;
+    if (confidence !== undefined && confidence < minConfidence && !strongRelativeWin) {
       continue;
     }
 

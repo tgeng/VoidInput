@@ -20,7 +20,7 @@ import {
 } from './prompt';
 
 const DEFAULT_CHROME_TIMEOUT_MS = 1800;
-const DEFAULT_OPENJEV_TIMEOUT_MS = 3000;
+const DEFAULT_OPENJEV_TIMEOUT_MS = 4500;
 const DEFAULT_OLLAMA_TIMEOUT_MS = 1200;
 const DEFAULT_HEALTH_TIMEOUT_MS = 600;
 const DEFAULT_OLLAMA_COOLDOWN_MS = 30_000;
@@ -556,6 +556,25 @@ export class SemanticRescorer {
       };
     }
 
+    const openjevConfigured = Boolean(req.settings?.openjevUrl);
+    const openjevBaseUrl = openjevConfigured
+      ? normalizeBaseUrl(req.settings?.openjevUrl, DEFAULT_SETTINGS.openjevUrl)
+      : '';
+    const autoCanTryOpenJev =
+      preference === 'auto' && openjevConfigured && !isOpenJevInCooldown(openjevBaseUrl);
+
+    if (autoCanTryOpenJev && getOpenJevTargetSlots(req, true).length > 0) {
+      const openjevPatches = await this.runOpenJev(req, false, true);
+      if (openjevPatches !== null) {
+        return {
+          requestId: req.requestId,
+          backendUsed: 'openjev',
+          latencyMs: Math.max(0, Math.round(performance.now() - start)),
+          patches: openjevPatches,
+        };
+      }
+    }
+
     // Fast path: if no unlocked uncertain slots exist, avoid SLM latency completely.
     if (!hasAmbiguousSegments(req) || preference === 'heuristic') {
       const patches = rescoreHeuristically(req);
@@ -605,7 +624,7 @@ export class SemanticRescorer {
       };
     }
 
-    // 'auto': chrome-builtin -> openjev (when configured & online) -> ollama -> heuristic
+    // 'auto' fallback chain (after OpenJev): chrome-builtin -> ollama -> heuristic
     const chromePatches = await this.runChromeBuiltin(prompt, req);
     if (chromePatches !== null) {
       return {
@@ -614,18 +633,6 @@ export class SemanticRescorer {
         latencyMs: Math.max(0, Math.round(performance.now() - start)),
         patches: chromePatches,
       };
-    }
-
-    if (req.settings?.openjevUrl) {
-      const openjevPatches = await this.runOpenJev(req, false, false);
-      if (openjevPatches !== null) {
-        return {
-          requestId: req.requestId,
-          backendUsed: 'openjev',
-          latencyMs: Math.max(0, Math.round(performance.now() - start)),
-          patches: openjevPatches,
-        };
-      }
     }
 
     const ollamaPatches = await this.runOllama(prompt, req, false);

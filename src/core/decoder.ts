@@ -608,6 +608,61 @@ export class JointDecoder {
         }
       }
 
+      // 2b. General Chinese "X 一 X" verb reduplication edge (e.g. 试一试, 看一看, 想一想, 测一测, 改一改)
+      if (
+        pos + 6 <= evenLen &&
+        lower.slice(pos + 2, pos + 4) === 'yi' &&
+        lower.slice(pos, pos + 2) === lower.slice(pos + 4, pos + 6)
+      ) {
+        const repeatSyl = lower.slice(pos, pos + 2);
+        const existingRedup = this.getZhPhraseCandidates(lower.slice(pos, pos + 6));
+        const charPool = this.getZhCharCandidates(repeatSyl).slice(0, 18);
+        const redupCands: Array<{ text: string; score: number }> = [...existingRedup];
+        const seenRedup = new Set(redupCands.map((c) => c.text));
+        for (const ch of charPool) {
+          const text = `${ch.text}一${ch.text}`;
+          if (!seenRedup.has(text)) {
+            seenRedup.add(text);
+            // Keep synthetic reduplications strictly below real dictionary phrases (which score ~7.5+)
+            // so real phrases like 试一试/改一改/看一看 always win #1 while OpenJev still gets novel X一X forms.
+            redupCands.push({ text, score: Math.min(6.8, Math.max(4.5, ch.score - 8.5)) });
+          }
+        }
+        redupCands.sort((a, b) => b.score - a.score);
+        if (redupCands.length > 0) {
+          matchedZhAtPos = true;
+          const targetPos = pos + 6;
+          const limit = Math.min(TOP_CANDS_PER_EDGE, redupCands.length);
+          for (const prev of curBeam) {
+            for (let ci = 0; ci < limit; ci++) {
+              const cand = redupCands[ci];
+              const bigramBonus =
+                prev.chosenText && prev.lang === 'zh'
+                  ? scoreChineseBigram(prev.chosenText, cand.text)
+                  : 0;
+              const edgeScore = cand.score - PHRASE_BASELINE + MULTI_CHAR_BONUS + bigramBonus;
+              const secondEdgeScore =
+                redupCands.length > 1
+                  ? redupCands[ci === 0 ? 1 : 0].score - PHRASE_BASELINE + MULTI_CHAR_BONUS + bigramBonus
+                  : edgeScore - 1.2;
+              insertBeam(targetPos, {
+                score: prev.score + edgeScore,
+                prevNode: prev,
+                prevPos: pos,
+                sliceRaw: raw.slice(pos, targetPos),
+                chosenText: cand.text,
+                lang: 'zh',
+                cands: redupCands,
+                edgeScore,
+                secondEdgeScore,
+                zhCount: prev.zhCount + 3,
+                skipCount: prev.skipCount,
+              });
+            }
+          }
+        }
+      }
+
       // 3. Fault-tolerant typo / phase-shift skip inside Chinese streams (keeps all surrounding Chinese intact!)
       if (allowFaultTolerant) {
         for (const prev of curBeam) {
@@ -680,13 +735,39 @@ export class JointDecoder {
       }
       const stepTopScore = chain.length === 1 ? endNode.score : step.edgeScore;
 
-      const orderedAlts =
-        step.lang === 'raw'
-          ? [step.chosenText]
-          : [
-              step.chosenText,
-              ...step.cands.slice(0, 14).map((c) => c.text).filter((t) => t !== step.chosenText),
-            ];
+      let orderedAlts: string[];
+      if (step.lang === 'raw') {
+        orderedAlts = [step.chosenText];
+      } else {
+        const baseAlts = [
+          step.chosenText,
+          ...step.cands.slice(0, 14).map((c) => c.text).filter((t) => t !== step.chosenText),
+        ];
+        // Enrich 2-char Chinese phrase segments with top compositional char1+char2 alternatives
+        // (e.g. juhx "菊花" -> +"句话", ybzi "因子" -> +"音字", viiu "指出" -> +"直出")
+        // so OpenJev / Layer 2 can ALWAYS score compositional readings that aren't standalone dictionary entries!
+        if (step.sliceRaw.length === 4) {
+          const syl1 = step.sliceRaw.slice(0, 2).toLowerCase();
+          const syl2 = step.sliceRaw.slice(2, 4).toLowerCase();
+          const c1List = this.getZhCharCandidates(syl1).slice(0, 6);
+          const c2List = this.getZhCharCandidates(syl2).slice(0, 6);
+          const compPairs: Array<{ text: string; score: number }> = [];
+          const existingSet = new Set(baseAlts);
+          for (const a of c1List) {
+            for (const b of c2List) {
+              const pair = a.text + b.text;
+              if (existingSet.has(pair)) continue;
+              const sc = a.score + b.score + scoreChineseBigram(a.text, b.text) * 2.5;
+              compPairs.push({ text: pair, score: sc });
+            }
+          }
+          compPairs.sort((x, y) => y.score - x.score);
+          for (const cp of compPairs.slice(0, 4)) {
+            baseAlts.push(cp.text);
+          }
+        }
+        orderedAlts = baseAlts;
+      }
 
       segments.push({
         raw: step.sliceRaw,

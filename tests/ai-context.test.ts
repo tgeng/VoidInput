@@ -870,6 +870,82 @@ describe('Layer 2: SemanticRescorer & Backend Health', () => {
       { segmentId: 's1', newText: '反映', reason: 'openjev-direct-readout', confidence: 0.88 },
     ]);
   });
+
+  it('sends up to 8 options to OpenJev, accepts strong >=2.5x relative winners, and prioritizes online OpenJev in auto mode', async () => {
+    clearOpenJevHealthCache();
+    (globalThis as Record<string, unknown>).LanguageModel = {
+      availability: vi.fn(async () => 'available'),
+      create: vi.fn(async () => ({ prompt: vi.fn(async () => '{"patches":[]}') })),
+    };
+
+    const req = makeRequest(
+      [
+        {
+          id: 's0',
+          raw: 'viiu',
+          text: '指出',
+          alternatives: ['指出', '支出', '直出', '之出', '知出', '只出', '制出', '至出', '治出'],
+          uncertain: false,
+          userLocked: false,
+          lang: 'zh',
+        },
+      ],
+      {
+        settings: {
+          aiBackend: 'auto',
+          openjevUrl: 'http://127.0.0.1:8765',
+          openjevModel: 'openjev-local',
+          openjevMinConfidence: 0.55,
+          ollamaUrl: DEFAULT_SETTINGS.ollamaUrl,
+          ollamaModel: DEFAULT_SETTINGS.ollamaModel,
+        },
+      }
+    );
+
+    const payload = buildOpenJevRequest(req, 'openjev-local', true);
+    expect(payload).not.toBeNull();
+    expect(payload!.questions.s0.options.length).toBe(8);
+    expect(payload!.questions.s0.options).toContain('直出');
+
+    // Winner at 0.46 vs current at 0.10 (4.6x lead >= 2.5x) passes smart relative-lead gate among 8 options
+    const relPatches = parseOpenJevResponse(
+      {
+        answers: {
+          s0: {
+            type: 'choice',
+            answer: '直出',
+            confidence: 0.46,
+            probabilities: { 指出: 0.10, 直出: 0.46, 支出: 0.14 },
+          },
+        },
+      },
+      req,
+      0.55
+    );
+    expect(relPatches).toEqual([
+      { segmentId: 's0', newText: '直出', reason: 'openjev-direct-readout', confidence: 0.46 },
+    ]);
+
+    // In 'auto' mode, when OpenJev is configured and online, OpenJev runs ahead of Chrome Built-in
+    globalThis.fetch = vi.fn(async (url: string) => {
+      if (url.endsWith('/v1/systemone')) {
+        return {
+          ok: true,
+          json: async () => ({
+            answers: {
+              s0: { type: 'choice', answer: '直出', confidence: 0.82, probabilities: { 指出: 0.12, 直出: 0.82 } },
+            },
+          }),
+        };
+      }
+      throw new Error('unexpected');
+    }) as unknown as typeof fetch;
+
+    const rescorer = new SemanticRescorer();
+    const res = await rescorer.rescore(req);
+    expect(res.backendUsed).toBe('openjev');
+    expect(res.patches[0]?.newText).toBe('直出');
+  });
 });
 
 describe('Background Service Worker message & command handlers', () => {
