@@ -554,4 +554,64 @@ describe('VoidInputController end-to-end integration', () => {
       document.execCommand = origExec;
     }
   });
+
+  it('never overwrites a manually selected candidate (e.g. UI replacing 是) when user continues typing', () => {
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // Type "uhmmui" -> "上面是" (shang=uh, mian=mm, shi=ui)
+    for (const ch of 'uhmmui') {
+      fireKey(input, ch);
+    }
+    expect(input.value).toBe('上面是');
+
+    // Tap Shift to open single-char drum on "是", press ArrowUp to pick "UI"
+    fireKey(input, 'Shift');
+    const bar = controller.getReselectBar();
+    expect(bar.isVisible()).toBe(true);
+    let pickedUi = false;
+    for (let step = 0; step < 5; step++) {
+      fireKey(input, 'ArrowUp');
+      const st = bar.getState();
+      if (st.candidates[st.selectedIndex]?.toLowerCase() === 'ui') {
+        pickedUi = true;
+        break;
+      }
+    }
+    expect(pickedUi).toBe(true);
+    expect(input.value).toMatch(/^上面\s*UI$/i);
+    const chosenPrefix = input.value;
+
+    // Immediately continue typing Chinese ("daig" -> "打成") without pressing Enter first:
+    // "UI" must be committed and NEVER re-decoded/overwritten back to "是"!
+    for (const ch of 'daig') {
+      fireKey(input, ch);
+    }
+    expect(input.value.startsWith(chosenPrefix)).toBe(true);
+    expect(input.value).not.toContain('上面是');
+    expect(input.selectionStart).toBe(input.value.length);
+
+    // Verify debug log snapshot captured preview open, step, confirm, and writeDom events
+    const debugSnap = controller.getDebugLogSnapshot();
+    expect(debugSnap.editorTag).toBe('input');
+    expect(debugSnap.events.some((e) => e.includes('[previewOpen]'))).toBe(true);
+    expect(debugSnap.events.some((e) => e.includes('[previewStep]'))).toBe(true);
+    expect(debugSnap.events.some((e) => e.includes('[previewConfirm]'))).toBe(true);
+    expect(debugSnap.events.some((e) => e.includes('[writeDom]'))).toBe(true);
+  });
+
+  it('recovers gracefully from a single mistyped Xiaohe syllable in medium 8-10 letter Chinese streams', () => {
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // "womf" (我们) + "qa" (illegal Xiaohe typo) + "jbtm" (今天)
+    for (const ch of 'womfqajbtm') {
+      fireKey(input, ch);
+    }
+    expect(input.value).toContain('我们');
+    expect(input.value).toContain('今天');
+    expect(input.value).not.toBe('womfqajbtm');
+  });
 });

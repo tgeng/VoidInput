@@ -3,7 +3,7 @@ import type { DecodedSegment } from '../shared/types';
 import { getCaretClientRect } from './caret-indicator';
 
 export interface ReselectBarOptions {
-  /** Number of visible drum rows on each side of the centered inline slot (default 2 => 5-slot compact drum). */
+  /** Number of visible drum rows on each side of the transparent center window (default 2). */
   reelRadius?: number;
   /** Default selection callback when user clicks a candidate. */
   onSelect?: (candidateIndex: number, candidateText: string) => void;
@@ -26,7 +26,7 @@ export interface ReselectBarShowOptions {
   /** Raw Xiaohe syllable or English token currently targeted */
   targetRaw?: string;
   isMultiline: boolean;
-  /** Exact screen rect of the target character/word to overlay directly on top of */
+  /** Exact screen rect of the target character/word in the input box */
   rect?: DOMRect | null;
   onSelect?: (candidateIndex: number, candidateText: string) => void;
 }
@@ -48,6 +48,18 @@ type PopoverHostElement = HTMLDivElement & {
   showPopover?: () => void;
   hidePopover?: () => void;
 };
+
+function detectDarkSurfaceFromTextColor(colorStr?: string): boolean {
+  if (!colorStr) return false;
+  const match = colorStr.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+  if (!match) return false;
+  const r = Number(match[1]);
+  const g = Number(match[2]);
+  const b = Number(match[3]);
+  // High text luminance => light text on a dark surface
+  const luminance = 0.299 * r + 0.587 * g + 0.114 * b;
+  return luminance >= 150;
+}
 
 function segmentToOptions(segment: DecodedSegment): ReselectOption[] {
   return segment.alternatives.map((alt) => {
@@ -73,15 +85,14 @@ function segmentToOptions(segment: DecodedSegment): ReselectOption[] {
 }
 
 /**
- * Direct-Overlay Inline Slot-Machine Drum mounted in `#top-layer`
+ * Borderless Direct-Overlay Inline Slot-Machine Drum mounted in `#top-layer`
  * (`popover="manual"` + closed Shadow DOM).
  *
- * Instead of a bulky floating modal box, the compact 5-slot vertical drum overlays
- * **pixel-for-pixel directly on top of the character/word being adjusted** inside the editor:
- * - Upper slots (`↑`): English / raw / spell options (sky-blue tint)
- * - Center slot: locked directly over the active character/word, inheriting input typography
- * - Lower slots (`↓`): unlimited Chinese single-character candidates with cylinder fade
- * Clicking or wheel-scrolling never steals focus from the host editor.
+ * - **Center slot (current selected char/word)**: 100% transparent, click-through window
+ *   aligned over the real character in the input box — NEVER covers or duplicates the typed text!
+ * - **Upper & Lower candidate slots**: borderless, subtle contrast-tinted frosted chips floating
+ *   directly above (English/raw) and below (unlimited Chinese) the target character, automatically
+ *   adapting to light/dark editors and inheriting input typography.
  */
 export class ReselectBar {
   private readonly reelRadius: number;
@@ -106,7 +117,6 @@ export class ReselectBar {
   private currentEnCount = 0;
   private currentZhCount = 0;
   private currentTargetMode: 'char' | 'word' = 'char';
-  private currentElement: Element | null = null;
   private currentOnSelect?: (
     candidateIndex: number,
     candidateText: string
@@ -190,6 +200,11 @@ export class ReselectBar {
         z-index: 2147483647 !important;
       }
       .vi-bar {
+        --vi-chip-bg: rgba(226, 232, 240, 0.88);
+        --vi-chip-hover-bg: rgba(203, 213, 225, 0.96);
+        --vi-chip-fg: #1e293b;
+        --vi-chip-en-fg: #2563eb;
+        --vi-meta-fg: #64748b;
         position: fixed;
         top: 0;
         left: 0;
@@ -204,11 +219,18 @@ export class ReselectBar {
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
         font-size: 14px;
         line-height: 1.25;
-        pointer-events: auto;
+        pointer-events: none;
         user-select: none;
         -webkit-user-select: none;
         opacity: 0;
-        transition: opacity 90ms ease;
+        transition: opacity 80ms ease;
+      }
+      .vi-bar[data-theme="dark"] {
+        --vi-chip-bg: rgba(54, 59, 76, 0.84);
+        --vi-chip-hover-bg: rgba(74, 81, 104, 0.95);
+        --vi-chip-fg: #e2e8f0;
+        --vi-chip-en-fg: #93c5fd;
+        --vi-meta-fg: #94a3b8;
       }
       .vi-bar[data-visible="true"] {
         display: flex;
@@ -216,23 +238,25 @@ export class ReselectBar {
       }
       .vi-step-btn {
         height: 12px;
-        min-width: 24px;
+        min-width: 22px;
         padding: 0 5px;
         display: inline-flex;
         align-items: center;
         justify-content: center;
         border-radius: 999px;
+        border: none;
         font-size: 9px;
         line-height: 1;
-        color: #93c5fd;
-        background: rgba(18, 20, 28, 0.72);
+        color: var(--vi-chip-en-fg);
+        background: var(--vi-chip-bg);
+        pointer-events: auto;
         cursor: pointer;
-        opacity: 0.85;
-        transition: opacity 80ms ease, background-color 80ms ease;
+        opacity: 0.68;
+        transition: opacity 70ms ease, background-color 70ms ease;
       }
       .vi-step-btn:hover {
         opacity: 1;
-        background: rgba(30, 34, 48, 0.92);
+        background: var(--vi-chip-hover-bg);
       }
       .vi-step-btn[data-empty="true"] {
         visibility: hidden;
@@ -243,60 +267,68 @@ export class ReselectBar {
         flex-direction: column;
         align-items: center;
         gap: 2px;
+        pointer-events: none;
       }
       .vi-slot-empty {
         height: 22px;
-        min-width: 28px;
+        min-width: 26px;
         pointer-events: none;
       }
       .vi-cand {
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        min-width: 30px;
+        min-width: 28px;
         max-width: 168px;
         height: 22px;
-        padding: 0 7px;
-        border-radius: 6px;
-        background: rgba(20, 22, 30, 0.86);
+        padding: 0 6px;
+        border-radius: 5px;
+        border: none;
+        box-shadow: none;
+        background: var(--vi-chip-bg);
         backdrop-filter: blur(8px);
         -webkit-backdrop-filter: blur(8px);
-        border: 1px solid rgba(148, 163, 184, 0.24);
-        color: #e4e4e7;
+        color: var(--vi-chip-fg);
+        pointer-events: auto;
         cursor: pointer;
-        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.24);
         transform-origin: center center;
-        transition: background-color 70ms ease, color 70ms ease, opacity 70ms ease, transform 70ms ease;
+        transition: background-color 70ms ease, opacity 70ms ease, transform 70ms ease;
       }
       .vi-cand[data-kind="en"],
       .vi-cand[data-kind="raw"] {
-        color: #93c5fd;
+        color: var(--vi-chip-en-fg);
       }
       .vi-cand[data-dist="1"] {
-        opacity: 0.86;
-        transform: scale(0.94);
+        opacity: 0.88;
+        transform: scale(0.96);
       }
       .vi-cand[data-dist="2"] {
         opacity: 0.48;
-        transform: scale(0.84);
+        transform: scale(0.86);
       }
-      .vi-cand:hover {
-        background: rgba(49, 46, 129, 0.94);
-        border-color: rgba(129, 140, 248, 0.72);
-        color: #ffffff;
+      .vi-cand[data-active="false"]:hover {
+        background: var(--vi-chip-hover-bg);
         opacity: 1;
         transform: scale(1);
       }
+      /* Center slot: 100% transparent click-through window so the real character inside the input box stays unobstructed */
       .vi-cand[data-active="true"] {
         height: var(--vi-center-h, 24px);
-        min-width: var(--vi-center-w, 32px);
-        background: rgba(24, 24, 38, 0.95);
-        border: 1.5px solid rgba(129, 140, 248, 0.92);
-        color: #ffffff;
-        font-weight: 600;
+        min-width: var(--vi-center-w, 24px);
+        padding: 0;
+        background: transparent !important;
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
+        border: none !important;
+        box-shadow: none !important;
+        pointer-events: none !important;
+        cursor: default;
         opacity: 1;
-        transform: scale(1);
-        box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.22), 0 4px 12px rgba(0, 0, 0, 0.34);
+        transform: none;
+      }
+      .vi-cand[data-active="true"] .vi-text {
+        visibility: hidden;
+        color: transparent;
       }
       .vi-text {
         overflow: hidden;
@@ -306,21 +338,25 @@ export class ReselectBar {
       .vi-meta {
         display: inline-flex;
         align-items: center;
-        gap: 4px;
-        height: 14px;
-        padding: 0 6px;
+        gap: 3px;
+        height: 13px;
+        padding: 0 5px;
         border-radius: 999px;
-        background: rgba(18, 20, 28, 0.78);
-        color: #94a3b8;
-        font-size: 9.5px;
+        border: none;
+        background: var(--vi-chip-bg);
+        color: var(--vi-meta-fg);
+        font-size: 9px;
         line-height: 1;
         font-variant-numeric: tabular-nums;
+        pointer-events: auto;
         cursor: pointer;
+        opacity: 0.68;
         white-space: nowrap;
+        transition: opacity 70ms ease, background-color 70ms ease;
       }
       .vi-meta:hover {
-        color: #e2e8f0;
-        background: rgba(30, 34, 48, 0.92);
+        opacity: 1;
+        background: var(--vi-chip-hover-bg);
       }
     `;
 
@@ -440,13 +476,18 @@ export class ReselectBar {
     this.popoverOpen = false;
   }
 
-  private syncTypography(el: Element | null): void {
+  private syncTypographyAndTheme(el: Element | null): void {
     if (!this.barEl || !el) return;
     const win = el.ownerDocument?.defaultView;
     const cs = win?.getComputedStyle?.(el);
     if (!cs) return;
     if (cs.fontFamily) this.barEl.style.fontFamily = cs.fontFamily;
     if (cs.fontSize) this.barEl.style.fontSize = cs.fontSize;
+    const isDark = detectDarkSurfaceFromTextColor(cs.color);
+    this.barEl.setAttribute('data-theme', isDark ? 'dark' : 'light');
+    if (cs.color) {
+      this.barEl.style.setProperty('--vi-chip-fg', cs.color);
+    }
   }
 
   private renderCandidates(): void {
@@ -472,7 +513,9 @@ export class ReselectBar {
 
     this.listEl.textContent = '';
 
-    // Centered 5-slot inline overlay drum: offsets [-reelRadius .. +reelRadius]
+    // Centered 5-slot inline overlay drum:
+    // offset = 0 is a transparent window over the real character in the input box;
+    // only candidate offsets (-2, -1, +1, +2) render borderless subtle-contrast chips!
     for (let offset = -this.reelRadius; offset <= this.reelRadius; offset++) {
       const idx = selectedIndex + offset;
       if (idx < 0 || idx >= total) {
@@ -501,19 +544,21 @@ export class ReselectBar {
       textSpan.textContent = opt.text;
       item.appendChild(textSpan);
 
-      item.addEventListener('mousedown', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        this.selectCandidate(idx);
-      });
+      if (!isActive) {
+        item.addEventListener('mousedown', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          this.selectCandidate(idx);
+        });
+      }
 
       this.listEl.appendChild(item);
     }
   }
 
   /**
-   * Align the drum's center slot **pixel-for-pixel directly over `rect`** (the bounding box of
-   * the target character/word inside the input box), keeping the drum within viewport bounds.
+   * Align the transparent center window directly over `rect` so upper candidates float
+   * right above the character and lower candidates float right below it, never covering it.
    */
   private positionAtRect(doc: Document, rect: DOMRect | null): void {
     if (!this.barEl || !rect) {
@@ -523,15 +568,15 @@ export class ReselectBar {
     const vw = win?.innerWidth || 1024;
     const vh = win?.innerHeight || 768;
 
-    const targetW = Math.max(28, Math.min(168, Math.round((rect.width || 16) + 12)));
-    const targetH = Math.max(22, Math.min(40, Math.round((rect.height || 20) + 4)));
+    const targetW = Math.max(20, Math.min(168, Math.round(rect.width || 16)));
+    const targetH = Math.max(20, Math.min(40, Math.round((rect.height || 20) + 2)));
     this.barEl.style.setProperty('--vi-center-w', `${targetW}px`);
     this.barEl.style.setProperty('--vi-center-h', `${targetH}px`);
 
-    const barWidth = this.barEl.offsetWidth || targetW + 6;
-    const barHeight = this.barEl.offsetHeight || this.reelRadius * 2 * 24 + targetH + 34;
+    const barWidth = this.barEl.offsetWidth || Math.max(30, targetW);
+    const barHeight = this.barEl.offsetHeight || this.reelRadius * 2 * 24 + targetH + 30;
 
-    // Exact center-slot vertical offset from top of `.vi-bar`:
+    // Exact vertical offset of the transparent center window from the top of `.vi-bar`:
     // topArrow (12px + 2px gap) + reelRadius slots above (each 22px + 2px gap)
     const centerSlotOffsetTop = 14 + this.reelRadius * 24;
     const targetCenterY = rect.top + (rect.height || targetH) / 2;
@@ -548,7 +593,7 @@ export class ReselectBar {
   }
 
   /**
-   * Show the inline Slot-Machine drum directly overlaid on the target character/word.
+   * Show the borderless inline Slot-Machine drum aligned around the target character/word.
    * Automatically hides if `options.length <= 1`.
    */
   show(options: ReselectBarShowOptions): void {
@@ -573,7 +618,6 @@ export class ReselectBar {
     this.ensureMounted(doc);
     this.openTopLayer();
 
-    this.currentElement = element;
     this.currentRaw = options.targetRaw || segment?.raw || resolvedOptions[0]?.raw || '';
     this.currentOptions = resolvedOptions;
     this.currentSelectedIndex =
@@ -587,7 +631,7 @@ export class ReselectBar {
     this.currentOnSelect = options.onSelect ?? this.defaultOnSelect;
     this.visible = true;
 
-    this.syncTypography(element);
+    this.syncTypographyAndTheme(element);
     this.renderCandidates();
 
     if (this.barEl) {
@@ -629,7 +673,6 @@ export class ReselectBar {
 
   hide(): void {
     this.visible = false;
-    this.currentElement = null;
     this.currentRaw = '';
     this.currentOptions = [];
     this.currentSelectedIndex = -1;

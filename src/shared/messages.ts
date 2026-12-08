@@ -20,7 +20,8 @@ export type RuntimeMessage =
     }
   | { type: 'GET_TAB_IME_STATE' }
   | { type: 'TOGGLE_TAB_IME_STATE'; payload?: { active?: boolean } }
-  | { type: 'SETTINGS_UPDATED'; payload: VoidInputSettings };
+  | { type: 'SETTINGS_UPDATED'; payload: VoidInputSettings }
+  | { type: 'GET_DEBUG_LOG' };
 
 export interface TabImeStateSnapshot {
   scopeKey: AppScopeKey;
@@ -33,10 +34,20 @@ export interface TabImeStateSnapshot {
   lastLatencyMs?: number;
 }
 
+export interface DebugLogSnapshot {
+  version: string;
+  scopeKey: AppScopeKey;
+  editorTag: string;
+  isContentEditable: boolean;
+  active: boolean;
+  events: string[];
+}
+
 export type RuntimeResponseMap = {
   RESCORE_CLAUSE: RescoreResponse;
   GET_BACKEND_STATUS: BackendHealthStatus;
   GET_TAB_IME_STATE: TabImeStateSnapshot;
   TOGGLE_TAB_IME_STATE: TabImeStateSnapshot;
   SETTINGS_UPDATED: { ok: boolean };
+  GET_DEBUG_LOG: DebugLogSnapshot;
 };

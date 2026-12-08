@@ -23,6 +23,7 @@ const backendLabelEl = byId<HTMLSpanElement>('backendLabel');
 const backendDetailEl = byId<HTMLDivElement>('backendDetail');
 const openOptionsBtn = byId<HTMLButtonElement>('openOptionsBtn');
 const toggleTipsBtn = byId<HTMLButtonElement>('toggleTipsBtn');
+const copyDebugLogBtn = byId<HTMLButtonElement>('copyDebugLogBtn');
 const tipsDrawerEl = byId<HTMLElement>('tipsDrawer');
 
 let currentTabId: number | null = null;
@@ -76,7 +77,9 @@ function deriveScopeFromUrl(rawUrl?: string): { scopeKey: string; injectable: bo
   }
 }
 
-async function sendTabMessage<T extends 'GET_TAB_IME_STATE' | 'TOGGLE_TAB_IME_STATE'>(
+async function sendTabMessage<
+  T extends 'GET_TAB_IME_STATE' | 'TOGGLE_TAB_IME_STATE' | 'GET_DEBUG_LOG'
+>(
   tabId: number,
   message: Extract<RuntimeMessage, { type: T }>
 ): Promise<RuntimeResponseMap[T]> {
@@ -237,6 +240,34 @@ openOptionsBtn.addEventListener('click', () => {
 
 toggleTipsBtn.addEventListener('click', () => {
   tipsDrawerEl.hidden = !tipsDrawerEl.hidden;
+});
+
+copyDebugLogBtn.addEventListener('click', async () => {
+  const defaultLabel = '复制调试日志（反馈光标/选词问题）';
+  if (currentTabId === null || !contentConnected) {
+    copyDebugLogBtn.textContent = '当前页面未激活内容脚本（请先刷新页面）';
+    setTimeout(() => {
+      copyDebugLogBtn.textContent = defaultLabel;
+    }, 2200);
+    return;
+  }
+  try {
+    const log = await sendTabMessage(currentTabId, { type: 'GET_DEBUG_LOG' });
+    const header = [
+      `VoidInput Debug Log v${log.version}`,
+      `scope: ${log.scopeKey}`,
+      `editor: ${log.editorTag} (contentEditable=${log.isContentEditable}) active=${log.active}`,
+      `events (${log.events.length}):`,
+      ...(log.events.length > 0 ? log.events : ['(empty — 请先复现问题后再点复制)']),
+    ].join('\n');
+    await navigator.clipboard.writeText(header);
+    copyDebugLogBtn.textContent = `已复制 ${log.events.length} 条调试轨迹 ✓`;
+  } catch {
+    copyDebugLogBtn.textContent = '复制失败（请检查剪贴板权限或刷新页面）';
+  }
+  setTimeout(() => {
+    copyDebugLogBtn.textContent = defaultLabel;
+  }, 2200);
 });
 
 void initPopup();

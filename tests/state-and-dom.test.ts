@@ -802,4 +802,77 @@ describe('CaretIndicator & ReselectBar', () => {
       proto.hidePopover = origHide;
     }
   });
+
+  it('keeps ReselectBar center slot 100% transparent & click-through and removes candidate chip borders', () => {
+    let capturedShadow: ShadowRoot | null = null;
+    const origAttachShadow = HTMLElement.prototype.attachShadow;
+    HTMLElement.prototype.attachShadow = function (init: ShadowRootInit): ShadowRoot {
+      const sr = origAttachShadow.call(this, init);
+      capturedShadow = sr;
+      return sr;
+    };
+
+    try {
+      const input = document.createElement('input');
+      document.body.appendChild(input);
+
+      const bar = new ReselectBar();
+      bar.show({
+        element: input,
+        segment: makeDecodedSegment(),
+        isMultiline: false,
+      });
+
+      const styleText = capturedShadow!.querySelector('style')?.textContent ?? '';
+      expect(styleText).toContain('.vi-cand[data-active="true"]');
+      expect(styleText).toContain('background: transparent !important;');
+      expect(styleText).toContain('pointer-events: none !important;');
+      expect(styleText).toContain('visibility: hidden;');
+      expect(styleText).toContain('border: none;');
+
+      bar.destroy();
+    } finally {
+      HTMLElement.prototype.attachShadow = origAttachShadow;
+    }
+  });
+
+  it('does NOT force Selection backwards onto stale DOM nodes when an async contenteditable framework intercepts beforeinput', () => {
+    const ce = document.createElement('div');
+    ce.setAttribute('contenteditable', 'true');
+    ce.innerHTML = '<p>选词是</p>';
+    document.body.appendChild(ce);
+
+    const textNode = ce.querySelector('p')!.firstChild as Text;
+    const sel = window.getSelection()!;
+    const initRange = document.createRange();
+    initRange.setStart(textNode, 3);
+    initRange.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(initRange);
+
+    // Async framework intercepts beforeinput, prevents default, and defers DOM commit to microtask
+    const onBeforeInput = (ev: Event) => {
+      ev.preventDefault();
+    };
+    ce.addEventListener('beforeinput', onBeforeInput);
+
+    const origExec = document.execCommand;
+    document.execCommand = vi.fn(() => {
+      ce.dispatchEvent(new Event('beforeinput', { bubbles: true, cancelable: true }));
+      return false; // Deferred async commit: DOM is still "选词是" synchronously
+    }) as unknown as typeof document.execCommand;
+
+    const addRangeSpy = vi.spyOn(sel, 'addRange');
+    try {
+      const ok = EditorAdapter.replaceRange(ce, 0, 3, '选词 UI', 5);
+      expect(ok).toBe(true);
+      // addRange was called ONCE to select "是" before execCommand, and NEVER called a second time
+      // against stale DOM nodes after execCommand!
+      expect(addRangeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      addRangeSpy.mockRestore();
+      document.execCommand = origExec;
+      ce.removeEventListener('beforeinput', onBeforeInput);
+    }
+  });
 });

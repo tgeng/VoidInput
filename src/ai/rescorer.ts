@@ -33,10 +33,14 @@ interface ChromeLanguageModelSession {
 }
 
 interface ChromeLanguageModelAPI {
-  availability?: () => Promise<string>;
+  availability?: (options?: Record<string, unknown>) => Promise<string>;
   capabilities?: () => Promise<{ available?: string }>;
   create: (options?: Record<string, unknown>) => Promise<ChromeLanguageModelSession>;
 }
+
+const CHROME_LM_OPTIONS: Record<string, unknown> = {
+  expectedOutputs: [{ type: 'text', languages: ['en'] }],
+};
 
 export interface SemanticRescorerOptions {
   chromeTimeoutMs?: number;
@@ -120,7 +124,7 @@ async function probeChromeBuiltin(): Promise<{ available: boolean; detail: strin
 
   try {
     if (typeof lm.availability === 'function') {
-      const status = await lm.availability();
+      const status = await lm.availability(CHROME_LM_OPTIONS);
       if (status === 'available' || status === 'readily') {
         return { available: true, detail: `Chrome Built-in ready (${status})` };
       }
@@ -376,7 +380,7 @@ export class SemanticRescorer {
       if (!this.chromeSession || this.chromeSessionApi !== lm) {
         this.dispose();
         this.chromeSession = await withTimeout(
-          lm.create(),
+          lm.create(CHROME_LM_OPTIONS),
           this.chromeTimeoutMs,
           controller
         );

@@ -591,6 +591,7 @@ export class EditorAdapter {
     }
 
     let applied = false;
+    let asyncFrameworkPending = false;
     let liveBlock: HTMLElement = block;
     if (typeof doc.execCommand === 'function') {
       let beforeInputPrevented = false;
@@ -627,6 +628,7 @@ export class EditorAdapter {
             (diffReplacement !== '' || diffStart !== diffEnd))
         ) {
           applied = true;
+          asyncFrameworkPending = beforeInputPrevented && afterText !== expectedText;
         }
       } catch {
         applied = false;
@@ -652,8 +654,10 @@ export class EditorAdapter {
       liveBlock = block.isConnected ? block : host;
     }
 
-    // Always verify actual caret position inside liveBlock so caret NEVER jumps back to a previous word
-    if (sel) {
+    // Verify actual caret position inside liveBlock so caret never jumps back to a previous word,
+    // EXCEPT when an async editor framework (Lexical/Slate) intercepted beforeinput and has not
+    // flushed its DOM update yet (touching Selection against stale DOM nodes pulls caret backwards).
+    if (sel && !asyncFrameworkPending) {
       const updatedNodes = collectTextNodes(liveBlock);
       const actualCaret =
         sel.rangeCount > 0 &&

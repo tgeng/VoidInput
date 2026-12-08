@@ -576,8 +576,9 @@ describe('Layer 2: SemanticRescorer & Backend Health', () => {
       clone: cloneSpy,
       destroy: vi.fn(),
     }));
+    const availabilitySpy = vi.fn(async () => 'available');
     (globalThis as Record<string, unknown>).LanguageModel = {
-      availability: vi.fn(async () => 'available'),
+      availability: availabilitySpy,
       create: createSpy,
     };
 
@@ -593,6 +594,12 @@ describe('Layer 2: SemanticRescorer & Backend Health', () => {
     expect(r1.backendUsed).toBe('chrome-builtin');
     expect(r1.patches).toEqual([{ segmentId: 's1', newText: 'code' }]);
     expect(r2.backendUsed).toBe('chrome-builtin');
+    expect(availabilitySpy).toHaveBeenCalledWith({
+      expectedOutputs: [{ type: 'text', languages: ['en'] }],
+    });
+    expect(createSpy).toHaveBeenCalledWith({
+      expectedOutputs: [{ type: 'text', languages: ['en'] }],
+    });
     expect(createSpy).toHaveBeenCalledTimes(1);
     expect(cloneSpy).toHaveBeenCalledTimes(2);
     expect(clonedPromptSpy).toHaveBeenCalledTimes(2);

@@ -10,7 +10,7 @@ import { createFallbackLexicon, loadLexiconFromUrl } from '../core/lexicon-loade
 import { UserLexicon } from '../core/user-lexicon';
 import { extractWebpageContext } from '../context/extractor';
 import { CHINESE_PUNCTUATION_MAP, DEFAULT_SETTINGS } from '../shared/constants';
-import type { RuntimeMessage, TabImeStateSnapshot } from '../shared/messages';
+import type { DebugLogSnapshot, RuntimeMessage, TabImeStateSnapshot } from '../shared/messages';
 import { loadSettings, loadUserLexicon, saveUserLexicon } from '../shared/storage';
 import type {
   DecodedSegment,
@@ -28,6 +28,7 @@ import { AppStateManager, ShiftTapDetector } from './state';
 
 const MAX_HISTORY_CLAUSES_PER_ELEMENT = 50;
 const CONTEXT_REFRESH_COOLDOWN_MS = 4000;
+const MAX_DEBUG_LOG_EVENTS = 80;
 
 export interface ActiveClause {
   element: HTMLElement;
@@ -261,6 +262,8 @@ export class VoidInputController {
   private pendingPatches: { clause: ActiveClause; revision: number; patches: RescorePatch[] } | null = null;
   private lastBackendUsed?: string;
   private lastLatencyMs?: number;
+  private lastConfirmAt = 0;
+  private readonly debugEvents: string[] = [];
   private mounted = false;
 
   constructor(options: VoidInputControllerOptions = {}) {
@@ -448,6 +451,37 @@ export class VoidInputController {
       hotwordCount,
       lastBackend: this.lastBackendUsed,
       lastLatencyMs: this.lastLatencyMs,
+    };
+  }
+
+  private logDebug(tag: string, detail: string): void {
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    const ss = String(now.getSeconds()).padStart(2, '0');
+    const ms = String(now.getMilliseconds()).padStart(3, '0');
+    this.debugEvents.push(`${hh}:${mm}:${ss}.${ms} [${tag}] ${detail}`);
+    if (this.debugEvents.length > MAX_DEBUG_LOG_EVENTS) {
+      this.debugEvents.splice(0, this.debugEvents.length - MAX_DEBUG_LOG_EVENTS);
+    }
+  }
+
+  getDebugLogSnapshot(): DebugLogSnapshot {
+    const el = this.activeElement;
+    const version =
+      typeof chrome !== 'undefined' && chrome.runtime?.getManifest
+        ? chrome.runtime.getManifest().version
+        : 'dev';
+    const editorTag = el
+      ? `${el.tagName.toLowerCase()}${el.getAttribute('role') ? `[role=${el.getAttribute('role')}]` : ''}`
+      : 'none';
+    return {
+      version,
+      scopeKey: this.stateManager.getScopeKey(),
+      editorTag,
+      isContentEditable: Boolean(el?.isContentEditable),
+      active: this.stateManager.isActive(),
+      events: [...this.debugEvents],
     };
   }
 
@@ -735,11 +769,20 @@ export class VoidInputController {
         const { clause, highlightRelStart, highlightRelEnd } = this.previewSession;
         const rel = pos.caretOffset - clause.anchorOffset;
         if (rel < highlightRelStart || rel > highlightRelEnd) {
+          this.logDebug(
+            'selChange',
+            `exitPreview caret=${pos.caretOffset} rel=${rel} hl=${highlightRelStart}..${highlightRelEnd}`
+          );
           this.confirmPreviewSession();
         } else {
           this.repositionReselectDrum(this.activeElement);
           return;
         }
+      }
+    } else if (Date.now() - this.lastConfirmAt < 600) {
+      const pos = this.editorAdapter.getTextAndCaret(this.activeElement);
+      if (pos) {
+        this.logDebug('selPostConfirm', `caret=${pos.caretOffset} textLen=${pos.text.length}`);
       }
     }
 
@@ -756,6 +799,10 @@ export class VoidInputController {
     if (!message || typeof message !== 'object') return;
     if (message.type === 'GET_TAB_IME_STATE') {
       sendResponse(this.getStateSnapshot());
+      return;
+    }
+    if (message.type === 'GET_DEBUG_LOG') {
+      sendResponse(this.getDebugLogSnapshot());
       return;
     }
     if (message.type === 'TOGGLE_TAB_IME_STATE') {
@@ -1500,6 +1547,12 @@ export class VoidInputController {
       this.suppressSelectionSync = false;
     }
 
+    const afterPos = this.editorAdapter.getTextAndCaret(clause.element);
+    this.logDebug(
+      'writeDom',
+      `ok=${ok} anchor=${start} len=${prevLen}->${nextText.length} targetCaret=${nextCaret} actualCaret=${afterPos?.caretOffset ?? -1}`
+    );
+
     if (ok) {
       const delta = nextText.length - prevLen;
       clause.segments = nextSegments;
@@ -1915,6 +1968,10 @@ export class VoidInputController {
         isMultiline: this.editorAdapter.isMultiline(el),
         rect: targetRect,
       });
+      this.logDebug(
+        'previewOpen',
+        `mode=${slot.targetMode} raw=${slot.targetRaw} caret=${pos.caretOffset} hl=${hlRelStart}..${hlRelEnd} opts=${slot.options.length}`
+      );
       return true;
     }
 
@@ -1989,6 +2046,10 @@ export class VoidInputController {
       session.highlightRelStart = hlStart;
       session.highlightRelEnd = hlEnd;
 
+      this.logDebug(
+        'previewStep',
+        `idx=${optionIndex}/${session.options.length} kind=${opt.kind} raw=${opt.raw} nextCaret=${nextCaret} hl=${hlStart}..${hlEnd}`
+      );
       this.reselectBar.updateSelection(optionIndex);
       this.repositionReselectDrum(session.clause.element);
     }
@@ -1997,6 +2058,7 @@ export class VoidInputController {
   /**
    * Auto-confirm the currently previewed candidate:
    * locks the chosen segment permanently against Layer 2 overwrites, removes its uncertain underline,
+   * commits the active clause so subsequent typing never re-decodes or overwrites the user's choice,
    * and records the choice (plus any dynamically adjusted neighbor phrase) in UserLexicon.
    */
   private confirmPreviewSession(): void {
@@ -2022,7 +2084,33 @@ export class VoidInputController {
         }
         void saveUserLexicon(this.userLexicon.exportData());
       }
+
+      if (this.pendingPatches?.clause === session.clause) {
+        this.pendingPatches = null;
+      }
+
+      // CRITICAL: Commit the active clause immediately after a manual candidate confirmation so
+      // subsequent keystrokes open a fresh clause at the caret instead of appending to `clause.tokens`
+      // and re-decoding/overwriting the user's chosen text (e.g. chosen "UI" reverting back to "是").
+      if (this.activeClause === session.clause) {
+        if (this.rescoreTimer !== null) {
+          clearTimeout(this.rescoreTimer);
+          this.rescoreTimer = null;
+        }
+        this.recordClauseInHistory(session.clause);
+        this.activeClause = null;
+        this.pendingEnglishSwitch = null;
+      }
+
+      this.lastConfirmAt = Date.now();
+      const postPos = this.editorAdapter.getTextAndCaret(session.clause.element);
+      this.logDebug(
+        'previewConfirm',
+        `dirty=true kind=${opt.kind} raw=${opt.raw} caret=${postPos?.caretOffset ?? -1}`
+      );
       this.updateHighlightsForElement(session.clause.element);
+    } else {
+      this.logDebug('previewConfirm', 'dirty=false');
     }
   }
 
@@ -2041,6 +2129,7 @@ export class VoidInputController {
       ? session.clause.anchorOffset + targetSpan.end
       : session.clause.anchorOffset + session.baseRenderedText.length;
 
+    this.logDebug('previewCancel', `restoreCaret=${nextCaret}`);
     this.writeClauseToDom(
       session.clause,
       restoredSegs,

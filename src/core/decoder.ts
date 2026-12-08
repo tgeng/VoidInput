@@ -426,21 +426,24 @@ export class JointDecoder {
     }
 
     const hasIllegal = hasIllegalXiaohePair(lower);
-    // For short tokens (len <= 6), any illegal Xiaohe pair immediately prunes Chinese
-    // so short English words/typos ("in", "st", "be", "raect", "chorme") stay fast & pure English.
-    // For longer continuous streams (len >= 8), allow fault-tolerant beam decoding so ONE typo
-    // in the middle of a 15-char Chinese sentence NEVER collapses the entire sentence into raw letters!
-    if (hasIllegal && len < 8) {
+    // For short tokens (len <= 5), any illegal Xiaohe pair immediately prunes Chinese
+    // so short English words/identifiers/typos ("in", "st", "be", "ctx", "raect", "serde") stay pure English.
+    // For streams of len >= 6, allow fault-tolerant beam decoding so ONE mistyped/missed/extra key
+    // NEVER collapses an entire Chinese sentence into raw letters!
+    if (hasIllegal && len < 6) {
       return null;
     }
 
-    const evenLen = hasIllegal ? len : len - (len % 2);
-    const hasTrailingKey = !hasIllegal && len % 2 === 1;
+    // Also allow 1-char phase-shift recovery on long odd-length streams (len >= 9, e.g. 1 missed/extra key
+    // inside a continuous Chinese sentence whose shifted pairs accidentally remained legal Xiaohe).
+    const allowFaultTolerant = hasIllegal || (len >= 9 && len % 2 === 1);
+    const evenLen = allowFaultTolerant ? len : len - (len % 2);
+    const hasTrailingKey = !allowFaultTolerant && len % 2 === 1;
     const BEAM_WIDTH = 4;
     const TOP_CANDS_PER_EDGE = 4;
-    const MAX_RAW_SKIPS = Math.min(3, Math.floor(len / 8) + 1);
-    const RAW_SKIP_2_PENALTY = -13.5;
-    const RAW_SKIP_1_PENALTY = -14.2;
+    const MAX_RAW_SKIPS = Math.min(5, Math.floor(len / 5) + 1);
+    const RAW_SKIP_2_PENALTY = -9.0;
+    const RAW_SKIP_1_PENALTY = -9.6;
 
     interface BeamNode {
       score: number;
@@ -492,7 +495,7 @@ export class JointDecoder {
       }
     };
 
-    const stepInc = hasIllegal ? 1 : 2;
+    const stepInc = allowFaultTolerant ? 1 : 2;
     for (let pos = 0; pos < evenLen; pos += stepInc) {
       const curBeam = beams[pos];
       if (curBeam.length === 0) continue;
@@ -603,8 +606,8 @@ export class JointDecoder {
         }
       }
 
-      // 3. Fault-tolerant typo skip inside long Chinese streams (keeps all surrounding Chinese intact!)
-      if (hasIllegal) {
+      // 3. Fault-tolerant typo / phase-shift skip inside Chinese streams (keeps all surrounding Chinese intact!)
+      if (allowFaultTolerant) {
         for (const prev of curBeam) {
           if (prev.skipCount >= MAX_RAW_SKIPS) continue;
           // 1-char slip skip (handles missing/extra keystroke phase shift or trailing single key)
@@ -626,7 +629,7 @@ export class JointDecoder {
               skipCount: isFinalSingle ? prev.skipCount : prev.skipCount + 1,
             });
           }
-          // 2-char illegal pair skip (e.g. mistyped "gb" in the middle of a long Chinese clause)
+          // 2-char illegal pair skip (e.g. mistyped "qa" in the middle of a Chinese clause)
           if (!matchedZhAtPos && pos + 2 <= evenLen) {
             const pair = raw.slice(pos, pos + 2);
             insertBeam(pos + 2, {
@@ -651,7 +654,7 @@ export class JointDecoder {
     if (endBeam.length === 0) return null;
     const endNode = endBeam[0];
     // For fault-tolerant parses, require real Chinese majority (so English words like "prosemiror" never match)
-    if (hasIllegal && (endNode.zhCount < 2 || endNode.zhCount < endNode.skipCount * 2)) {
+    if (allowFaultTolerant && endNode.skipCount > 0 && (endNode.zhCount < 2 || endNode.zhCount < endNode.skipCount * 2)) {
       return null;
     }
     const endSecondScore = endBeam.length > 1 ? endBeam[1].score : -Infinity;
@@ -1072,10 +1075,10 @@ export class JointDecoder {
     }
 
     if (illegalXiaohe) {
-      // Scale raw fallback penalty past 6 chars so long unspaced mixed streams like
-      // "woysReactxpqmdr" delegate cleanly to solveMixedTokenHypothesis ("我用 React 写前端"),
-      // while short identifiers ("ctx", "btn", "myVar", "fooBar") remain untouched.
-      const longRawPenalty = lower.length > 6 ? (lower.length - 6) * -2.2 : 0;
+      // Scale raw fallback penalty past 5 chars so long unspaced mixed streams ("woysReactxpqmdr")
+      // and Chinese sentences with 1 typo ("womfqajb" -> "我们qa今") NEVER collapse into raw gibberish,
+      // while short identifiers ("ctx", "btn", "mycfg", "serde") remain untouched.
+      const longRawPenalty = lower.length > 5 ? (lower.length - 5) * -4.0 : 0;
       const score = NON_TRAILING_RAW_PENALTY + illegalBonus + longRawPenalty;
       return {
         lang: 'en',

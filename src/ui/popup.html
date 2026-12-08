@@ -303,6 +303,22 @@
       gap: 8px;
     }
 
+    .debug-row {
+      margin-top: 8px;
+    }
+
+    .debug-btn {
+      width: 100%;
+      font-size: 11.5px;
+      padding: 6px 10px;
+      color: var(--text-muted);
+      background: var(--surface-muted);
+    }
+
+    .debug-btn:hover {
+      color: var(--text);
+    }
+
     button {
       appearance: none;
       border: 1px solid var(--border);
@@ -376,7 +392,7 @@
     <div class="brand">
       <img class="brand-icon" src="icons/icon32.png" alt="忘筌" />
       <div>
-        <div class="brand-title">忘筌 · VoidInput <span id="versionBadge" class="version-badge">v0.2.7</span></div>
+        <div class="brand-title">忘筌 · VoidInput <span id="versionBadge" class="version-badge">v0.2.8</span></div>
         <div class="brand-sub">无选词框小鹤双拼与英文语义混输</div>
       </div>
     </div>
@@ -425,6 +441,11 @@
     <button id="openOptionsBtn" class="primary" type="button">全局设置</button>
     <button id="toggleTipsBtn" type="button">测试场与快捷键</button>
   </footer>
+  <div class="debug-row">
+    <button id="copyDebugLogBtn" class="debug-btn" type="button" title="复制最近 80 条光标与选词调试轨迹（不含个人正文），方便直接粘贴反馈 bug">
+      复制调试日志（反馈光标/选词问题）
+    </button>
+  </div>
 
   <section id="tipsDrawer" class="tips-drawer" hidden>
     <h3>本地测试场与交互提示</h3>
