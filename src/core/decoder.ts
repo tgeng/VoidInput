@@ -3,6 +3,7 @@ import type {
   DecodedSegment,
   HotwordBundle,
   LexiconData,
+  RescoreSpanCandidate,
   SegmentLang,
 } from '../shared/types';
 import { scoreChineseBigram } from './bigram';
@@ -2638,6 +2639,390 @@ export class JointDecoder {
       zhCount: lowerWing.length,
       targetMode: 'word',
       targetRaw: seg.raw,
+    };
+  }
+
+  /**
+   * Generate shape-diverse N-Best Xiaohe Chinese decodings over a short contiguous syllable run
+   * (`raw`, 4..14 ASCII chars = 2..7 Chinese chars) for OpenJev cross-boundary lattice rescoring.
+   * Preserves up to 2 candidates per distinct segmentation shape (`122` vs `221` vs `112` vs `22`)
+   * so alternate word boundaries (e.g. `点|复制|调试` vs `颠覆|纸条|是`, `为|任务|里` vs `为人|物理`)
+   * ALWAYS survive into the Top-8 options scored by Qwen2.5.
+   */
+  generateDiverseNBestChinese(
+    raw: string,
+    currentText: string,
+    maxPaths = 8
+  ): {
+    alternatives: string[];
+    alternativeSegments: Record<string, Array<{ raw: string; text: string }>>;
+  } {
+    const lower = raw.toLowerCase();
+    const n = lower.length;
+    if (n < 4 || n > 14 || n % 2 !== 0 || hasIllegalXiaohePair(lower)) {
+      return { alternatives: currentText ? [currentText] : [], alternativeSegments: {} };
+    }
+
+    interface NBestNode {
+      score: number;
+      sliceRaw: string;
+      text: string;
+      segShape: string;
+      prev: NBestNode | null;
+    }
+
+    const BEAM = 32;
+    const NB_CHAR_BASE = 15.2;
+    const NB_PHRASE_BASE = 13.4;
+    const NB_JOIN_PEN = -0.6;
+    const NB_MULTI_BONUS = 2.4;
+
+    const beams: NBestNode[][] = Array.from({ length: n + 1 }, () => []);
+    beams[0].push({ score: 0, sliceRaw: '', text: '', segShape: '', prev: null });
+
+    const materialize = (
+      nd: NBestNode
+    ): { full: string; segs: Array<{ raw: string; text: string }> } => {
+      const segs: Array<{ raw: string; text: string }> = [];
+      for (let p: NBestNode | null = nd; p && p.prev; p = p.prev) {
+        segs.push({ raw: p.sliceRaw, text: p.text });
+      }
+      segs.reverse();
+      return { full: segs.map((s) => s.text).join(''), segs };
+    };
+
+    for (let pos = 0; pos < n; pos += 2) {
+      const cur = beams[pos];
+      if (cur.length === 0) continue;
+
+      // 1-char edges (top 8 chars per syllable)
+      const syl2 = lower.slice(pos, pos + 2);
+      const raw2 = raw.slice(pos, pos + 2);
+      const charCands = this.getZhCharCandidates(syl2).slice(0, 8);
+      for (const prev of cur) {
+        for (const c of charCands) {
+          const bg = prev.text
+            ? scoreChineseBigram(prev.text, c.text) +
+              this.userLexicon.getBigramBoost(prev.text, syl2, c.text)
+            : 0;
+          const ns = prev.score + (c.score - NB_CHAR_BASE) + (pos > 0 ? NB_JOIN_PEN : 0) + bg;
+          beams[pos + 2].push({
+            score: ns,
+            sliceRaw: raw2,
+            text: c.text,
+            segShape: `${prev.segShape}1`,
+            prev,
+          });
+        }
+      }
+
+      // Multi-char phrase edges (len 2..4 chars)
+      const maxEdge = Math.min(8, n - pos);
+      for (let el = 4; el <= maxEdge; el += 2) {
+        const sub = lower.slice(pos, pos + el);
+        const subRaw = raw.slice(pos, pos + el);
+        const phraseCands = this.getZhPhraseCandidates(sub).slice(0, 6);
+        if (phraseCands.length === 0) continue;
+        const cc = el / 2;
+        const bonus = (cc - 2) * NB_MULTI_BONUS;
+        for (const prev of cur) {
+          for (const p of phraseCands) {
+            const bg = prev.text
+              ? scoreChineseBigram(prev.text, p.text) +
+                this.userLexicon.getBigramBoost(prev.text, sub, p.text)
+              : 0;
+            const ns = prev.score + (p.score - NB_PHRASE_BASE) + bonus + bg;
+            beams[pos + el].push({
+              score: ns,
+              sliceRaw: subRaw,
+              text: p.text,
+              segShape: `${prev.segShape}${cc}`,
+              prev,
+            });
+          }
+        }
+      }
+
+      // Prune target buckets while capping per segmentation shape so alternate boundaries survive
+      for (let t = pos + 2; t <= Math.min(n, pos + 8); t += 2) {
+        if (beams[t].length <= BEAM) continue;
+        beams[t].sort((a, b) => b.score - a.score);
+        const kept: NBestNode[] = [];
+        const perShape = new Map<string, number>();
+        const seenFull = new Set<string>();
+        for (const nd of beams[t]) {
+          const { full } = materialize(nd);
+          if (seenFull.has(full)) continue;
+          const cnt = perShape.get(nd.segShape) ?? 0;
+          if (cnt >= 5) continue;
+          seenFull.add(full);
+          perShape.set(nd.segShape, cnt + 1);
+          kept.push(nd);
+          if (kept.length >= BEAM) break;
+        }
+        beams[t] = kept;
+      }
+    }
+
+    const endNodes = beams[n];
+    endNodes.sort((a, b) => b.score - a.score);
+
+    const alternatives: string[] = [];
+    const alternativeSegments: Record<string, Array<{ raw: string; text: string }>> = {};
+    const seen = new Set<string>();
+
+    if (currentText) {
+      alternatives.push(currentText);
+      seen.add(currentText);
+    }
+
+    // Pass 1: pick up to 2 best paths per distinct segmentation shape (guarantees cross-boundary diversity)
+    const shapeCount = new Map<string, number>();
+    for (const nd of endNodes) {
+      const { full, segs } = materialize(nd);
+      if (!alternativeSegments[full]) {
+        alternativeSegments[full] = segs;
+      }
+      if (seen.has(full)) continue;
+      const sc = shapeCount.get(nd.segShape) ?? 0;
+      if (sc >= 2) continue;
+      seen.add(full);
+      shapeCount.set(nd.segShape, sc + 1);
+      alternatives.push(full);
+      if (alternatives.length >= maxPaths) break;
+    }
+
+    // Pass 2: fill any remaining slots by top lattice score
+    if (alternatives.length < maxPaths) {
+      for (const nd of endNodes) {
+        const { full, segs } = materialize(nd);
+        if (!alternativeSegments[full]) {
+          alternativeSegments[full] = segs;
+        }
+        if (seen.has(full)) continue;
+        seen.add(full);
+        alternatives.push(full);
+        if (alternatives.length >= maxPaths) break;
+      }
+    }
+
+    return { alternatives, alternativeSegments };
+  }
+
+  /**
+   * Build diverse N-Best Chinese lattice span candidates (`RescoreSpanCandidate[]`) across a
+   * decoded clause so OpenJev Pass 1 can fix cross-boundary segmentation errors (e.g.
+   * `颠覆|纸条|是` -> `点|复制|调试`, `为人|物理` -> `为|任务|里`, `冰柜|当道` -> `并|归档|到`)
+   * without touching any `userLocked` or `pinnedChars` segments.
+   */
+  buildChineseSpanCandidates(
+    segments: DecodedSegment[],
+    maxSpans = 6
+  ): RescoreSpanCandidate[] {
+    const isEligibleZh = (seg: DecodedSegment | undefined): boolean => {
+      if (!seg || seg.lang !== 'zh' || seg.userLocked) return false;
+      if (seg.pinnedChars && Object.keys(seg.pinnedChars).length > 0) return false;
+      const rl = seg.raw.toLowerCase();
+      const charLen = [...seg.text].length;
+      return (
+        /^[a-z]+$/.test(rl) &&
+        rl.length >= 2 &&
+        rl.length === charLen * 2 &&
+        !hasIllegalXiaohePair(rl)
+      );
+    };
+
+    const ANCHOR_BREAK_CHARS = new Set(['的', '了', '在', '是', '和', '与', '把', '将', '对', '从']);
+    const rawSpans: Array<{
+      span: RescoreSpanCandidate;
+      priority: number;
+    }> = [];
+
+    const emitWindow = (startIdx: number, endIdx: number): void => {
+      let combinedRaw = '';
+      let currentText = '';
+      let hasUncertain = false;
+      for (let k = startIdx; k <= endIdx; k++) {
+        combinedRaw += segments[k].raw;
+        currentText += segments[k].text;
+        if (segments[k].uncertain) hasUncertain = true;
+      }
+      const charLen = [...currentText].length;
+      if (charLen < 2 || charLen > 7) return;
+      // Skip single 1-char segment (handled directly by per-slot scoring)
+      if (startIdx === endIdx && charLen < 2) return;
+
+      const { alternatives, alternativeSegments } = this.generateDiverseNBestChinese(
+        combinedRaw,
+        currentText,
+        8
+      );
+      if (alternatives.length < 2) return;
+
+      const isMultiSeg = endIdx > startIdx;
+      const priority = (hasUncertain ? 0 : 2) + (isMultiSeg ? 0 : 1);
+      rawSpans.push({
+        priority,
+        span: {
+          spanId: `span:${startIdx}..${endIdx}`,
+          startSegIndex: startIdx,
+          endSegIndex: endIdx,
+          raw: combinedRaw,
+          currentText,
+          alternatives,
+          alternativeSegments,
+        },
+      });
+    };
+
+    // Walk contiguous runs of eligible pure-Xiaohe Chinese segments
+    let i = 0;
+    while (i < segments.length) {
+      if (!isEligibleZh(segments[i])) {
+        i++;
+        continue;
+      }
+      let j = i;
+      while (
+        j + 1 < segments.length &&
+        !segments[j + 1].spaceBefore &&
+        isEligibleZh(segments[j + 1])
+      ) {
+        j++;
+      }
+
+      // Partition run [i..j] into clean 3..6 (up to 7 for lone 1-char tails) char windows
+      // aligned on segment boundaries, keeping uncertain clusters intact.
+      let winStart = i;
+      let winChars = 0;
+      let winHasUncertain = false;
+      for (let k = i; k <= j; k++) {
+        const segChars = [...segments[k].text].length;
+        const segUnc = Boolean(segments[k].uncertain);
+        let remainingFromK = 0;
+        for (let r = k; r <= j; r++) {
+          remainingFromK += [...segments[r].text].length;
+        }
+
+        // Break cleanly before the first uncertain segment when the accumulated prefix
+        // is entirely confident (e.g. `直接` | `颠覆|纸条|是`), so leading high-confidence
+        // words don't crowd out or slice an uncertain cross-boundary cluster.
+        if (winChars >= 2 && !winHasUncertain && segUnc && remainingFromK >= 2) {
+          emitWindow(winStart, k - 1);
+          winStart = k;
+          winChars = segChars;
+          winHasUncertain = segUnc;
+          continue;
+        }
+
+        // Avoid stranding a single 1-char tail segment alone at the end of a run
+        // (`generateDiverseNBestChinese` supports up to 7 chars / 14 keys).
+        const maxWinChars = k === j && segChars === 1 ? 7 : 6;
+        if (winChars > 0 && winChars + segChars > maxWinChars) {
+          emitWindow(winStart, k - 1);
+          winStart = k;
+          winChars = segChars;
+          winHasUncertain = segUnc;
+        } else {
+          winChars += segChars;
+          if (segUnc) winHasUncertain = true;
+          const remainingAfterK = remainingFromK - segChars;
+          // Prefer natural clause sub-breaks after 4..5 chars on high-frequency anchor words,
+          // without stranding a lone 1-char segment at the end of the run.
+          if (
+            k < j &&
+            remainingAfterK >= 2 &&
+            winChars >= 4 &&
+            (ANCHOR_BREAK_CHARS.has(segments[k].text) || (!segUnc && segChars >= 3))
+          ) {
+            emitWindow(winStart, k);
+            winStart = k + 1;
+            winChars = 0;
+            winHasUncertain = false;
+          }
+        }
+      }
+      if (winStart <= j && winChars > 0) {
+        emitWindow(winStart, j);
+      }
+
+      i = j + 1;
+    }
+
+    if (rawSpans.length > maxSpans) {
+      rawSpans.sort(
+        (a, b) => a.priority - b.priority || b.span.startSegIndex - a.span.startSegIndex
+      );
+      rawSpans.length = maxSpans;
+      rawSpans.sort((a, b) => a.span.startSegIndex - b.span.startSegIndex);
+    }
+
+    return rawSpans.map((r) => r.span);
+  }
+
+  /**
+   * Build a clean `DecodedSegment` with full ranked alternatives (including compositional 2-char
+   * pairs) from a re-segmented `{ raw, text }` item returned by an OpenJev `RescoreSpanPatch`.
+   */
+  buildDecodedSegmentFromRawText(
+    id: string,
+    raw: string,
+    text: string,
+    spaceBefore: boolean
+  ): DecodedSegment {
+    const lower = raw.toLowerCase();
+    const alts: string[] = [text];
+    const seen = new Set<string>([text]);
+    const pushAlt = (t: string): void => {
+      if (t && !seen.has(t)) {
+        seen.add(t);
+        alts.push(t);
+      }
+    };
+
+    if (/^[a-z]+$/.test(lower) && lower.length === 2) {
+      for (const c of this.getZhCharCandidates(lower).slice(0, 14)) {
+        pushAlt(c.text);
+      }
+    } else if (/^[a-z]+$/.test(lower) && lower.length >= 4 && lower.length % 2 === 0) {
+      for (const p of this.getZhPhraseCandidates(lower).slice(0, 10)) {
+        pushAlt(p.text);
+      }
+      if (lower.length === 4) {
+        const c1 = this.getZhCharCandidates(lower.slice(0, 2)).slice(0, 6);
+        const c2 = this.getZhCharCandidates(lower.slice(2, 4)).slice(0, 6);
+        const pairs: Array<{ text: string; score: number }> = [];
+        for (const a of c1) {
+          for (const b of c2) {
+            const pair = a.text + b.text;
+            if (!seen.has(pair)) {
+              pairs.push({
+                text: pair,
+                score: a.score + b.score + scoreChineseBigram(a.text, b.text) * 2.5,
+              });
+            }
+          }
+        }
+        pairs.sort((x, y) => y.score - x.score);
+        for (const cp of pairs.slice(0, 4)) {
+          pushAlt(cp.text);
+        }
+      }
+    }
+    const finalAlts = ensureRawFallback(alts, raw);
+    const isAscii = /^[\x00-\x7F]+$/.test(text);
+    return {
+      id,
+      raw,
+      text,
+      lang: isAscii ? 'en' : 'zh',
+      alternatives: finalAlts,
+      selectedIndex: 0,
+      confidence: 0.85,
+      uncertain: false,
+      userLocked: false,
+      spaceBefore,
+      patched: true,
     };
   }
 }

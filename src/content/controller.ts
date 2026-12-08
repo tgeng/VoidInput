@@ -19,6 +19,7 @@ import type {
   RescorePatch,
   RescoreRequest,
   RescoreResponse,
+  RescoreSpanPatch,
   VoidInputSettings,
 } from '../shared/types';
 import { CaretIndicator, getRangeClientRect } from './caret-indicator';
@@ -253,6 +254,7 @@ export class VoidInputController {
   private lastNavWasVertical = false;
   private suppressSelectionSync = false;
   private suppressSelectionSyncUntil = 0;
+  private lastProgrammaticCaret: { element: HTMLElement; offset: number } | null = null;
   private suppressPreviewCloseUntil = 0;
   private pendingEnglishSwitch: { element: HTMLElement; offset: number } | null = null;
   private lastContextRefreshAt = 0;
@@ -261,7 +263,13 @@ export class VoidInputController {
 
   private rescoreTimer: ReturnType<typeof setTimeout> | null = null;
   private idlePatchTimer: ReturnType<typeof setTimeout> | null = null;
-  private pendingPatches: { clause: ActiveClause; revision: number; patches: RescorePatch[] } | null = null;
+  private pendingPatches: {
+    clause: ActiveClause;
+    revision: number;
+    patches: RescorePatch[];
+    spanPatches?: RescoreSpanPatch[];
+    triggerPass2?: boolean;
+  } | null = null;
   private lastBackendUsed?: string;
   private lastLatencyMs?: number;
   private lastConfirmAt = 0;
@@ -740,6 +748,8 @@ export class VoidInputController {
     this.reselectShiftDetector.cancel();
     this.lastNavWasVertical = false;
     this.suppressPreviewCloseUntil = 0;
+    this.suppressSelectionSyncUntil = 0;
+    this.lastProgrammaticCaret = null;
     this.pendingEnglishSwitch = null;
     if (this.activeClause?.ghostKey) {
       this.flushGhostKeyToClause();
@@ -785,9 +795,19 @@ export class VoidInputController {
           return;
         }
       }
-    } else if (Date.now() - this.lastConfirmAt < 600) {
+    } else {
       const pos = this.editorAdapter.getTextAndCaret(this.activeElement);
-      if (pos) {
+      if (
+        pos &&
+        this.lastProgrammaticCaret &&
+        this.lastProgrammaticCaret.element === this.activeElement &&
+        pos.caretOffset === this.lastProgrammaticCaret.offset
+      ) {
+        // Deterministic guard: async selectionchange echo from our own writeClauseToDom()
+        // (even after a GC pause > 80ms) must NEVER auto-open the candidate drum on Happy Path.
+        return;
+      }
+      if (pos && Date.now() - this.lastConfirmAt < 600) {
         this.logDebug('selPostConfirm', `caret=${pos.caretOffset} textLen=${pos.text.length}`);
       }
     }
@@ -990,6 +1010,8 @@ export class VoidInputController {
     ) {
       this.lastNavWasVertical = false;
       this.suppressPreviewCloseUntil = 0;
+      this.suppressSelectionSyncUntil = 0;
+      this.lastProgrammaticCaret = null;
       this.pendingEnglishSwitch = null;
       if (this.previewSession) {
         this.confirmPreviewSession();
@@ -1551,6 +1573,8 @@ export class VoidInputController {
     const end = start + prevLen;
 
     this.suppressSelectionSync = true;
+    this.suppressSelectionSyncUntil = Math.max(this.suppressSelectionSyncUntil, Date.now() + 80);
+    this.lastProgrammaticCaret = { element: clause.element, offset: nextCaret };
     let ok = false;
     try {
       ok = this.editorAdapter.replaceRange(clause.element, start, end, nextText, nextCaret);
@@ -1720,7 +1744,11 @@ export class VoidInputController {
     }, delay);
   }
 
-  private async executeLayer2Rescore(clause: ActiveClause, targetRevision: number): Promise<void> {
+  private async executeLayer2Rescore(
+    clause: ActiveClause,
+    targetRevision: number,
+    skipSpanResegment = false
+  ): Promise<void> {
     if (clause.revision !== targetRevision) return;
     if (this.previewSession?.clause === clause) return; // Don't interfere while user is previewing candidates
 
@@ -1730,6 +1758,16 @@ export class VoidInputController {
     const leftContext = pos
       ? pos.text.slice(Math.max(0, clause.anchorOffset - 120), clause.anchorOffset)
       : '';
+
+    const openjevLikelyActive =
+      this.settings.aiBackend === 'openjev' ||
+      this.lastBackendUsed === 'openjev' ||
+      (this.settings.aiBackend === 'auto' && Boolean(this.settings.openjevUrl));
+
+    const spanCandidates =
+      openjevLikelyActive && !skipSpanResegment
+        ? this.decoder.buildChineseSpanCandidates(clause.segments)
+        : undefined;
 
     const req: RescoreRequest = {
       requestId: `req_${Date.now()}_${targetRevision}`,
@@ -1745,6 +1783,8 @@ export class VoidInputController {
         userLocked: s.userLocked,
         lang: s.lang,
       })),
+      ...(spanCandidates && spanCandidates.length > 0 ? { spanCandidates } : {}),
+      ...(skipSpanResegment ? { skipSpanResegment: true } : {}),
       settings: {
         aiBackend: this.settings.aiBackend,
         openjevUrl: this.settings.openjevUrl,
@@ -1760,18 +1800,27 @@ export class VoidInputController {
 
     this.lastBackendUsed = res.backendUsed;
     this.lastLatencyMs = res.latencyMs;
+    const spanPatchCount = res.spanPatches?.length ?? 0;
     this.logDebug(
       'layer2Res',
-      `backend=${res.backendUsed} ms=${res.latencyMs} patches=${res.patches.length}`
+      `backend=${res.backendUsed} ms=${res.latencyMs} patches=${res.patches.length} spanPatches=${spanPatchCount} pass=${skipSpanResegment ? 2 : 1}`
     );
-    if (res.patches.length === 0) return;
+    if (res.patches.length === 0 && spanPatchCount === 0) return;
+
+    const triggerPass2 = !skipSpanResegment && spanPatchCount > 0 && res.backendUsed === 'openjev';
 
     // Layer 3 Idle-Window Patching: avoid mutating DOM mid-burst keystrokes
     const sinceLastKey = Date.now() - this.lastKeystrokeAt;
     if (sinceLastKey >= this.idlePatchWindowMs) {
-      this.applyPatchesToClause(clause, res.patches);
+      this.applyPatchesToClause(clause, res.patches, res.spanPatches, triggerPass2);
     } else {
-      this.pendingPatches = { clause, revision: targetRevision, patches: res.patches };
+      this.pendingPatches = {
+        clause,
+        revision: targetRevision,
+        patches: res.patches,
+        spanPatches: res.spanPatches,
+        triggerPass2,
+      };
       if (this.idlePatchTimer !== null) clearTimeout(this.idlePatchTimer);
       this.idlePatchTimer = setTimeout(() => {
         this.idlePatchTimer = null;
@@ -1809,14 +1858,19 @@ export class VoidInputController {
 
   private applyPendingPatchesIfAny(): void {
     if (!this.pendingPatches) return;
-    const { clause, revision, patches } = this.pendingPatches;
+    const { clause, revision, patches, spanPatches, triggerPass2 } = this.pendingPatches;
     this.pendingPatches = null;
     if (clause.revision === revision && this.previewSession?.clause !== clause) {
-      this.applyPatchesToClause(clause, patches);
+      this.applyPatchesToClause(clause, patches, spanPatches, triggerPass2);
     }
   }
 
-  private applyPatchesToClause(clause: ActiveClause, patches: RescorePatch[]): void {
+  private applyPatchesToClause(
+    clause: ActiveClause,
+    patches: RescorePatch[],
+    spanPatches?: RescoreSpanPatch[],
+    triggerPass2 = false
+  ): void {
     if (this.previewSession?.clause === clause) return;
 
     const pos = this.editorAdapter.getTextAndCaret(clause.element);
@@ -1827,10 +1881,81 @@ export class VoidInputController {
     const nextSegments = cloneSegments(clause.segments);
     const patchedIds: string[] = [];
     let changed = false;
+    let spanChanged = false;
 
+    // 1. Apply Pass-1 cross-boundary N-Best span patches in reverse index order
+    if (spanPatches && spanPatches.length > 0) {
+      const sortedSpans = [...spanPatches].sort((a, b) => b.startSegIndex - a.startSegIndex);
+      let lastTouchedStart = Infinity;
+      for (const sp of sortedSpans) {
+        if (
+          sp.startSegIndex < 0 ||
+          sp.endSegIndex >= nextSegments.length ||
+          sp.startSegIndex > sp.endSegIndex ||
+          sp.endSegIndex >= lastTouchedStart
+        ) {
+          continue;
+        }
+        // Never overwrite any segment that is userLocked or contains permanently pinned chars!
+        let hasLockedOrPinned = false;
+        let origRaw = '';
+        let origText = '';
+        for (let k = sp.startSegIndex; k <= sp.endSegIndex; k++) {
+          const seg = nextSegments[k];
+          if (seg.userLocked || (seg.pinnedChars && Object.keys(seg.pinnedChars).length > 0)) {
+            hasLockedOrPinned = true;
+            break;
+          }
+          origRaw += seg.raw;
+          origText += seg.text;
+        }
+        if (hasLockedOrPinned) continue;
+        if (!sp.newText || sp.newText === origText) continue;
+
+        const firstSpaceBefore = nextSegments[sp.startSegIndex].spaceBefore;
+        const validBreakdown =
+          Array.isArray(sp.newSegments) &&
+          sp.newSegments.length > 0 &&
+          sp.newSegments.map((s) => s.text).join('') === sp.newText &&
+          sp.newSegments.map((s) => s.raw).join('').toLowerCase() === origRaw.toLowerCase();
+
+        const replacementSegs: DecodedSegment[] = validBreakdown
+          ? sp.newSegments!.map((item, idx) =>
+              this.decoder.buildDecodedSegmentFromRawText(
+                `seg-re-${sp.startSegIndex}-${idx}`,
+                item.raw,
+                item.text,
+                idx === 0 ? firstSpaceBefore : false
+              )
+            )
+          : [
+              this.decoder.buildDecodedSegmentFromRawText(
+                `seg-re-${sp.startSegIndex}`,
+                origRaw,
+                sp.newText,
+                firstSpaceBefore
+              ),
+            ];
+
+        nextSegments.splice(sp.startSegIndex, sp.endSegIndex - sp.startSegIndex + 1, ...replacementSegs);
+        lastTouchedStart = sp.startSegIndex;
+        patchedIds.push(sp.spanId);
+        changed = true;
+        spanChanged = true;
+      }
+
+      if (spanChanged) {
+        for (let i = 0; i < nextSegments.length; i++) {
+          nextSegments[i].id = `seg-${i}`;
+        }
+      }
+    }
+
+    // 2. Apply single-segment patches
     for (const patch of patches) {
       const seg = nextSegments.find((s) => s.id === patch.segmentId);
       if (!seg || seg.userLocked) continue; // NEVER overwrite user-locked words!
+      if (seg.pinnedChars && Object.keys(seg.pinnedChars).length > 0) continue;
       if (!seg.alternatives.includes(patch.newText)) continue; // 0% hallucination guard
       if (seg.text === patch.newText) continue;
 
@@ -1868,7 +1993,20 @@ export class VoidInputController {
       'layer2Patch',
       `active=${clause === this.activeClause} ids=${patchedIds.join(',')} caret=${currentCaret}->${nextCaret} delta=${delta}`
     );
-    this.writeClauseToDom(clause, nextSegments, rendered.spans, finalText, nextCaret);
+    const ok = this.writeClauseToDom(clause, nextSegments, rendered.spans, finalText, nextCaret);
+
+    // After Pass 1 fixes cross-boundary segmentation (e.g. 为人物理 -> 为|任务|里),
+    // automatically schedule ONE fast Pass-2 per-slot polish (skipSpanResegment=true) to
+    // fix any remaining single-segment homophones (e.g. 为 -> 微 => 微任务里)!
+    if (ok && spanChanged && triggerPass2) {
+      clause.revision += 1;
+      const pass2Rev = clause.revision;
+      setTimeout(() => {
+        if (this.mounted && clause.revision === pass2Rev) {
+          void this.executeLayer2Rescore(clause, pass2Rev, true);
+        }
+      }, 30);
+    }
   }
 
   /**

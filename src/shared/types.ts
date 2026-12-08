@@ -109,12 +109,31 @@ export interface RescoreSegmentInput {
   lang: SegmentLang;
 }
 
+export interface RescoreSpanCandidate {
+  /** Stable span identifier, e.g. "span:1..3" covering segments[startSegIndex..endSegIndex] */
+  spanId: string;
+  startSegIndex: number;
+  endSegIndex: number;
+  /** Concatenated raw Xiaohe keystrokes across segments[startSegIndex..endSegIndex] */
+  raw: string;
+  /** Current Layer 1 concatenated text across this span */
+  currentText: string;
+  /** Valid Xiaohe-decoded diverse N-best paths (option 0 is always currentText) */
+  alternatives: string[];
+  /** Exact word-boundary segment breakdown for each alternative text */
+  alternativeSegments?: Record<string, Array<{ raw: string; text: string }>>;
+}
+
 export interface RescoreRequest {
   requestId: string;
   pageSummary: string;
   domainKind: DomainKind;
   leftContext: string;
   segments: RescoreSegmentInput[];
+  /** Diverse N-best lattice spans for cross-boundary OpenJev re-segmentation (Pass 1) */
+  spanCandidates?: RescoreSpanCandidate[];
+  /** When true, skip Pass 1 span re-segmentation and run only Pass 2 per-slot polish */
+  skipSpanResegment?: boolean;
   settings: Pick<VoidInputSettings, 'aiBackend' | 'ollamaUrl' | 'ollamaModel'> &
     Partial<Pick<VoidInputSettings, 'openjevUrl' | 'openjevModel' | 'openjevMinConfidence'>>;
 }
@@ -127,11 +146,22 @@ export interface RescorePatch {
   confidence?: number;
 }
 
+export interface RescoreSpanPatch {
+  spanId: string;
+  startSegIndex: number;
+  endSegIndex: number;
+  newText: string;
+  newSegments?: Array<{ raw: string; text: string }>;
+  reason?: string;
+  confidence?: number;
+}
+
 export interface RescoreResponse {
   requestId: string;
   backendUsed: AIBackendUsed;
   latencyMs: number;
   patches: RescorePatch[];
+  spanPatches?: RescoreSpanPatch[];
 }
 
 export interface BackendHealthStatus {

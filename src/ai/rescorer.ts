@@ -5,12 +5,15 @@ import type {
   RescorePatch,
   RescoreRequest,
   RescoreResponse,
+  RescoreSpanPatch,
 } from '../shared/types';
 import { rescoreHeuristically } from './heuristic-rescorer';
 import {
   buildOpenJevRequest,
+  buildOpenJevSpanRequest,
   getOpenJevTargetSlots,
   parseOpenJevResponse,
+  parseOpenJevSpanResponse,
 } from './openjev';
 import {
   buildRescorePrompt,
@@ -478,27 +481,10 @@ export class SemanticRescorer {
     }
   }
 
-  private async runOpenJev(
-    req: RescoreRequest,
-    bypassCooldown: boolean,
-    broadenToMultiAlt: boolean
-  ): Promise<RescorePatch[] | null> {
-    if (typeof fetch !== 'function') return null;
-
-    const baseUrl = normalizeBaseUrl(req.settings?.openjevUrl, DEFAULT_SETTINGS.openjevUrl);
-    const model = req.settings?.openjevModel || DEFAULT_SETTINGS.openjevModel;
-    const minConfidence =
-      typeof req.settings?.openjevMinConfidence === 'number'
-        ? req.settings.openjevMinConfidence
-        : DEFAULT_SETTINGS.openjevMinConfidence;
-
-    if (!bypassCooldown && isOpenJevInCooldown(baseUrl)) {
-      return null;
-    }
-
-    const payload = buildOpenJevRequest(req, model, broadenToMultiAlt);
-    if (!payload) return [];
-
+  private async postOpenJev(
+    baseUrl: string,
+    payload: unknown
+  ): Promise<unknown | null> {
     const controller = new AbortController();
     try {
       const response = await withTimeout(
@@ -519,19 +505,63 @@ export class SemanticRescorer {
 
       const data = (await response.json()) as unknown;
       markOpenJevOnline(baseUrl);
-      return parseOpenJevResponse(data, req, minConfidence);
+      return data;
     } catch {
       markOpenJevOffline(baseUrl, this.openjevCooldownMs);
       return null;
     }
   }
 
+  private async runOpenJev(
+    req: RescoreRequest,
+    bypassCooldown: boolean,
+    broadenToMultiAlt: boolean
+  ): Promise<{ patches: RescorePatch[]; spanPatches: RescoreSpanPatch[] } | null> {
+    if (typeof fetch !== 'function') return null;
+
+    const baseUrl = normalizeBaseUrl(req.settings?.openjevUrl, DEFAULT_SETTINGS.openjevUrl);
+    const model = req.settings?.openjevModel || DEFAULT_SETTINGS.openjevModel;
+    const minConfidence =
+      typeof req.settings?.openjevMinConfidence === 'number'
+        ? req.settings.openjevMinConfidence
+        : DEFAULT_SETTINGS.openjevMinConfidence;
+
+    if (!bypassCooldown && isOpenJevInCooldown(baseUrl)) {
+      return null;
+    }
+
+    // Pass 1: Cross-boundary N-Best Chinese lattice re-segmentation (fixes e.g. 颠覆纸条是 -> 点复制调试)
+    if (!req.skipSpanResegment && req.spanCandidates && req.spanCandidates.length > 0) {
+      const spanPayload = buildOpenJevSpanRequest(req, model);
+      if (spanPayload) {
+        const spanData = await this.postOpenJev(baseUrl, spanPayload);
+        if (spanData === null) return null;
+        const spanPatches = parseOpenJevSpanResponse(spanData, req, minConfidence);
+        if (spanPatches === null) return null;
+        if (spanPatches.length > 0) {
+          return { patches: [], spanPatches };
+        }
+      }
+    }
+
+    // Pass 2 (or standalone when boundaries are already optimal): per-slot 8-option homophone polish
+    const payload = buildOpenJevRequest(req, model, broadenToMultiAlt);
+    if (!payload) return { patches: [], spanPatches: [] };
+
+    const data = await this.postOpenJev(baseUrl, payload);
+    if (data === null) return null;
+    const patches = parseOpenJevResponse(data, req, minConfidence);
+    if (patches === null) return null;
+    return { patches, spanPatches: [] };
+  }
+
   async rescore(req: RescoreRequest): Promise<RescoreResponse> {
     const start = performance.now();
     const preference = req.settings?.aiBackend ?? 'auto';
+    const hasSpans = !req.skipSpanResegment && Boolean(req.spanCandidates?.length);
 
     if (preference === 'openjev') {
-      if (getOpenJevTargetSlots(req, true).length === 0) {
+      if (!hasSpans && getOpenJevTargetSlots(req, true).length === 0) {
         return {
           requestId: req.requestId,
           backendUsed: 'openjev',
@@ -539,13 +569,14 @@ export class SemanticRescorer {
           patches: [],
         };
       }
-      const openjevPatches = await this.runOpenJev(req, true, true);
-      if (openjevPatches !== null) {
+      const openjevRes = await this.runOpenJev(req, true, true);
+      if (openjevRes !== null) {
         return {
           requestId: req.requestId,
           backendUsed: 'openjev',
           latencyMs: Math.max(0, Math.round(performance.now() - start)),
-          patches: openjevPatches,
+          patches: openjevRes.patches,
+          ...(openjevRes.spanPatches.length > 0 ? { spanPatches: openjevRes.spanPatches } : {}),
         };
       }
       return {
@@ -563,14 +594,15 @@ export class SemanticRescorer {
     const autoCanTryOpenJev =
       preference === 'auto' && openjevConfigured && !isOpenJevInCooldown(openjevBaseUrl);
 
-    if (autoCanTryOpenJev && getOpenJevTargetSlots(req, true).length > 0) {
-      const openjevPatches = await this.runOpenJev(req, false, true);
-      if (openjevPatches !== null) {
+    if (autoCanTryOpenJev && (hasSpans || getOpenJevTargetSlots(req, true).length > 0)) {
+      const openjevRes = await this.runOpenJev(req, false, true);
+      if (openjevRes !== null) {
         return {
           requestId: req.requestId,
           backendUsed: 'openjev',
           latencyMs: Math.max(0, Math.round(performance.now() - start)),
-          patches: openjevPatches,
+          patches: openjevRes.patches,
+          ...(openjevRes.spanPatches.length > 0 ? { spanPatches: openjevRes.spanPatches } : {}),
         };
       }
     }

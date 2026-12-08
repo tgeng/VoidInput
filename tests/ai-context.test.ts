@@ -8,7 +8,12 @@ import {
   clearOllamaHealthCache,
   clearOpenJevHealthCache,
 } from '../src/ai/rescorer';
-import { buildOpenJevRequest, parseOpenJevResponse } from '../src/ai/openjev';
+import {
+  buildOpenJevRequest,
+  buildOpenJevSpanRequest,
+  parseOpenJevResponse,
+  parseOpenJevSpanResponse,
+} from '../src/ai/openjev';
 import { handleCommand, handleRuntimeMessage } from '../src/background/service-worker';
 import {
   chineseTermToXiaohe,
@@ -945,6 +950,99 @@ describe('Layer 2: SemanticRescorer & Backend Health', () => {
     const res = await rescorer.rescore(req);
     expect(res.backendUsed).toBe('openjev');
     expect(res.patches[0]?.newText).toBe('直出');
+  });
+
+  it('builds and validates Pass-1 N-Best lattice span requests with 0% hallucination and returns spanPatches', async () => {
+    clearOpenJevHealthCache();
+    const req = makeRequest(
+      [
+        { id: 'seg-0', raw: 'vijp', text: '直接', alternatives: ['直接'], uncertain: false, userLocked: false, lang: 'zh' },
+        { id: 'seg-1', raw: 'dmfu', text: '颠覆', alternatives: ['颠覆', '垫付'], uncertain: true, userLocked: false, lang: 'zh' },
+        { id: 'seg-2', raw: 'vitn', text: '纸条', alternatives: ['纸条', '枝条'], uncertain: true, userLocked: false, lang: 'zh' },
+        { id: 'seg-3', raw: 'ui', text: '是', alternatives: ['是', '时', '事'], uncertain: false, userLocked: false, lang: 'zh' },
+        { id: 'seg-4', raw: 'rivi', text: '日志', alternatives: ['日志'], uncertain: false, userLocked: false, lang: 'zh' },
+      ],
+      {
+        spanCandidates: [
+          {
+            spanId: 'span:1..3',
+            startSegIndex: 1,
+            endSegIndex: 3,
+            raw: 'dmfuvitnui',
+            currentText: '颠覆纸条是',
+            alternatives: ['颠覆纸条是', '点复制调试', '电复制调试'],
+            alternativeSegments: {
+              点复制调试: [
+                { raw: 'dm', text: '点' },
+                { raw: 'fuvi', text: '复制' },
+                { raw: 'tnui', text: '调试' },
+              ],
+            },
+          },
+        ],
+        settings: {
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          openjevModel: 'openjev-local',
+          openjevMinConfidence: 0.55,
+          ollamaUrl: DEFAULT_SETTINGS.ollamaUrl,
+          ollamaModel: DEFAULT_SETTINGS.ollamaModel,
+        },
+      }
+    );
+
+    const spanPayload = buildOpenJevSpanRequest(req, 'openjev-local');
+    expect(spanPayload).not.toBeNull();
+    expect(spanPayload!.questions['span:1..3'].options).toEqual(['颠覆纸条是', '点复制调试', '电复制调试']);
+    expect(spanPayload!.questions['span:1..3'].prefix).toBe('直接');
+    expect(spanPayload!.questions['span:1..3'].suffix).toBe('日志');
+
+    // Hallucinated option outside alternatives must be strictly rejected
+    const badPatches = parseOpenJevSpanResponse(
+      { answers: { 'span:1..3': { answer: '胡编乱造字', confidence: 0.99 } } },
+      req,
+      0.55
+    );
+    expect(badPatches).toEqual([]);
+
+    // Valid option returns spanPatch with exact re-segmented breakdown
+    globalThis.fetch = vi.fn(async (url: string) => {
+      if (url.endsWith('/v1/systemone')) {
+        return {
+          ok: true,
+          json: async () => ({
+            answers: {
+              'span:1..3': {
+                type: 'choice',
+                answer: '点复制调试',
+                confidence: 0.94,
+                probabilities: { 颠覆纸条是: 0.03, 点复制调试: 0.94, 电复制调试: 0.03 },
+              },
+            },
+          }),
+        };
+      }
+      throw new Error('unexpected');
+    }) as unknown as typeof fetch;
+
+    const rescorer = new SemanticRescorer();
+    const res = await rescorer.rescore(req);
+    expect(res.backendUsed).toBe('openjev');
+    expect(res.spanPatches).toEqual([
+      {
+        spanId: 'span:1..3',
+        startSegIndex: 1,
+        endSegIndex: 3,
+        newText: '点复制调试',
+        newSegments: [
+          { raw: 'dm', text: '点' },
+          { raw: 'fuvi', text: '复制' },
+          { raw: 'tnui', text: '调试' },
+        ],
+        reason: 'openjev-nbest-lattice',
+        confidence: 0.94,
+      },
+    ]);
   });
 });
 

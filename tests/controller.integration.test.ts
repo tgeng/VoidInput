@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import lexiconJson from '../src/data/lexicon.generated.json';
 import { VoidInputController } from '../src/content/controller';
-import type { LexiconData } from '../src/shared/types';
+import type { LexiconData, RescoreRequest } from '../src/shared/types';
 
 function loadTestLexicon(): LexiconData {
   return lexiconJson as unknown as LexiconData;
@@ -740,5 +740,77 @@ describe('VoidInputController end-to-end integration', () => {
     expect(pickedMen).toBe(true);
     fireKey(input, 'Enter');
     expect(input.value).toBe('我门太打');
+  });
+
+  it('runs Two-Pass OpenJev N-Best lattice re-segmentation (颠覆纸条是 -> 点复制调试) and automatic Pass-2 per-slot polish', async () => {
+    controller.destroy();
+    const receivedReqs: RescoreRequest[] = [];
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        receivedReqs.push(req);
+        // Pass 1: fix cross-boundary collapse "颠覆|纸条|是" -> "点|复制|调试" via spanCandidates
+        if (!req.skipSpanResegment && req.spanCandidates && req.spanCandidates.length > 0) {
+          const sp = req.spanCandidates.find((s) => s.alternatives.includes('点复制调试'));
+          if (sp) {
+            return {
+              requestId: req.requestId,
+              backendUsed: 'openjev',
+              latencyMs: 18,
+              patches: [],
+              spanPatches: [
+                {
+                  spanId: sp.spanId,
+                  startSegIndex: sp.startSegIndex,
+                  endSegIndex: sp.endSegIndex,
+                  newText: '点复制调试',
+                  newSegments: sp.alternativeSegments?.['点复制调试'],
+                  reason: 'openjev-nbest-lattice',
+                  confidence: 0.96,
+                },
+              ],
+            };
+          }
+        }
+        // Pass 2: verify per-slot polish runs automatically on newly re-segmented segments
+        return {
+          requestId: req.requestId,
+          backendUsed: 'openjev',
+          latencyMs: 12,
+          patches: [],
+        };
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    for (const ch of 'vijpdmfuvitnui') {
+      fireKey(input, ch);
+    }
+    expect(input.value).toBe('直接颠覆纸条是');
+
+    // Wait for Pass 1 (10ms) + Pass 2 (30ms) to complete (bounded poll avoids parallel-worker jitter)
+    for (let attempt = 0; attempt < 25 && receivedReqs.length < 2; attempt++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    expect(input.value).toBe('直接点复制调试');
+    expect(input.selectionStart).toBe(7);
+    expect(receivedReqs.length).toBeGreaterThanOrEqual(2);
+    expect(receivedReqs.some((r) => !r.skipSpanResegment && Boolean(r.spanCandidates?.length))).toBe(true);
+    expect(receivedReqs.some((r) => r.skipSpanResegment === true)).toBe(true);
+    // Segments after Pass 1 must have clean re-segmented word boundaries ("直接" | "点" | "复制" | "调试")
+    const pass2Req = receivedReqs.find((r) => r.skipSpanResegment === true)!;
+    expect(pass2Req.segments.map((s) => s.text)).toEqual(['直接', '点', '复制', '调试']);
   });
 });
