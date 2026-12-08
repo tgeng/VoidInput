@@ -263,6 +263,180 @@ export function getCaretClientRect(el: Element): DOMRect | null {
 }
 
 /**
+ * Compute the exact screen `DOMRect` of the UTF-16 range `[startOffset, endOffset)` inside
+ * an `<input>`, `<textarea>`, or `contenteditable` active block so the Slot-Machine drum
+ * can overlay pixel-for-pixel directly on top of the character/word being adjusted.
+ */
+export function getRangeClientRect(
+  el: Element | null,
+  startOffset: number,
+  endOffset: number
+): DOMRect | null {
+  if (!el || !el.ownerDocument) {
+    return null;
+  }
+  const doc = el.ownerDocument;
+  const win = doc.defaultView;
+  const tag = el.tagName.toUpperCase();
+
+  // Path 1: <input> and <textarea> via offscreen mirror span around [startOffset, endOffset)
+  if (tag === 'INPUT' || tag === 'TEXTAREA') {
+    const inputEl = el as HTMLInputElement | HTMLTextAreaElement;
+    const value = inputEl.value ?? '';
+    const s = Math.max(0, Math.min(startOffset, value.length));
+    const e = Math.max(s, Math.min(endOffset, value.length));
+    if (e <= s) {
+      return getCaretClientRect(el);
+    }
+
+    const cs = win?.getComputedStyle?.(inputEl) ?? null;
+    const mirror = doc.createElement('div');
+    mirror.setAttribute('aria-hidden', 'true');
+    mirror.style.position = 'fixed';
+    mirror.style.top = '-9999px';
+    mirror.style.left = '-9999px';
+    mirror.style.visibility = 'hidden';
+    mirror.style.pointerEvents = 'none';
+    mirror.style.margin = '0';
+
+    if (cs) {
+      for (const prop of MIRROR_STYLE_PROPS) {
+        try {
+          (mirror.style as unknown as Record<string, string>)[prop] =
+            (cs as unknown as Record<string, string>)[prop] ?? '';
+        } catch {
+          // Ignore unsupported vendor properties
+        }
+      }
+    }
+
+    if (tag === 'INPUT') {
+      mirror.style.whiteSpace = 'pre';
+      mirror.style.wordWrap = 'normal';
+      mirror.style.overflowWrap = 'normal';
+    } else {
+      mirror.style.whiteSpace = 'pre-wrap';
+      mirror.style.wordWrap = 'break-word';
+      mirror.style.overflowWrap = 'break-word';
+      if (inputEl.scrollHeight > inputEl.clientHeight) {
+        mirror.style.overflowY = 'scroll';
+      }
+    }
+
+    mirror.textContent = value.slice(0, s);
+    const targetSpan = doc.createElement('span');
+    targetSpan.textContent = value.slice(s, e);
+    mirror.appendChild(targetSpan);
+    if (e < value.length) {
+      mirror.appendChild(doc.createTextNode(value.slice(e)));
+    }
+
+    const mountTarget = doc.body ?? doc.documentElement;
+    if (!mountTarget) {
+      return getCaretClientRect(el);
+    }
+    mountTarget.appendChild(mirror);
+    try {
+      const elRect = inputEl.getBoundingClientRect();
+      const mirrorRect = mirror.getBoundingClientRect();
+      const spanRect = targetSpan.getBoundingClientRect();
+      const relX = spanRect.left - mirrorRect.left;
+      const relY = spanRect.top - mirrorRect.top;
+      const left = elRect.left + relX - (inputEl.scrollLeft || 0);
+      const top = elRect.top + relY - (inputEl.scrollTop || 0);
+      const height =
+        spanRect.height > 0 ? spanRect.height : getLineHeightFallback(cs);
+      const width = spanRect.width > 0 ? spanRect.width : Math.max(14, (e - s) * 14);
+      return makeDOMRect(left, top, width, height);
+    } finally {
+      mirror.remove();
+    }
+  }
+
+  // Path 2: contenteditable active block Range measurement
+  const htmlEl = el as HTMLElement;
+  if (!isContentEditableElement(htmlEl)) {
+    return getCaretClientRect(el);
+  }
+
+  const sel = doc.getSelection?.() ?? win?.getSelection?.() ?? null;
+  let block: HTMLElement = htmlEl;
+  if (sel && sel.rangeCount > 0) {
+    const anchor = sel.getRangeAt(0).startContainer;
+    if (anchor === htmlEl || htmlEl.contains(anchor)) {
+      let cur: HTMLElement | null =
+        anchor.nodeType === 1 ? (anchor as HTMLElement) : anchor.parentElement;
+      const BLOCKS = new Set(['P', 'DIV', 'LI', 'BLOCKQUOTE', 'PRE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'TD', 'TH']);
+      while (cur && cur !== htmlEl) {
+        if (BLOCKS.has(cur.tagName.toUpperCase())) {
+          block = cur;
+          break;
+        }
+        cur = cur.parentElement;
+      }
+    }
+  }
+
+  const textNodes: Text[] = [];
+  const walk = (node: Node): void => {
+    if (node.nodeType === 3) {
+      textNodes.push(node as Text);
+      return;
+    }
+    if (node.nodeType === 1 && (node as Element).hasAttribute?.('data-voidinput-ui')) {
+      return;
+    }
+    const children = node.childNodes;
+    for (let i = 0; i < children.length; i++) {
+      walk(children[i]);
+    }
+  };
+  walk(block);
+
+  if (textNodes.length > 0 && endOffset > startOffset) {
+    let acc = 0;
+    let startNode: Text | null = null;
+    let startPos = 0;
+    let endNode: Text | null = null;
+    let endPos = 0;
+
+    for (const tn of textNodes) {
+      const len = tn.length;
+      if (!startNode && startOffset <= acc + len) {
+        startNode = tn;
+        startPos = Math.max(0, startOffset - acc);
+      }
+      if (!endNode && endOffset <= acc + len) {
+        endNode = tn;
+        endPos = Math.max(0, endOffset - acc);
+        break;
+      }
+      acc += len;
+    }
+
+    if (startNode && endNode) {
+      try {
+        const range = doc.createRange();
+        range.setStart(startNode, startPos);
+        range.setEnd(endNode, endPos);
+        const rects = range.getClientRects?.();
+        const r =
+          rects && rects.length > 0 && rects[0].height > 0
+            ? rects[0]
+            : range.getBoundingClientRect?.();
+        if (r && r.height > 0) {
+          return makeDOMRect(r.left, r.top, r.width, r.height);
+        }
+      } catch {
+        // Fall through to caret rect
+      }
+    }
+  }
+
+  return getCaretClientRect(el);
+}
+
+/**
  * Caret-following 3-beat breathing micro-indicator + odd-keystroke ghost tail.
  * Mounted inside a closed Shadow DOM `<div popover="manual">` in Chromium `#top-layer`
  * (gracefully falling back to `position: fixed; z-index: 2147483647`).

@@ -454,8 +454,8 @@ export class EditorAdapter {
       let applied = false;
       if (typeof doc.execCommand === 'function') {
         try {
-          const ok = doc.execCommand('insertText', false, diffReplacement);
-          if (ok && el.value === expectedValue) {
+          doc.execCommand('insertText', false, diffReplacement);
+          if (el.value === expectedValue) {
             applied = true;
           }
         } catch {
@@ -593,9 +593,16 @@ export class EditorAdapter {
     let applied = false;
     let liveBlock: HTMLElement = block;
     if (typeof doc.execCommand === 'function') {
+      let beforeInputPrevented = false;
+      const onBeforeInputCheck = (ev: Event): void => {
+        if (ev.defaultPrevented) {
+          beforeInputPrevented = true;
+        }
+      };
+      host.addEventListener('beforeinput', onBeforeInputCheck, false);
       try {
         const ok = doc.execCommand('insertText', false, diffReplacement);
-        // Re-resolve active block if a rich editor (ProseMirror/Lexical/Quill) replaced the <p> node
+        // Re-resolve active block if a rich editor (ProseMirror/Lexical/Quill/Slate) replaced the <p> node
         const postAnchor =
           sel &&
           sel.rangeCount > 0 &&
@@ -608,16 +615,23 @@ export class EditorAdapter {
             .map((n) => n.data)
             .join('')
         );
+        // Modern rich editors (Lexical, ProseMirror, TipTap, Slate) handle `beforeinput`, update DOM
+        // (synchronously or on microtask), and call `beforeinput.preventDefault()`, which causes Chrome
+        // to return `ok === false`. Never run raw DOM fallback when the edit already landed or the host
+        // framework explicitly claimed `beforeinput` — doing so causes text duplication (e.g. "alal").
         if (
-          ok &&
-          (afterText === expectedText ||
-            (afterText !== beforeText &&
-              (diffReplacement !== '' || diffStart !== diffEnd)))
+          afterText === expectedText ||
+          beforeInputPrevented ||
+          (ok &&
+            afterText !== beforeText &&
+            (diffReplacement !== '' || diffStart !== diffEnd))
         ) {
           applied = true;
         }
       } catch {
         applied = false;
+      } finally {
+        host.removeEventListener('beforeinput', onBeforeInputCheck, false);
       }
     }
 

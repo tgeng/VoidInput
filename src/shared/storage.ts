@@ -22,7 +22,19 @@ export async function loadSettings(): Promise<VoidInputSettings> {
   }
   const result = await chrome.storage.local.get(STORAGE_KEY_SETTINGS);
   const raw = result[STORAGE_KEY_SETTINGS] as Partial<VoidInputSettings> | undefined;
-  return { ...DEFAULT_SETTINGS, ...(raw ?? {}) };
+  const merged: VoidInputSettings = { ...DEFAULT_SETTINGS, ...(raw ?? {}) };
+  // Auto-migrate legacy untouched v0.2.5/v0.2.6 defaults to the new v0.2.7 hotkey layout
+  // (Ctrl+Space toggles VoidInput on/off; single Shift tap opens the inline Slot-Machine drum).
+  if (
+    raw &&
+    raw.toggleHotkey === 'shift-tap' &&
+    (!raw.reselectHotkey || raw.reselectHotkey === 'Ctrl+Space')
+  ) {
+    merged.toggleHotkey = 'ctrl-space';
+    merged.reselectHotkey = 'Shift';
+    await chrome.storage.local.set({ [STORAGE_KEY_SETTINGS]: merged });
+  }
+  return merged;
 }
 
 export async function saveSettings(

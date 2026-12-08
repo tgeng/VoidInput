@@ -3,25 +3,30 @@ import type { DecodedSegment } from '../shared/types';
 import { getCaretClientRect } from './caret-indicator';
 
 export interface ReselectBarOptions {
-  /** Number of visible rows on each side of the centered focus slot (default 3 => 7-slot reel). */
+  /** Number of visible drum rows on each side of the centered inline slot (default 2 => 5-slot compact drum). */
   reelRadius?: number;
   /** Default selection callback when user clicks a candidate. */
   onSelect?: (candidateIndex: number, candidateText: string) => void;
-  /** Callback when user scrolls mouse wheel or clicks the up/down wing indicators. */
+  /** Callback when user scrolls mouse wheel or clicks the up/down step arrows. */
   onStep?: (delta: number) => void;
 }
 
 export interface ReselectBarShowOptions {
   element: Element;
   segment: DecodedSegment;
-  /** Optional rich mixed/slot-machine options (falls back to segment.alternatives) */
+  /** Optional rich slot-machine options (falls back to segment.alternatives) */
   options?: ReselectOption[];
   selectedIndex?: number;
   /** Number of English/raw options placed above the initial center slot */
   enCount?: number;
   /** Number of Chinese options placed below the initial center slot */
   zhCount?: number;
+  /** 'char' for single-character Chinese drum; 'word' for English/raw token */
+  targetMode?: 'char' | 'word';
+  /** Raw Xiaohe syllable or English token currently targeted */
+  targetRaw?: string;
   isMultiline: boolean;
+  /** Exact screen rect of the target character/word to overlay directly on top of */
   rect?: DOMRect | null;
   onSelect?: (candidateIndex: number, candidateText: string) => void;
 }
@@ -33,6 +38,7 @@ export interface ReselectBarState {
   selectedIndex: number;
   enCount: number;
   zhCount: number;
+  targetMode: 'char' | 'word';
   hint: string;
   layout: 'vertical';
 }
@@ -42,14 +48,6 @@ type PopoverHostElement = HTMLDivElement & {
   showPopover?: () => void;
   hidePopover?: () => void;
 };
-
-function kindBadgeLabel(kind: ReselectOption['kind'], detail?: string): string {
-  if (detail) return detail;
-  if (kind === 'phrase') return '词';
-  if (kind === 'char') return '字';
-  if (kind === 'en') return 'EN';
-  return '原文';
-}
 
 function segmentToOptions(segment: DecodedSegment): ReselectOption[] {
   return segment.alternatives.map((alt) => {
@@ -75,11 +73,14 @@ function segmentToOptions(segment: DecodedSegment): ReselectOption[] {
 }
 
 /**
- * Slot-Machine (老虎机) vertical candidate reel mounted in `#top-layer`
+ * Direct-Overlay Inline Slot-Machine Drum mounted in `#top-layer`
  * (`popover="manual"` + closed Shadow DOM).
- * - Upper wing (`↑`): English / raw / spell-check options.
- * - Center focus slot (`▶`): current active selection with live in-editor preview.
- * - Lower wing (`↓`): unlimited Chinese phrases, cross-boundary merges, and single-char splices.
+ *
+ * Instead of a bulky floating modal box, the compact 5-slot vertical drum overlays
+ * **pixel-for-pixel directly on top of the character/word being adjusted** inside the editor:
+ * - Upper slots (`↑`): English / raw / spell options (sky-blue tint)
+ * - Center slot: locked directly over the active character/word, inheriting input typography
+ * - Lower slots (`↓`): unlimited Chinese single-character candidates with cylinder fade
  * Clicking or wheel-scrolling never steals focus from the host editor.
  */
 export class ReselectBar {
@@ -93,12 +94,9 @@ export class ReselectBar {
   private host: PopoverHostElement | null = null;
   private shadow: ShadowRoot | null = null;
   private barEl: HTMLDivElement | null = null;
-  private rawEl: HTMLSpanElement | null = null;
-  private countEl: HTMLSpanElement | null = null;
-  private topRailEl: HTMLDivElement | null = null;
+  private topArrowEl: HTMLDivElement | null = null;
   private listEl: HTMLDivElement | null = null;
-  private bottomRailEl: HTMLDivElement | null = null;
-  private hintEl: HTMLDivElement | null = null;
+  private metaEl: HTMLDivElement | null = null;
 
   private visible = false;
   private popoverOpen = false;
@@ -107,13 +105,15 @@ export class ReselectBar {
   private currentSelectedIndex = -1;
   private currentEnCount = 0;
   private currentZhCount = 0;
+  private currentTargetMode: 'char' | 'word' = 'char';
+  private currentElement: Element | null = null;
   private currentOnSelect?: (
     candidateIndex: number,
     candidateText: string
   ) => void;
 
   constructor(options: ReselectBarOptions = {}) {
-    this.reelRadius = Math.max(1, Math.min(5, options.reelRadius ?? 3));
+    this.reelRadius = Math.max(1, Math.min(4, options.reelRadius ?? 2));
     this.defaultOnSelect = options.onSelect;
     this.onStep = options.onStep;
   }
@@ -134,7 +134,8 @@ export class ReselectBar {
       selectedIndex: this.currentSelectedIndex,
       enCount: this.currentEnCount,
       zhCount: this.currentZhCount,
-      hint: '↑/↓ 英文·中文 · 滚轮/点击选词 · Esc 取消',
+      targetMode: this.currentTargetMode,
+      hint: '↑/↓',
       layout: 'vertical',
     };
   }
@@ -194,183 +195,132 @@ export class ReselectBar {
         left: 0;
         display: none;
         flex-direction: column;
-        min-width: 196px;
-        max-width: 300px;
-        padding: 6px;
-        border-radius: 12px;
-        background: rgba(18, 20, 27, 0.96);
-        color: #f4f4f5;
-        border: 1px solid rgba(148, 163, 184, 0.28);
-        box-shadow: 0 14px 34px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-        backdrop-filter: blur(14px);
-        -webkit-backdrop-filter: blur(14px);
+        align-items: center;
+        gap: 2px;
+        padding: 0;
+        background: transparent;
+        border: none;
+        box-shadow: none;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
-        font-size: 13px;
-        line-height: 1.3;
+        font-size: 14px;
+        line-height: 1.25;
         pointer-events: auto;
         user-select: none;
         -webkit-user-select: none;
         opacity: 0;
-        transform: translate3d(0, 4px, 0);
-        transition: opacity 100ms ease, transform 100ms ease;
+        transition: opacity 90ms ease;
       }
       .vi-bar[data-visible="true"] {
         display: flex;
         opacity: 1;
-        transform: translate3d(0, 0, 0);
       }
-      .vi-header {
-        display: flex;
+      .vi-step-btn {
+        height: 12px;
+        min-width: 24px;
+        padding: 0 5px;
+        display: inline-flex;
         align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-        padding: 2px 6px 5px;
-        border-bottom: 1px solid rgba(148, 163, 184, 0.16);
-      }
-      .vi-raw {
-        color: #c7d2fe;
-        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        font-size: 11px;
-        font-weight: 600;
-        padding: 1px 5px;
-        border-radius: 4px;
-        background: rgba(99, 102, 241, 0.22);
-      }
-      .vi-count {
-        color: #94a3b8;
-        font-size: 10.5px;
-        font-variant-numeric: tabular-nums;
-      }
-      .vi-rail {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 3px 6px;
-        font-size: 10px;
-        letter-spacing: 0.02em;
-        color: #94a3b8;
-        cursor: pointer;
-        border-radius: 5px;
-        transition: background-color 80ms ease, color 80ms ease;
-      }
-      .vi-rail:hover {
-        background: rgba(255, 255, 255, 0.06);
-        color: #e2e8f0;
-      }
-      .vi-rail[data-empty="true"] {
-        opacity: 0.42;
-        cursor: default;
-      }
-      .vi-rail-top {
-        margin-top: 2px;
+        justify-content: center;
+        border-radius: 999px;
+        font-size: 9px;
+        line-height: 1;
         color: #93c5fd;
+        background: rgba(18, 20, 28, 0.72);
+        cursor: pointer;
+        opacity: 0.85;
+        transition: opacity 80ms ease, background-color 80ms ease;
       }
-      .vi-rail-bottom {
-        margin-bottom: 2px;
-        color: #a5b4fc;
+      .vi-step-btn:hover {
+        opacity: 1;
+        background: rgba(30, 34, 48, 0.92);
+      }
+      .vi-step-btn[data-empty="true"] {
+        visibility: hidden;
+        pointer-events: none;
       }
       .vi-cands {
         display: flex;
         flex-direction: column;
+        align-items: center;
         gap: 2px;
-        padding: 2px 0;
       }
       .vi-slot-empty {
-        height: 26px;
-        border-radius: 6px;
+        height: 22px;
+        min-width: 28px;
         pointer-events: none;
       }
       .vi-cand {
-        display: flex;
+        display: inline-flex;
         align-items: center;
-        justify-content: space-between;
-        gap: 10px;
-        min-height: 26px;
-        padding: 4px 8px;
-        border-radius: 7px;
+        justify-content: center;
+        min-width: 30px;
+        max-width: 168px;
+        height: 22px;
+        padding: 0 7px;
+        border-radius: 6px;
+        background: rgba(20, 22, 30, 0.86);
+        backdrop-filter: blur(8px);
+        -webkit-backdrop-filter: blur(8px);
+        border: 1px solid rgba(148, 163, 184, 0.24);
         color: #e4e4e7;
         cursor: pointer;
-        border: 1px solid transparent;
+        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.24);
         transform-origin: center center;
-        transition: background-color 80ms ease, color 80ms ease, opacity 80ms ease, transform 80ms ease;
+        transition: background-color 70ms ease, color 70ms ease, opacity 70ms ease, transform 70ms ease;
+      }
+      .vi-cand[data-kind="en"],
+      .vi-cand[data-kind="raw"] {
+        color: #93c5fd;
       }
       .vi-cand[data-dist="1"] {
-        opacity: 0.8;
-        transform: scale(0.975);
+        opacity: 0.86;
+        transform: scale(0.94);
       }
       .vi-cand[data-dist="2"] {
-        opacity: 0.54;
-        transform: scale(0.945);
-      }
-      .vi-cand[data-dist="3"] {
-        opacity: 0.32;
-        transform: scale(0.915);
+        opacity: 0.48;
+        transform: scale(0.84);
       }
       .vi-cand:hover {
-        background: rgba(255, 255, 255, 0.11);
+        background: rgba(49, 46, 129, 0.94);
+        border-color: rgba(129, 140, 248, 0.72);
         color: #ffffff;
         opacity: 1;
         transform: scale(1);
       }
       .vi-cand[data-active="true"] {
-        background: linear-gradient(90deg, rgba(99, 102, 241, 0.46), rgba(79, 70, 229, 0.34));
-        border-color: rgba(129, 140, 248, 0.65);
+        height: var(--vi-center-h, 24px);
+        min-width: var(--vi-center-w, 32px);
+        background: rgba(24, 24, 38, 0.95);
+        border: 1.5px solid rgba(129, 140, 248, 0.92);
         color: #ffffff;
-        font-weight: 650;
+        font-weight: 600;
         opacity: 1;
         transform: scale(1);
-        box-shadow: 0 2px 10px rgba(79, 70, 229, 0.28);
-      }
-      .vi-cand-left {
-        display: inline-flex;
-        align-items: center;
-        gap: 7px;
-        min-width: 0;
-      }
-      .vi-marker {
-        color: #71717a;
-        font-size: 10px;
-        width: 12px;
-        text-align: center;
-        flex-shrink: 0;
-        font-variant-numeric: tabular-nums;
-      }
-      .vi-cand[data-active="true"] .vi-marker {
-        color: #e0e7ff;
-        font-size: 11px;
+        box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.22), 0 4px 12px rgba(0, 0, 0, 0.34);
       }
       .vi-text {
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
-      .vi-tag {
-        flex-shrink: 0;
-        font-size: 10px;
+      .vi-meta {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 14px;
+        padding: 0 6px;
+        border-radius: 999px;
+        background: rgba(18, 20, 28, 0.78);
         color: #94a3b8;
-        padding: 1px 5px;
-        border-radius: 4px;
-        background: rgba(255, 255, 255, 0.06);
-      }
-      .vi-tag[data-kind="en"] {
-        color: #93c5fd;
-        background: rgba(59, 130, 246, 0.16);
-      }
-      .vi-tag[data-kind="raw"] {
-        color: #fcd34d;
-        background: rgba(245, 158, 11, 0.15);
-      }
-      .vi-cand[data-active="true"] .vi-tag {
-        color: #eef2ff;
-        background: rgba(255, 255, 255, 0.18);
-      }
-      .vi-hint {
-        color: #94a3b8;
-        font-size: 10px;
-        padding: 4px 6px 1px;
-        margin-top: 2px;
-        border-top: 1px solid rgba(148, 163, 184, 0.16);
+        font-size: 9.5px;
+        line-height: 1;
+        font-variant-numeric: tabular-nums;
+        cursor: pointer;
         white-space: nowrap;
+      }
+      .vi-meta:hover {
+        color: #e2e8f0;
+        background: rgba(30, 34, 48, 0.92);
       }
     `;
 
@@ -393,21 +343,10 @@ export class ReselectBar {
       { passive: false }
     );
 
-    const headerEl = doc.createElement('div');
-    headerEl.className = 'vi-header';
-
-    const rawEl = doc.createElement('span');
-    rawEl.className = 'vi-raw';
-
-    const countEl = doc.createElement('span');
-    countEl.className = 'vi-count';
-
-    headerEl.appendChild(rawEl);
-    headerEl.appendChild(countEl);
-
-    const topRailEl = doc.createElement('div');
-    topRailEl.className = 'vi-rail vi-rail-top';
-    topRailEl.addEventListener('mousedown', (e) => {
+    const topArrowEl = doc.createElement('div');
+    topArrowEl.className = 'vi-step-btn';
+    topArrowEl.textContent = '▲';
+    topArrowEl.addEventListener('mousedown', (e) => {
       e.preventDefault();
       e.stopPropagation();
       this.stepBy(-1);
@@ -416,22 +355,17 @@ export class ReselectBar {
     const listEl = doc.createElement('div');
     listEl.className = 'vi-cands';
 
-    const bottomRailEl = doc.createElement('div');
-    bottomRailEl.className = 'vi-rail vi-rail-bottom';
-    bottomRailEl.addEventListener('mousedown', (e) => {
+    const metaEl = doc.createElement('div');
+    metaEl.className = 'vi-meta';
+    metaEl.addEventListener('mousedown', (e) => {
       e.preventDefault();
       e.stopPropagation();
       this.stepBy(1);
     });
 
-    const hintEl = doc.createElement('div');
-    hintEl.className = 'vi-hint';
-
-    barEl.appendChild(headerEl);
-    barEl.appendChild(topRailEl);
+    barEl.appendChild(topArrowEl);
     barEl.appendChild(listEl);
-    barEl.appendChild(bottomRailEl);
-    barEl.appendChild(hintEl);
+    barEl.appendChild(metaEl);
 
     shadow.appendChild(styleEl);
     shadow.appendChild(barEl);
@@ -442,12 +376,9 @@ export class ReselectBar {
     this.host = host;
     this.shadow = shadow;
     this.barEl = barEl;
-    this.rawEl = rawEl;
-    this.countEl = countEl;
-    this.topRailEl = topRailEl;
+    this.topArrowEl = topArrowEl;
     this.listEl = listEl;
-    this.bottomRailEl = bottomRailEl;
-    this.hintEl = hintEl;
+    this.metaEl = metaEl;
   }
 
   private stepBy(delta: number): void {
@@ -474,7 +405,7 @@ export class ReselectBar {
         return true;
       }
     } catch {
-      // Ignore if :popover-open selector is unsupported in DOM engine
+      // Ignore if :popover-open selector is unsupported
     }
     return this.popoverOpen;
   }
@@ -509,15 +440,17 @@ export class ReselectBar {
     this.popoverOpen = false;
   }
 
+  private syncTypography(el: Element | null): void {
+    if (!this.barEl || !el) return;
+    const win = el.ownerDocument?.defaultView;
+    const cs = win?.getComputedStyle?.(el);
+    if (!cs) return;
+    if (cs.fontFamily) this.barEl.style.fontFamily = cs.fontFamily;
+    if (cs.fontSize) this.barEl.style.fontSize = cs.fontSize;
+  }
+
   private renderCandidates(): void {
-    if (
-      !this.rawEl ||
-      !this.countEl ||
-      !this.topRailEl ||
-      !this.listEl ||
-      !this.bottomRailEl ||
-      !this.hintEl
-    ) {
+    if (!this.topArrowEl || !this.listEl || !this.metaEl) {
       return;
     }
     const doc = this.listEl.ownerDocument;
@@ -527,24 +460,19 @@ export class ReselectBar {
 
     const total = this.currentOptions.length;
     const selectedIndex = Math.max(0, Math.min(this.currentSelectedIndex, total - 1));
-    this.rawEl.textContent = `[${this.currentRaw}]`;
-    this.countEl.textContent = `${selectedIndex + 1} / ${total}`;
-    this.hintEl.textContent = '↑/↓ 英文·中文 · 滚轮/点击选词 · Esc 取消';
+    const hasMoreAbove = selectedIndex > this.reelRadius;
+    const hasAbove = selectedIndex > 0;
+    const hasBelow = selectedIndex < total - 1;
 
-    const aboveRemaining = selectedIndex;
-    const belowRemaining = Math.max(0, total - 1 - selectedIndex);
+    this.topArrowEl.textContent = hasMoreAbove ? `▲ ${selectedIndex - this.reelRadius}` : '▲';
+    this.topArrowEl.setAttribute('data-empty', hasAbove ? 'false' : 'true');
 
-    this.topRailEl.textContent =
-      aboveRemaining > 0 ? `▲ 英文 / 原文（上方 ${aboveRemaining} 项）` : '▲ 已到顶部（英文 / 原文）';
-    this.topRailEl.setAttribute('data-empty', aboveRemaining === 0 ? 'true' : 'false');
-
-    this.bottomRailEl.textContent =
-      belowRemaining > 0 ? `▼ 中文候选（下方 ${belowRemaining} 项）` : '▼ 已到底部（中文候选）';
-    this.bottomRailEl.setAttribute('data-empty', belowRemaining === 0 ? 'true' : 'false');
+    this.metaEl.textContent = `${selectedIndex + 1}/${total}${hasBelow ? ' ▼' : ''}`;
+    this.metaEl.title = `[${this.currentRaw}] ↑ 英文 · ↓ 中文 · 滚轮/点击选词 · Esc 取消`;
 
     this.listEl.textContent = '';
 
-    // Centered Slot-Machine Reel: offsets [-reelRadius .. +reelRadius]
+    // Centered 5-slot inline overlay drum: offsets [-reelRadius .. +reelRadius]
     for (let offset = -this.reelRadius; offset <= this.reelRadius; offset++) {
       const idx = selectedIndex + offset;
       if (idx < 0 || idx >= total) {
@@ -564,30 +492,14 @@ export class ReselectBar {
       item.setAttribute('role', 'option');
       item.setAttribute('data-index', String(idx));
       item.setAttribute('data-dist', String(dist));
+      item.setAttribute('data-kind', opt.kind);
       item.setAttribute('data-active', isActive ? 'true' : 'false');
       item.setAttribute('aria-selected', isActive ? 'true' : 'false');
-
-      const leftWrap = doc.createElement('span');
-      leftWrap.className = 'vi-cand-left';
-
-      const markerSpan = doc.createElement('span');
-      markerSpan.className = 'vi-marker';
-      markerSpan.textContent = isActive ? '▶' : offset < 0 ? '↑' : '↓';
 
       const textSpan = doc.createElement('span');
       textSpan.className = 'vi-text';
       textSpan.textContent = opt.text;
-
-      leftWrap.appendChild(markerSpan);
-      leftWrap.appendChild(textSpan);
-
-      const tagSpan = doc.createElement('span');
-      tagSpan.className = 'vi-tag';
-      tagSpan.setAttribute('data-kind', opt.kind);
-      tagSpan.textContent = kindBadgeLabel(opt.kind, opt.detail);
-
-      item.appendChild(leftWrap);
-      item.appendChild(tagSpan);
+      item.appendChild(textSpan);
 
       item.addEventListener('mousedown', (e) => {
         e.preventDefault();
@@ -599,6 +511,10 @@ export class ReselectBar {
     }
   }
 
+  /**
+   * Align the drum's center slot **pixel-for-pixel directly over `rect`** (the bounding box of
+   * the target character/word inside the input box), keeping the drum within viewport bounds.
+   */
   private positionAtRect(doc: Document, rect: DOMRect | null): void {
     if (!this.barEl || !rect) {
       return;
@@ -606,22 +522,33 @@ export class ReselectBar {
     const win = doc.defaultView;
     const vw = win?.innerWidth || 1024;
     const vh = win?.innerHeight || 768;
-    const barWidth = this.barEl.offsetWidth || 220;
-    const barHeight = this.barEl.offsetHeight || 270;
 
-    // Prefer opening below the caret for vertical slot-machine reel; flip above if near bottom edge
-    const spaceBelow = vh - rect.bottom - 8;
-    const preferBelow = spaceBelow >= barHeight || rect.top < barHeight + 12;
-    const rawTop = preferBelow ? rect.bottom + 6 : rect.top - barHeight - 6;
+    const targetW = Math.max(28, Math.min(168, Math.round((rect.width || 16) + 12)));
+    const targetH = Math.max(22, Math.min(40, Math.round((rect.height || 20) + 4)));
+    this.barEl.style.setProperty('--vi-center-w', `${targetW}px`);
+    this.barEl.style.setProperty('--vi-center-h', `${targetH}px`);
+
+    const barWidth = this.barEl.offsetWidth || targetW + 6;
+    const barHeight = this.barEl.offsetHeight || this.reelRadius * 2 * 24 + targetH + 34;
+
+    // Exact center-slot vertical offset from top of `.vi-bar`:
+    // topArrow (12px + 2px gap) + reelRadius slots above (each 22px + 2px gap)
+    const centerSlotOffsetTop = 14 + this.reelRadius * 24;
+    const targetCenterY = rect.top + (rect.height || targetH) / 2;
+    const rawTop = targetCenterY - centerSlotOffsetTop - targetH / 2;
+
+    const targetCenterX = rect.left + (rect.width || 0) / 2;
+    const rawLeft = targetCenterX - barWidth / 2;
+
     const top = Math.max(4, Math.min(rawTop, Math.max(4, vh - barHeight - 4)));
-    const left = Math.max(4, Math.min(rect.left, Math.max(4, vw - barWidth - 4)));
+    const left = Math.max(4, Math.min(rawLeft, Math.max(4, vw - barWidth - 4)));
 
     this.barEl.style.top = `${Math.round(top)}px`;
     this.barEl.style.left = `${Math.round(left)}px`;
   }
 
   /**
-   * Show the Slot-Machine candidate reel for a segment or rich option list.
+   * Show the inline Slot-Machine drum directly overlaid on the target character/word.
    * Automatically hides if `options.length <= 1`.
    */
   show(options: ReselectBarShowOptions): void {
@@ -646,7 +573,8 @@ export class ReselectBar {
     this.ensureMounted(doc);
     this.openTopLayer();
 
-    this.currentRaw = segment?.raw || resolvedOptions[0]?.raw || '';
+    this.currentElement = element;
+    this.currentRaw = options.targetRaw || segment?.raw || resolvedOptions[0]?.raw || '';
     this.currentOptions = resolvedOptions;
     this.currentSelectedIndex =
       options.selectedIndex !== undefined
@@ -655,9 +583,11 @@ export class ReselectBar {
     this.currentEnCount = options.enCount ?? 0;
     this.currentZhCount =
       options.zhCount ?? Math.max(0, resolvedOptions.length - 1 - this.currentEnCount);
+    this.currentTargetMode = options.targetMode ?? 'word';
     this.currentOnSelect = options.onSelect ?? this.defaultOnSelect;
     this.visible = true;
 
+    this.syncTypography(element);
     this.renderCandidates();
 
     if (this.barEl) {
@@ -699,6 +629,7 @@ export class ReselectBar {
 
   hide(): void {
     this.visible = false;
+    this.currentElement = null;
     this.currentRaw = '';
     this.currentOptions = [];
     this.currentSelectedIndex = -1;
@@ -717,11 +648,8 @@ export class ReselectBar {
     this.host = null;
     this.shadow = null;
     this.barEl = null;
-    this.rawEl = null;
-    this.countEl = null;
-    this.topRailEl = null;
+    this.topArrowEl = null;
     this.listEl = null;
-    this.bottomRailEl = null;
-    this.hintEl = null;
+    this.metaEl = null;
   }
 }

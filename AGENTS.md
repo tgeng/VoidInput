@@ -6,7 +6,7 @@
 **忘筌（VoidInput）** 是一个后 LLM 时代的 Chrome Manifest V3 输入法原型：面向中文母语且高频中英混输的小鹤双拼用户，追求**「类英文直接上屏 + 静默拼写/语义自愈、选词完全移出 Happy Path」**的体验。
 
 ## 必须坚守的核心原则（红线）
-1. **零选词框默认体验 + 置信度门控**：Happy Path 绝不弹出浮动选词窗口；高置信词不自动弹窗、不画下划线；仅光标横向移入/点击 `uncertain` 词组时自动浮现竖排 1% 选词菜单，用户可随时按自定义快捷键（默认 `Ctrl+Space`）强制弹出任意已输词组的候选菜单。
+1. **零选词框默认体验 + 置信度门控**：Happy Path 绝不弹出浮动选词窗口；高置信词不自动弹窗、不画下划线；仅光标横向移入/点击 `uncertain` 词组时自动浮现原地叠加单字老虎机滚轮，用户可随时按自定义快捷键（默认轻按 `Shift`，切换开关默认 `Ctrl+Space`）强制弹出光标前单字的候选滚轮并动态联动调整前后文。
 2. **原生光标神圣不可侵犯**：严禁对 `ArrowLeft` / `ArrowRight` 调用 `preventDefault()`；选词菜单未打开时严禁拦截裸 `ArrowUp` / `ArrowDown`（且多行竖向翻行不自动弹窗）；菜单打开后支持裸 `↑/↓` 实时原地预览，移开光标自动确认并锁定，按 `Esc` 撤销预览并关闭。
 3. **单网页 / 独立 PWA 独立状态 + 光标伴随微提示**：激活状态按 `AppScopeKey`（`pwa://...` / 多应用路径 / `origin`）隔离并持久化，不挂网页悬浮条，仅通过 `#top-layer` 光标呼吸微提示反馈状态；密码框与终端容器自动 `🔒 EN` 临时旁路。
 4. **Out-of-Band + 0% 幻觉**：大模型（Chrome Built-in AI / 本地 OpenJev / Ollama）只能在后台异步重排，绝不阻塞按键；任何 `RescorePatch` 必须严格落在 `segment.alternatives` 内且跳过 `userLocked` 分词。
@@ -17,7 +17,7 @@
 npm install
 npm run build        # 生成词典 + PNG 图标 + esbuild 打包至 dist/
 npm run typecheck    # tsc --noEmit（要求 0 errors）
-npm test             # vitest run（当前 7 个测试文件共 95 项测试）
+npm test             # vitest run（当前 7 个测试文件共 98 项测试）
 npm run eval:en      # 纯英文与 typo E2E 击键基准评估（95 条场景 + 8 条 Backspace）
 npm run eval:mixed   # 中英混输与小鹤连打 E2E 基准评估（59 条场景 + 6 条 Backspace）
 npm run eval:coding  # 数字/小数点/括号/反引号与 Coding 场景 E2E 评估（32 条场景）

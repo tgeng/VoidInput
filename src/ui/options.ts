@@ -94,7 +94,7 @@ function populateSettingsForm(settings: VoidInputSettings): void {
   defaultActiveEl.checked = settings.defaultActive;
   toggleHotkeyEl.value = settings.toggleHotkey;
   secondaryHotkeyEl.value = settings.secondaryHotkey;
-  reselectHotkeyEl.value = settings.reselectHotkey || 'Ctrl+Space';
+  reselectHotkeyEl.value = settings.reselectHotkey || 'Shift';
   caretIndicatorStyleEl.value = settings.caretIndicatorStyle;
   autoSpaceCjkLatinEl.checked = settings.autoSpaceCjkLatin;
   autoPunctuationEl.checked = settings.autoPunctuation;
@@ -290,9 +290,15 @@ function bindEvents(): void {
     void persistPatch({ secondaryHotkey: secondaryHotkeyEl.value as ToggleHotkey });
   });
 
+  let pendingShiftBind = false;
   reselectHotkeyEl.addEventListener('keydown', (e) => {
     e.preventDefault();
     e.stopPropagation();
+    if (e.key === 'Shift' && !e.ctrlKey && !e.altKey && !e.metaKey && !e.repeat) {
+      pendingShiftBind = true;
+      return;
+    }
+    pendingShiftBind = false;
     if (e.key === 'Control' || e.key === 'Shift' || e.key === 'Alt' || e.key === 'Meta') {
       return;
     }
@@ -306,9 +312,9 @@ function bindEvents(): void {
     if (keyName.length === 1) {
       keyName = keyName.toUpperCase();
     }
-    // Require at least one modifier unless it's a function key (F1..F12)
+    // Require Shift tap, a modifier chord, or a function key (F1..F12)
     if (parts.length === 0 && !/^F([1-9]|1[0-2])$/i.test(keyName)) {
-      showSavedToast('请配合 Ctrl/Alt/Meta 或功能键使用');
+      showSavedToast('请轻按 Shift 或配合 Ctrl/Alt/Meta/功能键使用');
       return;
     }
     parts.push(keyName);
@@ -317,9 +323,17 @@ function bindEvents(): void {
     void persistPatch({ reselectHotkey: chord }, `已绑定 ${chord}`);
   });
 
+  reselectHotkeyEl.addEventListener('keyup', (e) => {
+    if (e.key === 'Shift' && pendingShiftBind) {
+      pendingShiftBind = false;
+      reselectHotkeyEl.value = 'Shift';
+      void persistPatch({ reselectHotkey: 'Shift' }, '已绑定 Shift');
+    }
+  });
+
   resetReselectHotkeyBtn.addEventListener('click', () => {
-    reselectHotkeyEl.value = 'Ctrl+Space';
-    void persistPatch({ reselectHotkey: 'Ctrl+Space' }, '已恢复默认 Ctrl+Space');
+    reselectHotkeyEl.value = 'Shift';
+    void persistPatch({ reselectHotkey: 'Shift' }, '已恢复默认 Shift');
   });
 
   caretIndicatorStyleEl.addEventListener('change', () => {

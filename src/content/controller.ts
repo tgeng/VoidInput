@@ -21,7 +21,7 @@ import type {
   RescoreResponse,
   VoidInputSettings,
 } from '../shared/types';
-import { CaretIndicator } from './caret-indicator';
+import { CaretIndicator, getRangeClientRect } from './caret-indicator';
 import { EditorAdapter } from './editor-adapter';
 import { ReselectBar } from './reselect-bar';
 import { AppStateManager, ShiftTapDetector } from './state';
@@ -58,6 +58,7 @@ export interface ActiveClause {
 interface ReselectPreviewSession {
   clause: ActiveClause;
   targetSegIndex: number;
+  targetCharOffset: number;
   baseSegments: DecodedSegment[];
   baseSpans: RenderedSpan[];
   baseRenderedText: string;
@@ -68,9 +69,12 @@ interface ReselectPreviewSession {
   centerIndex: number;
   previewIndex: number;
   dirty: boolean;
-  /** Bounds (relative to clause.anchorOffset) currently covered by the previewed segment */
+  /** Bounds (relative to clause.anchorOffset) currently covered by the previewed run */
   previewRelStart: number;
   previewRelEnd: number;
+  /** Exact UTF-16 range (relative to clause.anchorOffset) of the 1 char or word overlaid by the drum */
+  highlightRelStart: number;
+  highlightRelEnd: number;
 }
 
 export interface VoidInputControllerOptions {
@@ -224,6 +228,7 @@ export class VoidInputController {
   private readonly doc: Document;
   private readonly stateManager: AppStateManager;
   private readonly shiftDetector: ShiftTapDetector;
+  private readonly reselectShiftDetector: ShiftTapDetector;
   private readonly caretIndicator: CaretIndicator;
   private readonly reselectBar: ReselectBar;
   private readonly editorAdapter = new EditorAdapter();
@@ -305,14 +310,48 @@ export class VoidInputController {
     });
 
     this.shiftDetector = new ShiftTapDetector({
-      enabledHotkeys: [this.settings.toggleHotkey, this.settings.secondaryHotkey],
+      enabledHotkeys: this.getEffectiveToggleHotkeys(),
       onToggle: () => {
         void this.handleToggleActivation();
       },
     });
 
+    this.reselectShiftDetector = new ShiftTapDetector({
+      enabledHotkeys: this.isShiftReselectEnabled() ? ['shift-tap'] : [],
+      onToggle: () => {
+        this.handleShiftReselectTap();
+      },
+    });
+
     if (options.lexiconUrl) {
       void this.loadLexiconAsync(options.lexiconUrl);
+    }
+  }
+
+  private isShiftReselectEnabled(): boolean {
+    return this.settings.reselectHotkey.trim().toLowerCase() === 'shift';
+  }
+
+  private getEffectiveToggleHotkeys(): Array<'shift-tap' | 'ctrl-space' | 'alt-shift-v'> {
+    const raw = [this.settings.toggleHotkey, this.settings.secondaryHotkey];
+    if (this.isShiftReselectEnabled()) {
+      return raw.filter((h) => h !== 'shift-tap');
+    }
+    return raw;
+  }
+
+  private handleShiftReselectTap(): void {
+    const target = this.activeElement;
+    if (!target || this.stateManager.getEffectiveMode(target) !== 'active') {
+      return;
+    }
+    if (this.activeClause?.ghostKey) {
+      this.flushGhostKeyToClause();
+    }
+    if (this.reselectBar.isVisible()) {
+      this.confirmPreviewSession();
+    } else {
+      this.syncReselectBarWithCaret({ force: true });
     }
   }
 
@@ -388,10 +427,10 @@ export class VoidInputController {
   applySettings(next: VoidInputSettings): void {
     this.settings = { ...DEFAULT_SETTINGS, ...next };
     this.stateManager.setDefaultActive(this.settings.defaultActive);
-    this.shiftDetector.setEnabledHotkeys([
-      this.settings.toggleHotkey,
-      this.settings.secondaryHotkey,
-    ]);
+    this.shiftDetector.setEnabledHotkeys(this.getEffectiveToggleHotkeys());
+    this.reselectShiftDetector.setEnabledHotkeys(
+      this.isShiftReselectEnabled() ? ['shift-tap'] : []
+    );
     this.lastContextRefreshAt = 0; // force refresh on settings change (e.g. custom hotwords)
     this.scheduleWebpageContextRefresh(this.activeElement, true);
   }
@@ -631,6 +670,23 @@ export class VoidInputController {
     }
   };
 
+  private repositionReselectDrum(el: HTMLElement): void {
+    if (!this.reselectBar.isVisible()) return;
+    if (this.previewSession) {
+      const { clause, highlightRelStart, highlightRelEnd } = this.previewSession;
+      const rect = getRangeClientRect(
+        el,
+        clause.anchorOffset + highlightRelStart,
+        clause.anchorOffset + highlightRelEnd
+      );
+      if (rect) {
+        this.reselectBar.updatePosition(rect);
+        return;
+      }
+    }
+    this.reselectBar.updatePosition(el);
+  }
+
   private readonly onMouseDown = (e: MouseEvent): void => {
     // CRITICAL: Capture-phase document mousedown MUST ignore clicks inside the Slot-Machine
     // ReselectBar Shadow DOM, otherwise `confirmPreviewSession()` clears `previewSession`
@@ -645,6 +701,7 @@ export class VoidInputController {
     }
 
     this.shiftDetector.cancel();
+    this.reselectShiftDetector.cancel();
     this.lastNavWasVertical = false;
     this.suppressPreviewCloseUntil = 0;
     this.pendingEnglishSwitch = null;
@@ -659,30 +716,28 @@ export class VoidInputController {
   private readonly onViewportChange = (): void => {
     if (!this.activeElement) return;
     this.caretIndicator.updatePosition(this.activeElement);
-    if (this.reselectBar.isVisible()) {
-      this.reselectBar.updatePosition(this.activeElement);
-    }
+    this.repositionReselectDrum(this.activeElement);
   };
 
   private readonly onSelectionChange = (): void => {
     if (this.suppressSelectionSync || !this.activeElement) return;
     this.caretIndicator.updatePosition(this.activeElement);
 
-    // If user moved caret outside the active preview span, auto-confirm the previewed choice!
+    // If user moved caret outside the active preview target, auto-confirm the previewed choice!
     // Ignore Chrome's async selectionchange echo during programmatic ↑/↓ preview replacement.
     if (this.previewSession) {
       if (Date.now() < this.suppressPreviewCloseUntil) {
-        this.reselectBar.updatePosition(this.activeElement);
+        this.repositionReselectDrum(this.activeElement);
         return;
       }
       const pos = this.editorAdapter.getTextAndCaret(this.activeElement);
       if (pos) {
-        const { clause, previewRelStart, previewRelEnd } = this.previewSession;
+        const { clause, highlightRelStart, highlightRelEnd } = this.previewSession;
         const rel = pos.caretOffset - clause.anchorOffset;
-        if (rel < previewRelStart || rel > previewRelEnd) {
+        if (rel < highlightRelStart || rel > highlightRelEnd) {
           this.confirmPreviewSession();
         } else {
-          this.reselectBar.updatePosition(this.activeElement);
+          this.repositionReselectDrum(this.activeElement);
           return;
         }
       }
@@ -717,6 +772,7 @@ export class VoidInputController {
   };
 
   private readonly onKeyUp = (e: KeyboardEvent): void => {
+    this.reselectShiftDetector.handleKeyUp(e);
     this.shiftDetector.handleKeyUp(e);
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
       this.lastNavWasVertical = false;
@@ -727,9 +783,7 @@ export class VoidInputController {
     } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
       if (this.activeElement) {
         this.caretIndicator.updatePosition(this.activeElement);
-        if (this.reselectBar.isVisible()) {
-          this.reselectBar.updatePosition(this.activeElement);
-        }
+        this.repositionReselectDrum(this.activeElement);
       }
     }
   };
@@ -744,12 +798,15 @@ export class VoidInputController {
       ? e.target
       : this.activeElement;
 
-    // 0. Check custom force-reselect shortcut (default Ctrl+Space, plus Alt+Space macOS fallback)
+    // Track single-tap Shift force-reselect (fires cleanly on keyup when no other key was pressed)
+    this.reselectShiftDetector.handleKeyDown(e);
+
+    // 0. Check custom force-reselect chord shortcut (e.g. Ctrl+Space when user rebinds it, plus Alt+Space fallback)
     // BEFORE toggle hotkeys when IME is active on an editable target
+    const customChordMatch =
+      !this.isShiftReselectEnabled() && matchesHotkeyChord(e, this.settings.reselectHotkey);
     const matchesForceReselect =
-      matchesHotkeyChord(e, this.settings.reselectHotkey) ||
-      (this.settings.reselectHotkey.trim().toLowerCase() === 'ctrl+space' &&
-        matchesHotkeyChord(e, 'Alt+Space'));
+      customChordMatch || matchesHotkeyChord(e, 'Alt+Space');
     if (
       target &&
       this.stateManager.getEffectiveMode(target) === 'active' &&
@@ -770,13 +827,15 @@ export class VoidInputController {
         e.stopPropagation();
         e.stopImmediatePropagation?.();
         this.shiftDetector.cancel();
+        this.reselectShiftDetector.cancel();
         return;
       }
     }
 
-    // Allow toggle hotkeys even if inactive/bypassed
+    // Allow toggle hotkeys even if inactive/bypassed (default: Ctrl+Space and Alt+Shift+V)
     const toggledByKeyDown = this.shiftDetector.handleKeyDown(e);
     if (toggledByKeyDown) {
+      this.reselectShiftDetector.cancel();
       e.preventDefault();
       e.stopPropagation();
       return;
@@ -1138,19 +1197,26 @@ export class VoidInputController {
       return;
     }
 
-    // Hold 1st keystroke of a brand new word in subtle inline ghost tail to avoid DOM churn on Xiaohe syllables
+    // Hold 1st lowercase keystroke of a brand new word in subtle inline ghost tail to avoid DOM churn on Xiaohe syllables.
+    // Uppercase letters (A-Z, e.g. "I", "In", "It", "React") are NEVER Xiaohe initials -> write directly to DOM immediately!
     const lastTok = clause.tokens[clause.tokens.length - 1];
     const startingNewWord = !lastTok || lastTok.kind !== 'word';
-    if (startingNewWord) {
+    const isUpperChar = ch >= 'A' && ch <= 'Z';
+    if (startingNewWord && !isUpperChar) {
       clause.ghostKey = ch;
       this.caretIndicator.showGhostKey(el, ch);
       return;
     }
 
     // If continuing an existing Chinese word of even length (e.g. "wo" -> "我"),
-    // hold the odd 1st keystroke of the next syllable in ghost tail UNLESS appending forms an exact English word (e.g. "bu"+"g" -> "bug")!
+    // hold the odd 1st lowercase keystroke of the next syllable in ghost tail UNLESS appending forms an exact English word (e.g. "bu"+"g" -> "bug")!
     const lastSeg = clause.segments[clause.segments.length - 1];
-    if (lastTok.kind === 'word' && lastSeg?.lang === 'zh' && lastTok.raw.length % 2 === 0) {
+    if (
+      !isUpperChar &&
+      lastTok.kind === 'word' &&
+      lastSeg?.lang === 'zh' &&
+      lastTok.raw.length % 2 === 0
+    ) {
       const candidateRaw = lastTok.raw + lower;
       if (!this.decoder.isExactEnglishWord(candidateRaw)) {
         const trialTokens: ClauseToken[] = [
@@ -1203,8 +1269,16 @@ export class VoidInputController {
     const clause = this.activeClause;
     if (!clause || clause.element !== el) return;
 
+    // Atomically fold any pending 1-letter ghostKey (e.g. 'a' or 'i') into tokens WITHOUT
+    // performing an intermediate DOM write — avoids 2 back-to-back execCommands that caused
+    // single-letter Space swallowing in Lexical / ProseMirror / React editors!
+    let hadGhost = false;
     if (clause.ghostKey) {
-      this.flushGhostKeyToClause();
+      const ch = clause.ghostKey;
+      clause.ghostKey = '';
+      this.caretIndicator.hideGhostKey();
+      this.appendLettersToTokens(clause, ch);
+      hadGhost = true;
     }
 
     const lastTok = clause.tokens[clause.tokens.length - 1];
@@ -1229,9 +1303,19 @@ export class VoidInputController {
       return;
     }
 
-    const lastSeg = clause.segments[clause.segments.length - 1];
+    // If a ghost key was folded in (without decoding yet), check its decoded segments once
+    const effectiveSegs = hadGhost
+      ? this.decoder.decodeClause(clause.tokens, {
+          autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
+          autoPunctuation: this.settings.autoPunctuation,
+          preferEnglish: this.isClauseContinuingAsciiGlue(clause),
+          preferEnglishAfterSpace: Boolean(clause.preferEnglishAfterSpace),
+        })
+      : clause.segments;
+
+    const lastSeg = effectiveSegs[effectiveSegs.length - 1];
     const isStandaloneBilingualHomograph =
-      clause.segments.length === 1 &&
+      effectiveSegs.length === 1 &&
       lastSeg?.lang === 'zh' &&
       lastTok.raw.toLowerCase() === lastSeg.raw.toLowerCase() &&
       this.decoder.isExactEnglishWord(lastSeg.raw.toLowerCase());
@@ -1240,6 +1324,9 @@ export class VoidInputController {
     // (Only a standalone clause-initial bilingual homograph like "he" / "name" stays in-clause
     // with `trailingSpace = true` so "he made a new file" can disambiguate retroactively.)
     if (lastSeg?.lang === 'zh' && !isStandaloneBilingualHomograph) {
+      if (hadGhost) {
+        this.redecodeAndRenderClause(clause);
+      }
       this.commitActiveClause(false);
       const pos = this.editorAdapter.getTextAndCaret(el);
       if (pos) {
@@ -1266,7 +1353,7 @@ export class VoidInputController {
     }
 
     clause.tokens.push({ kind: 'space', raw: ' ' });
-    // Render visible trailing space immediately when typing English/raw words (e.g. "i think ")
+    // Render visible trailing space immediately in ONE single atomic DOM write (e.g. "I ", "a ", "i think ")
     clause.trailingSpace = true;
 
     this.redecodeAndRenderClause(clause);
@@ -1770,20 +1857,31 @@ export class VoidInputController {
         continue;
       }
 
-      // If already open on the exact same clause/segment, just reposition without resetting preview
+      // If already open on the exact same clause, segment, AND character offset, just reposition
       if (
         this.previewSession &&
         this.previewSession.clause === clause &&
         this.previewSession.targetSegIndex === matchedSpan.index &&
+        this.previewSession.targetCharOffset === charOffsetInSeg &&
         this.reselectBar.isVisible()
       ) {
-        this.reselectBar.updatePosition(el);
+        this.repositionReselectDrum(el);
         return true;
       }
+
+      const centerOpt = slot.options[slot.centerIndex];
+      const runStartSpan = clause.spans[centerOpt.startSegIndex] ?? matchedSpan;
+      const runEndSpan = clause.spans[centerOpt.endSegIndex] ?? matchedSpan;
+      const hlRelStart =
+        runStartSpan.start + (centerOpt.highlightRangeInReplacement?.start ?? 0);
+      const hlRelEnd =
+        runStartSpan.start +
+        (centerOpt.highlightRangeInReplacement?.end ?? centerOpt.replacementText.length);
 
       this.previewSession = {
         clause,
         targetSegIndex: matchedSpan.index,
+        targetCharOffset: charOffsetInSeg,
         baseSegments: cloneSegments(clause.segments),
         baseSpans: cloneSpans(clause.spans),
         baseRenderedText: clause.renderedText,
@@ -1793,9 +1891,17 @@ export class VoidInputController {
         centerIndex: slot.centerIndex,
         previewIndex: slot.centerIndex,
         dirty: false,
-        previewRelStart: matchedSpan.start,
-        previewRelEnd: matchedSpan.end,
+        previewRelStart: runStartSpan.start,
+        previewRelEnd: runEndSpan.end,
+        highlightRelStart: hlRelStart,
+        highlightRelEnd: hlRelEnd,
       };
+
+      const targetRect = getRangeClientRect(
+        el,
+        clause.anchorOffset + hlRelStart,
+        clause.anchorOffset + hlRelEnd
+      );
 
       this.reselectBar.show({
         element: el,
@@ -1804,7 +1910,10 @@ export class VoidInputController {
         selectedIndex: slot.centerIndex,
         enCount: slot.enCount,
         zhCount: slot.zhCount,
+        targetMode: slot.targetMode,
+        targetRaw: slot.targetRaw,
         isMultiline: this.editorAdapter.isMultiline(el),
+        rect: targetRect,
       });
       return true;
     }
@@ -1816,7 +1925,7 @@ export class VoidInputController {
 
   /**
    * Apply a candidate option as a live in-editor preview (losslessly computed from `session.baseSegments`),
-   * keeping the Slot-Machine candidate reel open so the user can compare options with ↑/↓ or wheel.
+   * keeping the inline Slot-Machine drum anchored directly over the adjusted character/word.
    */
   private applyPreviewOption(session: ReselectPreviewSession, optionIndex: number): void {
     const opt = session.options[optionIndex];
@@ -1849,8 +1958,12 @@ export class VoidInputController {
     const rendered = renderSegmentsWithSpans(nextSegments, this.settings.autoSpaceCjkLatin);
     const finalText = session.baseTrailingSpace ? `${rendered.text} ` : rendered.text;
     const updatedSpan = rendered.spans[opt.startSegIndex];
+    const relCaretOffset =
+      opt.caretOffsetInReplacement !== undefined
+        ? Math.max(0, Math.min(opt.caretOffsetInReplacement, opt.replacementText.length))
+        : opt.replacementText.length;
     const nextCaret = updatedSpan
-      ? session.clause.anchorOffset + updatedSpan.end
+      ? session.clause.anchorOffset + updatedSpan.start + relCaretOffset
       : session.clause.anchorOffset + finalText.length;
 
     // Suppress Chrome's async selectionchange echo right after programmatic preview replacement
@@ -1868,15 +1981,23 @@ export class VoidInputController {
       session.dirty = !isInitialCenter;
       session.previewRelStart = updatedSpan?.start ?? 0;
       session.previewRelEnd = updatedSpan?.end ?? finalText.length;
+      const hlStart =
+        (updatedSpan?.start ?? 0) + (opt.highlightRangeInReplacement?.start ?? 0);
+      const hlEnd =
+        (updatedSpan?.start ?? 0) +
+        (opt.highlightRangeInReplacement?.end ?? opt.replacementText.length);
+      session.highlightRelStart = hlStart;
+      session.highlightRelEnd = hlEnd;
+
       this.reselectBar.updateSelection(optionIndex);
-      this.reselectBar.updatePosition(session.clause.element);
+      this.repositionReselectDrum(session.clause.element);
     }
   }
 
   /**
    * Auto-confirm the currently previewed candidate:
    * locks the chosen segment permanently against Layer 2 overwrites, removes its uncertain underline,
-   * and records the choice in the local self-learning UserLexicon.
+   * and records the choice (plus any dynamically adjusted neighbor phrase) in UserLexicon.
    */
   private confirmPreviewSession(): void {
     const session = this.previewSession;
@@ -1896,6 +2017,9 @@ export class VoidInputController {
 
         const prevSeg = opt.startSegIndex > 0 ? session.clause.segments[opt.startSegIndex - 1] : null;
         this.decoder.recordUserSelection(opt.learnRaw, opt.learnText, prevSeg?.text);
+        if (opt.extraLearn) {
+          this.decoder.recordUserSelection(opt.extraLearn.raw, opt.extraLearn.text, prevSeg?.text);
+        }
         void saveUserLexicon(this.userLexicon.exportData());
       }
       this.updateHighlightsForElement(session.clause.element);

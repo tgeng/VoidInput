@@ -114,16 +114,16 @@ describe('VoidInputController end-to-end integration', () => {
     expect(keyEv.defaultPrevented).toBe(false);
   });
 
-  it('toggles per-page activation on clean Shift tap and passes keys through when inactive', async () => {
+  it('toggles per-page activation on Ctrl+Space (default) and passes keys through when inactive', async () => {
     const input = document.getElementById('single-input') as HTMLInputElement;
     input.focus();
     input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
 
     expect(controller.getStateManager().isActive()).toBe(true);
 
-    // Clean standalone Shift tap
-    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift', bubbles: true, cancelable: true }));
-    input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Shift', bubbles: true, cancelable: true }));
+    // Default toggle hotkey: Ctrl+Space
+    const toggleEv = fireKey(input, ' ', { ctrlKey: true, code: 'Space' });
+    expect(toggleEv.defaultPrevented).toBe(true);
     await new Promise((r) => setTimeout(r, 15));
 
     expect(controller.getStateManager().isActive()).toBe(false);
@@ -157,7 +157,7 @@ describe('VoidInputController end-to-end integration', () => {
 
     const initialAreaVal = area.value;
 
-    // Moving caret horizontally into the uncertain 'name' token auto-opens vertical candidate menu
+    // Moving caret horizontally into the uncertain 'name' token auto-opens vertical candidate drum
     area.setSelectionRange(1, 1);
     fireKey(area, 'ArrowLeft');
     document.dispatchEvent(new Event('selectionchange'));
@@ -177,10 +177,9 @@ describe('VoidInputController end-to-end integration', () => {
     expect(area.value).toBe(initialAreaVal);
     expect(controller.getReselectBar().isVisible()).toBe(false);
 
-    // Re-open with Ctrl+Space, preview with ArrowDown, then move caret away with ArrowRight -> auto-confirms & locks!
+    // Re-open with single Shift tap (default), preview with ArrowDown, then move caret away with ArrowRight -> auto-confirms & locks!
     area.setSelectionRange(1, 1);
-    const forceEv = fireKey(area, ' ', { ctrlKey: true, code: 'Space' });
-    expect(forceEv.defaultPrevented).toBe(true);
+    fireKey(area, 'Shift');
     expect(controller.getReselectBar().isVisible()).toBe(true);
 
     fireKey(area, 'ArrowDown');
@@ -212,7 +211,7 @@ describe('VoidInputController end-to-end integration', () => {
     expect(area.value).toBe('mycfg btn ctx ');
   });
 
-  it('keeps candidate history across multiple completed sentences (spell-check-like) and supports Ctrl+Space on high-confidence words', () => {
+  it('keeps candidate history across multiple completed sentences (spell-check-like) and supports single Shift tap on high-confidence words', () => {
     const area = document.getElementById('multi-area') as HTMLTextAreaElement;
     area.focus();
     area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
@@ -229,11 +228,13 @@ describe('VoidInputController end-to-end integration', () => {
     document.dispatchEvent(new Event('selectionchange'));
     expect(controller.getReselectBar().isVisible()).toBe(false);
 
-    // Pressing Ctrl+Space force-opens vertical candidate menu even on completed sentence 1!
-    const forceEv = fireKey(area, ' ', { ctrlKey: true, code: 'Space' });
-    expect(forceEv.defaultPrevented).toBe(true);
+    // Single clean Shift tap force-opens inline overlay single-char drum even on completed sentence 1!
+    fireKey(area, 'Shift');
     expect(controller.getReselectBar().isVisible()).toBe(true);
+    expect(controller.getReselectBar().getState().targetMode).toBe('char');
     expect(controller.getReselectBar().getState().candidates.length).toBeGreaterThan(2);
+    // And VoidInput remains active (Shift tap no longer disables IME!)
+    expect(controller.getStateManager().isActive()).toBe(true);
   });
 
   it('decodes real-world Chinese sentences accurately and learns user corrections via UserLexicon', () => {
@@ -269,10 +270,10 @@ describe('VoidInputController end-to-end integration', () => {
       input.focus();
       input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
 
-      // Type bilingual homograph "name" -> uncertain, force-open Slot-Machine menu
+      // Type bilingual homograph "name" -> uncertain, force-open Slot-Machine drum with single Shift tap
       typeString(input, 'name');
       const initialVal = input.value;
-      fireKey(input, ' ', { ctrlKey: true, code: 'Space' });
+      fireKey(input, 'Shift');
       expect(controller.getReselectBar().isVisible()).toBe(true);
       expect(capturedBarShadow).not.toBeNull();
 
@@ -298,13 +299,13 @@ describe('VoidInputController end-to-end integration', () => {
     }
   });
 
-  it('does NOT dismiss open candidate menu on bare Control / Meta / Alt / Shift press', () => {
+  it('does NOT dismiss open candidate menu on bare Control / Meta / Alt / held Shift press', () => {
     const input = document.getElementById('single-input') as HTMLInputElement;
     input.focus();
     input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
 
     typeString(input, 'womf');
-    fireKey(input, ' ', { ctrlKey: true, code: 'Space' });
+    fireKey(input, 'Shift');
     expect(controller.getReselectBar().isVisible()).toBe(true);
 
     // Pressing bare Control, Meta, Alt, or holding Shift must keep the menu open!
@@ -327,8 +328,8 @@ describe('VoidInputController end-to-end integration', () => {
     typeString(input, 'ui');
     expect(input.value).toBe('是');
 
-    // Open Slot-Machine menu via Alt+Space (macOS-safe fallback)
-    fireKey(input, ' ', { altKey: true, code: 'Space' });
+    // Open Slot-Machine drum via single Shift tap (default)
+    fireKey(input, 'Shift');
     const bar = controller.getReselectBar();
     expect(bar.isVisible()).toBe(true);
 
@@ -418,5 +419,139 @@ describe('VoidInputController end-to-end integration', () => {
     typeString(ce, 'vzidsgdig dev');
     const normalized = (ce.textContent ?? '').replace(/\u00A0/g, ' ');
     expect(normalized).toBe('dev 会自动改称 dev');
+  });
+
+  it('targets ONLY the single Chinese char before caret and dynamically re-decodes neighbors (泰达 -> 太大 from either char)', () => {
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // Simulate a clause where "tdda" was decoded as 2-char phrase "泰达"
+    typeString(input, 'tdda');
+    const clause = controller.getTrackedClauses(input)[0]!;
+    // Force initial phrase "泰达" into the clause & DOM to test the user's exact scenario
+    clause.segments = [
+      {
+        id: 'seg-0',
+        raw: 'tdda',
+        text: '泰达',
+        lang: 'zh',
+        alternatives: ['泰达'],
+        selectedIndex: 0,
+        confidence: 0.9,
+        uncertain: false,
+        userLocked: false,
+        spaceBefore: false,
+      },
+    ];
+    clause.spans = [{ segmentId: 'seg-0', index: 0, start: 0, end: 2, prefixSpaceLen: 0 }];
+    clause.renderedText = '泰达';
+    clause.renderedLength = 2;
+    input.value = '泰达';
+
+    // Case 1: Caret at 泰|达 (offset 1) -> Shift opens single-char drum for 泰; ↓ picks 太 -> dynamically turns 泰达 into 太大!
+    input.setSelectionRange(1, 1);
+    fireKey(input, 'Shift');
+    const bar = controller.getReselectBar();
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().targetMode).toBe('char');
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('泰');
+
+    fireKey(input, 'ArrowDown');
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('太');
+    expect(input.value).toBe('太大');
+    expect(input.selectionStart).toBe(1); // Caret stays right after 太 (太|大)!
+
+    // Esc cleanly reverts back to 泰达
+    fireKey(input, 'Escape');
+    expect(input.value).toBe('泰达');
+
+    // Case 2: Caret at 泰达| (offset 2) -> Shift opens single-char drum for 达; ↓ picks 大 -> dynamically turns 泰达 into 太大!
+    input.setSelectionRange(2, 2);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('达');
+
+    fireKey(input, 'ArrowDown');
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('大');
+    expect(input.value).toBe('太大');
+    expect(input.selectionStart).toBe(2);
+  });
+
+  it('never swallows Space after single-letter English words (I, a) and writes uppercase I directly without ghost lag', () => {
+    const area = document.getElementById('multi-area') as HTMLTextAreaElement;
+    area.focus();
+    area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // Typing uppercase 'I' must land directly in DOM (no ghost delay)
+    fireKey(area, 'I', { shiftKey: true });
+    expect(area.value).toBe('I');
+    expect(controller.getCaretIndicator().getState().ghostText).toBe('');
+
+    const sentence =
+      ' was trying to type also. In addition, I still notice when I type a single letter word';
+    for (const ch of sentence) {
+      const ev = fireKey(area, ch, { shiftKey: ch >= 'A' && ch <= 'Z' });
+      if (!ev.defaultPrevented && ch.length === 1) {
+        const s = area.selectionStart ?? area.value.length;
+        const e = area.selectionEnd ?? s;
+        area.value = area.value.slice(0, s) + ch + area.value.slice(e);
+        area.setSelectionRange(s + 1, s + 1);
+      }
+    }
+    expect(area.value).toBe(
+      'I was trying to type also. In addition, I still notice when I type a single letter word'
+    );
+    expect(area.selectionStart).toBe(area.value.length);
+  });
+
+  it('does NOT double-insert text ("alal所") in Lexical/ProseMirror contenteditable when execCommand returns false after handling beforeinput', () => {
+    const ce = document.getElementById('rich-ed') as HTMLDivElement;
+    ce.innerHTML = '<p></p>';
+    ce.focus();
+    const p = ce.firstChild as HTMLElement;
+    const sel = document.getSelection()!;
+    const range = document.createRange();
+    range.setStart(p, 0);
+    range.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    ce.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // Simulate Lexical / ProseMirror / Slate: execCommand updates DOM cleanly via beforeinput,
+    // calls beforeinput.preventDefault(), and therefore Chrome returns `false`!
+    const origExec = document.execCommand;
+    document.execCommand = vi.fn((cmd: string, _ui?: boolean, val?: string) => {
+      if (cmd === 'insertText' && typeof val === 'string') {
+        const s = document.getSelection();
+        if (s && s.rangeCount > 0) {
+          const r = s.getRangeAt(0);
+          r.deleteContents();
+          const tn = document.createTextNode(val);
+          r.insertNode(tn);
+          r.setStartAfter(tn);
+          r.collapse(true);
+          s.removeAllRanges();
+          s.addRange(r);
+        }
+        return false; // Framework called beforeinput.preventDefault()!
+      }
+      return false;
+    });
+
+    try {
+      for (const ch of 'also, for English, it works.') {
+        const ev = fireKey(ce, ch, { shiftKey: ch >= 'A' && ch <= 'Z' });
+        if (!ev.defaultPrevented && ch.length === 1) {
+          document.execCommand('insertText', false, ch);
+        }
+      }
+      const text = (ce.textContent ?? '').replace(/\u00A0/g, ' ');
+      expect(text).toBe('also, for English, it works.');
+      expect(text).not.toContain('alal');
+      expect(text).not.toContain('所');
+    } finally {
+      document.execCommand = origExec;
+    }
   });
 });

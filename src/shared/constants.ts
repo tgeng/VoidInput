@@ -6,9 +6,9 @@ export const STORAGE_KEY_USER_LEXICON = 'voidinput:userLexicon:v1';
 
 export const DEFAULT_SETTINGS: VoidInputSettings = {
   defaultActive: true,
-  toggleHotkey: 'shift-tap',
+  toggleHotkey: 'ctrl-space',
   secondaryHotkey: 'alt-shift-v',
-  reselectHotkey: 'Ctrl+Space',
+  reselectHotkey: 'Shift',
   caretIndicatorStyle: 'pill-dot',
   autoSpaceCjkLatin: true,
   autoPunctuation: true,

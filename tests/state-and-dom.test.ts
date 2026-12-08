@@ -726,7 +726,7 @@ describe('CaretIndicator & ReselectBar', () => {
     });
     expect(bar.isVisible()).toBe(false);
 
-    // Multi-candidate shows vertical layout and live-preview hint
+    // Multi-candidate shows compact inline overlay drum with counter badge
     bar.show({
       element: input,
       segment: makeDecodedSegment(),
@@ -734,8 +734,8 @@ describe('CaretIndicator & ReselectBar', () => {
     });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().layout).toBe('vertical');
-    expect(capturedShadow!.querySelector('.vi-raw')!.textContent).toBe('[uhkl]');
-    expect(capturedShadow!.querySelector('.vi-hint')!.textContent).toContain('↑/↓');
+    expect(bar.getState().raw).toBe('uhkl');
+    expect(capturedShadow!.querySelector('.vi-meta')!.textContent).toContain('1/3');
 
     const cands = capturedShadow!.querySelectorAll('.vi-cand');
     expect(cands.length).toBe(3);
@@ -750,13 +750,13 @@ describe('CaretIndicator & ReselectBar', () => {
     expect(mousedown.defaultPrevented).toBe(true);
     expect(onSelect).toHaveBeenCalledWith(1, '爽平');
 
-    // Multiline also uses vertical ↑/↓ menu when open
+    // Multiline also uses compact inline overlay drum when open
     bar.show({
       element: input,
       segment: makeDecodedSegment(),
       isMultiline: true,
     });
-    expect(capturedShadow!.querySelector('.vi-hint')!.textContent).toContain('↑/↓');
+    expect(bar.getState().hint).toContain('↑/↓');
 
     bar.destroy();
   });
