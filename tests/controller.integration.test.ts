@@ -671,4 +671,74 @@ describe('VoidInputController end-to-end integration', () => {
     expect(clause).not.toBeNull();
     expect(clause!.segments.every((s) => !s.uncertain)).toBe(true);
   });
+
+  it('permanently pins every manually chosen character so editing earlier characters NEVER alters it', () => {
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // Type "womftdda" -> "我们泰达" (or "我们太大")
+    for (const ch of 'womftdda') {
+      fireKey(input, ch);
+    }
+    expect(input.value.length).toBe(4);
+    expect(input.value.startsWith('我们')).toBe(true);
+
+    const bar = controller.getReselectBar();
+
+    // 1. Put caret after the 4th char ("达"/"大") and manually pick "打" (pin index 3 = '打')
+    input.setSelectionRange(4, 4);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    let pickedDa = false;
+    for (let step = 0; step < 30; step++) {
+      const st = bar.getState();
+      if (st.candidates[st.selectedIndex] === '打') {
+        pickedDa = true;
+        break;
+      }
+      fireKey(input, 'ArrowDown');
+    }
+    expect(pickedDa).toBe(true);
+    // Confirm selection via Enter
+    fireKey(input, 'Enter');
+    expect(input.value[3]).toBe('打');
+
+    // 2. Now move caret EARLIER to the 3rd char (index 2, "泰"/"太") and manually pick "太".
+    // Even though "太大" is a much higher-frequency phrase than "太打", index 3 MUST remain
+    // strictly pinned to "打" and NEVER flip back to "大"!
+    input.setSelectionRange(3, 3);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    let pickedTai = false;
+    for (let step = 0; step < 30; step++) {
+      const st = bar.getState();
+      if (st.candidates[st.selectedIndex] === '太') {
+        pickedTai = true;
+        break;
+      }
+      fireKey(input, 'ArrowDown');
+    }
+    expect(pickedTai).toBe(true);
+    fireKey(input, 'Enter');
+    expect(input.value.slice(2, 4)).toBe('太打');
+
+    // 3. Now move caret even EARLIER to the 2nd char (index 1, "们") and manually pick "门":
+    // BOTH previously pinned chars ("太" at index 2 and "打" at index 3) MUST remain 100% frozen!
+    input.setSelectionRange(2, 2);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    let pickedMen = false;
+    for (let step = 0; step < 30; step++) {
+      const st = bar.getState();
+      if (st.candidates[st.selectedIndex] === '门') {
+        pickedMen = true;
+        break;
+      }
+      fireKey(input, 'ArrowDown');
+    }
+    expect(pickedMen).toBe(true);
+    fireKey(input, 'Enter');
+    expect(input.value).toBe('我门太打');
+  });
 });

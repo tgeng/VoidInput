@@ -55,6 +55,8 @@ export interface ReselectOption {
   caretOffsetInReplacement?: number;
   /** UTF-16 range inside `replacementText` that the inline Slot-Machine drum overlays */
   highlightRangeInReplacement?: { start: number; end: number };
+  /** Resulting per-character permanent pin map for `replacementText` if chosen */
+  pinnedCharsInReplacement?: Record<number, string>;
   /** Optional subtle hint */
   detail?: string;
 }
@@ -1995,13 +1997,15 @@ export class JointDecoder {
   }
 
   /**
-   * Re-decode a short contiguous Xiaohe Chinese syllable run (`syls`, len <= 8) with
-   * `syls[pinIdx]` strictly pinned to `pinChar`.
-   * - Syllables inside `[freeStart, freeEnd)` (the same segment whose phrase may have been broken
-   *   by pinning `pinChar`) re-decode freely so e.g. `泰达` (`tdda`) + pinning `太` at 0 automatically
-   *   snaps `达` -> `大` (`太大`), and pinning `大` at 1 automatically snaps `泰` -> `太` (`太大`)!
-   * - Syllables outside `[freeStart, freeEnd)` receive a gentle stability bonus to avoid jitter
-   *   unless a stronger multi-char phrase or bigram explicitly upgrades them.
+   * Constrained Viterbi solver over a contiguous Chinese Xiaohe run (`syls`):
+   * - EVERY index in `pinnedMap` (both previously user-selected characters AND the newly chosen
+   *   `pinIdx -> pinChar`) is enforced as a HARD constraint — once the user manually chooses a
+   *   character, editing ANY other character before or after it can NEVER alter that pinned character!
+   * - Unpinned syllables inside `[freeStart, freeEnd)` re-decode freely so e.g. `泰达` (`tdda`) +
+   *   pinning `太` at 0 automatically snaps unpinned `达` -> `大` (`太大`), and pinning `大` at 1
+   *   automatically snaps unpinned `泰` -> `太` (`太大`)!
+   * - Unpinned syllables outside `[freeStart, freeEnd)` receive a gentle stability bonus to avoid
+   *   jitter unless a stronger multi-char phrase or bigram explicitly upgrades them.
    */
   private solveConstrainedChineseRun(
     syls: string[],
@@ -2009,9 +2013,20 @@ export class JointDecoder {
     pinChar: string,
     curChars: string[],
     freeStart: number,
-    freeEnd: number
+    freeEnd: number,
+    pinnedMap?: ReadonlyMap<number, string>
   ): { text: string; score: number } {
     const n = syls.length;
+    const hardPins = new Map<number, string>();
+    if (pinnedMap) {
+      for (const [idx, ch] of pinnedMap) {
+        if (idx >= 0 && idx < n && ch) {
+          hardPins.set(idx, ch);
+        }
+      }
+    }
+    hardPins.set(pinIdx, pinChar);
+
     interface Node {
       score: number;
       prevPos: number;
@@ -2030,15 +2045,16 @@ export class JointDecoder {
       const maxEdge = Math.min(4, n - pos);
       for (let edgeLen = 1; edgeLen <= maxEdge; edgeLen++) {
         const end = pos + edgeLen;
-        const includesPin = pinIdx >= pos && pinIdx < end;
+        const includesActivePin = pinIdx >= pos && pinIdx < end;
         const subRaw = syls.slice(pos, end).join('');
 
         if (edgeLen === 1) {
           const cands: Array<{ text: string; score: number }> = [];
           const allChars = this.getZhCharCandidates(subRaw);
-          if (includesPin) {
-            const matched = allChars.find((c) => c.text === pinChar);
-            cands.push({ text: pinChar, score: matched ? matched.score : 8.0 });
+          const hardPinChar = hardPins.get(pos);
+          if (hardPinChar !== undefined) {
+            const matched = allChars.find((c) => c.text === hardPinChar);
+            cands.push({ text: hardPinChar, score: matched ? matched.score : 8.0 });
           } else {
             const top = allChars.slice(0, 6);
             const isFree = pos >= freeStart && pos < freeEnd;
@@ -2067,12 +2083,25 @@ export class JointDecoder {
         } else {
           const phrases = this.getZhPhraseCandidates(subRaw);
           if (phrases.length === 0) continue;
-          const relPin = pinIdx - pos;
           let tried = 0;
           for (const p of phrases) {
             const chars = [...p.text];
             if (chars.length !== edgeLen) continue;
-            if (includesPin && chars[relPin] !== pinChar) continue;
+
+            // Enforce EVERY hard pin inside [pos, end)
+            let pinConflict = false;
+            let includesAnyPin = false;
+            for (let k = 0; k < edgeLen; k++) {
+              const required = hardPins.get(pos + k);
+              if (required !== undefined) {
+                includesAnyPin = true;
+                if (chars[k] !== required) {
+                  pinConflict = true;
+                  break;
+                }
+              }
+            }
+            if (pinConflict) continue;
 
             const bigram =
               prev.text
@@ -2080,9 +2109,10 @@ export class JointDecoder {
                   this.userLexicon.getBigramBoost(prev.text, subRaw, p.text)
                 : 0;
             const bonus =
-              (edgeLen - 2) * MULTI_CHAR_BONUS + (includesPin ? PINNED_PHRASE_COHESION : 0);
+              (edgeLen - 2) * MULTI_CHAR_BONUS +
+              (includesActivePin || includesAnyPin ? PINNED_PHRASE_COHESION : 0);
             // Gentle stay bonus if this entire neighbor phrase is unchanged outside the free segment
-            let allUnchangedOutside = !includesPin;
+            let allUnchangedOutside = !includesActivePin;
             if (allUnchangedOutside) {
               for (let k = 0; k < edgeLen; k++) {
                 if ((pos + k >= freeStart && pos + k < freeEnd) || chars[k] !== curChars[pos + k]) {
@@ -2110,7 +2140,11 @@ export class JointDecoder {
     const endNode = dp[n];
     if (!endNode) {
       const fallback = [...curChars];
-      fallback[pinIdx] = pinChar;
+      for (const [idx, ch] of hardPins) {
+        if (idx >= 0 && idx < fallback.length) {
+          fallback[idx] = ch;
+        }
+      }
       return { text: fallback.join(''), score: -999 };
     }
 
@@ -2131,8 +2165,8 @@ export class JointDecoder {
    * - **Chinese (`targetMode = 'char'`)**: Targets ONLY the 1 Chinese character immediately before
    *   the caret! Upper Wing (`↑`) offers English/raw escape options; Center is that 1 character;
    *   Lower Wing (`↓`) lists EVERY single-char candidate for that syllable (unlimited!), and each
-   *   candidate dynamically re-decodes its local neighborhood via `solveConstrainedChineseRun`
-   *   (e.g. picking `太` on `泰|达` or `大` on `泰达|` both automatically yield `太大`!).
+   *   candidate dynamically re-decodes its unpinned neighborhood via `solveConstrainedChineseRun`
+   *   while strictly preserving EVERY previously manually-pinned character.
    * - **English / raw (`targetMode = 'word'`)**: Upper Wing (`↑`) offers raw/spell/case options;
    *   Center is the current word; Lower Wing (`↓`) offers all Chinese decodings.
    */
@@ -2205,6 +2239,7 @@ export class JointDecoder {
 
       const syls: string[] = [];
       const curChars: string[] = [];
+      const basePinned = new Map<number, string>();
       let runRaw = '';
       let freeStart = 0;
       let freeEnd = 0;
@@ -2214,10 +2249,24 @@ export class JointDecoder {
         const s = segments[i];
         const sc = [...s.text];
         const rl = s.raw.toLowerCase();
+        const segBaseOffset = curChars.length;
         if (i === segIndex) {
-          freeStart = curChars.length;
-          freeEnd = curChars.length + sc.length;
-          globalCharIdx = curChars.length + targetCharIdxInSeg;
+          freeStart = segBaseOffset;
+          freeEnd = segBaseOffset + sc.length;
+          globalCharIdx = segBaseOffset + targetCharIdxInSeg;
+        }
+        // Carry forward EVERY previously user-pinned character in this run as a hard lock!
+        if (s.pinnedChars) {
+          for (const [relKey, ch] of Object.entries(s.pinnedChars)) {
+            const relIdx = Number(relKey);
+            if (Number.isInteger(relIdx) && relIdx >= 0 && relIdx < sc.length && ch) {
+              basePinned.set(segBaseOffset + relIdx, ch);
+            }
+          }
+        } else if (s.userLocked) {
+          for (let k = 0; k < sc.length; k++) {
+            basePinned.set(segBaseOffset + k, sc[k]);
+          }
         }
         runRaw += s.raw;
         for (let k = 0; k < sc.length; k++) {
@@ -2227,6 +2276,8 @@ export class JointDecoder {
       }
 
       const baseRunText = curChars.join('');
+      const basePinnedRecord =
+        basePinned.size > 0 ? Object.fromEntries(basePinned) : undefined;
 
       // Center option: the exact 1 character right before the caret
       const centerOpt: ReselectOption = {
@@ -2240,9 +2291,20 @@ export class JointDecoder {
         learnText: currentChar,
         caretOffsetInReplacement: globalCharIdx + 1,
         highlightRangeInReplacement: { start: globalCharIdx, end: globalCharIdx + 1 },
+        pinnedCharsInReplacement: basePinnedRecord,
       };
 
-      // Upper Wing (↑): English / raw escape options for the current segment
+      // Check whether `seg` contains any OTHER pinned characters outside `targetCharIdxInSeg`.
+      // If so, Upper Wing (`↑`) must not overwrite the entire merged segment and destroy those pins!
+      let hasOtherPinnedInSeg = false;
+      for (const pinnedPos of basePinned.keys()) {
+        if (pinnedPos >= freeStart && pinnedPos < freeEnd && pinnedPos !== globalCharIdx) {
+          hasOtherPinnedInSeg = true;
+          break;
+        }
+      }
+
+      // Upper Wing (↑): English / raw escape options for the current segment (when safe for pins)
       const seenUpper = new Set<string>([currentChar]);
       const upperFromCenter: ReselectOption[] = [];
       const pushUpper = (text: string, kind: 'en' | 'raw', detail?: string): void => {
@@ -2263,24 +2325,27 @@ export class JointDecoder {
         });
       };
 
-      const homo = BILINGUAL_HOMOGRAPHS[rawLower];
-      const exactEn = this.spellChecker.lookupExact(rawLower);
-      if (homo?.en) pushUpper(homo.en, 'en');
-      if (exactEn) pushUpper(exactEn.word, 'en');
-      if (seg.raw) pushUpper(seg.raw, exactEn ? 'en' : 'raw', exactEn ? undefined : '原文');
-      for (const alt of seg.alternatives) {
-        if (alt && isAsciiWord(alt)) {
-          pushUpper(alt, alt === seg.raw && !exactEn ? 'raw' : 'en');
+      if (!hasOtherPinnedInSeg) {
+        const homo = BILINGUAL_HOMOGRAPHS[rawLower];
+        const exactEn = this.spellChecker.lookupExact(rawLower);
+        if (homo?.en) pushUpper(homo.en, 'en');
+        if (exactEn) pushUpper(exactEn.word, 'en');
+        if (seg.raw) pushUpper(seg.raw, exactEn ? 'en' : 'raw', exactEn ? undefined : '原文');
+        for (const alt of seg.alternatives) {
+          if (alt && isAsciiWord(alt)) {
+            pushUpper(alt, alt === seg.raw && !exactEn ? 'raw' : 'en');
+          }
         }
-      }
-      if (rawLower.length >= 2 && rawLower.length <= 20) {
-        for (const s of this.spellChecker.suggest(rawLower, 1).slice(0, 3)) {
-          pushUpper(s.word, 'en');
+        if (rawLower.length >= 2 && rawLower.length <= 20) {
+          for (const s of this.spellChecker.suggest(rawLower, 1).slice(0, 3)) {
+            pushUpper(s.word, 'en');
+          }
         }
       }
       const upperWing = upperFromCenter.reverse();
 
-      // Lower Wing (↓): EVERY single Chinese character for `targetSyl`, dynamically re-decoding neighbors!
+      // Lower Wing (↓): EVERY single Chinese character for `targetSyl`, dynamically re-decoding
+      // ONLY unpinned neighbors while keeping EVERY previously pinned character 100% frozen!
       const allCharCands = this.getZhCharCandidates(targetSyl);
       const seenLower = new Set<string>([currentChar]);
       const scoredLower: Array<{ opt: ReselectOption; rankScore: number }> = [];
@@ -2289,13 +2354,17 @@ export class JointDecoder {
         if (!c.text || seenLower.has(c.text)) continue;
         seenLower.add(c.text);
 
+        const nextPinned = new Map(basePinned);
+        nextPinned.set(globalCharIdx, c.text);
+
         const solved = this.solveConstrainedChineseRun(
           syls,
           globalCharIdx,
           c.text,
           curChars,
           freeStart,
-          freeEnd
+          freeEnd,
+          nextPinned
         );
         const solvedChars = [...solved.text];
         // Compute a focused phrase-learning entry for the segment span [freeStart, freeEnd)
@@ -2319,6 +2388,7 @@ export class JointDecoder {
             extraLearn,
             caretOffsetInReplacement: globalCharIdx + 1,
             highlightRangeInReplacement: { start: globalCharIdx, end: globalCharIdx + 1 },
+            pinnedCharsInReplacement: Object.fromEntries(nextPinned),
           },
         });
       }

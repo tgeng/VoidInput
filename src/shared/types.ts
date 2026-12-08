@@ -91,6 +91,8 @@ export interface DecodedSegment {
   uncertain: boolean;
   /** True once user explicitly picked via arrow keys; Layer 2 must not overwrite */
   userLocked: boolean;
+  /** Permanently pinned character indices (0-based char index within `text` -> chosen char) */
+  pinnedChars?: Record<number, string>;
   /** True if preceded by an explicit space key */
   spaceBefore: boolean;
   /** Transient visual flag after Layer 2 silent patch */

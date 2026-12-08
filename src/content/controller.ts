@@ -171,6 +171,7 @@ function cloneSegments(segments: DecodedSegment[]): DecodedSegment[] {
   return segments.map((s) => ({
     ...s,
     alternatives: [...s.alternatives],
+    pinnedChars: s.pinnedChars ? { ...s.pinnedChars } : undefined,
   }));
 }
 
@@ -2026,6 +2027,13 @@ export class VoidInputController {
       selectedIndex: 0,
       uncertain: isInitialCenter ? firstReplaced.uncertain : false,
       userLocked: isInitialCenter ? firstReplaced.userLocked : true,
+      pinnedChars: isInitialCenter
+        ? firstReplaced.pinnedChars
+          ? { ...firstReplaced.pinnedChars }
+          : undefined
+        : opt.pinnedCharsInReplacement
+          ? { ...opt.pinnedCharsInReplacement }
+          : undefined,
     };
 
     const removeCount = opt.endSegIndex - opt.startSegIndex + 1;
