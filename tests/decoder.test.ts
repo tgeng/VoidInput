@@ -389,6 +389,10 @@ describe('EnglishSpellChecker, JointDecoder & renderSegmentsWithSpans', () => {
       ['kjdeds', '看得懂'],
       ['xrxl', '选项'],
       ['uxyiuxyemm', '刷一刷页面'],
+      ['keyilene', '可以了呢'],
+      ['wwua', '为啥'],
+      ['yzmwyzufmebjfanggzvgjq', '有没有什么办法能够拯救'],
+      ['nikeyikjxxvegeUIwwuabu', '你可以看下这个 UI 为啥不'],
       ['csvejuhxkduiwojqbuuzdsgduurufazijixrzedetsybzile', '从这句话开始我就不手动改输入法自己选择的同音字了'],
     ];
     for (const [raw, expected] of exactCases) {

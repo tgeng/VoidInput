@@ -781,6 +781,11 @@ export class JointDecoder {
     }
 
     let totalScore = endNode.score;
+    const upperMatches = raw.match(/[A-Z]/g);
+    if (upperMatches) {
+      // Users never hold Shift to type Xiaohe Chinese; explicit uppercase signals embedded English (e.g. "UI", "React")
+      totalScore -= upperMatches.length * 7.5;
+    }
     if (hasTrailingKey) {
       const trailingChar = raw[len - 1];
       const penalty = isTrailing ? TRAILING_RAW_PENALTY : NON_TRAILING_RAW_PENALTY;
@@ -1265,6 +1270,8 @@ export class JointDecoder {
       // 1. Chinese Xiaohe single char (len 2) and phrases (len 4..maxPhraseKeyLen)
       const maxZhEdge = Math.min(this.maxPhraseKeyLen, len - pos);
       for (let edgeLen = 2; edgeLen <= maxZhEdge; edgeLen += 2) {
+        const rawSlice = raw.slice(pos, pos + edgeLen);
+        if (/[A-Z]/.test(rawSlice)) break;
         const sub = lower.slice(pos, pos + edgeLen);
         if (hasIllegalXiaohePair(sub)) break;
 
@@ -1281,7 +1288,7 @@ export class JointDecoder {
             pos,
             pos + 2,
             {
-              raw: raw.slice(pos, pos + 2),
+              raw: rawSlice,
               text: charCands[0].text,
               lang: 'zh',
               alternatives: charCands.slice(0, 12).map((c) => c.text),
@@ -1305,7 +1312,7 @@ export class JointDecoder {
             pos,
             pos + edgeLen,
             {
-              raw: raw.slice(pos, pos + edgeLen),
+              raw: rawSlice,
               text: phraseCands[0].text,
               lang: 'zh',
               alternatives: phraseCands.slice(0, 12).map((c) => c.text),
@@ -1328,20 +1335,25 @@ export class JointDecoder {
 
         const exact = this.spellChecker.lookupExact(sub);
         if (exact) {
-          // Guard against slicing ordinary Chinese syllables into noisy short English function words
+          // Guard against slicing ordinary Chinese syllables into noisy short/obscure English words
+          // (e.g. obscure freq-2.57 "lene" hijacking "可以了呢").
+          const sliceRaw = raw.slice(pos, pos + edgeLen);
+          const hasUpper = /[A-Z]/.test(sliceRaw);
           const illegalXiaohe = hasIllegalXiaohePair(sub);
           const isStrongEn =
             exact.isHotword ||
+            hasUpper ||
             illegalXiaohe ||
-            edgeLen >= 4 ||
+            (edgeLen >= 5 && exact.freq >= 5.0) ||
+            (edgeLen === 4 && exact.freq >= 7.5) ||
             (edgeLen === 3 && exact.freq >= 5.5) ||
             SHORT_EN_ACRONYMS.has(sub);
           if (!isStrongEn) continue;
 
           const illegalBonus = illegalXiaohe ? ILLEGAL_XIAOHE_EN_BONUS : 0;
+          const capBonus = hasUpper ? 6.5 : 0;
           const lengthBonus = edgeLen >= 5 ? 1.8 : edgeLen === 4 ? 0.8 : 0;
-          const edgeScore = exact.freq - EN_BASELINE + illegalBonus + lengthBonus;
-          const sliceRaw = raw.slice(pos, pos + edgeLen);
+          const edgeScore = exact.freq - EN_BASELINE + illegalBonus + lengthBonus + capBonus;
           const displayText =
             !exact.isHotword && exact.word === exact.lower && sliceRaw !== sub
               ? sliceRaw
@@ -1403,6 +1415,8 @@ export class JointDecoder {
         const rem = len - pos;
         const tailLower = lower.slice(pos);
         const tailRaw = raw.slice(pos);
+        const tailIllegal = hasIllegalXiaohePair(tailLower);
+        const tailHasUpper = /[A-Z]/.test(tailRaw);
         if (rem === 1) {
           tryRelax(
             pos,
@@ -1420,10 +1434,13 @@ export class JointDecoder {
           );
         } else if (
           rem <= 12 &&
-          (rem >= 4 || hasIllegalXiaohePair(tailLower)) &&
+          // NEVER hijack an even-length lowercase legal-Xiaohe Chinese tail ("lene" -> "了呢")
+          // or a 3-char "2-char syllable + 1 trailing key" ("nih" -> "你h") into a raw English prefix!
+          (tailIllegal || tailHasUpper || (rem >= 5 && rem % 2 === 1)) &&
           this.spellChecker.isValidPrefix(tailLower)
         ) {
-          const prefixScore = LIVE_PREFIX_SCORE + (hasIllegalXiaohePair(tailLower) ? 1.5 : 0);
+          const prefixScore =
+            LIVE_PREFIX_SCORE + (tailIllegal ? 1.5 : 0) + (tailHasUpper ? 4.5 : 0);
           tryRelax(
             pos,
             len,
