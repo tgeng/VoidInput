@@ -251,6 +251,7 @@ export class VoidInputController {
   private lastKeystrokeAt = 0;
   private lastNavWasVertical = false;
   private suppressSelectionSync = false;
+  private suppressSelectionSyncUntil = 0;
   private suppressPreviewCloseUntil = 0;
   private pendingEnglishSwitch: { element: HTMLElement; offset: number } | null = null;
   private lastContextRefreshAt = 0;
@@ -270,7 +271,7 @@ export class VoidInputController {
     this.doc = options.doc ?? document;
     this.initialSettingsOverride = options.settings;
     this.settings = { ...DEFAULT_SETTINGS, ...(options.settings ?? {}) };
-    this.idlePatchWindowMs = options.idlePatchWindowMs ?? 120;
+    this.idlePatchWindowMs = options.idlePatchWindowMs ?? 450;
     this.customTransport = options.rescoreTransport;
 
     this.decoder = new JointDecoder(options.lexicon ?? createFallbackLexicon(), this.userLexicon);
@@ -755,6 +756,10 @@ export class VoidInputController {
 
   private readonly onSelectionChange = (): void => {
     if (this.suppressSelectionSync || !this.activeElement) return;
+    if (Date.now() < this.suppressSelectionSyncUntil) {
+      this.caretIndicator.updatePosition(this.activeElement);
+      return;
+    }
     this.caretIndicator.updatePosition(this.activeElement);
 
     // If user moved caret outside the active preview target, auto-confirm the previewed choice!
@@ -1506,11 +1511,16 @@ export class VoidInputController {
       clause.tokens.pop();
     }
 
-    // Re-sync trailingSpace if new last token is a space after English/raw
+    // Re-sync trailingSpace: if deleting the word exposed a preceding space token,
+    // keep that space visibly rendered so the caret stays AFTER the space instead of jumping
+    // before it (which previously made the space appear deleted and then magically reappear).
     const newLastTok = clause.tokens[clause.tokens.length - 1];
-    if (newLastTok?.kind !== 'space') {
-      clause.trailingSpace = false;
-    }
+    clause.trailingSpace = newLastTok?.kind === 'space';
+
+    this.logDebug(
+      'backspace',
+      `tokens=${clause.tokens.length} trailingSpace=${clause.trailingSpace} lastKind=${newLastTok?.kind ?? 'none'}`
+    );
 
     this.redecodeAndRenderClause(clause);
     if (clause.tokens.length === 0) {
@@ -1806,6 +1816,7 @@ export class VoidInputController {
 
     const currentCaret = pos.caretOffset;
     const nextSegments = cloneSegments(clause.segments);
+    const patchedIds: string[] = [];
     let changed = false;
 
     for (const patch of patches) {
@@ -1818,6 +1829,7 @@ export class VoidInputController {
       seg.lang = /^[\x00-\x7F]+$/.test(patch.newText) ? 'en' : 'zh';
       seg.selectedIndex = seg.alternatives.indexOf(patch.newText);
       seg.patched = true;
+      patchedIds.push(patch.segmentId);
       changed = true;
     }
 
@@ -1840,6 +1852,13 @@ export class VoidInputController {
       );
     }
 
+    // Suppress Chrome's async selectionchange echo triggered by out-of-band earlier-word patches
+    // so the candidate bar never auto-pops or pulls focus back onto the patched word.
+    this.suppressSelectionSyncUntil = Date.now() + 80;
+    this.logDebug(
+      'layer2Patch',
+      `active=${clause === this.activeClause} ids=${patchedIds.join(',')} caret=${currentCaret}->${nextCaret} delta=${delta}`
+    );
     this.writeClauseToDom(clause, nextSegments, rendered.spans, finalText, nextCaret);
   }
 

@@ -1580,14 +1580,20 @@ export class JointDecoder {
     });
 
     // Space-rhythm English signal: Chinese typing in VoidInput does not use Space between words.
-    // When a clause has >= 2 space-separated words and EVERY word has a strong English match
-    // (exact word, high-confidence typo fix, or ASCII-glued English), Spaces strongly signal English.
+    // When a clause has >= 2 completed space-separated words and EVERY completed word has a strong
+    // English match, Spaces strongly signal English — even while the user is halfway through typing
+    // the next English word (e.g. "I am not sure why this happ..."), preventing earlier short words
+    // like "am" / "he" / "so" from flickering mid-sentence.
     const hasInterWordSpace = wordItems.some((w, idx) => idx > 0 && w.spaceBefore);
+    const completedWordHyps =
+      wordItems.length >= 3 && wordItems[wordItems.length - 1].isTrailing
+        ? wordHypotheses.slice(0, -1)
+        : wordHypotheses;
     const allStrongEnSpaced =
       !preferEnglishAfterSpace &&
-      wordItems.length >= 2 &&
+      completedWordHyps.length >= 2 &&
       hasInterWordSpace &&
-      wordHypotheses.every((hyps) => hyps.some((h) => h.lang === 'en' && h.strongEn));
+      completedWordHyps.every((hyps) => hyps.some((h) => h.lang === 'en' && h.strongEn));
 
     // Clause-level Viterbi across wordItems
     const chosenHypotheses: TokenHypothesis[] = new Array(wordItems.length);
@@ -1732,8 +1738,15 @@ export class JointDecoder {
           ];
 
           const finalAlts = ensureRawFallback(mergedAlts, seg.raw);
+          const isPureEnglishSentence =
+            allStrongEnSpaced &&
+            !hasZh &&
+            chosenHypotheses.length >= 4 &&
+            chosenHypotheses.every((h) => h.lang === 'en');
           const isUncertain =
-            margin < MARGIN_UNCERTAIN_THRESHOLD || Boolean(homo);
+            isPureEnglishSentence && seg.lang === 'en' && chosen.strongEn
+              ? false
+              : margin < MARGIN_UNCERTAIN_THRESHOLD || Boolean(homo);
 
           decoded.push({
             id: `seg-${segCounter++}`,

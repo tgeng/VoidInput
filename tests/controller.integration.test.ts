@@ -614,4 +614,61 @@ describe('VoidInputController end-to-end integration', () => {
     expect(input.value).toContain('今天');
     expect(input.value).not.toBe('womfqajbtm');
   });
+
+  it('keeps the preceding space visible when Backspace deletes an English word (never vanishes and reappears)', () => {
+    const area = document.getElementById('multi-area') as HTMLTextAreaElement;
+    area.focus();
+    area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    for (const ch of 'hello world') {
+      fireKey(area, ch);
+    }
+    expect(area.value).toBe('hello world');
+    expect(area.selectionStart).toBe(11);
+
+    // Delete all 5 letters of "world"
+    for (let i = 0; i < 5; i++) {
+      fireKey(area, 'Backspace');
+    }
+    // The space after "hello" MUST remain visibly rendered and caret MUST stay AFTER it (offset 6)!
+    expect(area.value).toBe('hello ');
+    expect(area.selectionStart).toBe(6);
+
+    // Typing a new word continues cleanly after the visible space (no double space, no magic reappear)
+    for (const ch of 'there') {
+      fireKey(area, ch);
+    }
+    expect(area.value).toBe('hello there');
+    expect(area.selectionStart).toBe(11);
+
+    // Deleting "there" + one extra Backspace deletes the space cleanly
+    for (let i = 0; i < 6; i++) {
+      fireKey(area, 'Backspace');
+    }
+    expect(area.value).toBe('hello');
+    expect(area.selectionStart).toBe(5);
+  });
+
+  it('does NOT flicker earlier English words or mark them uncertain while typing long English sentences', () => {
+    const area = document.getElementById('multi-area') as HTMLTextAreaElement;
+    area.focus();
+    area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    const text = 'I am not sure why this happens';
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      fireKey(area, ch, { shiftKey: ch >= 'A' && ch <= 'Z' });
+      // Once "I am not " is typed, "I am not " must NEVER flicker to Chinese while typing later prefixes ("hap", "happ")
+      if (i >= 9) {
+        expect(area.value.startsWith('I am not ')).toBe(true);
+      }
+      expect(area.selectionStart).toBe(area.value.length);
+    }
+    expect(area.value).toBe('I am not sure why this happens');
+
+    // Clear strong English words in a multi-word pure-English sentence must NOT be flagged uncertain
+    const clause = controller.getActiveClause();
+    expect(clause).not.toBeNull();
+    expect(clause!.segments.every((s) => !s.uncertain)).toBe(true);
+  });
 });

@@ -875,4 +875,60 @@ describe('CaretIndicator & ReselectBar', () => {
       ce.removeEventListener('beforeinput', onBeforeInput);
     }
   });
+
+  it('restores targetCaret after async rich-editor microtask when an out-of-band patch edits an earlier uncertain word', async () => {
+    const ce = document.createElement('div');
+    ce.setAttribute('contenteditable', 'true');
+    ce.innerHTML = '<p>这个 错的 有 bug</p>';
+    document.body.appendChild(ce);
+    ce.focus();
+
+    const p = ce.querySelector('p')!;
+    const sel = window.getSelection()!;
+    const initRange = document.createRange();
+    initRange.setStart(p.firstChild as Text, 11); // Caret at end of "这个 错的 有 bug"
+    initRange.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(initRange);
+
+    // Simulate Lexical/Slate/ProseMirror: catches beforeinput, schedules async DOM update,
+    // and mistakenly leaves Selection at the end of the patched earlier word ("code", offset 7)
+    // instead of keeping it at the end of the sentence (offset 13)!
+    const onBeforeInput = (ev: Event) => {
+      ev.preventDefault();
+      queueMicrotask(() => {
+        p.textContent = '这个 code 有 bug';
+        const r = document.createRange();
+        r.setStart(p.firstChild as Text, 7); // Editor pulls caret back to "code"!
+        r.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(r);
+      });
+    };
+    ce.addEventListener('beforeinput', onBeforeInput);
+
+    const origExec = document.execCommand;
+    document.execCommand = vi.fn(() => {
+      ce.dispatchEvent(new Event('beforeinput', { bubbles: true, cancelable: true }));
+      return false;
+    }) as unknown as typeof document.execCommand;
+
+    try {
+      const ok = EditorAdapter.replaceRange(ce, 0, 11, '这个 code 有 bug', 13);
+      expect(ok).toBe(true);
+      // Let both the framework's microtask and EditorAdapter's post-flush microtask settle
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(p.textContent).toBe('这个 code 有 bug');
+      expect(EditorAdapter.getTextAndCaret(ce)).toEqual({
+        text: '这个 code 有 bug',
+        caretOffset: 13,
+      });
+    } finally {
+      document.execCommand = origExec;
+      ce.removeEventListener('beforeinput', onBeforeInput);
+    }
+  });
 });

@@ -478,8 +478,20 @@ export class EditorAdapter {
         dispatchSafeInputEvent(el, diffReplacement);
       }
 
+      const isOutOfBandInputEdit = targetCaret !== diffStart + diffReplacement.length;
       if (el.selectionStart !== targetCaret || el.selectionEnd !== targetCaret) {
         el.setSelectionRange?.(targetCaret, targetCaret);
+      }
+      if (isOutOfBandInputEdit && typeof queueMicrotask === 'function') {
+        queueMicrotask(() => {
+          if (
+            doc.activeElement === el &&
+            el.value === expectedValue &&
+            (el.selectionStart !== targetCaret || el.selectionEnd !== targetCaret)
+          ) {
+            el.setSelectionRange?.(targetCaret, targetCaret);
+          }
+        });
       }
       return true;
     }
@@ -654,21 +666,23 @@ export class EditorAdapter {
       liveBlock = block.isConnected ? block : host;
     }
 
-    // Verify actual caret position inside liveBlock so caret never jumps back to a previous word,
-    // EXCEPT when an async editor framework (Lexical/Slate) intercepted beforeinput and has not
-    // flushed its DOM update yet (touching Selection against stale DOM nodes pulls caret backwards).
-    if (sel && !asyncFrameworkPending) {
-      const updatedNodes = collectTextNodes(liveBlock);
+    const restoreCaretOnBlock = (targetBlock: HTMLElement): void => {
+      if (!sel) return;
+      const updatedNodes = collectTextNodes(targetBlock);
       const actualCaret =
         sel.rangeCount > 0 &&
-        (sel.getRangeAt(0).startContainer === liveBlock ||
-          liveBlock.contains(sel.getRangeAt(0).startContainer))
-          ? getFlatOffset(liveBlock, sel.getRangeAt(0).startContainer, sel.getRangeAt(0).startOffset)
+        (sel.getRangeAt(0).startContainer === targetBlock ||
+          targetBlock.contains(sel.getRangeAt(0).startContainer))
+          ? getFlatOffset(
+              targetBlock,
+              sel.getRangeAt(0).startContainer,
+              sel.getRangeAt(0).startOffset
+            )
           : -1;
       if (!applied || !sel.isCollapsed || actualCaret !== targetCaret) {
         const caretPos = resolveOffsetPosition(
           updatedNodes,
-          liveBlock,
+          targetBlock,
           targetCaret,
           false
         );
@@ -678,6 +692,49 @@ export class EditorAdapter {
         sel.removeAllRanges();
         sel.addRange(caretRange);
       }
+    };
+
+    // Verify actual caret position inside liveBlock so caret never jumps back to a previous word,
+    // EXCEPT synchronously when an async editor framework (Lexical/Slate) intercepted beforeinput
+    // and has not flushed its DOM update yet (touching Selection against stale DOM pulls caret back).
+    if (sel && !asyncFrameworkPending) {
+      restoreCaretOnBlock(liveBlock);
+    }
+
+    // Out-of-band edit guard: when we patched an EARLIER word before the caret (e.g. Layer 2 async
+    // rescore or retroactive flip), rich editors (Lexical/ProseMirror/Slate/React) often reconcile
+    // Selection asynchronously to the end of `insertText` (the earlier patched word!). Verify on
+    // microtask that once DOM matches `expectedText`, the caret is still at `targetCaret`.
+    const isOutOfBandEdit = targetCaret !== diffStart + diffReplacement.length;
+    if (sel && isOutOfBandEdit && typeof queueMicrotask === 'function') {
+      const verifyCaretAfterFlush = (): boolean => {
+        if (doc.activeElement !== host && !host.contains(doc.activeElement)) return true;
+        const postSelAnchor =
+          sel.rangeCount > 0 &&
+          (sel.getRangeAt(0).startContainer === host || host.contains(sel.getRangeAt(0).startContainer))
+            ? sel.getRangeAt(0).startContainer
+            : null;
+        const microBlock = liveBlock.isConnected
+          ? liveBlock
+          : getActiveBlockContainer(host, postSelAnchor);
+        const microText = normalizeNbsp(
+          collectTextNodes(microBlock)
+            .map((n) => n.data)
+            .join('')
+        );
+        if (microText === expectedText) {
+          restoreCaretOnBlock(microBlock);
+          return true;
+        }
+        return false;
+      };
+      queueMicrotask(() => {
+        if (!verifyCaretAfterFlush() && typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => {
+            verifyCaretAfterFlush();
+          });
+        }
+      });
     }
 
     return true;
