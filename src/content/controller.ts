@@ -280,13 +280,16 @@ export class VoidInputController {
   private rescoreTimer: ReturnType<typeof setTimeout> | null = null;
   private idlePatchTimer: ReturnType<typeof setTimeout> | null = null;
   private learningFlushTimer: ReturnType<typeof setTimeout> | null = null;
-  private pendingPatches: {
-    clause: ActiveClause;
-    revision: number;
-    patches: RescorePatch[];
-    spanPatches?: RescoreSpanPatch[];
-    triggerPass2?: boolean;
-  } | null = null;
+  private readonly pendingPatches = new Map<
+    ActiveClause,
+    {
+      clause: ActiveClause;
+      revision: number;
+      patches: RescorePatch[];
+      spanPatches?: RescoreSpanPatch[];
+      triggerPass2?: boolean;
+    }
+  >();
   private lastBackendUsed?: string;
   private lastLatencyMs?: number;
   private lastConfirmAt = 0;
@@ -1838,24 +1841,34 @@ export class VoidInputController {
 
     const triggerPass2 = !skipSpanResegment && spanPatchCount > 0 && res.backendUsed === 'openjev';
 
-    // Layer 3 Idle-Window Patching: avoid mutating DOM mid-burst keystrokes
+    // Layer 3 Idle-Window Patching: avoid mutating DOM mid-burst keystrokes,
+    // and queue per-clause so typing clause 2 NEVER overwrites clause 1's Pass 1 / Pass 2 patch!
     const sinceLastKey = Date.now() - this.lastKeystrokeAt;
     if (sinceLastKey >= this.idlePatchWindowMs) {
       this.applyPatchesToClause(clause, res.patches, res.spanPatches, triggerPass2);
     } else {
-      this.pendingPatches = {
+      this.pendingPatches.set(clause, {
         clause,
         revision: targetRevision,
         patches: res.patches,
         spanPatches: res.spanPatches,
         triggerPass2,
-      };
-      if (this.idlePatchTimer !== null) clearTimeout(this.idlePatchTimer);
-      this.idlePatchTimer = setTimeout(() => {
-        this.idlePatchTimer = null;
-        this.applyPendingPatchesIfAny();
-      }, this.idlePatchWindowMs - sinceLastKey + 10);
+      });
+      this.scheduleIdlePatchFlush(this.idlePatchWindowMs - sinceLastKey + 10);
     }
+  }
+
+  private scheduleIdlePatchFlush(delayMs: number): void {
+    if (this.idlePatchTimer !== null) clearTimeout(this.idlePatchTimer);
+    this.idlePatchTimer = setTimeout(() => {
+      this.idlePatchTimer = null;
+      const sinceLastKey = Date.now() - this.lastKeystrokeAt;
+      if (sinceLastKey < this.idlePatchWindowMs && this.pendingPatches.size > 0) {
+        this.scheduleIdlePatchFlush(this.idlePatchWindowMs - sinceLastKey + 10);
+        return;
+      }
+      this.applyPendingPatchesIfAny();
+    }, Math.max(10, delayMs));
   }
 
   private async dispatchRescoreRequest(req: RescoreRequest): Promise<RescoreResponse | null> {
@@ -1886,11 +1899,13 @@ export class VoidInputController {
   }
 
   private applyPendingPatchesIfAny(): void {
-    if (!this.pendingPatches) return;
-    const { clause, revision, patches, spanPatches, triggerPass2 } = this.pendingPatches;
-    this.pendingPatches = null;
-    if (clause.revision === revision && this.previewSession?.clause !== clause) {
-      this.applyPatchesToClause(clause, patches, spanPatches, triggerPass2);
+    if (this.pendingPatches.size === 0) return;
+    const queued = Array.from(this.pendingPatches.values());
+    this.pendingPatches.clear();
+    for (const item of queued) {
+      if (item.clause.revision === item.revision && this.previewSession?.clause !== item.clause) {
+        this.applyPatchesToClause(item.clause, item.patches, item.spanPatches, item.triggerPass2);
+      }
     }
   }
 
@@ -2286,9 +2301,7 @@ export class VoidInputController {
         this.scheduleClauseLearningFlush(session.clause);
       }
 
-      if (this.pendingPatches?.clause === session.clause) {
-        this.pendingPatches = null;
-      }
+      this.pendingPatches.delete(session.clause);
 
       // CRITICAL: Commit the active clause immediately after a manual candidate confirmation so
       // subsequent keystrokes open a fresh clause at the caret instead of appending to `clause.tokens`

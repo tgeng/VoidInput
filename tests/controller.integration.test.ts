@@ -901,4 +901,63 @@ describe('VoidInputController end-to-end integration', () => {
     const nextDecoded = dec.decodeClause([{ kind: 'word', raw: 'uhpk' }]);
     expect(nextDecoded.map((s) => s.text).join('')).toBe('上屏');
   });
+
+  it('queues pending Layer 2 patches per clause so typing Clause 2 never overwrites Clause 1 patches', async () => {
+    controller.destroy();
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 80,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        // Patch "此" -> "词" in Clause 1 and "时" / "是" -> "事" or "词" in Clause 2
+        const patches = [];
+        for (const seg of req.segments) {
+          if (seg.text === '此' && seg.alternatives.includes('词')) {
+            patches.push({
+              segmentId: seg.id,
+              newText: '词',
+              reason: 'openjev-direct-readout',
+              confidence: 0.96,
+            });
+          } else if (seg.raw === 'name' && seg.alternatives.includes('那么')) {
+            patches.push({
+              segmentId: seg.id,
+              newText: '那么',
+              reason: 'openjev-direct-readout',
+              confidence: 0.96,
+            });
+          }
+        }
+        return {
+          requestId: req.requestId,
+          backendUsed: 'openjev',
+          latencyMs: 5,
+          patches,
+        };
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // Clause 1 ends with comma; immediately type Clause 2 within the 80ms idlePatchWindowMs
+    typeString(input, 'vegeci,');
+    await new Promise((r) => setTimeout(r, 25));
+    typeString(input, 'namewomf');
+
+    // Wait for idlePatchWindowMs (80ms) + rescore flush to apply BOTH clauses cleanly
+    for (let attempt = 0; attempt < 25 && (!input.value.includes('这个词') || !input.value.includes('那么')); attempt++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    expect(input.value).toBe('这个词，那么我们');
+  });
 });

@@ -484,6 +484,7 @@ export class JointDecoder {
     const hasTrailingKey = !allowFaultTolerant && len % 2 === 1;
     const BEAM_WIDTH = 4;
     const TOP_CANDS_PER_EDGE = 4;
+    const TOP_CHAR_CANDS_PER_EDGE = 8;
     const MAX_RAW_SKIPS = Math.min(5, Math.floor(len / 5) + 1);
     const RAW_SKIP_2_PENALTY = -9.0;
     const RAW_SKIP_1_PENALTY = -9.6;
@@ -558,7 +559,7 @@ export class JointDecoder {
         if (effectiveCharCands.length > 0) {
           matchedZhAtPos = true;
           const joinPenalty = pos > 0 ? -0.9 : 0;
-          const limit = Math.min(TOP_CANDS_PER_EDGE, effectiveCharCands.length);
+          const limit = Math.min(TOP_CHAR_CANDS_PER_EDGE, effectiveCharCands.length);
           for (const prev of curBeam) {
             for (let ci = 0; ci < limit; ci++) {
               const cand = effectiveCharCands[ci];
@@ -649,57 +650,47 @@ export class JointDecoder {
         }
       }
 
-      // 2b. General Chinese "X 一 X" verb reduplication edge (e.g. 试一试, 看一看, 想一想, 测一测, 改一改)
-      if (
-        pos + 6 <= evenLen &&
-        lower.slice(pos + 2, pos + 4) === 'yi' &&
-        lower.slice(pos, pos + 2) === lower.slice(pos + 4, pos + 6)
-      ) {
-        const repeatSyl = lower.slice(pos, pos + 2);
-        const existingRedup = this.getZhPhraseCandidates(lower.slice(pos, pos + 6));
-        const charPool = this.getZhCharCandidates(repeatSyl).slice(0, 18);
-        const redupCands: Array<{ text: string; score: number }> = [...existingRedup];
-        const seenRedup = new Set(redupCands.map((c) => c.text));
-        for (const ch of charPool) {
-          const text = `${ch.text}一${ch.text}`;
-          if (!seenRedup.has(text)) {
-            seenRedup.add(text);
-            // Keep synthetic reduplications strictly below real dictionary phrases (which score ~7.5+)
-            // so real phrases like 试一试/改一改/看一看 always win #1 while OpenJev still gets novel X一X forms.
-            redupCands.push({ text, score: Math.min(6.8, Math.max(4.5, ch.score - 8.5)) });
-          }
-        }
-        redupCands.sort((a, b) => b.score - a.score);
-        if (redupCands.length > 0) {
-          matchedZhAtPos = true;
-          const targetPos = pos + 6;
-          const limit = Math.min(TOP_CANDS_PER_EDGE, redupCands.length);
-          for (const prev of curBeam) {
-            for (let ci = 0; ci < limit; ci++) {
-              const cand = redupCands[ci];
-              const bigramBonus =
-                prev.chosenText && prev.lang === 'zh'
-                  ? scoreChineseBigram(prev.chosenText, cand.text)
-                  : 0;
-              const edgeScore = cand.score - PHRASE_BASELINE + MULTI_CHAR_BONUS + bigramBonus;
-              const secondEdgeScore =
-                redupCands.length > 1
-                  ? redupCands[ci === 0 ? 1 : 0].score - PHRASE_BASELINE + MULTI_CHAR_BONUS + bigramBonus
-                  : edgeScore - 1.2;
-              insertBeam(targetPos, {
-                score: prev.score + edgeScore,
-                prevNode: prev,
-                prevPos: pos,
-                sliceRaw: raw.slice(pos, targetPos),
-                chosenText: cand.text,
-                lang: 'zh',
-                cands: redupCands,
-                edgeScore,
-                secondEdgeScore,
-                zhCount: prev.zhCount + 3,
-                skipCount: prev.skipCount,
-              });
-            }
+      // 2b. Productive Chinese morphological & syntactic constructions (6-key & 8-key):
+      //     X不X (行不行/爽不爽), X不XY (开不开会/跑不跑步/喜不喜欢/可不可以), X没X / X没XY (有没有/吃没吃饭),
+      //     X一X (试一试/刷一刷), X了X (试了试/改了改), X来X去 (改来改去/想来想去),
+      //     AABB (清清楚楚/认认真真), ABAB (测试测试/考虑考虑), 一A一A (一步一步/一个一个)
+      for (const edgeLen of [6, 8] as const) {
+        if (pos + edgeLen > evenLen) continue;
+        const sliceLower = lower.slice(pos, pos + edgeLen);
+        const constructCands = this.getProductiveChineseConstructionCandidates(sliceLower);
+        if (constructCands.length === 0) continue;
+
+        matchedZhAtPos = true;
+        const targetPos = pos + edgeLen;
+        const charCount = edgeLen / 2;
+        const bonus = (charCount - 2) * MULTI_CHAR_BONUS;
+        const limit = Math.min(TOP_CANDS_PER_EDGE, constructCands.length);
+        for (const prev of curBeam) {
+          for (let ci = 0; ci < limit; ci++) {
+            const cand = constructCands[ci];
+            const bigramBonus =
+              prev.chosenText && prev.lang === 'zh'
+                ? scoreChineseBigram(prev.chosenText, cand.text) +
+                  this.userLexicon.getBigramBoost(prev.chosenText, sliceLower, cand.text)
+                : 0;
+            const edgeScore = cand.score - PHRASE_BASELINE + bonus + bigramBonus;
+            const secondEdgeScore =
+              constructCands.length > 1
+                ? constructCands[ci === 0 ? 1 : 0].score - PHRASE_BASELINE + bonus + bigramBonus
+                : edgeScore - 1.5;
+            insertBeam(targetPos, {
+              score: prev.score + edgeScore,
+              prevNode: prev,
+              prevPos: pos,
+              sliceRaw: raw.slice(pos, targetPos),
+              chosenText: cand.text,
+              lang: 'zh',
+              cands: constructCands,
+              edgeScore,
+              secondEdgeScore,
+              zhCount: prev.zhCount + charCount,
+              skipCount: prev.skipCount,
+            });
           }
         }
       }
@@ -2756,12 +2747,40 @@ export class JointDecoder {
         }
       }
 
-      // Multi-char phrase edges (len 2..4 chars)
+      // Multi-char phrase edges (len 2..4 chars), including productive Chinese constructions
+      // and strong 2-char compositional bigram pairs (e.g. 太低/很低/改完) so Pass 1 never drops them.
       const maxEdge = Math.min(8, n - pos);
       for (let el = 4; el <= maxEdge; el += 2) {
         const sub = lower.slice(pos, pos + el);
         const subRaw = raw.slice(pos, pos + el);
         const phraseCands = this.getZhPhraseCandidates(sub).slice(0, 6);
+        const seenEdge = new Set(phraseCands.map((p) => p.text));
+        if (el === 6 || el === 8) {
+          for (const pc of this.getProductiveChineseConstructionCandidates(sub).slice(0, 4)) {
+            if (!seenEdge.has(pc.text)) {
+              seenEdge.add(pc.text);
+              phraseCands.push(pc);
+            }
+          }
+        } else if (el === 4) {
+          const c1s = this.getZhCharCandidates(sub.slice(0, 2)).slice(0, 4);
+          const c2s = this.getZhCharCandidates(sub.slice(2, 4)).slice(0, 8);
+          for (const c1 of c1s) {
+            for (const c2 of c2s) {
+              const bgPair = scoreChineseBigram(c1.text, c2.text);
+              if (bgPair >= 1.8) {
+                const pairText = c1.text + c2.text;
+                if (!seenEdge.has(pairText)) {
+                  seenEdge.add(pairText);
+                  phraseCands.push({
+                    text: pairText,
+                    score: Math.min(9.5, (c1.score + c2.score) * 0.34 + bgPair),
+                  });
+                }
+              }
+            }
+          }
+        }
         if (phraseCands.length === 0) continue;
         const cc = el / 2;
         const bonus = (cc - 2) * NB_MULTI_BONUS;
@@ -3549,7 +3568,242 @@ export class JointDecoder {
 
     return { toLearn, rejected };
   }
+
+  /**
+   * Generate native candidates for productive Chinese morphological & syntactic constructions
+   * that have exact Xiaohe keystroke symmetry (zero hardcoded phrase lists needed):
+   * - 6 keys: `X不X` (行不行/爽不爽), `X没X` (有没有/去没去), `X一X` (试一试/刷一刷), `X了X` (试了试/改了改)
+   * - 8 keys: `X不XY` (开不开会/跑不跑步/喜不喜欢/可不可以), `X没XY` (吃没吃饭/开没开会),
+   *           `X来X去` (改来改去/想来想去), `AABB` (清清楚楚/认认真真), `ABAB` (测试测试/考虑考虑),
+   *           `一A一A` (一步一步/一个一个)
+   */
+  private getProductiveChineseConstructionCandidates(lowerSlice: string): ScoredCandidate[] {
+    const len = lowerSlice.length;
+    if (len !== 6 && len !== 8) return [];
+
+    const out: ScoredCandidate[] = [];
+    const seen = new Set<string>();
+    const addCand = (text: string, score: number): void => {
+      if (!text) return;
+      const existing = out.find((c) => c.text === text);
+      if (existing) {
+        if (score > existing.score) existing.score = score;
+        return;
+      }
+      seen.add(text);
+      out.push({ text, score });
+    };
+
+    // Preserve any existing dictionary/user phrases for this exact keystroke slice first
+    const existingPhrases = this.getZhPhraseCandidates(lowerSlice);
+
+    if (len === 6) {
+      const s0 = lowerSlice.slice(0, 2);
+      const s1 = lowerSlice.slice(2, 4);
+      const s2 = lowerSlice.slice(4, 6);
+      if (s0 !== s2) return [];
+
+      // 1. X 不 X (A-not-A question: 行不行, 爽不爽, 好不好, 对不对, 卡不卡, 稳不稳, 准不准, 要不要)
+      if (s1 === 'bu' && s0 !== 'bu') {
+        for (const p of existingPhrases) addCand(p.text, p.score);
+        // Check dictionary `不 + X` phrases (e.g. 不爽 -> 爽, 不行 -> 行, 不好 -> 好) for super-accurate X ranking!
+        const buPhraseScore = new Map<string, number>();
+        for (const bp of this.getZhPhraseCandidates(`bu${s0}`)) {
+          if (bp.text.length === 2 && bp.text[0] === '不') {
+            const xCh = bp.text[1];
+            buPhraseScore.set(xCh, Math.max(buPhraseScore.get(xCh) ?? 0, bp.score));
+          }
+        }
+        const charPool = this.getZhCharCandidates(s0).slice(0, 14);
+        for (const ch of charPool) {
+          const buBoost = buPhraseScore.get(ch.text);
+          const isPred = PREDICATE_CHARS_FOR_BU.has(ch.text);
+          let sc = Math.min(8.0, Math.max(5.2, ch.score - 5.2));
+          if (buBoost !== undefined) {
+            sc = Math.max(sc, Math.min(9.9, 6.8 + buBoost * 0.28));
+          } else if (isPred) {
+            sc = Math.max(sc, Math.min(9.4, ch.score - 3.0));
+          } else {
+            sc = Math.min(6.4, sc);
+          }
+          addCand(`${ch.text}不${ch.text}`, sc);
+        }
+      } else if (s1 === 'mw' && s0 !== 'mw') {
+        // 2. X 没 X (perfective A-not-A question: 有没有, 去没去, 看没看, 吃没吃, 改没改, 测没测)
+        for (const p of existingPhrases) addCand(p.text, p.score);
+        const mwPhraseScore = new Map<string, number>();
+        for (const mp of this.getZhPhraseCandidates(`mw${s0}`)) {
+          if (mp.text.length === 2 && mp.text[0] === '没') {
+            const xCh = mp.text[1];
+            mwPhraseScore.set(xCh, Math.max(mwPhraseScore.get(xCh) ?? 0, mp.score));
+          }
+        }
+        const charPool = this.getZhCharCandidates(s0).slice(0, 14);
+        for (const ch of charPool) {
+          const mwBoost = mwPhraseScore.get(ch.text);
+          const isAct = REDUPLICABLE_ACTION_CHARS.has(ch.text) || ch.text === '有';
+          let sc = Math.min(7.6, Math.max(5.0, ch.score - 5.4));
+          if (mwBoost !== undefined) {
+            sc = Math.max(sc, Math.min(9.8, 6.8 + mwBoost * 0.28));
+          } else if (isAct) {
+            sc = Math.max(sc, Math.min(9.2, ch.score - 3.2));
+          } else {
+            sc = Math.min(6.2, sc);
+          }
+          addCand(`${ch.text}没${ch.text}`, sc);
+        }
+      } else if ((s1 === 'yi' && s0 !== 'yi') || (s1 === 'le' && s0 !== 'le')) {
+        // 3 & 4. X 一 X (试一试, 看一看, 刷一刷) & X 了 X (试了试, 看了看, 改了改, 想了想)
+        const mid = s1 === 'yi' ? '一' : '了';
+        for (const p of existingPhrases) addCand(p.text, p.score);
+        const charPool = this.getZhCharCandidates(s0).slice(0, 18);
+        for (const ch of charPool) {
+          const isVerb = REDUPLICABLE_ACTION_CHARS.has(ch.text);
+          const sc = isVerb
+            ? Math.min(9.1, Math.max(7.2, ch.score - 3.2))
+            : Math.min(6.2, Math.max(4.4, ch.score - 8.2));
+          addCand(`${ch.text}${mid}${ch.text}`, sc);
+        }
+      } else {
+        return [];
+      }
+    } else if (len === 8) {
+      const s0 = lowerSlice.slice(0, 2);
+      const s1 = lowerSlice.slice(2, 4);
+      const s2 = lowerSlice.slice(4, 6);
+      const s3 = lowerSlice.slice(6, 8);
+      let matchedPattern = false;
+
+      // 5. X 不 XY (离合词 & 双音节正反问句: 开不开会, 跑不跑步, 喜不喜欢, 可不可以, 高不高兴, 知不知道)
+      if (s1 === 'bu' && s0 === s2 && s0 !== 'bu') {
+        const xyCands = this.getZhPhraseCandidates(s2 + s3).filter((c) => c.score >= 5.0).slice(0, 6);
+        if (xyCands.length > 0) {
+          matchedPattern = true;
+          for (const xy of xyCands) {
+            const chars = [...xy.text];
+            if (chars.length === 2) {
+              addCand(`${chars[0]}不${xy.text}`, Math.min(11.4, Math.max(8.4, xy.score + 1.6)));
+            }
+          }
+        }
+      }
+
+      // 6. X 没 XY (已完成体离合词正反问句: 吃没吃饭, 开没开会, 跑没跑步, 看没看见, 睡没睡觉)
+      if (s1 === 'mw' && s0 === s2 && s0 !== 'mw') {
+        const xyCands = this.getZhPhraseCandidates(s2 + s3).filter((c) => c.score >= 5.0).slice(0, 6);
+        if (xyCands.length > 0) {
+          matchedPattern = true;
+          for (const xy of xyCands) {
+            const chars = [...xy.text];
+            if (chars.length === 2) {
+              addCand(`${chars[0]}没${xy.text}`, Math.min(11.2, Math.max(8.2, xy.score + 1.5)));
+            }
+          }
+        }
+      }
+
+      // 7. X 来 X 去 (动词反复式: 想来想去, 看来看去, 改来改去, 跑来跑去, 切来切去, 试来试去)
+      if (s0 === s2 && s1 === 'ld' && s3 === 'qu' && s0 !== 'ld' && s0 !== 'qu') {
+        matchedPattern = true;
+        const charPool = this.getZhCharCandidates(s0).slice(0, 14);
+        for (const ch of charPool) {
+          const isVerb = REDUPLICABLE_ACTION_CHARS.has(ch.text);
+          const sc = isVerb
+            ? Math.min(10.4, Math.max(8.4, ch.score - 2.0))
+            : Math.min(6.4, Math.max(4.8, ch.score - 6.8));
+          addCand(`${ch.text}来${ch.text}去`, sc);
+        }
+      }
+
+      // 8. AABB 重叠式 (高高兴兴, 清清楚楚, 明明白白, 简简单单, 认认真真, 干干净净, 轻轻松松)
+      if (s0 === s1 && s2 === s3 && s0 !== s2) {
+        const abCands = this.getZhPhraseCandidates(s0 + s2).filter((c) => c.score >= 6.0).slice(0, 5);
+        if (abCands.length > 0) {
+          matchedPattern = true;
+          for (const ab of abCands) {
+            const chars = [...ab.text];
+            if (chars.length === 2 && chars[0] !== chars[1]) {
+              addCand(
+                `${chars[0]}${chars[0]}${chars[1]}${chars[1]}`,
+                Math.min(10.8, Math.max(8.0, ab.score + 1.1))
+              );
+            }
+          }
+        }
+      }
+
+      // 9. ABAB 双音节动词重叠 (测试测试, 讨论讨论, 考虑考虑, 整理整理, 休息休息, 学习学习)
+      if (s0 === s2 && s1 === s3 && s0 !== s1) {
+        const abCands = this.getZhPhraseCandidates(s0 + s1).filter((c) => c.score >= 6.0).slice(0, 5);
+        if (abCands.length > 0) {
+          matchedPattern = true;
+          for (const ab of abCands) {
+            const chars = [...ab.text];
+            if (chars.length === 2) {
+              // When s1 === 'bu' (e.g. pcbupcbu), keep X不XY ("跑不跑步") ahead of ABAB ("跑步跑步")
+              const bonus = s1 === 'bu' ? 0.6 : 1.3;
+              addCand(`${ab.text}${ab.text}`, Math.min(10.6, Math.max(7.6, ab.score + bonus)));
+            }
+          }
+        }
+      }
+
+      // 10. 一 A 一 A 逐一数量叠词 (一步一步, 一个一个, 一次一次, 一天一天, 一句一句, 一点一点)
+      if (s0 === 'yi' && s2 === 'yi' && s1 === s3 && s1 !== 'yi') {
+        matchedPattern = true;
+        const charPool = this.getZhCharCandidates(s1).slice(0, 14);
+        for (const ch of charPool) {
+          const isCls = ONE_A_ONE_A_CLASSIFIERS.has(ch.text);
+          const sc = isCls
+            ? Math.min(10.5, Math.max(8.6, ch.score - 1.8))
+            : Math.min(6.4, Math.max(4.8, ch.score - 6.6));
+          addCand(`一${ch.text}一${ch.text}`, sc);
+        }
+      }
+
+      if (!matchedPattern) return [];
+      for (const p of existingPhrases) addCand(p.text, p.score);
+    }
+
+    if (out.length === 0) return [];
+    out.sort((a, b) => b.score - a.score);
+    return out;
+  }
 }
+
+/** Predicate adjectives & verbs common in Chinese `X不X` questions (爽不爽, 行不行, 卡不卡, 稳不稳...). */
+const PREDICATE_CHARS_FOR_BU = new Set([
+  '行', '爽', '好', '对', '要', '能', '会', '是', '准', '稳', '卡', '快', '慢', '贵', '累',
+  '冷', '热', '香', '甜', '辣', '咸', '酸', '苦', '臭', '痛', '疼', '痒', '饿', '渴', '困',
+  '美', '帅', '胖', '瘦', '值', '配', '算', '管', '怕', '信', '懂', '像', '够', '敢', '肯',
+  '愿', '想', '爱', '恨', '忙', '闲', '急', '吵', '挤', '脏', '重', '轻', '远', '近', '早',
+  '晚', '多', '少', '大', '小', '高', '低', '长', '短', '难', '易', '强', '弱', '深', '浅',
+  '亮', '暗', '新', '旧', '真', '假', '试', '买', '吃', '喝', '去', '来', '看', '写', '做',
+  '说', '玩', '打', '发', '改', '测', '加', '删', '换', '用', '开', '关', '成', '留', '走',
+  '跑', '飞', '坐', '站', '睡', '洗', '听', '问', '找', '查', '选', '点', '按', '切', '刷',
+]);
+
+/** Everyday action verbs natural in `X一X`, `X了X`, `X没X`, and `X来X去` (试/看/想/改/刷/测/聊...). */
+const REDUPLICABLE_ACTION_CHARS = new Set([
+  '试', '看', '想', '改', '测', '刷', '点', '聊', '说', '笑', '走', '跑', '跳', '飞', '找',
+  '翻', '切', '摸', '查', '问', '听', '写', '画', '读', '数', '算', '换', '调', '动', '摇',
+  '晃', '转', '拉', '推', '拖', '按', '敲', '拍', '打', '买', '卖', '吃', '喝', '玩', '逛',
+  '歇', '坐', '站', '躺', '睡', '洗', '擦', '扫', '穿', '戴', '拿', '放', '搬', '借', '还',
+  '送', '寄', '发', '收', '存', '删', '加', '减', '分', '合', '开', '关', '锁', '解', '拆',
+  '装', '修', '补', '做', '干', '搞', '弄', '整', '理', '排', '选', '挑', '比', '评', '验',
+  '核', '校', '对', '配', '接', '连', '断', '停', '等', '留', '退', '进', '出', '上', '下',
+  '过', '回', '来', '去', '学', '练', '背', '记', '忘', '猜', '追', '逃', '躲', '藏', '帮',
+  '带', '管', '绕', '折', '剪', '贴', '涂', '抹', '泡', '冲', '倒', '唱', '弹', '吹', '演',
+  '用', '读', '念', '讲', '谈', '闻', '尝', '咬', '嚼', '咽', '吹', '吸', '吐', '睁', '闭',
+]);
+
+/** Common classifiers / nouns natural in `一A一A` (一步一步, 一个一个, 一次一次, 一点一点...). */
+const ONE_A_ONE_A_CLASSIFIERS = new Set([
+  '步', '个', '次', '天', '句', '点', '行', '字', '词', '条', '段', '项', '种', '套', '份',
+  '张', '页', '块', '组', '排', '列', '遍', '下', '件', '位', '声', '口', '眼', '轮', '批',
+  '波', '场', '回', '年', '月', '日', '周', '层', '圈', '滴', '粒', '颗', '根', '支', '本',
+  '片', '把', '家', '户', '座', '辆', '架', '艘', '台', '首', '篇', '封', '顿', '趟',
+]);
 
 export interface ClauseInitialSegmentSnapshot {
   raw: string;

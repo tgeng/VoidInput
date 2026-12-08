@@ -204,9 +204,11 @@ const EXACT_BIGRAM_BONUS: Record<string, number> = {
   '基础|之上': 3.0,
   '之上|再': 2.4,
   '之上|加上': 2.4,
+  '怎么|回事': 3.4,
+  '是|怎么回事': 3.0,
 };
 
-const DEGREE_ADVERBS = new Set(['很', '太', '更', '最', '挺', '蛮', '超', '极', '非常', '比较', '十分', '相当', '特别', '有点', '稍微', '不够']);
+const DEGREE_ADVERBS = new Set(['很', '太', '更', '最', '越', '挺', '蛮', '超', '极', '非常', '比较', '十分', '相当', '特别', '有点', '稍微', '不够']);
 const ADJ_AFTER_DEGREE = new Set(['高', '低', '大', '小', '多', '少', '快', '慢', '好', '坏', '准', '暗', '亮', '长', '短', '难', '易', '强', '弱', '清', '明', '重', '轻', '贵', '新', '旧', '近', '远', '早', '晚', '深', '浅', '稳', '顺', '卡']);
 
 const CLASSIFIER_TRIGGERS = new Set(['一', '两', '三', '四', '五', '几', '每', '这', '那', '哪', '某', '另', '整', '半', '全']);
@@ -251,7 +253,7 @@ export function scoreChineseBigram(prevText: string, nextText: string): number {
   // 3. Productive grammatical patterns
   if (DEGREE_ADVERBS.has(prevText) || DEGREE_ADVERBS.has(prevLast)) {
     if (nextText.length === 1 && ADJ_AFTER_DEGREE.has(nextText)) {
-      bonus += 1.6;
+      bonus += 2.2;
     }
   }
 

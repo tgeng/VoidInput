@@ -561,4 +561,52 @@ describe('EnglishSpellChecker, JointDecoder & renderSegmentsWithSpans', () => {
     expect(demotedFreq).toBe(false);
     expect(ulex.getUnigramBoost('frec', '高频词')).toBe(freqBoostBefore);
   });
+
+  it('natively decodes productive Chinese constructions (X不X, X不XY, X没X/XY, X一X, X了X, X来X去, AABB, ABAB, 一A一A) and fixes 太低 / 怎么回事', () => {
+    const cases: Array<[string, string]> = [
+      // Fixes for 太低 (not 泰迪) and 怎么回事 (not 怎么会是)
+      ['pblvtddidehx', '频率太低的话'],
+      ['uizfmehvui', '是怎么回事'],
+      // X不X (A-not-A)
+      ['xkbuxk', '行不行'],
+      ['ulbuul', '爽不爽'],
+      ['vegeuurufaulbuul', '这个输入法爽不爽'],
+      // X不XY (离合词 & 双音节正反问句)
+      ['kdbukdhv', '开不开会'],
+      ['nijbwjkdbukdhvaa', '你今晚开不开会啊'],
+      ['pcbupcbu', '跑不跑步'],
+      ['mktmzcuhpcbupcbu', '明天早上跑不跑步'],
+      ['xibuxihr', '喜不喜欢'],
+      ['kebukeyi', '可不可以'],
+      ['vibuvidc', '知不知道'],
+      ['fhbufhbm', '方不方便'],
+      ['qkbuqkiu', '清不清楚'],
+      // X没X & X没XY
+      ['yzmwyz', '有没有'],
+      ['iimwiifj', '吃没吃饭'],
+      ['kdmwkdhv', '开没开会'],
+      // X了X & X来X去
+      ['uileui', '试了试'],
+      ['gdldgdqu', '改来改去'],
+      ['xlldxlqu', '想来想去'],
+      // AABB & ABAB & 一A一A
+      ['gcgcxkxk', '高高兴兴'],
+      ['qkqkiuiu', '清清楚楚'],
+      ['rfrfvfvf', '认认真真'],
+      ['ceuiceui', '测试测试'],
+      ['kclvkclv', '考虑考虑'],
+      ['yibuyibu', '一步一步'],
+      ['yigeyige', '一个一个'],
+    ];
+
+    for (const [raw, expected] of cases) {
+      const segs = decoder.decodeClause(tokenize(raw));
+      expect(renderSegmentsWithSpans(segs, true).text, raw).toBe(expected);
+    }
+
+    // pcbupcbu keeps 跑步跑步 as an alternative behind 跑不跑步 so OpenJev/user can still pick it
+    const pcSegs = decoder.decodeClause(tokenize('pcbupcbu'));
+    expect(pcSegs[0].text).toBe('跑不跑步');
+    expect(pcSegs[0].alternatives).toContain('跑步跑步');
+  });
 });
