@@ -1119,4 +1119,89 @@ describe('Background Service Worker message & command handlers', () => {
     await handleCommand('_execute_toggle');
     expect(sendMessage).toHaveBeenCalledWith(1, { type: 'TOGGLE_TAB_IME_STATE' });
   });
+
+  it('extracts tail recentContext & topHotwords from real 21-level ChatGPT footer + sibling <main> DOM topology', () => {
+    const oldNoise = '早期历史对话关于天气和早餐安排。'.repeat(40);
+    // Exact nesting depth measured live on chatgpt.com: form at depth 7, footer at depth 18, <main> sibling at depth 21
+    const wrap = (inner: string, n: number): string =>
+      n <= 0 ? inner : `<div>${wrap(inner, n - 1)}</div>`;
+    const composerInsideFooter = wrap(
+      `<footer>${wrap(`<form>${wrap('<textarea id="mobile-composer-prompt" aria-label="Chat with ChatGPT"></textarea>', 6)}</form>`, 10)}</footer>`,
+      2
+    );
+    const html = `
+      <!doctype html>
+      <html>
+        <head><title>ChatGPT · 技术架构讨论</title></head>
+        <body>
+          <div id="web-mobile-root">
+            <div><div><div>
+              <main>
+                <div class="thread-container">
+                  <article data-testid="conversation-turn-1"><p>${oldNoise}</p></article>
+                  <article data-testid="conversation-turn-2">
+                    <p>刚刚我们把 <code>LangGraph</code> 和 <code>OpenJev</code> 接入了忘筌输入法，接下来可以试试量子纠缠态和 DeepSeek 的对比。</p>
+                  </article>
+                </div>
+              </main>
+              ${composerInsideFooter}
+            </div></div></div>
+          </div>
+        </body>
+      </html>
+    `;
+    const doc = makeDoc(html, 'https://chatgpt.com/c/demo');
+    const composer = doc.getElementById('mobile-composer-prompt');
+    const bundle = extractWebpageContext(doc, composer, ['忘筌']);
+
+    // Tail-first traversal grabs the LATEST reply rather than the oldest turn
+    expect(bundle.recentContext).toContain('LangGraph');
+    expect(bundle.recentContext).toContain('OpenJev');
+    expect(bundle.recentContext).toContain('量子纠缠态');
+    expect(bundle.recentContext).toContain('DeepSeek');
+    // Both Chinese & English proper nouns appear in topHotwords & Layer 1 maps
+    expect(bundle.topHotwords).toContain('忘筌');
+    expect(bundle.topHotwords?.some((w) => w === 'LangGraph' || w === 'OpenJev' || w === 'DeepSeek')).toBe(true);
+    expect(bundle.enMap['langgraph']).toBe('LangGraph');
+    expect(bundle.enMap['deepseek']).toBe('DeepSeek');
+    expect(Object.values(bundle.zhMap).flat()).toContain('忘筌');
+
+    // OpenJev Pass 1, Pass 2, and LLM prompt all include Keywords & Context lines
+    const req = makeRequest(
+      [
+        { id: 's0', raw: 'womf', text: '我们', alternatives: ['我们'], uncertain: false, userLocked: false, lang: 'zh' },
+        { id: 's1', raw: 'whqr', text: '王权', alternatives: ['王权', '忘筌'], uncertain: true, userLocked: false, lang: 'zh' },
+      ],
+      {
+        pageSummary: bundle.pageSummary,
+        recentContext: bundle.recentContext,
+        hotwords: bundle.topHotwords,
+        spanCandidates: [
+          {
+            spanId: 'span:0..1',
+            startSegIndex: 0,
+            endSegIndex: 1,
+            raw: 'womfwhqr',
+            currentText: '我们王权',
+            alternatives: ['我们王权', '我们忘筌'],
+          },
+        ],
+      }
+    );
+
+    const pass2Payload = buildOpenJevRequest(req, 'qwen2.5-0.5b', true);
+    expect(pass2Payload?.state).toContain('Keywords:');
+    expect(pass2Payload?.state).toContain('忘筌');
+    expect(pass2Payload?.state).toContain('Context:');
+    expect(pass2Payload?.state).toContain('LangGraph');
+
+    const pass1Payload = buildOpenJevSpanRequest(req, 'qwen2.5-0.5b');
+    expect(pass1Payload?.state).toContain('Keywords:');
+    expect(pass1Payload?.state).toContain('Context:');
+    expect(pass1Payload?.state).toContain('DeepSeek');
+
+    const llmPrompt = buildRescorePrompt(req);
+    expect(llmPrompt).toContain('Keywords:');
+    expect(llmPrompt).toContain('Context:');
+  });
 });

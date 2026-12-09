@@ -1216,8 +1216,11 @@ export class VoidInputController {
       return this.activeClause;
     }
 
-    // Caret moved elsewhere: finalize previous clause and open fresh clause at caret
+    // Caret moved elsewhere: finalize previous clause and open fresh clause at caret.
+    // Refresh webpage context lazily (4s cooldown, idle callback) so new chat replies
+    // arriving without blur immediately feed hotwords & recentContext to Layer 1 & Layer 2.
     this.commitActiveClause();
+    this.scheduleWebpageContextRefresh(el);
     const normBefore = pos.text.slice(0, pos.caretOffset).replace(/\u00A0/g, ' ');
     const matchedPendingSwitch =
       this.pendingEnglishSwitch !== null &&
@@ -1787,8 +1790,13 @@ export class VoidInputController {
     const pos = this.editorAdapter.getTextAndCaret(clause.element);
     if (pos && !this.ensureClauseSyncedWithDom(clause, pos.text)) return;
 
+    // Keep Layer 2 context fresh for long-lived focused chat composers (respects 4s cooldown)
+    if (Date.now() - this.lastContextRefreshAt >= CONTEXT_REFRESH_COOLDOWN_MS) {
+      this.refreshWebpageContextNow(clause.element);
+    }
+
     const leftContext = pos
-      ? pos.text.slice(Math.max(0, clause.anchorOffset - 120), clause.anchorOffset)
+      ? pos.text.slice(Math.max(0, clause.anchorOffset - 220), clause.anchorOffset)
       : '';
 
     const openjevLikelyActive =
@@ -1806,6 +1814,10 @@ export class VoidInputController {
       pageSummary: this.hotwords.pageSummary,
       domainKind: this.hotwords.domainKind,
       leftContext,
+      ...(this.hotwords.recentContext ? { recentContext: this.hotwords.recentContext } : {}),
+      ...(this.hotwords.topHotwords && this.hotwords.topHotwords.length > 0
+        ? { hotwords: this.hotwords.topHotwords }
+        : {}),
       segments: clause.segments.map((s) => ({
         id: s.id,
         raw: s.raw,

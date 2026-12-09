@@ -960,4 +960,69 @@ describe('VoidInputController end-to-end integration', () => {
 
     expect(input.value).toBe('这个词，那么我们');
   });
+
+  it('refreshes webpage context across multi-turn chat replies without blurring input and forwards proper nouns to OpenJev', async () => {
+    controller.destroy();
+    document.body.innerHTML = `
+      <main>
+        <div id="chat-feed">
+          <article class="msg">第一轮：你好</article>
+        </div>
+        <div class="footer-wrap"><div class="composer-box"><div class="inner">
+          <textarea id="chat-input" aria-label="Ask AI"></textarea>
+        </div></div></div>
+      </main>
+    `;
+
+    const receivedReqs: RescoreRequest[] = [];
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 10,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        receivedReqs.push(req);
+        return {
+          requestId: req.requestId,
+          backendUsed: 'openjev',
+          latencyMs: 5,
+          patches: [],
+        };
+      },
+    });
+    await controller.init();
+
+    const ta = document.getElementById('chat-input') as HTMLTextAreaElement;
+    ta.focus();
+    ta.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // Simulate a brand-new AI reply arriving in the chat feed while focus stays in textarea!
+    const feed = document.getElementById('chat-feed')!;
+    const reply = document.createElement('article');
+    reply.className = 'msg';
+    reply.innerHTML = '刚刚完成了 <code>LangGraph</code> 架构迁移，现在测试忘筌双拼效果。';
+    feed.appendChild(reply);
+
+    // Expire the 4s cooldown by advancing lastContextRefreshAt indirectly via settings or Date.now spy
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6000);
+    try {
+      typeString(ta, 'womfys langgraph');
+      for (let attempt = 0; attempt < 20 && receivedReqs.length === 0; attempt++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    expect(receivedReqs.length).toBeGreaterThanOrEqual(1);
+    const lastReq = receivedReqs[receivedReqs.length - 1];
+    expect(lastReq.recentContext).toContain('LangGraph');
+    expect(lastReq.recentContext).toContain('忘筌');
+    expect(lastReq.hotwords?.includes('LangGraph')).toBe(true);
+  });
 });

@@ -125,12 +125,13 @@ class OpenJevEngine:
         default_mode: str = "logprob",
         temperature: float = 1.0,
         n_threads: int = 1,
-        n_ctx: int = 384,
+        n_ctx: int = 1024,
     ) -> None:
         self.model_path = model_path
         self.model_name = model_name
         self.default_mode = default_mode
         self.temperature = temperature
+        self.n_ctx = n_ctx
         self.lock = threading.Lock()
         self.llm = Llama(
             model_path=model_path,
@@ -166,6 +167,37 @@ class OpenJevEngine:
         chosen = rows[np.arange(len(targets)), targets]
         return float(np.sum(chosen - lse))
 
+    def _build_shared_context_prefix(self, state: str) -> str:
+        """Extract Page, Keywords (proper nouns), and recent Context from `state` into a compact shared KV prefix."""
+        page_summary = ""
+        keywords = ""
+        recent_ctx = ""
+        for line in state.splitlines():
+            if line.startswith("Page(") and ":" in line and not page_summary:
+                val = line.split(":", 1)[1].strip()
+                if val and val != "(none)":
+                    page_summary = val[:140]
+            elif line.startswith("Keywords:") and not keywords:
+                val = line.split(":", 1)[1].strip()
+                if val:
+                    keywords = val[:220]
+            elif line.startswith("Context:") and not recent_ctx:
+                val = line.split(":", 1)[1].strip()
+                if val:
+                    recent_ctx = val[-340:]
+
+        header_lines: List[str] = []
+        if page_summary:
+            header_lines.append(f"[页面: {page_summary}]")
+        if keywords:
+            header_lines.append(f"[专有名词: {keywords}]")
+        if recent_ctx:
+            header_lines.append(f"[上文: {recent_ctx}]")
+
+        if header_lines:
+            return "\n".join(header_lines) + "\n用户输入："
+        return "用户输入："
+
     def score_choice_logprob(
         self,
         state: str,
@@ -184,21 +216,24 @@ class OpenJevEngine:
         prefix = (q.prefix or "").rstrip()
         suffix = (q.suffix or "").lstrip()
 
-        # Lightweight framing prefix ensures even clause-initial tokens have a valid BOS/context
-        page_hint = ""
-        for line in state.splitlines():
-            if line.startswith("Page(") and ":" in line:
-                summary = line.split(":", 1)[1].strip()
-                if summary and summary != "(none)":
-                    page_hint = f"[{summary[:60]}]\n"
-                break
+        # Build shared context prefix (evaluated ONCE in KV cache across all candidates!)
+        base_prefix_text = self._build_shared_context_prefix(state)
+        max_tokens = max(128, self.n_ctx - 8)
 
-        base_prefix_text = f"{page_hint}用户输入："
-        tokenized_opts: List[List[int]] = []
-        for opt in options:
-            sentence = join_with_natural_space(prefix, opt, suffix)
-            full_text = f"{base_prefix_text}{sentence}"
-            tokenized_opts.append(self.llm.tokenize(full_text.encode("utf-8"), add_bos=True))
+        def tokenize_all(prefix_header: str) -> List[List[int]]:
+            out: List[List[int]] = []
+            for opt in options:
+                sentence = join_with_natural_space(prefix, opt, suffix)
+                full_text = f"{prefix_header}{sentence}"
+                out.append(self.llm.tokenize(full_text.encode("utf-8"), add_bos=True))
+            return out
+
+        tokenized_opts = tokenize_all(base_prefix_text)
+        # Safety clamp: if an unusually long input approaches n_ctx, gracefully drop header context
+        if max(len(t) for t in tokenized_opts) > max_tokens:
+            tokenized_opts = tokenize_all("用户输入：")
+        if max(len(t) for t in tokenized_opts) > max_tokens:
+            tokenized_opts = [t[-max_tokens:] for t in tokenized_opts]
 
         # Find exact longest common token prefix across all candidate sentences
         common_len = min(len(t) for t in tokenized_opts)
@@ -383,18 +418,20 @@ def main() -> None:
     parser.add_argument("--mode", choices=["logprob", "direct_letter"], default="logprob")
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--threads", type=int, default=default_threads)
+    parser.add_argument("--n-ctx", type=int, default=1024)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
 
     model_path, model_name = resolve_model_path(args)
-    print(f"[OpenJev] Loading {model_name} (mode={args.mode}, threads={args.threads})...", flush=True)
+    print(f"[OpenJev] Loading {model_name} (mode={args.mode}, threads={args.threads}, n_ctx={args.n_ctx})...", flush=True)
     engine = OpenJevEngine(
         model_path=model_path,
         model_name=model_name,
         default_mode=args.mode,
         temperature=args.temperature,
         n_threads=args.threads,
+        n_ctx=args.n_ctx,
     )
     print(f"[OpenJev] Ready on http://{args.host}:{args.port} (/v1/systemone, /health)", flush=True)
     app = create_app(engine)

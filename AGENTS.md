@@ -17,7 +17,7 @@
 npm install
 npm run build        # 生成词典 + PNG 图标 + esbuild 打包至 dist/
 npm run typecheck    # tsc --noEmit（要求 0 errors）
-npm test             # vitest run（当前 7 个测试文件共 116 项测试）
+npm test             # vitest run（当前 7 个测试文件共 118 项测试）
 npm run eval:en      # 纯英文与 typo E2E 击键基准评估（95 条场景 + 8 条 Backspace）
 npm run eval:mixed   # 中英混输与小鹤连打 E2E 基准评估（59 条场景 + 6 条 Backspace）
 npm run eval:coding  # 数字/小数点/括号/反引号与 Coding 场景 E2E 评估（32 条场景）

@@ -10,10 +10,44 @@ import { getAmbiguousSegments } from './prompt';
 
 const MAX_OPENJEV_OPTIONS = 8;
 const MAX_OPENJEV_SLOTS = 10;
-const MAX_STATE_SUMMARY_LEN = 180;
-const MAX_STATE_LEFT_LEN = 80;
+const MAX_STATE_SUMMARY_LEN = 200;
+const MAX_STATE_LEFT_LEN = 180;
+const MAX_STATE_CONTEXT_LEN = 360;
+const MAX_STATE_HOTWORDS = 24;
 const CJK_RE = /[\u4e00-\u9fff]/;
 const ASCII_WORD_RE = /^[A-Za-z0-9_.-]+$/;
+
+function formatOpenJevState(req: RescoreRequest, sentenceLine: string): { state: string; left: string } {
+  const summary = (req.pageSummary || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_STATE_SUMMARY_LEN);
+  const leftRaw = (req.leftContext || '').replace(/\s+/g, ' ').trim();
+  const left =
+    leftRaw.length > MAX_STATE_LEFT_LEN
+      ? leftRaw.slice(-MAX_STATE_LEFT_LEN).trimStart()
+      : leftRaw;
+  const ctxRaw = (req.recentContext || '').replace(/\s+/g, ' ').trim();
+  const recentCtx =
+    ctxRaw.length > MAX_STATE_CONTEXT_LEN
+      ? ctxRaw.slice(-MAX_STATE_CONTEXT_LEN).trimStart()
+      : ctxRaw;
+  const keywords = Array.isArray(req.hotwords)
+    ? Array.from(new Set(req.hotwords.map((w) => w.trim()).filter(Boolean)))
+        .slice(0, MAX_STATE_HOTWORDS)
+        .join(', ')
+    : '';
+
+  const stateLines = [
+    summary ? `Page(${req.domainKind}): ${summary}` : `Page(${req.domainKind})`,
+    keywords ? `Keywords: ${keywords}` : '',
+    recentCtx ? `Context: ${recentCtx}` : '',
+    left ? `Left: ${left}` : '',
+    `Sentence: ${sentenceLine}`,
+  ].filter(Boolean);
+
+  return { state: stateLines.join('\n'), left };
+}
 
 export interface OpenJevChoiceQuestion {
   type: 'choice';
@@ -182,27 +216,12 @@ export function buildOpenJevRequest(
   const slots = getOpenJevTargetSlots(req, broadenToMultiAlt);
   if (slots.length === 0) return null;
 
-  const summary = (req.pageSummary || '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, MAX_STATE_SUMMARY_LEN);
-  const leftRaw = (req.leftContext || '').replace(/\s+/g, ' ').trim();
-  const left =
-    leftRaw.length > MAX_STATE_LEFT_LEN
-      ? leftRaw.slice(-MAX_STATE_LEFT_LEN).trimStart()
-      : leftRaw;
-
   const slotIdSet = new Set(slots.map((s) => s.seg.id));
   const renderedStateParts = req.segments.map((seg) =>
     slotIdSet.has(seg.id) ? `[${seg.id}]` : seg.text
   );
   const sentenceWithPlaceholders = joinSegmentsNatural(renderedStateParts);
-
-  const stateLines = [
-    summary ? `Page(${req.domainKind}): ${summary}` : `Page(${req.domainKind})`,
-    left ? `Left: ${left}` : '',
-    `Sentence: ${sentenceWithPlaceholders}`,
-  ].filter(Boolean);
+  const { state, left } = formatOpenJevState(req, sentenceWithPlaceholders);
 
   const questions: Record<string, OpenJevChoiceQuestion> = {};
   for (const { seg, index, options } of slots) {
@@ -230,7 +249,7 @@ export function buildOpenJevRequest(
 
   return {
     model,
-    state: stateLines.join('\n'),
+    state,
     questions,
   };
 }
@@ -359,22 +378,8 @@ export function buildOpenJevSpanRequest(
   }
   if (validSpans.length === 0) return null;
 
-  const summary = (req.pageSummary || '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, MAX_STATE_SUMMARY_LEN);
-  const leftRaw = (req.leftContext || '').replace(/\s+/g, ' ').trim();
-  const left =
-    leftRaw.length > MAX_STATE_LEFT_LEN
-      ? leftRaw.slice(-MAX_STATE_LEFT_LEN).trimStart()
-      : leftRaw;
-
   const sentenceFull = joinSegmentsNatural(req.segments.map((s) => s.text));
-  const stateLines = [
-    summary ? `Page(${req.domainKind}): ${summary}` : `Page(${req.domainKind})`,
-    left ? `Left: ${left}` : '',
-    `Sentence: ${sentenceFull}`,
-  ].filter(Boolean);
+  const { state, left } = formatOpenJevState(req, sentenceFull);
 
   const questions: Record<string, OpenJevChoiceQuestion> = {};
   for (const sp of validSpans) {
@@ -409,7 +414,7 @@ export function buildOpenJevSpanRequest(
 
   return {
     model,
-    state: stateLines.join('\n'),
+    state,
     questions,
   };
 }

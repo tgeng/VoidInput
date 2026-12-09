@@ -263,6 +263,64 @@ function collectVisibleText(
   return parts.join(' ').slice(0, maxChars).trim();
 }
 
+/**
+ * Collect the MOST RECENT (tail) visible text inside an element via reverse-order DFS
+ * (bottom-to-top, right-to-left), returning chunks in natural reading order.
+ * Ideal for chat message lists / long document sections right above the input composer.
+ */
+function collectTailVisibleText(
+  root: Element,
+  maxChars: number,
+  excludeEl?: Element | null
+): string {
+  if (isHiddenOrSkippedElement(root) || (excludeEl && root === excludeEl)) return '';
+
+  const partsRev: string[] = [];
+  let length = 0;
+  let visited = 0;
+
+  const doc = root.ownerDocument;
+  const NodeCtor = doc.defaultView?.Node;
+  const TEXT_NODE = NodeCtor?.TEXT_NODE ?? 3;
+  const ELEMENT_NODE = NodeCtor?.ELEMENT_NODE ?? 1;
+
+  const stack: Node[] = [root];
+  while (stack.length > 0 && length < maxChars && visited < MAX_FALLBACK_NODES) {
+    const node = stack.pop()!;
+    visited++;
+
+    if (node.nodeType === TEXT_NODE) {
+      const text = node.textContent?.replace(/\s+/g, ' ').trim();
+      if (text) {
+        partsRev.push(text);
+        length += text.length + 1;
+      }
+      continue;
+    }
+
+    if (node.nodeType === ELEMENT_NODE) {
+      const el = node as Element;
+      if (
+        isHiddenOrSkippedElement(el) ||
+        (excludeEl && el === excludeEl) ||
+        el.tagName === 'TEXTAREA' ||
+        el.getAttribute('contenteditable') === 'true'
+      ) {
+        continue;
+      }
+      // Push children in forward order so stack.pop() visits LAST children (newest messages) first!
+      const children = el.childNodes;
+      for (let i = 0; i < children.length; i++) {
+        stack.push(children[i]);
+      }
+    }
+  }
+
+  partsRev.reverse();
+  const joined = partsRev.join(' ').trim();
+  return joined.length > maxChars ? joined.slice(-maxChars).trimStart() : joined;
+}
+
 function normalizeWhitespace(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
@@ -270,32 +328,29 @@ function normalizeWhitespace(text: string): string {
 function collectNearbyText(activeEl: Element | null, maxChars: number): string {
   if (!activeEl || isSensitiveInput(activeEl)) return '';
 
-  const chunks: string[] = [];
+  const prevChunksRev: string[] = [];
+  const nextChunks: string[] = [];
   let total = 0;
 
   // Include non-sensitive aria-label/placeholder hints (e.g. "Reply to Alice").
   const label = activeEl.getAttribute('aria-label') || activeEl.getAttribute('placeholder');
-  if (label) {
-    const cleanLabel = normalizeWhitespace(label);
-    if (cleanLabel && cleanLabel.length <= 120) {
-      chunks.push(cleanLabel);
-      total += cleanLabel.length + 1;
-    }
-  }
+  const labelChunk = label && normalizeWhitespace(label).length <= 120 ? normalizeWhitespace(label) : '';
 
   let current: Element | null = activeEl;
-  for (let depth = 0; depth < 4 && current && total < maxChars; depth++) {
+  // Walk up to 28 ancestor levels (real SPAs like Duck.ai need depth 9; ChatGPT needs depth 21!)
+  for (let depth = 0; depth < 28 && current && total < maxChars; depth++) {
     const parent: Element | null = current.parentElement;
-    if (!parent || parent.tagName === 'BODY' || parent.tagName === 'HTML') break;
-    if (isHiddenOrSkippedElement(parent)) break;
+    if (!parent || parent.tagName === 'HTML') break;
+    if (parent.tagName !== 'BODY' && isHiddenOrSkippedElement(parent)) break;
 
     let siblingCount = 0;
     let prev = current.previousElementSibling;
     while (prev && siblingCount < MAX_NEARBY_SIBLINGS && total < maxChars) {
       if (!isHiddenOrSkippedElement(prev)) {
-        const text = collectVisibleText(prev, 240);
+        const budget = Math.min(800, maxChars - total);
+        const text = collectTailVisibleText(prev, budget, activeEl);
         if (text) {
-          chunks.push(text);
+          prevChunksRev.push(text);
           total += text.length + 1;
         }
       }
@@ -305,11 +360,11 @@ function collectNearbyText(activeEl: Element | null, maxChars: number): string {
 
     let next = current.nextElementSibling;
     let nextCount = 0;
-    while (next && nextCount < 4 && total < maxChars) {
+    while (next && nextCount < 3 && total < maxChars) {
       if (!isHiddenOrSkippedElement(next)) {
-        const text = collectVisibleText(next, 180);
+        const text = collectVisibleText(next, Math.min(160, maxChars - total), activeEl);
         if (text) {
-          chunks.push(text);
+          nextChunks.push(text);
           total += text.length + 1;
         }
       }
@@ -317,10 +372,34 @@ function collectNearbyText(activeEl: Element | null, maxChars: number): string {
       nextCount++;
     }
 
+    if (parent.tagName === 'BODY') break;
     current = parent;
   }
 
-  return chunks.join(' ').slice(0, maxChars).trim();
+  // Fallback for portal-mounted composers (or footer composers outside <main>):
+  // directly read the tail of <main>, [role="main"], or [role="log"] when sibling walk was sparse.
+  if (total < 300 && activeEl.ownerDocument?.querySelector) {
+    const landmark = activeEl.ownerDocument.querySelector(
+      '[role="log"], main, [role="main"]'
+    );
+    if (landmark && !landmark.contains(activeEl) && !isHiddenOrSkippedElement(landmark)) {
+      const text = collectTailVisibleText(landmark, Math.min(800, maxChars - total), activeEl);
+      if (text) {
+        prevChunksRev.push(text);
+        total += text.length + 1;
+      }
+    }
+  }
+
+  // Reorder preceding chunks chronologically (older -> newest right before activeEl)
+  prevChunksRev.reverse();
+  const ordered = [
+    ...(labelChunk ? [labelChunk] : []),
+    ...prevChunksRev,
+    ...nextChunks,
+  ];
+  const joined = normalizeWhitespace(ordered.join(' '));
+  return joined.length > maxChars ? joined.slice(-maxChars).trimStart() : joined;
 }
 
 function shouldKeepEnglishToken(token: string, fromCodeOrMention: boolean): boolean {
@@ -545,9 +624,11 @@ export function extractWebpageContext(
     extractChineseTermsFromText(title, 5, zhScoreMap);
   }
 
-  // Prefer nearest landmark/main/dialog container when available so huge SPAs don't scan offscreen subtrees
+  // Prefer nearest main/dialog/article landmark (NEVER trap inside a tiny composer <form>!)
   const localRoot: ParentNode =
-    activeEl?.closest?.('main, article, [role="main"], [role="dialog"], section, form') ?? doc;
+    activeEl?.closest?.('main, [role="main"], [role="dialog"], article') ??
+    doc?.querySelector?.('main, [role="main"]') ??
+    doc;
 
   // 3. Main headings (h1, h2, h3) — always read at least first 3 headings before applying time budget
   const headings: string[] = [];
@@ -580,8 +661,8 @@ export function extractWebpageContext(
     }
   }
 
-  // 4. Nearby siblings / chat messages around activeEl (always bounded to 4 ancestor levels)
-  const nearbyText = collectNearbyText(activeEl, 1200);
+  // 4. Nearby siblings / recent chat messages around activeEl (up to 8 ancestor levels, tail-first!)
+  const nearbyText = collectNearbyText(activeEl, 1600);
   if (nearbyText) {
     addEnglishCandidates(nearbyText, false, enMap, enCountRef);
     extractChineseTermsFromText(nearbyText, 3, zhScoreMap);
@@ -635,7 +716,7 @@ export function extractWebpageContext(
   let bodySample = '';
   const gatheredLen = title.length + headings.join(' ').length + nearbyText.length;
   if (!isOverBudget() && gatheredLen < 400 && doc?.body) {
-    bodySample = collectVisibleText(
+    bodySample = collectTailVisibleText(
       doc.body,
       Math.min(1800, MAX_TEXT_BUDGET - gatheredLen),
       activeEl
@@ -676,10 +757,64 @@ export function extractWebpageContext(
 
   const pageSummary = buildPageSummary(domainKind, title, headings, nearbyText, bodySample);
 
+  // Recent surrounding conversation/document text (tail 480 chars) for OpenJev shared-KV context
+  const rawRecent = normalizeWhitespace(nearbyText || bodySample);
+  const recentContext =
+    rawRecent.length > 480 ? rawRecent.slice(-480).trimStart() : rawRecent;
+
+  // Compact top ~24 Chinese & English proper nouns / entities for Layer 2 LLM conditioning
+  const topHotwords: string[] = [];
+  const seenHw = new Set<string>();
+  const pushHw = (term: string): void => {
+    const clean = term.trim();
+    if (!clean || clean.length < 2 || clean.length > 32) return;
+    const key = clean.toLowerCase();
+    if (seenHw.has(key)) return;
+    seenHw.add(key);
+    topHotwords.push(clean);
+  };
+
+  // Priority 1: explicit custom hotwords
+  for (const rawWord of customHotwords) {
+    pushHw(rawWord);
+    if (topHotwords.length >= 24) break;
+  }
+
+  // Priority 2: highest-scored Chinese proper nouns/terms (prefer 2..6 char non-substrings)
+  const zhQuota = Math.min(12, 24 - topHotwords.length);
+  let zhAdded = 0;
+  for (const [term] of sortedZhTerms) {
+    if (zhAdded >= zhQuota) break;
+    if (term.length < 2 || term.length > 6) continue;
+    // Skip short 2-char substring if a longer superstring already made topHotwords
+    if (term.length === 2 && topHotwords.some((w) => w.length > 2 && w.includes(term))) {
+      continue;
+    }
+    pushHw(term);
+    zhAdded++;
+  }
+
+  // Priority 3: English proper nouns / CamelCase / acronyms (prefer those appearing in recentContext or title/headings)
+  const enContextCorpus = `${title} ${headings.join(' ')} ${recentContext}`.toLowerCase();
+  const enEntries = Object.values(enMap).sort((a, b) => {
+    const aInRecent = enContextCorpus.includes(a.toLowerCase()) ? 1 : 0;
+    const bInRecent = enContextCorpus.includes(b.toLowerCase()) ? 1 : 0;
+    if (aInRecent !== bInRecent) return bInRecent - aInRecent;
+    const aRich = /[A-Z]/.test(a) ? 1 : 0;
+    const bRich = /[A-Z]/.test(b) ? 1 : 0;
+    return bRich - aRich || b.length - a.length;
+  });
+  for (const enTerm of enEntries) {
+    if (topHotwords.length >= 24) break;
+    pushHw(enTerm);
+  }
+
   return {
     zhMap,
     enMap,
     pageSummary,
+    recentContext,
+    topHotwords,
     domainKind,
     extractedAt: Date.now(),
   };

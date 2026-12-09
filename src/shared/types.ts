@@ -86,6 +86,10 @@ export interface HotwordBundle {
   enMap: Record<string, string>;
   /** Compact webpage summary for Layer 2 SLM context */
   pageSummary: string;
+  /** Most recent surrounding conversation/document text directly above the active input */
+  recentContext?: string;
+  /** Top ranked Chinese & English proper nouns / domain entities visible on the page */
+  topHotwords?: string[];
   domainKind: DomainKind;
   extractedAt: number;
 }
@@ -144,6 +148,10 @@ export interface RescoreRequest {
   pageSummary: string;
   domainKind: DomainKind;
   leftContext: string;
+  /** Most recent surrounding page/chat text immediately preceding the active input */
+  recentContext?: string;
+  /** Top ranked Chinese & English proper nouns / entities extracted from the page */
+  hotwords?: string[];
   segments: RescoreSegmentInput[];
   /** Diverse N-best lattice spans for cross-boundary OpenJev re-segmentation (Pass 1) */
   spanCandidates?: RescoreSpanCandidate[];

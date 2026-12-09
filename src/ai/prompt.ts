@@ -1,7 +1,8 @@
 import type { RescorePatch, RescoreRequest, RescoreSegmentInput } from '../shared/types';
 
 const MAX_PROMPT_SUMMARY_LEN = 220;
-const MAX_PROMPT_LEFT_LEN = 80;
+const MAX_PROMPT_LEFT_LEN = 140;
+const MAX_PROMPT_CONTEXT_LEN = 320;
 const MAX_PROMPT_ALTS = 6;
 
 function uniqueAlternatives(seg: RescoreSegmentInput): string[] {
@@ -62,12 +63,26 @@ export function buildRescorePrompt(req: RescoreRequest): string {
       ? leftRaw.slice(-MAX_PROMPT_LEFT_LEN).trimStart()
       : leftRaw;
 
+  const ctxRaw = (req.recentContext || '').replace(/\s+/g, ' ').trim();
+  const recentCtx =
+    ctxRaw.length > MAX_PROMPT_CONTEXT_LEN
+      ? ctxRaw.slice(-MAX_PROMPT_CONTEXT_LEN).trimStart()
+      : ctxRaw;
+
+  const keywords = Array.isArray(req.hotwords)
+    ? Array.from(new Set(req.hotwords.map((w) => w.trim()).filter(Boolean)))
+        .slice(0, 20)
+        .join(', ')
+    : '';
+
   const sentence = formatSentenceWithSlots(req.segments);
 
   return [
     'Pick the best option for each [id: opt1 | opt2] slot in this mixed Chinese-English input.',
     'Use only exact options inside each slot. Return JSON only: {"patches":[{"segmentId":"id","newText":"option"}]}.',
     `Page(${req.domainKind}): ${summary || '(none)'}`,
+    ...(keywords ? [`Keywords: ${keywords}`] : []),
+    ...(recentCtx ? [`Context: ${recentCtx}`] : []),
     `Left: ${left || '(start)'}`,
     `Text: ${sentence}`,
   ].join('\n');
