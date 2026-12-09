@@ -82,9 +82,9 @@ jobs:
               --title "VoidInput Latest (main @ ${SHORT_SHA})" \
               --notes-file release-notes.md \
               --prerelease
-            gh release upload "$TAG" VoidInput-chrome-dist.zip --clobber
+            gh release upload "$TAG" VoidInput-chrome-dist.zip scripts/openjev-server.py --clobber
           else
-            gh release create "$TAG" VoidInput-chrome-dist.zip \
+            gh release create "$TAG" VoidInput-chrome-dist.zip scripts/openjev-server.py \
               --title "VoidInput Latest (main @ ${SHORT_SHA})" \
               --notes-file release-notes.md \
               --prerelease
@@ -99,9 +99,9 @@ jobs:
           cp VoidInput-chrome-dist.zip "VoidInput-${TAG}-chrome-dist.zip"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" VoidInput-chrome-dist.zip "VoidInput-${TAG}-chrome-dist.zip" --clobber
+            gh release upload "$TAG" VoidInput-chrome-dist.zip "VoidInput-${TAG}-chrome-dist.zip" scripts/openjev-server.py --clobber
           else
-            gh release create "$TAG" VoidInput-chrome-dist.zip "VoidInput-${TAG}-chrome-dist.zip" \
+            gh release create "$TAG" VoidInput-chrome-dist.zip "VoidInput-${TAG}-chrome-dist.zip" scripts/openjev-server.py \
               --title "忘筌 VoidInput ${TAG}" \
               --generate-notes
           fi
