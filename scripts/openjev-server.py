@@ -403,30 +403,52 @@ class OpenJevEngine(BaseOpenJevEngine):
             logits_all=True,
             verbose=False,
         )
+        self.n_ctx = int(self.llm.n_ctx())
         self._cached_tokens: List[int] = []
         self._init_readout_token_ids()
+
+    def _eval_llama_tokens(self, tokens: List[int]) -> None:
+        """Evaluate tokens padded to >= 8 and a multiple of 4 so ggml CPU kernels stay uniform."""
+        if not tokens:
+            return
+        n = len(tokens)
+        n_past = int(getattr(self.llm, "n_tokens", 0))
+        avail = max(n, self.n_ctx - n_past)
+        target = min(max(8, ((n + 3) // 4) * 4), avail)
+        n_batch = max(1, int(getattr(self.llm, "n_batch", 512)))
+        rem = target % n_batch
+        if n_batch >= 8 and n_batch % 4 == 0 and 0 < rem < 8:
+            bumped = target + ((8 - rem + 3) // 4) * 4
+            if bumped <= avail:
+                target = bumped
+        if target > n:
+            pad_tok = tokens[0]
+            tokens = tokens + [pad_tok] * (target - n)
+        self.llm.eval(tokens)
 
     def _tokenize(self, text: str, add_bos: bool = True) -> List[int]:
         return list(self.llm.tokenize(text.encode("utf-8"), add_bos=add_bos))
 
     def _eval_next_token_logits(self, tokens: List[int], token_ids: List[int]) -> List[float]:
+        if not tokens:
+            return [0.0] * len(token_ids)
         max_tokens = max(128, self.n_ctx - 8)
         if len(tokens) > max_tokens:
             tokens = tokens[-max_tokens:]
         self._cached_tokens = []
         self.llm.reset()
-        self.llm.eval(tokens)
+        self._eval_llama_tokens(tokens)
         self._cached_tokens = list(tokens)
         last_logits = self.llm.scores[len(tokens) - 1]
         return [float(last_logits[tid]) for tid in token_ids]
 
     def _sum_logprobs_vectorized(self, scores_mat: Any, tokens: List[int], start_pos: int) -> float:
-        """Vectorized float32 log-softmax over only the scored token positions."""
+        """Vectorized float64 log-softmax over only the scored token positions."""
         begin = max(1, start_pos)
         n = len(tokens)
         if begin >= n:
             return 0.0
-        rows = scores_mat[begin - 1 : n - 1].astype(np.float32, copy=False)
+        rows = scores_mat[begin - 1 : n - 1].astype(np.float64, copy=False)
         targets = np.asarray(tokens[begin:n], dtype=np.int64)
         max_vals = np.max(rows, axis=1, keepdims=True)
         lse = max_vals[:, 0] + np.log(np.sum(np.exp(rows - max_vals), axis=1))
@@ -452,15 +474,18 @@ class OpenJevEngine(BaseOpenJevEngine):
 
         if lcp == 0:
             raw_scores: List[float] = []
+            kv_tokens: List[int] = []
             for toks in tokenized_opts:
                 if len(toks) <= 1:
                     raw_scores.append(0.0)
                     continue
                 self._cached_tokens = []
                 self.llm.reset()
-                self.llm.eval(toks)
-                self._cached_tokens = list(toks)
+                inp = toks[:-1]
+                self._eval_llama_tokens(inp)
+                kv_tokens = list(inp)
                 raw_scores.append(self._sum_logprobs_vectorized(self.llm.scores, toks, 1))
+            self._cached_tokens = kv_tokens
             return self._format_choice_result(options, raw_scores, temperature)
 
         # Reuse longest matching KV prefix from previous question/request when available,
@@ -472,14 +497,14 @@ class OpenJevEngine(BaseOpenJevEngine):
         max_keep = min(len(prev_cached), lcp - 1)
         while keep < max_keep and prev_cached[keep] == shared_prefix[keep]:
             keep += 1
-        if keep > 0:
-            if keep < len(prev_cached):
-                self.llm._ctx.kv_cache_seq_rm(0, keep, -1)
+        if keep > 0 and self.llm._ctx.kv_cache_seq_rm(0, keep, -1) is not False:
+            # Always trim from `keep` onwards to drop any previous tail or GEMM padding cells.
             self.llm.n_tokens = keep
-            self.llm.eval(shared_prefix[keep:])
+            self._eval_llama_tokens(shared_prefix[keep:])
         else:
+            keep = 0
             self.llm.reset()
-            self.llm.eval(shared_prefix)
+            self._eval_llama_tokens(shared_prefix)
         # Save logit row at lcp-1 so we can score the first diverging token at index lcp
         prefix_last_logit = self.llm.scores[lcp - 1].copy()
 
@@ -490,16 +515,21 @@ class OpenJevEngine(BaseOpenJevEngine):
             if not tail:
                 raw_scores.append(0.0)
                 continue
-            # Truncate KV cache back to lcp (instant, zero recomputation of shared prefix!)
-            self.llm._ctx.kv_cache_seq_rm(0, lcp, -1)
-            self.llm.n_tokens = lcp
-            self.llm.eval(tail)
-            kv_tokens = toks
 
             # First diverging token scored against saved prefix_last_logit
             lp = log_softmax_at_index(prefix_last_logit, tail[0])
             # Remaining tail tokens scored against self.llm.scores[lcp .. len-2]
             if len(tail) > 1:
+                # Truncate KV cache back to lcp (instant, zero recomputation of shared prefix!)
+                inp = toks[:-1]
+                if self.llm._ctx.kv_cache_seq_rm(0, lcp, -1) is not False:
+                    self.llm.n_tokens = lcp
+                    self._eval_llama_tokens(tail[:-1])
+                else:
+                    self.llm.reset()
+                    self._cached_tokens = []
+                    self._eval_llama_tokens(inp)
+                kv_tokens = inp
                 lp += self._sum_logprobs_vectorized(self.llm.scores, toks, lcp + 1)
             raw_scores.append(lp)
 
@@ -546,6 +576,8 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
         return list(self.tokenizer.encode(text, add_special_tokens=add_bos))
 
     def _eval_next_token_logits(self, tokens: List[int], token_ids: List[int]) -> List[float]:
+        if not tokens:
+            return [0.0] * len(token_ids)
         mx = self._mx
         max_tokens = max(128, self.n_ctx - 8)
         if len(tokens) > max_tokens:
