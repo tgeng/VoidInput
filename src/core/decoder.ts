@@ -137,6 +137,45 @@ const HOTWORD_ZH_CHAR_SCORE = 16.8;
 const HOTWORD_ZH_PHRASE_SCORE = 15.8;
 
 const CJK_PUNCT_REGEX = /^[，。？！；：（）《》、]$/;
+const SYNTH_CJK_CHAR_RE = /^[\u4e00-\u9fff]$/;
+const SYNTH_ASCII_WORD_START_RE = /^[A-Za-z0-9]$/;
+const SYNTH_ASCII_CORE_RE = /^[A-Za-z0-9_]$/;
+const SYNTH_ASCII_GLUE_RE = /^[.'/-]$/;
+
+export function isAsciiWordCharAt(text: string, idx: number): boolean {
+  if (idx < 0 || idx >= text.length) return false;
+  const ch = text[idx];
+  if (SYNTH_ASCII_CORE_RE.test(ch)) return true;
+  return (
+    SYNTH_ASCII_GLUE_RE.test(ch) &&
+    idx > 0 &&
+    idx + 1 < text.length &&
+    SYNTH_ASCII_CORE_RE.test(text[idx - 1]) &&
+    SYNTH_ASCII_CORE_RE.test(text[idx + 1])
+  );
+}
+
+/**
+ * Look-Right-First editability check at `caretOffset`:
+ * returns `'zh'` for a CJK character at `caretOffset`, `'en'` when `caretOffset`
+ * begins a contiguous ASCII word token containing `[A-Za-z]`, or `null` otherwise
+ * (including pure numbers such as `3` or `2026`).
+ */
+export function getEditableRightTargetKind(
+  text: string,
+  caretOffset: number
+): 'zh' | 'en' | null {
+  if (caretOffset < 0 || caretOffset >= text.length) return null;
+  const norm = text.replace(/\u00A0/g, ' ');
+  const ch = norm[caretOffset];
+  if (SYNTH_CJK_CHAR_RE.test(ch)) return 'zh';
+  if (!SYNTH_ASCII_WORD_START_RE.test(ch)) return null;
+  let end = caretOffset + 1;
+  while (end < norm.length && isAsciiWordCharAt(norm, end)) {
+    end++;
+  }
+  return /[A-Za-z]/.test(norm.slice(caretOffset, end)) ? 'en' : null;
+}
 
 function clampConfidence(margin: number): number {
   const raw = 1 / (1 + Math.exp(-(margin - 1.0)));
@@ -908,6 +947,32 @@ export class JointDecoder {
     return [];
   }
 
+  private selectDiverseCompositionalPairs<
+    T extends { text: string; c1: string; c2: string },
+  >(sortedPairs: readonly T[], limit: number): T[] {
+    const selected: T[] = [];
+    const pickedTexts = new Set<string>();
+    const c1Counts = new Map<string, number>();
+    const c2Counts = new Map<string, number>();
+    for (const cp of sortedPairs) {
+      const cnt1 = c1Counts.get(cp.c1) ?? 0;
+      const cnt2 = c2Counts.get(cp.c2) ?? 0;
+      if (cnt1 >= 3 || cnt2 >= 3) continue;
+      c1Counts.set(cp.c1, cnt1 + 1);
+      c2Counts.set(cp.c2, cnt2 + 1);
+      pickedTexts.add(cp.text);
+      selected.push(cp);
+      if (selected.length >= limit) return selected;
+    }
+    for (const cp of sortedPairs) {
+      if (pickedTexts.has(cp.text)) continue;
+      pickedTexts.add(cp.text);
+      selected.push(cp);
+      if (selected.length >= limit) break;
+    }
+    return selected;
+  }
+
   private getCompositional2CharCandidates(
     lower4: string,
     exclude?: Set<string>,
@@ -918,7 +983,7 @@ export class JointDecoder {
     const syl2 = lower4.slice(2, 4);
     const c1List = this.getZhCharCandidates(syl1).slice(0, 14);
     const c2List = this.getZhCharCandidates(syl2).slice(0, 14);
-    const compPairs: Array<{ text: string; c1: string; score: number }> = [];
+    const compPairs: Array<{ text: string; c1: string; c2: string; score: number }> = [];
     const seenPairs = new Set<string>();
     const pushPair = (c1Text: string, c1Score: number, c2Text: string, c2Score: number): void => {
       const pair = c1Text + c2Text;
@@ -927,6 +992,7 @@ export class JointDecoder {
       compPairs.push({
         text: pair,
         c1: c1Text,
+        c2: c2Text,
         score: c1Score + c2Score + scoreChineseBigram(c1Text, c2Text) * 4.0,
       });
     };
@@ -947,24 +1013,7 @@ export class JointDecoder {
     }
 
     compPairs.sort((x, y) => y.score - x.score);
-    const results: string[] = [];
-    const seen = new Set<string>();
-    const c1Counts = new Map<string, number>();
-    for (const cp of compPairs) {
-      const cnt = c1Counts.get(cp.c1) ?? 0;
-      if (cnt >= 3) continue;
-      c1Counts.set(cp.c1, cnt + 1);
-      seen.add(cp.text);
-      results.push(cp.text);
-      if (results.length >= limit) return results;
-    }
-    for (const cp of compPairs) {
-      if (seen.has(cp.text)) continue;
-      seen.add(cp.text);
-      results.push(cp.text);
-      if (results.length >= limit) break;
-    }
-    return results;
+    return this.selectDiverseCompositionalPairs(compPairs, limit).map((cp) => cp.text);
   }
 
   private solveChineseHypothesis(
@@ -3729,9 +3778,10 @@ export class JointDecoder {
   }
 
   /**
-   * Build Slot-Machine (老虎机) reel candidates anchored directly to the unit before the caret:
-   * - **Chinese (`targetMode = 'char'`)**: Targets ONLY the 1 Chinese character immediately before
-   *   the caret! Upper Wing (`↑`) offers English/raw escape options; Center is that 1 character;
+   * Build Slot-Machine (老虎机) reel candidates anchored directly to the targeted unit:
+   * - **Chinese (`targetMode = 'char'`)**: Targets ONLY the 1 Chinese character at
+   *   `charOffsetInSeg` (when `preferRight` is true) or `charOffsetInSeg - 1` (when false)!
+   *   Upper Wing (`↑`) offers English/raw escape options; Center is that 1 character;
    *   Lower Wing (`↓`) lists EVERY single-char candidate for that syllable (unlimited!), and each
    *   candidate dynamically re-decodes its unpinned neighborhood via `solveConstrainedChineseRun`
    *   while strictly preserving EVERY previously manually-pinned character.
@@ -3742,7 +3792,8 @@ export class JointDecoder {
     segments: DecodedSegment[],
     segIndex: number,
     charOffsetInSeg = 0,
-    tokenSpan?: TokenSpanInfo
+    tokenSpan?: TokenSpanInfo,
+    opts?: { preferRight?: boolean }
   ): SlotMachineCandidates {
     const seg = segments[segIndex];
     if (!seg) {
@@ -3807,10 +3858,13 @@ export class JointDecoder {
       rawLower.length === segChars.length * 2 &&
       !hasIllegalXiaohePair(rawLower);
 
-    // === MODE A: SINGLE CHINESE CHARACTER BEFORE CARET + DYNAMIC NEIGHBOR ADJUSTMENT ===
+    // === MODE A: SINGLE TARGET CHINESE CHARACTER + DYNAMIC NEIGHBOR ADJUSTMENT ===
     if (isPureXiaoheZh) {
-      const targetCharIdxInSeg =
-        charOffsetInSeg > 0 ? Math.min(charOffsetInSeg - 1, segChars.length - 1) : 0;
+      const targetCharIdxInSeg = opts?.preferRight
+        ? Math.max(0, Math.min(charOffsetInSeg, segChars.length - 1))
+        : charOffsetInSeg > 0
+          ? Math.min(charOffsetInSeg - 1, segChars.length - 1)
+          : 0;
       const targetSyl = rawLower.slice(targetCharIdxInSeg * 2, targetCharIdxInSeg * 2 + 2);
       const currentChar = segChars[targetCharIdxInSeg];
 
@@ -4354,6 +4408,22 @@ export class JointDecoder {
       }
     };
 
+    const countDictPhrases = (segs: SpanSegmentBreakdownItem[]): number => {
+      let count = 0;
+      for (const s of segs) {
+        if (s.raw.length >= 4 && [...s.text].length >= 2) {
+          if (
+            s.isDictPhrase === true ||
+            (s.isDictPhrase === undefined &&
+              this.isVerifiedChinesePhrase(s.raw.toLowerCase(), s.text))
+          ) {
+            count++;
+          }
+        }
+      }
+      return count;
+    };
+
     for (let pos = 0; pos < n; pos += 2) {
       const cur = beams[pos];
       if (cur.length === 0) continue;
@@ -4416,24 +4486,26 @@ export class JointDecoder {
             }
           }
         }
-        if (phraseCands.length === 0) continue;
+        if (phraseCands.length === 0 && el !== 4) continue;
 
-        const cc = el / 2;
-        const bonus = (cc - 2) * NB_MULTI_BONUS;
-        for (const prev of cur) {
-          for (const p of phraseCands) {
-            const bg = prev.text
-              ? scoreChineseBigram(prev.text, p.text) +
-                this.userLexicon.getBigramBoost(prev.text, sub, p.text)
-              : 0;
-            const ns = prev.score + (p.score - NB_PHRASE_BASE) + bonus + bg;
-            beams[pos + el].push({
-              score: ns,
-              sliceRaw: subRaw,
-              text: p.text,
-              segShape: `${prev.segShape}${cc}`,
-              prev,
-            });
+        if (phraseCands.length > 0) {
+          const cc = el / 2;
+          const bonus = (cc - 2) * NB_MULTI_BONUS;
+          for (const prev of cur) {
+            for (const p of phraseCands) {
+              const bg = prev.text
+                ? scoreChineseBigram(prev.text, p.text) +
+                  this.userLexicon.getBigramBoost(prev.text, sub, p.text)
+                : 0;
+              const ns = prev.score + (p.score - NB_PHRASE_BASE) + bonus + bg;
+              beams[pos + el].push({
+                score: ns,
+                sliceRaw: subRaw,
+                text: p.text,
+                segShape: `${prev.segShape}${cc}`,
+                prev,
+              });
+            }
           }
         }
 
@@ -4450,7 +4522,7 @@ export class JointDecoder {
             edgeScore: number;
           }> = [];
           const seenComp = new Set(phraseCands.map((p) => p.text));
-          const compCap = Math.min(phraseCands[0].score - 0.35, 8.2);
+          const compCap = phraseCands.length > 0 ? Math.min(phraseCands[0].score - 0.35, 8.2) : 8.2;
           const pushCompPair = (t1: string, s1: number, t2: string, s2: number): void => {
             const pairText = t1 + t2;
             if (seenComp.has(pairText)) return;
@@ -4460,9 +4532,11 @@ export class JointDecoder {
             const edgeScore = Math.min(compCap, s1 + s2 - 17.55 + bgPair * 4.0);
             compPairs.push({ text: pairText, c1: t1, c2: t2, rankScore, edgeScore });
           };
-          for (const c1 of c1s) {
-            for (const c2 of c2s) {
-              pushCompPair(c1.text, c1.score, c2.text, c2.score);
+          if (phraseCands.length > 0) {
+            for (const c1 of c1s) {
+              for (const c2 of c2s) {
+                pushCompPair(c1.text, c1.score, c2.text, c2.score);
+              }
             }
           }
           const full1 = this.lexicon.chars[syl1]?.slice(0, 32) ?? [];
@@ -4474,26 +4548,12 @@ export class JointDecoder {
               }
             }
           }
+          if (compPairs.length === 0) continue;
           compPairs.sort((a, b) => b.rankScore - a.rankScore);
-          const selectedComps: typeof compPairs = [];
-          const pickedTexts = new Set<string>();
-          const c1Counts = new Map<string, number>();
-          for (const cp of compPairs) {
-            const cnt = c1Counts.get(cp.c1) ?? 0;
-            if (cnt >= 3) continue;
-            c1Counts.set(cp.c1, cnt + 1);
-            pickedTexts.add(cp.text);
-            selectedComps.push(cp);
-            if (selectedComps.length >= 10) break;
-          }
-          if (selectedComps.length < 10) {
-            for (const cp of compPairs) {
-              if (pickedTexts.has(cp.text)) continue;
-              pickedTexts.add(cp.text);
-              selectedComps.push(cp);
-              if (selectedComps.length >= 10) break;
-            }
-          }
+          const selectedComps = this.selectDiverseCompositionalPairs(
+            compPairs,
+            phraseCands.length > 0 ? 10 : 4
+          );
 
           const raw1 = subRaw.slice(0, 2);
           const raw2 = subRaw.slice(2, 4);
@@ -4529,8 +4589,10 @@ export class JointDecoder {
         const overflow: NBestNode[] = [];
         for (const nd of beams[t]) {
           const { full, segs } = materialize(nd);
-          if (seenFull.has(full)) continue;
-          seenFull.add(full);
+          const dictCount = countDictPhrases(segs);
+          const fullKey = dictCount > 0 ? `${full}#d${dictCount}` : full;
+          if (seenFull.has(fullKey)) continue;
+          seenFull.add(fullKey);
           const sc = shapeKept.get(nd.segShape) ?? 0;
           const multi = segs.filter((s) => s.raw.length >= 4).map((s) => s.text);
           const pk = multi.length > 0 ? `${nd.segShape}:${multi.join('|')}` : '';
@@ -4572,15 +4634,27 @@ export class JointDecoder {
       return multi.length > 0 ? `${shape}:${multi.join('|')}` : '';
     };
 
+    const recordAlternativeSegments = (full: string, segs: SpanSegmentBreakdownItem[]): void => {
+      const existing = alternativeSegments[full];
+      if (!existing) {
+        alternativeSegments[full] = segs;
+        return;
+      }
+      if (countDictPhrases(segs) > countDictPhrases(existing)) {
+        alternativeSegments[full] = segs;
+        if (seen.has(full)) {
+          attachSegmentAlternatives(segs);
+        }
+      }
+    };
+
     // Pass 1a: reserve 1 best candidate per distinct competitive segShape (score within 2.2 of top)
     // while leaving room for high-scoring lexical variants within winning shapes.
     const pass1aCap = Math.max(1, Math.min(maxPaths - 3, Math.ceil(maxPaths * 0.55)));
     for (const nd of endNodes) {
       if (nd.score < bestEndScore - 2.2) break;
       const { full, segs } = materialize(nd);
-      if (!alternativeSegments[full]) {
-        alternativeSegments[full] = segs;
-      }
+      recordAlternativeSegments(full, segs);
       if (seen.has(full)) continue;
       if ((shapeCount.get(nd.segShape) ?? 0) >= 1) continue;
       seen.add(full);
@@ -4600,9 +4674,7 @@ export class JointDecoder {
       for (const nd of endNodes) {
         if (nd.score < bestEndScore - pass1bMaxDrop) break;
         const { full, segs } = materialize(nd);
-        if (!alternativeSegments[full]) {
-          alternativeSegments[full] = segs;
-        }
+        recordAlternativeSegments(full, segs);
         if (seen.has(full)) continue;
         const sc = shapeCount.get(nd.segShape) ?? 0;
         if (sc >= pass1bMaxPerShape) continue;
@@ -4621,9 +4693,7 @@ export class JointDecoder {
     if (alternatives.length < maxPaths) {
       for (const nd of endNodes) {
         const { full, segs } = materialize(nd);
-        if (!alternativeSegments[full]) {
-          alternativeSegments[full] = segs;
-        }
+        recordAlternativeSegments(full, segs);
         if (seen.has(full)) continue;
         seen.add(full);
         attachSegmentAlternatives(alternativeSegments[full]);
@@ -5857,46 +5927,39 @@ export class JointDecoder {
   /**
    * Stateless DOM-backed reverse lookup: synthesize an editable `ActiveClause` payload
    * around `caretOffset` in `blockText` for pasted, pre-existing, or evicted text.
+   * Follows Look-Right-First (`preferRight !== false`) when `blockText[caretOffset]` is
+   * an editable CJK/ASCII word character, falling back to `caretOffset - 1` at end-of-text
+   * or before whitespace / punctuation.
    */
   synthesizeClauseFromDom(
     blockText: string,
-    caretOffset: number
+    caretOffset: number,
+    options?: { preferRight?: boolean }
   ): SynthesizedDomClause | null {
     if (!blockText) return null;
     const norm = blockText.replace(/\u00A0/g, ' ');
     const safeCaret = Math.max(0, Math.min(caretOffset, norm.length));
-
-    const isCjk = (ch: string): boolean => /^[\u4e00-\u9fff]$/.test(ch);
-    const isAsciiCore = (ch: string): boolean => /^[A-Za-z0-9_]$/.test(ch);
-    const isAsciiGlue = (ch: string): boolean => /^[.'/-]$/.test(ch);
-    const isAsciiAt = (idx: number): boolean => {
-      if (idx < 0 || idx >= norm.length) return false;
-      const ch = norm[idx];
-      if (isAsciiCore(ch)) return true;
-      return isAsciiGlue(ch) && idx > 0 && idx + 1 < norm.length && isAsciiCore(norm[idx - 1]) && isAsciiCore(norm[idx + 1]);
-    };
+    const preferRight = options?.preferRight !== false;
 
     let targetKind: 'zh' | 'en' | null = null;
     let targetIdx = -1;
 
-    // Pass 1: character immediately before caret
-    if (safeCaret > 0) {
-      if (isCjk(norm[safeCaret - 1])) {
-        targetKind = 'zh';
-        targetIdx = safeCaret - 1;
-      } else if (isAsciiAt(safeCaret - 1)) {
-        targetKind = 'en';
-        targetIdx = safeCaret - 1;
+    // Pass 1 (Look-Right-First): editable word char at caret (ASCII must contain [A-Za-z])
+    if (preferRight && safeCaret < norm.length) {
+      const rightKind = getEditableRightTargetKind(norm, safeCaret);
+      if (rightKind) {
+        targetKind = rightKind;
+        targetIdx = safeCaret;
       }
     }
-    // Pass 2: character at caret when Pass 1 did not match
-    if (!targetKind && safeCaret < norm.length) {
-      if (isCjk(norm[safeCaret])) {
+    // Pass 2 (Fallback Left / preferLeft): character immediately before caret
+    if (!targetKind && safeCaret > 0) {
+      if (SYNTH_CJK_CHAR_RE.test(norm[safeCaret - 1])) {
         targetKind = 'zh';
-        targetIdx = safeCaret;
-      } else if (isAsciiAt(safeCaret)) {
+        targetIdx = safeCaret - 1;
+      } else if (isAsciiWordCharAt(norm, safeCaret - 1)) {
         targetKind = 'en';
-        targetIdx = safeCaret;
+        targetIdx = safeCaret - 1;
       }
     }
 
@@ -5907,8 +5970,8 @@ export class JointDecoder {
     if (targetKind === 'zh') {
       let cjkStart = targetIdx;
       let cjkEnd = targetIdx + 1;
-      while (cjkStart > 0 && isCjk(norm[cjkStart - 1])) cjkStart--;
-      while (cjkEnd < norm.length && isCjk(norm[cjkEnd])) cjkEnd++;
+      while (cjkStart > 0 && SYNTH_CJK_CHAR_RE.test(norm[cjkStart - 1])) cjkStart--;
+      while (cjkEnd < norm.length && SYNTH_CJK_CHAR_RE.test(norm[cjkEnd])) cjkEnd++;
 
       // Bounded <=6-char window centered around targetIdx (matches Mode A max neighborhood)
       let winStart = Math.max(cjkStart, targetIdx - 3);
@@ -5999,10 +6062,10 @@ export class JointDecoder {
     // ASCII / English word target
     let wordStart = targetIdx;
     let wordEnd = targetIdx + 1;
-    while (wordStart > 0 && isAsciiAt(wordStart - 1)) wordStart--;
-    while (wordEnd < norm.length && isAsciiAt(wordEnd)) wordEnd++;
-    while (wordStart < wordEnd && isAsciiGlue(norm[wordStart])) wordStart++;
-    while (wordEnd > wordStart && isAsciiGlue(norm[wordEnd - 1])) wordEnd--;
+    while (wordStart > 0 && isAsciiWordCharAt(norm, wordStart - 1)) wordStart--;
+    while (wordEnd < norm.length && isAsciiWordCharAt(norm, wordEnd)) wordEnd++;
+    while (wordStart < wordEnd && SYNTH_ASCII_GLUE_RE.test(norm[wordStart])) wordStart++;
+    while (wordEnd > wordStart && SYNTH_ASCII_GLUE_RE.test(norm[wordEnd - 1])) wordEnd--;
 
     const wordText = norm.slice(wordStart, wordEnd);
     if (!wordText || !/[A-Za-z]/.test(wordText)) {
@@ -6016,9 +6079,9 @@ export class JointDecoder {
       alts.push(exact.word);
       if (exact.baseWord) alts.push(exact.baseWord);
     }
-    if (/^[a-z]{2,24}$/.test(lower)) {
+    if (/^[a-z0-9]{2,24}$/.test(lower)) {
       alts.push(lower);
-      alts.push(lower[0].toUpperCase() + lower.slice(1));
+      alts.push(lower.replace(/[a-z]/, (c) => c.toUpperCase()));
       if (lower.length <= 6 || exact?.word === lower.toUpperCase()) {
         alts.push(lower.toUpperCase());
       }

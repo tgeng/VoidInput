@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>忘筌 · VoidInput — 零选词框小鹤双拼与中英混输 Web 演示</title>
+  <meta
+    name="description"
+    content="忘筌 (VoidInput) 纯静态在线演示：零选词框小鹤双拼与英文混输，支持浏览器端 WebGPU OpenJev 异步语义自愈与移动端触控双拼键盘。"
+  />
+  <link rel="icon" type="image/png" href="./icons/icon32.png" />
+  <link rel="apple-touch-icon" href="./icons/icon128.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell" id="appShell">
+    <header class="hero">
+      <div class="brand">
+        <img class="brand-icon" src="./icons/icon128.png" alt="VoidInput 忘筌" />
+        <div class="brand-copy">
+          <div class="brand-title-row">
+            <h1>忘筌 · VoidInput</h1>
+            <span class="version-badge">v0.3.5</span>
+          </div>
+          <p class="tagline">零选词框小鹤双拼 + 英文混输 · 纯静态本地运行</p>
+        </div>
+      </div>
+
+      <div class="status-pills" aria-live="polite">
+        <span class="pill" id="dictStatusPill">词典 加载中…</span>
+        <span class="pill pill-accent" id="backendStatusPill">当前后端: Layer 1 · Heuristic</span>
+        <button type="button" class="pill pill-mode" id="modeToggleBtn" data-mode="active" title="切换 中文·混输 / EN 直通">
+          中文 · 混输
+        </button>
+      </div>
+    </header>
+
+    <main class="main-stack">
+      <section class="card editor-card" aria-label="交互式输入演示区">
+        <div class="editor-toolbar">
+          <div class="editor-tabs" role="tablist" aria-label="编辑器类型">
+            <button
+              type="button"
+              class="tab-btn is-active"
+              id="tabTextarea"
+              role="tab"
+              aria-selected="true"
+              data-editor-tab="textarea"
+            >
+              多行文本 (&lt;textarea&gt;)
+            </button>
+            <button
+              type="button"
+              class="tab-btn"
+              id="tabRich"
+              role="tab"
+              aria-selected="false"
+              data-editor-tab="rich"
+            >
+              富文本 (contenteditable)
+            </button>
+          </div>
+
+          <div class="editor-actions">
+            <button type="button" class="mini-btn" id="insertSampleTextBtn" title="插入中文测试句并体验点击/Shift 选词">
+              插入测试句
+            </button>
+            <button type="button" class="mini-btn" id="triggerReselectBtn" title="对光标前字词弹出候选词滚轮 (Shift)">
+              选词 (Shift)
+            </button>
+            <button type="button" class="mini-btn" id="clearEditorBtn">清空</button>
+          </div>
+        </div>
+
+        <div class="preset-bar" aria-label="快捷示例短语">
+          <span class="preset-label">试敲示例:</span>
+          <button
+            type="button"
+            class="preset-chip"
+            data-raw="womfysreactisgzlevggeui"
+            data-spaced="womf ys React isgz le vg ge UI"
+            data-expected="我们用 React 重构了整个 UI"
+          >
+            中英混输 · React/UI
+          </button>
+          <button
+            type="button"
+            class="preset-chip"
+            data-raw="bauserdenamegdyixx"
+            data-spaced="ba user de name gd yixx"
+            data-expected="把 user 的 name 改一下"
+          >
+            同形消歧 · name
+          </button>
+          <button
+            type="button"
+            class="preset-chip"
+            data-raw="daanuicode"
+            data-spaced="da an ui code"
+            data-expected="答案是错的"
+          >
+            双语自愈 · 错的
+          </button>
+          <button
+            type="button"
+            class="preset-chip"
+            data-raw="womfysTypeScriptxpleddma"
+            data-spaced="womf ys TypeScript xp le ddma"
+            data-expected="我们用 TypeScript 写了代码"
+          >
+            热词直出 · TypeScript
+          </button>
+        </div>
+
+        <div class="preset-hint" id="presetHintBar" hidden>
+          <div class="preset-hint-text">
+            <span class="preset-hint-code" id="presetHintCode"></span>
+            <span class="preset-hint-arrow">→</span>
+            <span class="preset-hint-expected" id="presetHintExpected"></span>
+          </div>
+          <button type="button" class="mini-btn mini-btn-accent" id="replayPresetBtn">
+            演示逐键输入
+          </button>
+        </div>
+
+        <div class="editor-stage">
+          <textarea
+            id="demoTextarea"
+            class="demo-editor"
+            rows="4"
+            placeholder="直接盲打小鹤双拼或英文，如 womfysreactisgzlevggeui 或 bauserdenamegdyixx；移动光标按 Shift（或下方“选词”）可随时微调任意字词…"
+            autocomplete="off"
+            autocapitalize="off"
+            autocorrect="off"
+            spellcheck="false"
+          ></textarea>
+
+          <div
+            id="demoRichEditor"
+            class="demo-editor demo-rich-editor"
+            contenteditable="true"
+            role="textbox"
+            aria-multiline="true"
+            aria-label="富文本演示编辑器"
+            hidden
+            spellcheck="false"
+          ></div>
+        </div>
+
+        <div class="telemetry-strip" aria-live="polite">
+          <div class="telemetry-item">
+            <span class="telemetry-label">最近分词</span>
+            <span class="telemetry-value" id="telemetryClause">等待输入…</span>
+          </div>
+          <div class="telemetry-item">
+            <span class="telemetry-label">Layer 2 后端</span>
+            <span class="telemetry-value" id="telemetryBackend">Heuristic · 0ms</span>
+          </div>
+          <div class="telemetry-item">
+            <span class="telemetry-label">异步自愈</span>
+            <span class="telemetry-value telemetry-patch" id="telemetryPatch">暂无补丁（输入同音/双语词触发）</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="card controls-card" aria-label="AI 后端与上下文设置">
+        <div class="controls-header">
+          <div class="controls-summary">
+            <button
+              type="button"
+              class="drawer-toggle-btn"
+              id="drawerToggleBtn"
+              aria-expanded="false"
+              aria-controls="controlsDrawer"
+            >
+              <span class="drawer-title">AI 模型 · 页面热词 · 键盘设置</span>
+              <span class="drawer-meta" id="drawerSummaryMeta">快速本地 (Heuristic)</span>
+              <span class="drawer-chevron" id="drawerChevron">▾</span>
+            </button>
+          </div>
+
+          <div class="quick-toggles">
+            <label class="toggle-pill" title="在页面底部显示小鹤双拼触控键盘">
+              <input type="checkbox" id="toggleKeyboardChk" />
+              <span>触控键盘</span>
+            </label>
+            <label class="toggle-pill" title="在字母键下方显示小鹤双拼韵母助记">
+              <input type="checkbox" id="toggleHintsChk" checked />
+              <span>小鹤助记</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="context-strip" id="contextStrip" aria-label="Layer 0 语境热词卡片">
+          <div class="context-strip-head">
+            <div class="context-strip-title-group">
+              <span class="context-strip-title">Layer 0 语境热词（实时 DOM 提取）</span>
+              <span class="cap-badge" id="hotwordCountBadge">热词: 0</span>
+            </div>
+            <div class="context-toggle-row">
+              <label class="toggle-pill toggle-pill-sm">
+                <input type="checkbox" id="ctxTechToggle" checked />
+                <span>前端 / AI 工程语境</span>
+              </label>
+              <label class="toggle-pill toggle-pill-sm">
+                <input type="checkbox" id="ctxMeetingToggle" checked />
+                <span>发布与协作群聊语境</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="context-cards context-cards-strip" id="contextCardsWrap">
+            <article class="ctx-card ctx-card-compact" id="ctxCardTech">
+              <div class="ctx-card-title">PR #428 · WebGPU 端侧增量解码与热词架构</div>
+              <p>
+                在 <code>React</code>、<code>TypeScript</code>、<code>Lexical</code> 与
+                <code>OpenJev</code> 协同工作流中，使用 <code>WebGPU</code> 执行增量概率重排与代码审查。
+              </p>
+              <div class="ctx-chips">
+                <span class="chip">React</span>
+                <span class="chip">TypeScript</span>
+                <span class="chip">OpenJev</span>
+                <span class="chip">WebGPU</span>
+                <span class="chip">Lexical</span>
+                <span class="chip">代码审查</span>
+              </div>
+            </article>
+
+            <article class="ctx-card ctx-card-compact" id="ctxCardMeeting">
+              <div class="ctx-card-title">版本发布同步 · 灰度验证与延迟监控</div>
+              <p>
+                请先完成 <code>rebase</code> 与回归测试，确认 <code>VoidInput</code>
+                静态演示与客户端词表同步无误后再安排灰度发布。
+              </p>
+              <div class="ctx-chips">
+                <span class="chip">VoidInput</span>
+                <span class="chip">rebase</span>
+                <span class="chip">灰度发布</span>
+                <span class="chip">回归测试</span>
+              </div>
+            </article>
+          </div>
+        </div>
+
+        <div class="controls-drawer" id="controlsDrawer" hidden>
+          <div class="drawer-grid drawer-grid-single">
+            <div class="drawer-panel">
+              <h2 class="panel-title">Layer 2 异步语义后端</h2>
+              <div class="backend-list" role="radiogroup" aria-label="AI 后端选择">
+                <label class="backend-option">
+                  <input type="radio" name="aiBackend" value="heuristic" checked />
+                  <div class="backend-option-body">
+                    <div class="backend-option-title">1. 快速本地 (Heuristic)</div>
+                    <div class="backend-option-desc">0 MB 下载 · 零延迟 · 支持全设备离线瞬时纠偏</div>
+                  </div>
+                </label>
+
+                <label class="backend-option">
+                  <input type="radio" name="aiBackend" value="webgpu" />
+                  <div class="backend-option-body">
+                    <div class="backend-option-title">
+                      2. 浏览器 WebGPU AI (Qwen3-0.6B · 免费本地)
+                    </div>
+                    <div class="backend-option-desc">
+                      纯端侧 OpenJev System One 概率直读 · 首次点击按需拉取模型并缓存于浏览器
+                    </div>
+                  </div>
+                </label>
+
+                <div class="backend-subpanel" id="webgpuPanel">
+                  <div class="subpanel-row">
+                    <label class="field-label" for="webgpuModelSelect">模型选择</label>
+                    <select id="webgpuModelSelect" class="select-input">
+                      <option value="onnx-community/Qwen3-0.6B-ONNX-OPT">
+                        Qwen3-0.6B-ONNX-OPT (q4f16 ~339MB / q4 ~385MB)
+                      </option>
+                      <option value="onnx-community/Qwen2.5-0.5B-Instruct">
+                        Qwen2.5-0.5B-Instruct (q4f16 ~461MB / q4 ~750MB)
+                      </option>
+                    </select>
+                  </div>
+
+                  <div class="webgpu-cap-row">
+                    <span class="cap-badge" id="webgpuCapBadge">正在检测 WebGPU…</span>
+                    <button type="button" class="primary-btn" id="loadWebgpuBtn">
+                      启用并加载 WebGPU AI
+                    </button>
+                  </div>
+
+                  <div class="warning-banner" id="webgpuIosWarning" hidden></div>
+
+                  <div class="progress-wrap" id="webgpuProgressWrap" hidden>
+                    <div class="progress-bar-track">
+                      <div class="progress-bar-fill" id="webgpuProgressFill" style="width: 0%"></div>
+                    </div>
+                    <div class="progress-text" id="webgpuProgressText">准备加载…</div>
+                  </div>
+                </div>
+
+                <label class="backend-option">
+                  <input type="radio" name="aiBackend" value="openjev" />
+                  <div class="backend-option-body">
+                    <div class="backend-option-title">3. 自定义 OpenJev 端点</div>
+                    <div class="backend-option-desc">
+                      连接本地运行的 <code>scripts/openjev-server.py</code> 或兼容服务
+                    </div>
+                  </div>
+                </label>
+
+                <div class="backend-subpanel" id="customOpenJevPanel">
+                  <div class="subpanel-inline">
+                    <input
+                      type="url"
+                      id="openjevUrlInput"
+                      class="text-input"
+                      value="http://127.0.0.1:8765"
+                      placeholder="http://127.0.0.1:8765"
+                      autocomplete="off"
+                    />
+                    <button type="button" class="mini-btn" id="checkOpenJevBtn">
+                      检测连通性
+                    </button>
+                  </div>
+                  <div class="cap-note" id="openjevHealthText">尚未检测</div>
+                </div>
+
+                <label class="backend-option" id="chromeBuiltinOption" hidden>
+                  <input type="radio" name="aiBackend" value="chrome-builtin" />
+                  <div class="backend-option-body">
+                    <div class="backend-option-title">4. Chrome Built-in AI (LanguageModel)</div>
+                    <div class="backend-option-desc" id="chromeBuiltinDetail">
+                      检测到浏览器内置语言模型 API
+                    </div>
+                  </div>
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="kbd-dock" id="kbdDock" hidden></div>
+
+  <script type="module" src="./demo.js"></script>
+</body>
+</html>

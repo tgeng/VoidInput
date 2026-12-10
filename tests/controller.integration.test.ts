@@ -423,7 +423,7 @@ describe('VoidInputController end-to-end integration', () => {
     expect(normalized).toBe('dev 会自动改称 dev');
   });
 
-  it('targets ONLY the single Chinese char before caret and dynamically re-decodes neighbors (泰达 -> 太大 from either char)', () => {
+  it('targets ONLY the targeted single Chinese char and dynamically re-decodes neighbors (泰达 -> 太大 from either char)', () => {
     const input = document.getElementById('single-input') as HTMLInputElement;
     input.focus();
     input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
@@ -451,8 +451,8 @@ describe('VoidInputController end-to-end integration', () => {
     clause.renderedLength = 2;
     input.value = '泰达';
 
-    // Case 1: Caret at 泰|达 (offset 1) -> Shift opens single-char drum for 泰; ↓ picks 太 -> dynamically turns 泰达 into 太大!
-    input.setSelectionRange(1, 1);
+    // Case 1: Caret at |泰达 (offset 0, Look-Right-First) -> Shift opens single-char drum for 泰; ↓ picks 太 -> dynamically turns 泰达 into 太大!
+    input.setSelectionRange(0, 0);
     fireKey(input, 'Shift');
     const bar = controller.getReselectBar();
     expect(bar.isVisible()).toBe(true);
@@ -468,7 +468,20 @@ describe('VoidInputController end-to-end integration', () => {
     fireKey(input, 'Escape');
     expect(input.value).toBe('泰达');
 
-    // Case 2: Caret at 泰达| (offset 2) -> Shift opens single-char drum for 达; ↓ picks 大 -> dynamically turns 泰达 into 太大!
+    // Case 2: Caret at 泰|达 (offset 1, Look-Right-First) -> Shift opens single-char drum for 达; ↓ picks 大 -> dynamically turns 泰达 into 太大!
+    input.setSelectionRange(1, 1);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('达');
+
+    fireKey(input, 'ArrowDown');
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('大');
+    expect(input.value).toBe('太大');
+    expect(input.selectionStart).toBe(2);
+    fireKey(input, 'Escape');
+    expect(input.value).toBe('泰达');
+
+    // Case 3: Caret at 泰达| (offset 2, end-of-text left fallback) -> Shift opens single-char drum for 达; ↓ picks 大 -> dynamically turns 泰达 into 太大!
     input.setSelectionRange(2, 2);
     fireKey(input, 'Shift');
     expect(bar.isVisible()).toBe(true);
@@ -706,10 +719,10 @@ describe('VoidInputController end-to-end integration', () => {
     fireKey(input, 'Enter');
     expect(input.value[3]).toBe('打');
 
-    // 2. Now move caret EARLIER to the 3rd char (index 2, "泰"/"太") and manually pick "太".
+    // 2. Now move caret EARLIER to the 3rd char (index 2, "泰"/"太": 我们|泰打) and manually pick "太".
     // Even though "太大" is a much higher-frequency phrase than "太打", index 3 MUST remain
     // strictly pinned to "打" and NEVER flip back to "大"!
-    input.setSelectionRange(3, 3);
+    input.setSelectionRange(2, 2);
     fireKey(input, 'Shift');
     expect(bar.isVisible()).toBe(true);
     let pickedTai = false;
@@ -725,9 +738,9 @@ describe('VoidInputController end-to-end integration', () => {
     fireKey(input, 'Enter');
     expect(input.value.slice(2, 4)).toBe('太打');
 
-    // 3. Now move caret even EARLIER to the 2nd char (index 1, "们") and manually pick "门":
+    // 3. Now move caret even EARLIER to the 2nd char (index 1, "们": 我|们太打) and manually pick "门":
     // BOTH previously pinned chars ("太" at index 2 and "打" at index 3) MUST remain 100% frozen!
-    input.setSelectionRange(2, 2);
+    input.setSelectionRange(1, 1);
     fireKey(input, 'Shift');
     expect(bar.isVisible()).toBe(true);
     let pickedMen = false;
@@ -1431,13 +1444,21 @@ describe('VoidInputController end-to-end integration', () => {
     await new Promise((r) => setTimeout(r, 30));
     expect(p2.textContent).toBe('你好');
 
-    // Clicking back into p1 after first char + Shift opens p1's first char ('wo')
+    // Clicking back into p1 at start (|我们) + Shift opens p1's first char ('wo'),
+    // and after first char (我|们) opens p1's second char ('mf') per Look-Right-First
     const p1Text = p1.firstChild as Text;
-    setCaret(p1Text, 1);
+    setCaret(p1Text, 0);
     document.dispatchEvent(new Event('selectionchange'));
     fireKey(richEd, 'Shift');
     expect(controller.getReselectBar().isVisible()).toBe(true);
     expect(controller.getReselectBar().getState().raw).toBe('wo');
+    fireKey(richEd, 'Escape');
+
+    setCaret(p1Text, 1);
+    document.dispatchEvent(new Event('selectionchange'));
+    fireKey(richEd, 'Shift');
+    expect(controller.getReselectBar().isVisible()).toBe(true);
+    expect(controller.getReselectBar().getState().raw).toBe('mf');
     fireKey(richEd, 'Escape');
 
     // Re-focus p2 and confirm ReselectBar still targets 'hc' cleanly
@@ -1488,7 +1509,7 @@ describe('VoidInputController end-to-end integration', () => {
     expect(controller.getReselectBar().getState().raw).toBe('wo');
     fireKey(area, 'Escape');
 
-    // 3. Two-pass boundary precedence: "我们你好" -> caret at offset 2 selects '们' (before caret), NOT '你'
+    // 3. Look-Right-First boundary precedence: "我们|你好" -> caret at offset 2 selects '你' (right of caret), NOT '们'
     area.value = '';
     area.setSelectionRange(0, 0);
     typeString(area, 'womf');
@@ -1500,7 +1521,7 @@ describe('VoidInputController end-to-end integration', () => {
     area.setSelectionRange(2, 2);
     fireKey(area, 'Shift');
     expect(controller.getReselectBar().isVisible()).toBe(true);
-    expect(controller.getReselectBar().getState().raw).toBe('mf');
+    expect(controller.getReselectBar().getState().raw).toBe('ni');
     fireKey(area, 'Escape');
 
     // 4. Capacity (300) & Chinese-preserving eviction:
@@ -1707,8 +1728,8 @@ describe('VoidInputController end-to-end integration', () => {
       typeString(richEd, 'is uiwode');
       expect(richEd.querySelector('p')!.textContent).toBe('is 是我的');
 
-      // Move caret right after '是' (offset 4) and switch candidate via ReselectBar
-      setCaretInP(4);
+      // Move caret right before '是' (offset 3: "is |是我的") and switch candidate via ReselectBar
+      setCaretInP(3);
       fireKey(richEd, 'Shift');
       expect(controller.getReselectBar().isVisible()).toBe(true);
       let pickedShi = false;
@@ -2369,8 +2390,8 @@ describe('VoidInputController end-to-end integration', () => {
       fireKey(input, 'Escape');
       expect(input.value).toBe('我们用 React');
 
-      // Caret on "我们": Shift + 1 ArrowUp offers "womf", NEVER wipes to "womfysreact"
-      input.setSelectionRange(2, 2);
+      // Caret on "我们" (我|们用 React): Shift + 1 ArrowUp offers "womf", NEVER wipes to "womfysreact"
+      input.setSelectionRange(1, 1);
       fireKey(input, 'Shift');
       expect(controller.getReselectBar().isVisible()).toBe(true);
       fireKey(input, 'ArrowUp');
@@ -2505,7 +2526,7 @@ describe('VoidInputController end-to-end integration', () => {
       fireKey(input, 'Escape');
       expect(input.value).toBe('我用 build');
 
-      input.setSelectionRange(1, 1); // caret on '我'
+      input.setSelectionRange(0, 0); // caret on '我' (|我用 build)
       fireKey(input, 'Shift');
       fireKey(input, 'ArrowUp');
       expect(input.value).not.toBe('woysbuild');
@@ -3006,10 +3027,11 @@ describe('VoidInputController end-to-end integration', () => {
     expect(tracked.some((c) => c.renderedText === '我去银行')).toBe(true);
 
     // Neighbor edit preserves pinned '行'
-    input.setSelectionRange(3, 3); // on '银'
+    input.setSelectionRange(2, 2); // on '银' (我去|银行)
     fireKey(input, 'Alt', { code: 'AltLeft' }); // Alt+Space check below
     fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().raw).toBe('yb');
     expect(bar.getState().candidates.length).toBeGreaterThan(1);
     fireKey(input, 'Escape');
 
@@ -3816,6 +3838,1826 @@ describe('VoidInputController end-to-end integration', () => {
     } finally {
       ce.removeEventListener('beforeinput', onBeforeInput);
       vi.unstubAllGlobals();
+    }
+  });
+
+  it('Look-Right-First ReselectBar targeting: activeClause-end exception, moved caret (start/mid/soft-wrap/end/punct/space), highlight rect, and tracked|pasted boundary', () => {
+    const area = document.getElementById('multi-area') as HTMLTextAreaElement;
+    const bar = controller.getReselectBar();
+
+    // 1. Exception — just typed at end of activeClause mid-sentence ("这时|旧的文字") -> targets '时' (LEFT!)
+    area.focus();
+    area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    area.value = '旧的文字';
+    area.setSelectionRange(0, 0);
+    typeString(area, 'veui'); // "这时"
+    expect(area.value).toBe('这时旧的文字');
+    expect(area.selectionStart).toBe(2);
+    expect(controller.getActiveClause()?.renderedText).toBe('这时');
+
+    fireKey(area, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('时');
+    expect(bar.getState().raw).toBe('ui');
+    // Verify ArrowDown fixes '时' -> '是' without touching '旧的文字'
+    let fixedShi = false;
+    for (let i = 0; i < 6; i++) {
+      fireKey(area, 'ArrowDown');
+      if (area.value === '这是旧的文字') {
+        fixedShi = true;
+        break;
+      }
+    }
+    expect(fixedShi).toBe(true);
+    fireKey(area, 'Escape');
+    expect(area.value).toBe('这时旧的文字');
+
+    // Also test active typing at end of text ("我们打错|") -> targets '错' (LEFT!)
+    fireKey(area, 'Enter');
+    area.value = '';
+    area.setSelectionRange(0, 0);
+    typeString(area, 'womfdaco');
+    expect(area.value).toBe('我们打错');
+    fireKey(area, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('错');
+    fireKey(area, 'Escape');
+
+    // 2. Moved caret before soft-wrap / mid-text char ("自动换行之前的|我们") -> targets '我' (RIGHT!)
+    fireKey(area, 'Enter');
+    area.value = '';
+    area.setSelectionRange(0, 0);
+    typeString(area, 'zidshhjmviqmwomf');
+    fireKey(area, 'Enter');
+    const prefixIdx = area.value.indexOf('我们');
+    expect(prefixIdx).toBeGreaterThan(0);
+
+    area.setSelectionRange(prefixIdx, prefixIdx);
+    fireKey(area, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('我');
+    expect(bar.getState().raw).toBe('wo');
+    fireKey(area, 'Escape');
+
+    // 3. Moved caret inside 2-char phrase ("我|们") -> targets '们' (RIGHT!),
+    //    and start of text ("|我们") -> targets '我' (RIGHT!)
+    area.value = '';
+    area.setSelectionRange(0, 0);
+    typeString(area, 'womf');
+    fireKey(area, 'Enter');
+    expect(area.value).toBe('我们');
+
+    // Start of text: |我们
+    area.setSelectionRange(0, 0);
+    fireKey(area, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('我');
+    const privSession0 = (
+      controller as unknown as {
+        previewSession: { highlightRelStart: number; highlightRelEnd: number } | null;
+      }
+    ).previewSession;
+    expect(privSession0).toMatchObject({ highlightRelStart: 0, highlightRelEnd: 1 });
+    fireKey(area, 'ArrowDown');
+    expect(area.value).toBe('握们');
+    fireKey(area, 'Escape');
+    expect(area.value).toBe('我们');
+
+    // Mid-phrase: 我|们
+    area.setSelectionRange(1, 1);
+    fireKey(area, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('们');
+    const privSession1 = (
+      controller as unknown as {
+        previewSession: { highlightRelStart: number; highlightRelEnd: number } | null;
+      }
+    ).previewSession;
+    expect(privSession1).toMatchObject({ highlightRelStart: 1, highlightRelEnd: 2 });
+    fireKey(area, 'ArrowDown');
+    expect(area.value).toBe('我门');
+    fireKey(area, 'Escape');
+    expect(area.value).toBe('我们');
+
+    // 4. Moved caret at end of text ("我们|") -> left fallback selects '们'
+    area.setSelectionRange(2, 2);
+    fireKey(area, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('们');
+    fireKey(area, 'Escape');
+
+    // 5. Moved caret before punctuation ("我|。") and before space ("我| hello") -> left fallback selects '我'
+    area.value = '';
+    area.setSelectionRange(0, 0);
+    typeString(area, 'wo.');
+    expect(area.value).toBe('我。');
+    area.setSelectionRange(1, 1); // 我|。
+    fireKey(area, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('我');
+    fireKey(area, 'Escape');
+
+    fireKey(area, 'Enter');
+    area.value = '';
+    area.setSelectionRange(0, 0);
+    typeString(area, 'wo');
+    fireKey(area, ' ');
+    typeString(area, 'hello');
+    fireKey(area, 'Enter');
+    expect(area.value).toBe('我 hello');
+    area.setSelectionRange(1, 1); // 我| hello
+    fireKey(area, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('我');
+    fireKey(area, 'Escape');
+
+    // Mid-word English right after space ("我 |hello") -> selects 'hello' (RIGHT!)
+    area.setSelectionRange(2, 2);
+    fireKey(area, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('hello');
+    fireKey(area, 'Escape');
+
+    // 6. Pasted/untracked text via controller ("粘贴的|汉子" -> '汉', "粘贴的汉子|" -> '子')
+    area.value = '粘贴的汉子';
+    area.setSelectionRange(3, 3); // 粘贴的|汉子
+    fireKey(area, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('汉');
+    fireKey(area, 'Escape');
+
+    area.setSelectionRange(5, 5); // 粘贴的汉子|
+    fireKey(area, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('子');
+    fireKey(area, 'Escape');
+
+    // 7. Tracked clause immediately followed by pasted text ("tracked|粘贴")
+    //    - with force: true -> targets '粘' (RIGHT!) instead of snapping backward onto tracked clause!
+    //    - with force: false (even if tracked clause is uncertain!) -> does NOT auto-popup backward onto tracked!
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    typeString(input, 'name'); // uncertain tracked clause ("那没")
+    fireKey(input, 'Enter');
+    const trackedLen = input.value.length;
+    input.value = `${input.value}粘贴`;
+    input.setSelectionRange(trackedLen, trackedLen); // tracked|粘贴
+
+    // force: false auto-sync must NOT snap backward onto uncertain tracked clause
+    document.dispatchEvent(new Event('selectionchange'));
+    expect(bar.isVisible()).toBe(false);
+
+    // force: true must target '粘' (right!) rather than snapping back onto tracked
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('粘');
+    fireKey(input, 'Escape');
+
+    // 8. Verify ReselectBar visual rect anchors directly over [targetCharStart, targetCharEnd)
+    const richEd = document.getElementById('rich-ed') as HTMLDivElement;
+    richEd.innerHTML = '<p>我们</p>';
+    const pText = richEd.querySelector('p')!.firstChild as Text;
+    const sel = window.getSelection()!;
+    const setCeCaret = (off: number) => {
+      const r = document.createRange();
+      r.setStart(pText, off);
+      r.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(r);
+    };
+    const showSpy = vi.spyOn(ReselectBar.prototype, 'show');
+    const rangeProto = Range.prototype as unknown as { getClientRects?: () => DOMRectList };
+    const hadGetClientRects = Object.prototype.hasOwnProperty.call(rangeProto, 'getClientRects');
+    const origGetClientRects = rangeProto.getClientRects;
+    rangeProto.getClientRects = function (this: Range) {
+      const left = 10 + this.startOffset * 20;
+      const width = Math.max(0, (this.endOffset - this.startOffset) * 20);
+      return [
+        { left, top: 80, width, height: 20, right: left + width, bottom: 100, x: left, y: 80, toJSON: () => ({}) },
+      ] as unknown as DOMRectList;
+    };
+    try {
+      richEd.focus();
+      setCeCaret(0); // |我们 -> rect covers [0, 1) -> left=10, width=20
+      richEd.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      fireKey(richEd, 'Shift');
+      expect(bar.isVisible()).toBe(true);
+      expect(showSpy.mock.calls[showSpy.mock.calls.length - 1][0].rect).toMatchObject({
+        left: 10,
+        width: 20,
+      });
+      fireKey(richEd, 'Escape');
+
+      setCeCaret(1); // 我|们 -> rect covers [1, 2) -> left=30, width=20
+      fireKey(richEd, 'Shift');
+      expect(bar.isVisible()).toBe(true);
+      expect(showSpy.mock.calls[showSpy.mock.calls.length - 1][0].rect).toMatchObject({
+        left: 30,
+        width: 20,
+      });
+      fireKey(richEd, 'Escape');
+    } finally {
+      if (hadGetClientRects) {
+        rangeProto.getClientRects = origGetClientRects;
+      } else {
+        delete rangeProto.getClientRects;
+      }
+      showSpy.mockRestore();
+    }
+  });
+
+  it('clears activeClauseJustTyped on navigation/pointer presses so returning to offset resumes Look-Right-First and skips backward auto-popup', () => {
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    const bar = controller.getReselectBar();
+
+    const moveArrow = (el: HTMLInputElement, key: 'ArrowLeft' | 'ArrowRight', nextOffset: number) => {
+      const kd = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      el.dispatchEvent(kd);
+      el.setSelectionRange(nextOffset, nextOffset);
+      document.dispatchEvent(new Event('selectionchange'));
+      el.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true, cancelable: true }));
+    };
+
+    // 1. Mid-sentence typing ('这时|旧的文字') -> immediate Shift targets '时' (look-left)
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    input.value = '旧的文字';
+    input.setSelectionRange(0, 0);
+    typeString(input, 'veui');
+    expect(input.value).toBe('这时旧的文字');
+    expect(input.selectionStart).toBe(2);
+
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('时');
+    fireKey(input, 'Escape');
+
+    // Ghost-key typing + Backspace keeps look-left active until caret moves
+    fireKey(input, 'a');
+    expect(controller.getActiveClause()?.ghostKey).toBe('a');
+    fireKey(input, 'Backspace');
+    expect(controller.getActiveClause()?.ghostKey).toBe('');
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('时');
+    fireKey(input, 'Escape');
+
+    // 2. ArrowRight then ArrowLeft returning to offset 2 ('这时|旧的文字') ->
+    //    even though '这时' is uncertain, force: false auto-sync must NOT jump backward onto '这时',
+    //    and Shift targets '旧' (look-right!)
+    moveArrow(input, 'ArrowRight', 3);
+    moveArrow(input, 'ArrowLeft', 2);
+    expect(bar.isVisible()).toBe(false);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('旧');
+    fireKey(input, 'Escape');
+
+    // 3. Re-arm via Backspace ('这|旧的文字'), then ArrowLeft -> ArrowRight back to offset 1 -> Shift targets '旧'
+    fireKey(input, 'Backspace');
+    expect(input.value).toBe('这旧的文字');
+    expect(input.selectionStart).toBe(1);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('这');
+    fireKey(input, 'Escape');
+
+    moveArrow(input, 'ArrowLeft', 0);
+    moveArrow(input, 'ArrowRight', 1);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('旧');
+    fireKey(input, 'Escape');
+
+    // 4. Re-type mid-sentence ('ui' -> '这时|旧的文字'), then click inside editor at offset 2 -> Shift targets '旧'
+    typeString(input, 'ui');
+    expect(input.value).toBe('这时旧的文字');
+    expect(input.selectionStart).toBe(2);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('时');
+    fireKey(input, 'Escape');
+
+    for (const evName of ['mousedown', 'pointerdown', 'touchstart'] as const) {
+      input.dispatchEvent(new Event(evName, { bubbles: true, cancelable: true }));
+      input.setSelectionRange(2, 2);
+      document.dispatchEvent(new Event('selectionchange'));
+      fireKey(input, 'Shift');
+      expect(bar.isVisible()).toBe(true);
+      expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('旧');
+      fireKey(input, 'Escape');
+
+      // Re-arm for next pointer event type
+      fireKey(input, 'Backspace');
+      typeString(input, 'ui');
+    }
+
+    // 5. Mid-sentence preview cancel after moving caret must NOT re-stick activeClauseJustTyped
+    moveArrow(input, 'ArrowLeft', 1); // 这|时旧的文字 (uncertain '这时' may auto-open via Look-Right-First)
+    if (!bar.isVisible()) {
+      fireKey(input, 'Shift');
+    }
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('时');
+    fireKey(input, 'ArrowDown');
+    expect(input.selectionStart).toBe(2);
+    fireKey(input, 'Escape');
+    expect(input.value).toBe('这时旧的文字');
+    expect(input.selectionStart).toBe(2);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('旧');
+    fireKey(input, 'Escape');
+
+    // 6. Uncertain activeClause ('name' -> '那么') before '旧的文字': after ArrowRight+ArrowLeft,
+    //    force: false auto-sync must NOT auto-popup backward onto '那么', and Shift targets '旧'
+    input.value = '旧的文字';
+    input.setSelectionRange(0, 0);
+    typeString(input, 'name');
+    expect(input.value).toBe('那么旧的文字');
+    expect(input.selectionStart).toBe(2);
+    expect(controller.getActiveClause()?.segments[0].uncertain).toBe(true);
+    expect(bar.isVisible()).toBe(false);
+
+    moveArrow(input, 'ArrowRight', 3);
+    moveArrow(input, 'ArrowLeft', 2);
+    expect(bar.isVisible()).toBe(false);
+
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('旧');
+    fireKey(input, 'Escape');
+
+    // 7. PageDown/PageUp navigation also clears activeClauseJustTyped
+    input.value = '旧的文字';
+    input.setSelectionRange(0, 0);
+    typeString(input, 'veui');
+    expect(input.value).toBe('这时旧的文字');
+    fireKey(input, 'PageDown');
+    fireKey(input, 'PageUp');
+    input.setSelectionRange(2, 2);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('旧');
+    fireKey(input, 'Escape');
+
+    // 8. Contenteditable click inside child node at offset 2 clears activeClauseJustTyped
+    const richEd = document.getElementById('rich-ed') as HTMLDivElement;
+    richEd.innerHTML = '<p>旧的文字</p>';
+    const pEl = richEd.querySelector('p')!;
+    const sel = window.getSelection()!;
+    const setCeCaret = (off: number) => {
+      const tn = pEl.firstChild as Text;
+      const r = document.createRange();
+      r.setStart(tn, off);
+      r.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(r);
+    };
+    richEd.focus();
+    setCeCaret(0);
+    richEd.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    typeString(richEd, 'veui');
+    expect(pEl.textContent).toBe('这时旧的文字');
+    expect(EditorAdapter.getTextAndCaret(richEd)?.caretOffset).toBe(2);
+
+    fireKey(richEd, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('时');
+    fireKey(richEd, 'Escape');
+
+    pEl.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+    setCeCaret(2);
+    document.dispatchEvent(new Event('selectionchange'));
+    expect(bar.isVisible()).toBe(false);
+    fireKey(richEd, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('旧');
+    fireKey(richEd, 'Escape');
+  });
+
+  it('handles digits right of caret (今天|3点, 我们|2026, hello|123) via left fallback and targets 今天|3d on the right', () => {
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    const bar = controller.getReselectBar();
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    const typeNative = (ch: string) => {
+      const ev = fireKey(input, ch);
+      if (!ev.defaultPrevented) {
+        const start = input.selectionStart ?? input.value.length;
+        const end = input.selectionEnd ?? start;
+        input.value = input.value.slice(0, start) + ch + input.value.slice(end);
+        input.setSelectionRange(start + ch.length, start + ch.length);
+      }
+    };
+
+    // 1a. Pasted 今天|3点 -> falls back left to '天'
+    input.value = '今天3点';
+    input.setSelectionRange(2, 2);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('天');
+    fireKey(input, 'Escape');
+
+    // 1b. Typed jbtm -> '今天', '3' commits activeClause, dm -> '点', caret back at 今天|3点 -> falls back left to '天'
+    input.value = '';
+    input.setSelectionRange(0, 0);
+    typeString(input, 'jbtm');
+    typeNative('3');
+    typeString(input, 'dm');
+    expect(input.value).toBe('今天3点');
+    input.setSelectionRange(2, 2);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('天');
+    fireKey(input, 'Escape');
+
+    // 2. 我们|2026 (pasted) -> falls back left to '们'
+    fireKey(input, 'Enter');
+    input.value = '我们2026';
+    input.setSelectionRange(2, 2);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('们');
+    fireKey(input, 'Escape');
+
+    // 3a. Pasted hello|123 -> opens ReselectBar (does not silently return null)
+    input.value = 'hello123';
+    input.setSelectionRange(5, 5);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates).toContain('Hello123');
+    fireKey(input, 'Escape');
+
+    // 3b. Typed hello + 123 -> caret back at hello|123 opens tracked 'hello'
+    input.value = '';
+    input.setSelectionRange(0, 0);
+    typeString(input, 'hello');
+    typeNative('1');
+    typeNative('2');
+    typeNative('3');
+    expect(input.value).toBe('hello123');
+    input.setSelectionRange(5, 5);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('hello');
+    expect(bar.getState().candidates).toContain('Hello');
+    fireKey(input, 'Escape');
+
+    // 4a. Pasted 今天|3d -> targets '3d' on the right (contains [A-Za-z])
+    fireKey(input, 'Enter');
+    input.value = '今天3d';
+    input.setSelectionRange(2, 2);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('3d');
+    expect(bar.getState().candidates).toContain('3D');
+    fireKey(input, 'ArrowUp');
+    expect(input.value).toBe('今天3D');
+    fireKey(input, 'Escape');
+
+    // 4b. Typed jbtm + '3' + 'd', caret at 今天|3d -> targets '3d' on the right
+    input.value = '';
+    input.setSelectionRange(0, 0);
+    typeString(input, 'jbtm');
+    typeNative('3');
+    typeString(input, 'd');
+    fireKey(input, 'Enter'); // flush ghost 'd' -> '今天3d'
+    expect(input.value).toBe('今天3d');
+    input.setSelectionRange(2, 2);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('3d');
+    fireKey(input, 'Escape');
+
+    // 5. Right-to-left fallback on force: true when right-side ASCII token has only 1 option (e.g. 今天|v, 今天|foo_bar)
+    input.value = '今天v';
+    input.setSelectionRange(2, 2);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('天');
+    fireKey(input, 'Escape');
+
+    input.value = '今天foo_bar';
+    input.setSelectionRange(2, 2);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('天');
+    fireKey(input, 'Escape');
+  });
+
+  it('rebinds host/empty initial block to newly wrapped Lexical <p> on empty div[role=combobox] for lkwd, fast bursts, and committed 1-char clauses', async () => {
+    controller.destroy();
+    const rescoreReqs: RescoreRequest[] = [];
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 20,
+      },
+      rescoreTransport: async (req) => {
+        rescoreReqs.push(req);
+        const lkSeg = req.segments.find((s) => s.raw === 'lk' && s.text === '领');
+        if (lkSeg) {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 3,
+            patches: [{ segmentId: lkSeg.id, newText: '另', confidence: 0.96 }],
+          };
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 3, patches: [] };
+      },
+    });
+    await controller.init();
+
+    const combo = document.createElement('div');
+    combo.setAttribute('contenteditable', 'true');
+    combo.setAttribute('role', 'combobox');
+    document.body.appendChild(combo);
+
+    const sel = window.getSelection()!;
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+    };
+
+    const installLexicalCombobox = () => {
+      let model = '';
+      let pendingModel: string | null = null;
+      let pendingCaret = 0;
+      let scheduled = false;
+
+      const renderDom = (text: string, caret: number) => {
+        combo.innerHTML = '';
+        if (text === '') {
+          const ph = document.createElement('span');
+          ph.setAttribute('aria-hidden', 'true');
+          ph.textContent = '';
+          combo.appendChild(ph);
+          const r = document.createRange();
+          r.setStart(combo, 0);
+          r.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r);
+          return;
+        }
+        const p = document.createElement('p');
+        const span = document.createElement('span');
+        span.setAttribute('data-lexical-text', 'true');
+        const tn = document.createTextNode(text);
+        span.appendChild(tn);
+        p.appendChild(span);
+        combo.appendChild(p);
+        const r = document.createRange();
+        r.setStart(tn, Math.max(0, Math.min(caret, text.length)));
+        r.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(r);
+      };
+
+      const scheduleFlush = () => {
+        if (scheduled) return;
+        scheduled = true;
+        queueMicrotask(() => {
+          scheduled = false;
+          if (pendingModel !== null) {
+            model = pendingModel;
+            pendingModel = null;
+            renderDom(model, pendingCaret);
+          }
+        });
+      };
+
+      const onBeforeInput = (ev: Event) => {
+        const ie = ev as InputEvent;
+        if (ie.inputType !== 'insertText' && ie.inputType !== 'deleteContentBackward') return;
+        ev.preventDefault();
+        const data = ie.inputType === 'deleteContentBackward' ? '' : (ie.data ?? '');
+        const curText = pendingModel ?? model;
+        const curPos = EditorAdapter.getTextAndCaret(combo);
+        const r = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+        let start = curPos ? curPos.caretOffset : curText.length;
+        let end = start;
+        if (r && !r.collapsed) {
+          if (r.startContainer.nodeType === 3 && r.endContainer.nodeType === 3) {
+            start = r.startOffset;
+            end = r.endOffset;
+          } else {
+            start = 0;
+            end = curText.length;
+          }
+        }
+        start = Math.max(0, Math.min(start, curText.length));
+        end = Math.max(start, Math.min(end, curText.length));
+        pendingModel = curText.slice(0, start) + data + curText.slice(end);
+        pendingCaret = Math.min(start + data.length, pendingModel.length);
+        scheduleFlush();
+      };
+
+      combo.addEventListener('beforeinput', onBeforeInput);
+      const reset = () => {
+        model = '';
+        pendingModel = null;
+        pendingCaret = 0;
+        scheduled = false;
+        combo.focus();
+        renderDom('', 0);
+      };
+      reset();
+      return {
+        getModel: () => pendingModel ?? model,
+        reset,
+        cleanup: () => combo.removeEventListener('beforeinput', onBeforeInput),
+      };
+    };
+
+    const lexCombo = installLexicalCombobox();
+    const highlightSets = new Map<string, unknown>();
+    const origCss = (globalThis as { CSS?: unknown }).CSS;
+    class MockHighlight {
+      ranges: AbstractRange[];
+      constructor(...ranges: AbstractRange[]) {
+        this.ranges = ranges;
+      }
+    }
+    (globalThis as unknown as { CSS: unknown; Highlight: unknown }).CSS = {
+      highlights: highlightSets,
+    };
+    (globalThis as unknown as { Highlight: unknown }).Highlight = MockHighlight;
+
+    try {
+      // Scenario A: lk wraps host -> <p><span>领</span></p> on microtask, then wd arrives -> "另外" (ONE clause!)
+      lexCombo.reset();
+      combo.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      fireKey(combo, 'l');
+      fireKey(combo, 'k');
+      await flushMicrotasks();
+      expect(combo.textContent).toBe('领');
+      expect(combo.querySelector('p')).not.toBeNull();
+      expect(controller.getActiveClause()?.blockElement).toBe(combo.querySelector('p'));
+      expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '领', caretOffset: 1 });
+
+      fireKey(combo, 'w');
+      fireKey(combo, 'd');
+      await flushMicrotasks();
+      expect(combo.textContent).toBe('另外');
+      expect(lexCombo.getModel()).toBe('另外');
+      expect(controller.getActiveClause()?.renderedText).toBe('另外');
+
+      // Scenario B: Fast synchronous burst typeString(combo, 'lkwd') before microtask flushes '领'
+      lexCombo.reset();
+      combo.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      typeString(combo, 'lkwd');
+      await flushMicrotasks();
+      await flushMicrotasks();
+      expect(combo.textContent).toBe('另外');
+      expect(lexCombo.getModel()).toBe('另外');
+      expect(controller.getActiveClause()?.renderedText).toBe('另外');
+      expect(controller.getActiveClause()?.blockElement).toBe(combo.querySelector('p'));
+
+      // Scenario C: 1-char '领' committed while still on host -> rebinds to <p>, gets underlined, Layer 2 rescored, and ReselectBar editable
+      rescoreReqs.length = 0;
+      lexCombo.reset();
+      combo.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      fireKey(combo, 'l');
+      fireKey(combo, 'k');
+      fireKey(combo, 'Enter'); // commit before microtask wraps into <p>
+      expect(controller.getActiveClause()).toBeNull();
+      await flushMicrotasks();
+      expect(combo.textContent).toBe('领');
+      const committed = controller.getTrackedClauses(combo)[0];
+      expect(committed.blockElement).toBe(combo.querySelector('p'));
+      expect(highlightSets.has('voidinput-uncertain')).toBe(true);
+
+      // Verify Layer 2 OpenJev rescore runs on the rebound clause and updates '领' -> '另'
+      await new Promise((r) => setTimeout(r, 50));
+      await flushMicrotasks();
+      expect(rescoreReqs.some((r) => r.segments.some((s) => s.raw === 'lk'))).toBe(true);
+      expect(combo.textContent).toBe('另');
+
+      // Verify ReselectBar opens cleanly on the rebound clause via Shift
+      fireKey(combo, 'Shift');
+      expect(controller.getReselectBar().isVisible()).toBe(true);
+      expect(controller.getReselectBar().getState().candidates[controller.getReselectBar().getState().selectedIndex]).toBe('另');
+      fireKey(combo, 'Escape');
+
+      // Scenario D: resolveBlockAndAnchor prefers <p> when anchorNode === host and prevChild is aria-hidden placeholder
+      combo.innerHTML = '';
+      const ph = document.createElement('span');
+      ph.setAttribute('aria-hidden', 'true');
+      ph.textContent = 'Type here...';
+      const pNode = document.createElement('p');
+      pNode.textContent = '领';
+      combo.appendChild(ph);
+      combo.appendChild(pNode);
+      const rHost = document.createRange();
+      rHost.setStart(combo, 1);
+      rHost.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(rHost);
+      expect(EditorAdapter.getActiveBlock(combo)).toBe(pNode);
+      expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '领', caretOffset: 0 });
+    } finally {
+      lexCombo.cleanup();
+      if (origCss !== undefined) {
+        (globalThis as unknown as { CSS: unknown }).CSS = origCss;
+      } else {
+        delete (globalThis as unknown as { CSS?: unknown }).CSS;
+      }
+      delete (globalThis as unknown as { Highlight?: unknown }).Highlight;
+    }
+  });
+
+  it('Bug 1: preserves cross-paragraph Layer 2 patches on standard contenteditable and never steals connected sibling <p> blocks', async () => {
+    controller.destroy();
+    const rescoreReqs: RescoreRequest[] = [];
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 20,
+      },
+      rescoreTransport: async (req) => {
+        rescoreReqs.push(req);
+        const lkSeg = req.segments.find((s) => s.raw === 'lk' && s.text === '领');
+        if (lkSeg) {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 3,
+            patches: [{ segmentId: lkSeg.id, newText: '另', confidence: 0.96 }],
+          };
+        }
+        const nhSeg = req.segments.find((s) => s.raw === 'nh' && s.text === '你');
+        if (nhSeg) {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 3,
+            patches: [{ segmentId: nhSeg.id, newText: '拟', confidence: 0.96 }],
+          };
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 3, patches: [] };
+      },
+    });
+    await controller.init();
+
+    const sel = window.getSelection()!;
+    const setCaret = (node: Node, off: number) => {
+      const r = document.createRange();
+      r.setStart(node, off);
+      r.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(r);
+    };
+
+    // 1a. Standard contenteditable: <div>领<div>世界</div></div> and <div>领<div>领导</div></div>
+    for (const line2Text of ['世界', '领导']) {
+      rescoreReqs.length = 0;
+      const ce = document.getElementById('rich-ed') as HTMLDivElement;
+      ce.innerHTML = '';
+      ce.focus();
+      setCaret(ce, 0);
+      ce.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      typeString(ce, 'lk');
+      expect(ce.textContent).toBe('领');
+      const line1Clause = controller.getActiveClause()!;
+      expect(line1Clause.blockElement).toBe(ce);
+
+      // Simulate pressing Enter creating a child <div> line without clearing host's direct text
+      fireKey(ce, 'Enter');
+      const line2 = document.createElement('div');
+      line2.textContent = line2Text;
+      ce.appendChild(line2);
+      setCaret(line2.firstChild!, line2Text.length);
+      document.dispatchEvent(new Event('selectionchange'));
+
+      // Wait for Line 1's committed 20ms Layer 2 rescore to patch '领' -> '另'
+      await new Promise((r) => setTimeout(r, 50));
+
+      expect(ce.firstChild?.nodeType).toBe(Node.TEXT_NODE);
+      expect(ce.firstChild?.textContent).toBe('另');
+      expect(line2.textContent).toBe(line2Text);
+      expect(line1Clause.blockElement).toBe(ce);
+      expect(EditorAdapter.getActiveBlock(ce)).toBe(line2);
+
+      // Opening ReselectBar in Line 2 must not hijack Line 1's clause
+      fireKey(ce, 'Shift');
+      expect(line1Clause.blockElement).toBe(ce);
+      fireKey(ce, 'Escape');
+    }
+
+    // 1b. Connected sibling <p1> cleared to empty (<p1><br></p1>) must NEVER steal <p2>你好世界</p2>
+    rescoreReqs.length = 0;
+    const ce = document.getElementById('rich-ed') as HTMLDivElement;
+    ce.innerHTML = '<p><br></p><p>你好世界</p>';
+    const p1 = ce.children[0] as HTMLParagraphElement;
+    const p2 = ce.children[1] as HTMLParagraphElement;
+    ce.focus();
+    setCaret(p1, 0);
+    ce.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(ce, 'nihc');
+    expect(p1.textContent).toBe('你好');
+    const p1Clause = controller.getActiveClause()!;
+    expect(p1Clause.blockElement).toBe(p1);
+
+    // Commit p1 clause by moving caret to p2, then clear p1 to empty <p><br></p> while connected
+    setCaret(p2.firstChild!, 2);
+    document.dispatchEvent(new Event('selectionchange'));
+    p1.innerHTML = '<br>';
+
+    await new Promise((r) => setTimeout(r, 50));
+
+    expect(p1Clause.blockElement).toBe(p1);
+    expect(p1.textContent).toBe('');
+    expect(p2.textContent).toBe('你好世界');
+    fireKey(ce, 'Shift');
+    expect(p1Clause.blockElement).toBe(p1);
+    expect(p2.textContent).toBe('你好世界');
+  });
+
+  it('Bug 2: verifyCaretAfterFlush never rebinds empty <p1> async patch onto <p2> (savedOutsideBlock) whose text matches expectedText', async () => {
+    const ce = document.getElementById('rich-ed') as HTMLDivElement;
+    ce.innerHTML = '<p><br></p><p>另</p>';
+    const p1 = ce.children[0] as HTMLParagraphElement;
+    const p2 = ce.children[1] as HTMLParagraphElement;
+    const sel = window.getSelection()!;
+    ce.focus();
+    const r = document.createRange();
+    r.setStart(p2.firstChild!, 1);
+    r.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(r);
+
+    // Async editor cancels beforeinput and never flushes into <p1> (leaves <p1> empty)
+    const onBeforeInput = (ev: Event) => {
+      ev.preventDefault();
+    };
+    ce.addEventListener('beforeinput', onBeforeInput);
+
+    try {
+      const settledBlocks: Array<HTMLElement | undefined> = [];
+      const ok = EditorAdapter.replaceRange(ce, 0, 0, '另', 1, p1, (settledBlock) => {
+        settledBlocks.push(settledBlock);
+      });
+      expect(ok).toBe(true);
+
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect(settledBlocks).toEqual([]);
+      expect(p1.textContent).toBe('');
+      expect(p2.textContent).toBe('另');
+      expect(EditorAdapter.getActiveBlock(ce)).toBe(p2);
+    } finally {
+      ce.removeEventListener('beforeinput', onBeforeInput);
+    }
+  });
+
+  it('Bug 3: keeps fast multi-syllable async Lexical typing (2nd+ syllable, 3-syllable burst, setTimeout(0) delayed flush) in order', async () => {
+    const combo = document.createElement('div');
+    combo.setAttribute('contenteditable', 'true');
+    combo.setAttribute('role', 'combobox');
+    document.body.appendChild(combo);
+    const sel = window.getSelection()!;
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    };
+
+    const installAsyncCombobox = (mode: 'microtask' | 'setTimeout0') => {
+      let model = '';
+      let pendingModel: string | null = null;
+      let pendingCaret = 0;
+      let scheduled = false;
+
+      const renderDom = (text: string, caret: number) => {
+        combo.innerHTML = '';
+        if (text === '') {
+          const ph = document.createElement('span');
+          ph.setAttribute('aria-hidden', 'true');
+          combo.appendChild(ph);
+          const r = document.createRange();
+          r.setStart(combo, 0);
+          r.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r);
+          return;
+        }
+        const p = document.createElement('p');
+        const span = document.createElement('span');
+        span.setAttribute('data-lexical-text', 'true');
+        const tn = document.createTextNode(text);
+        span.appendChild(tn);
+        p.appendChild(span);
+        combo.appendChild(p);
+        const r = document.createRange();
+        r.setStart(tn, Math.max(0, Math.min(caret, text.length)));
+        r.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(r);
+      };
+
+      const scheduleFlush = () => {
+        if (scheduled) return;
+        scheduled = true;
+        const flushFn = () => {
+          scheduled = false;
+          if (pendingModel !== null) {
+            model = pendingModel;
+            pendingModel = null;
+            renderDom(model, pendingCaret);
+          }
+        };
+        if (mode === 'microtask') {
+          queueMicrotask(flushFn);
+        } else {
+          setTimeout(flushFn, 0);
+        }
+      };
+
+      const onBeforeInput = (ev: Event) => {
+        const ie = ev as InputEvent;
+        if (ie.inputType !== 'insertText' && ie.inputType !== 'deleteContentBackward') return;
+        ev.preventDefault();
+        const data = ie.inputType === 'deleteContentBackward' ? '' : (ie.data ?? '');
+        const curText = pendingModel ?? model;
+        const curPos = EditorAdapter.getTextAndCaret(combo);
+        const r = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+        let start = curPos ? curPos.caretOffset : curText.length;
+        let end = start;
+        if (r && !r.collapsed) {
+          if (r.startContainer.nodeType === 3 && r.endContainer.nodeType === 3) {
+            start = r.startOffset;
+            end = r.endOffset;
+          } else {
+            start = 0;
+            end = curText.length;
+          }
+        }
+        start = Math.max(0, Math.min(start, curText.length));
+        end = Math.max(start, Math.min(end, curText.length));
+        pendingModel = curText.slice(0, start) + data + curText.slice(end);
+        pendingCaret = Math.min(start + data.length, pendingModel.length);
+        scheduleFlush();
+      };
+
+      combo.addEventListener('beforeinput', onBeforeInput);
+      const reset = () => {
+        model = '';
+        pendingModel = null;
+        pendingCaret = 0;
+        scheduled = false;
+        combo.focus();
+        renderDom('', 0);
+      };
+      reset();
+      return {
+        getModel: () => pendingModel ?? model,
+        reset,
+        cleanup: () => combo.removeEventListener('beforeinput', onBeforeInput),
+      };
+    };
+
+    // 3a & 3b: queueMicrotask Lexical combobox
+    const microCombo = installAsyncCombobox('microtask');
+    try {
+      // 3a: 2nd+ syllable fast typing: lk -> flush <p>领</p> -> wd + ma before flush -> "另外吗"
+      microCombo.reset();
+      combo.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      typeString(combo, 'lk');
+      await flushMicrotasks();
+      expect(combo.textContent).toBe('领');
+
+      typeString(combo, 'wdma');
+      await flushMicrotasks();
+      await flushMicrotasks();
+      expect(combo.textContent).toBe('另外吗');
+      expect(microCombo.getModel()).toBe('另外吗');
+      expect(controller.getActiveClause()?.renderedText).toBe('另外吗');
+
+      // 3b: 3-syllable same-tick burst on empty host
+      microCombo.reset();
+      combo.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      typeString(combo, 'lkwdma');
+      await flushMicrotasks();
+      await flushMicrotasks();
+      expect(combo.textContent).toBe('另外吗');
+      expect(microCombo.getModel()).toBe('另外吗');
+      expect(controller.getActiveClause()?.renderedText).toBe('另外吗');
+      expect(controller.getActiveClause()?.blockElement).toBe(combo.querySelector('p'));
+    } finally {
+      microCombo.cleanup();
+    }
+
+    // 3c: setTimeout(0) delayed flush with 2nd syllable queued -> settles to "另外" (NOT "领另外")
+    const timeoutCombo = installAsyncCombobox('setTimeout0');
+    try {
+      timeoutCombo.reset();
+      combo.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      typeString(combo, 'lkwd');
+      for (
+        let i = 0;
+        i < 50 &&
+        (combo.textContent !== '另外' || EditorAdapter.isAsyncFlushPending(combo));
+        i++
+      ) {
+        await new Promise((r) => setTimeout(r, 10));
+        await flushMicrotasks();
+      }
+      expect(combo.textContent).toBe('另外');
+      expect(timeoutCombo.getModel()).toBe('另外');
+      expect(controller.getActiveClause()?.renderedText).toBe('另外');
+      expect(controller.getActiveClause()?.blockElement).toBe(combo.querySelector('p'));
+    } finally {
+      timeoutCombo.cleanup();
+    }
+  });
+
+  it('Bug 4a: recovers committed <p1> on immediate Enter after lk on empty Lexical host so highlights and Layer 2 rescore work', async () => {
+    controller.destroy();
+    const rescoreReqs: RescoreRequest[] = [];
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 20,
+      },
+      rescoreTransport: async (req) => {
+        rescoreReqs.push(req);
+        const lkSeg = req.segments.find((s) => s.raw === 'lk' && s.text === '领');
+        if (lkSeg) {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 3,
+            patches: [{ segmentId: lkSeg.id, newText: '另', confidence: 0.96 }],
+          };
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 3, patches: [] };
+      },
+    });
+    await controller.init();
+
+    const combo = document.createElement('div');
+    combo.setAttribute('contenteditable', 'true');
+    combo.setAttribute('role', 'combobox');
+    document.body.appendChild(combo);
+    const sel = window.getSelection()!;
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    };
+
+    const highlightSets = new Map<string, unknown>();
+    const origCss = (globalThis as { CSS?: unknown }).CSS;
+    class MockHighlight {
+      ranges: AbstractRange[];
+      constructor(...ranges: AbstractRange[]) {
+        this.ranges = ranges;
+      }
+    }
+    (globalThis as unknown as { CSS: unknown; Highlight: unknown }).CSS = {
+      highlights: highlightSets,
+    };
+    (globalThis as unknown as { Highlight: unknown }).Highlight = MockHighlight;
+
+    let paragraphs: string[] = [];
+    let pendingParagraphs: string[] | null = null;
+    let scheduled = false;
+
+    const renderParagraphs = (lines: string[]) => {
+      combo.innerHTML = '';
+      for (const line of lines) {
+        const p = document.createElement('p');
+        if (line === '') {
+          p.appendChild(document.createElement('br'));
+        } else {
+          const span = document.createElement('span');
+          span.setAttribute('data-lexical-text', 'true');
+          span.textContent = line;
+          p.appendChild(span);
+        }
+        combo.appendChild(p);
+      }
+      const lastP = combo.lastElementChild as HTMLElement | null;
+      if (lastP) {
+        const r = document.createRange();
+        r.setStart(lastP, 0);
+        r.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(r);
+      }
+    };
+
+    const onBeforeInput = (ev: Event) => {
+      const ie = ev as InputEvent;
+      if (ie.inputType !== 'insertText') return;
+      ev.preventDefault();
+      const base = pendingParagraphs ?? (paragraphs.length > 0 ? [...paragraphs] : ['']);
+      const r = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+      let pIdx = 0;
+      if (r) {
+        let curNode: Node | null = r.startContainer;
+        while (curNode && curNode !== combo) {
+          if (curNode.parentNode === combo && curNode instanceof HTMLElement && curNode.tagName === 'P') {
+            const foundIdx = Array.prototype.indexOf.call(combo.children, curNode);
+            if (foundIdx >= 0) pIdx = foundIdx;
+            break;
+          }
+          curNode = curNode.parentNode;
+        }
+      }
+      const curText = base[pIdx] ?? '';
+      let start = curText.length;
+      let end = curText.length;
+      if (r) {
+        if (r.startContainer.nodeType === 3 && r.endContainer.nodeType === 3) {
+          start = r.startOffset;
+          end = r.endOffset;
+        } else if (r.collapsed) {
+          start = curText.length;
+          end = curText.length;
+        } else {
+          start = 0;
+          end = curText.length;
+        }
+      }
+      start = Math.max(0, Math.min(start, curText.length));
+      end = Math.max(start, Math.min(end, curText.length));
+      base[pIdx] = curText.slice(0, start) + (ie.data ?? '') + curText.slice(end);
+      pendingParagraphs = base;
+      if (!scheduled) {
+        scheduled = true;
+        queueMicrotask(() => {
+          scheduled = false;
+          if (pendingParagraphs) {
+            paragraphs = pendingParagraphs;
+            pendingParagraphs = null;
+            renderParagraphs(paragraphs);
+          }
+        });
+      }
+    };
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        const base = pendingParagraphs ?? (paragraphs.length > 0 ? [...paragraphs] : ['']);
+        base.push('');
+        pendingParagraphs = base;
+        if (!scheduled) {
+          scheduled = true;
+          queueMicrotask(() => {
+            scheduled = false;
+            if (pendingParagraphs) {
+              paragraphs = pendingParagraphs;
+              pendingParagraphs = null;
+              renderParagraphs(paragraphs);
+            }
+          });
+        }
+      }
+    };
+
+    combo.addEventListener('beforeinput', onBeforeInput);
+    combo.addEventListener('keydown', onKeyDown);
+
+    try {
+      combo.focus();
+      const r0 = document.createRange();
+      r0.setStart(combo, 0);
+      r0.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(r0);
+      combo.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      typeString(combo, 'lk');
+      fireKey(combo, 'Enter');
+
+      await flushMicrotasks();
+      const p1 = combo.children[0] as HTMLElement;
+      const p2 = combo.children[1] as HTMLElement;
+      expect(p1.textContent).toBe('领');
+      expect(p2.textContent).toBe('');
+
+      const committed = controller.getTrackedClauses(combo)[0];
+      expect(committed.blockElement).toBe(p1);
+
+      // Move caret back to p1 briefly to verify uncertain highlight works on rebound p1
+      const rBack = document.createRange();
+      rBack.setStart(p1.firstChild!.firstChild!, 1);
+      rBack.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(rBack);
+      combo.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      expect(highlightSets.has('voidinput-uncertain')).toBe(true);
+
+      // Move caret back to p2 before 20ms Layer 2 rescore executes
+      const rP2 = document.createRange();
+      rP2.setStart(p2, 0);
+      rP2.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(rP2);
+      combo.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      await new Promise((r) => setTimeout(r, 50));
+      await flushMicrotasks();
+      const updatedP1 = combo.children[0] as HTMLElement;
+      const updatedP2 = combo.children[1] as HTMLElement;
+      expect(rescoreReqs.some((req) => req.segments.some((s) => s.raw === 'lk'))).toBe(true);
+      expect(updatedP1.textContent).toBe('另');
+      expect(updatedP2.textContent).toBe('');
+      expect(EditorAdapter.getActiveBlock(combo)).toBe(updatedP2);
+
+      // Verify ReselectBar also opens on recovered p1
+      const rP1End = document.createRange();
+      rP1End.setStart(updatedP1.firstChild!.firstChild!, 1);
+      rP1End.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(rP1End);
+      fireKey(combo, 'Shift');
+      expect(controller.getReselectBar().isVisible()).toBe(true);
+      expect(
+        controller.getReselectBar().getState().candidates[
+          controller.getReselectBar().getState().selectedIndex
+        ]
+      ).toBe('另');
+      fireKey(combo, 'Escape');
+    } finally {
+      combo.removeEventListener('beforeinput', onBeforeInput);
+      combo.removeEventListener('keydown', onKeyDown);
+      if (origCss !== undefined) {
+        (globalThis as unknown as { CSS: unknown }).CSS = origCss;
+      } else {
+        delete (globalThis as unknown as { CSS?: unknown }).CSS;
+      }
+      delete (globalThis as unknown as { Highlight?: unknown }).Highlight;
+    }
+  });
+
+  it('Bug 4b: measureDomResult recognizes synchronous beforeinput and execCommand host -> <p> wraps without duplicating text nodes', () => {
+    const sel = window.getSelection()!;
+    const setCaret = (node: Node, off: number) => {
+      const r = document.createRange();
+      r.setStart(node, off);
+      r.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(r);
+    };
+
+    // Case 1: synchronous beforeinput wraps empty host into <p>领</p>
+    const ce1 = document.getElementById('rich-ed') as HTMLDivElement;
+    ce1.innerHTML = '';
+    const syncBeforeInput = (ev: Event) => {
+      const ie = ev as InputEvent;
+      if (ie.inputType !== 'insertText') return;
+      ev.preventDefault();
+      let p = ce1.querySelector('p');
+      if (!p) {
+        p = document.createElement('p');
+        ce1.innerHTML = '';
+        ce1.appendChild(p);
+      }
+      const r = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+      const cur = p.textContent ?? '';
+      const start = r && r.startContainer.nodeType === 3 ? r.startOffset : 0;
+      const end = r && r.endContainer.nodeType === 3 ? r.endOffset : cur.length;
+      const next = cur.slice(0, start) + (ie.data ?? '') + cur.slice(end);
+      p.textContent = next;
+      if (p.firstChild) {
+        setCaret(p.firstChild, Math.min(start + (ie.data ?? '').length, next.length));
+      }
+    };
+    ce1.addEventListener('beforeinput', syncBeforeInput);
+    try {
+      ce1.focus();
+      setCaret(ce1, 0);
+      ce1.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      typeString(ce1, 'lk');
+      expect(ce1.innerHTML).toBe('<p>领</p>');
+      expect(ce1.textContent).toBe('领');
+      expect(EditorAdapter.isAsyncFlushPending(ce1)).toBe(false);
+      expect(controller.getActiveClause()?.blockElement).toBe(ce1.querySelector('p'));
+
+      typeString(ce1, 'wd');
+      expect(ce1.innerHTML).toBe('<p>另外</p>');
+    } finally {
+      ce1.removeEventListener('beforeinput', syncBeforeInput);
+    }
+
+    // Case 2: synchronous execCommand wraps empty host into <p>领</p> without duplicate text nodes
+    const ce2 = document.createElement('div');
+    ce2.setAttribute('contenteditable', 'true');
+    document.body.appendChild(ce2);
+    const origExec = document.execCommand;
+    document.execCommand = vi.fn((cmd: string, _ui?: boolean, val?: string) => {
+      if (cmd === 'insertText' && typeof val === 'string') {
+        let p = ce2.querySelector('p');
+        if (!p) {
+          p = document.createElement('p');
+          const tn = document.createTextNode(val);
+          p.appendChild(tn);
+          ce2.innerHTML = '';
+          ce2.appendChild(p);
+          setCaret(tn, val.length);
+        } else {
+          const r = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+          const cur = p.textContent ?? '';
+          const start = r && r.startContainer.nodeType === 3 ? r.startOffset : 0;
+          const end = r && r.endContainer.nodeType === 3 ? r.endOffset : cur.length;
+          const next = cur.slice(0, start) + val + cur.slice(end);
+          p.textContent = next;
+          if (p.firstChild) {
+            setCaret(p.firstChild, Math.min(start + val.length, next.length));
+          }
+        }
+        ce2.dispatchEvent(
+          new InputEvent('input', {
+            bubbles: true,
+            cancelable: false,
+            inputType: 'insertText',
+            data: val,
+          })
+        );
+        return true;
+      }
+      return false;
+    }) as unknown as typeof document.execCommand;
+    try {
+      ce2.focus();
+      setCaret(ce2, 0);
+      ce2.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      typeString(ce2, 'lk');
+      expect(ce2.innerHTML).toBe('<p>领</p>');
+      expect(ce2.textContent).toBe('领');
+      expect(EditorAdapter.isAsyncFlushPending(ce2)).toBe(false);
+      expect(controller.getActiveClause()?.blockElement).toBe(ce2.querySelector('p'));
+
+      typeString(ce2, 'wd');
+      expect(ce2.innerHTML).toBe('<p>另外</p>');
+    } finally {
+      document.execCommand = origExec;
+      ce2.remove();
+    }
+  });
+
+  it('R5 Fix 1 & 2: checks isClauseSyncedWithPendingAsync before ensureClauseSyncedWithDom and allows shrinking async caret at pending.replaceEnd', async () => {
+    const combo = document.createElement('div');
+    combo.setAttribute('contenteditable', 'true');
+    combo.setAttribute('role', 'combobox');
+    document.body.appendChild(combo);
+    const sel = window.getSelection()!;
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    };
+
+    const installAsyncParagraphEditor = (initialText: string) => {
+      let model = initialText;
+      let pendingModel: string | null = null;
+      let pendingCaret = initialText.length;
+      let scheduled = false;
+
+      const render = (text: string, caret: number) => {
+        combo.innerHTML = '';
+        const p = document.createElement('p');
+        if (text === '') {
+          p.appendChild(document.createElement('br'));
+          combo.appendChild(p);
+          const r = document.createRange();
+          r.setStart(p, 0);
+          r.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r);
+          return;
+        }
+        const tn = document.createTextNode(text);
+        p.appendChild(tn);
+        combo.appendChild(p);
+        const r = document.createRange();
+        r.setStart(tn, Math.max(0, Math.min(caret, text.length)));
+        r.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(r);
+      };
+
+      const onBeforeInput = (ev: Event) => {
+        const ie = ev as InputEvent;
+        if (ie.inputType !== 'insertText' && ie.inputType !== 'deleteContentBackward') return;
+        ev.preventDefault();
+        const data = ie.inputType === 'deleteContentBackward' ? '' : (ie.data ?? '');
+        const curText = pendingModel ?? model;
+        const curPos = EditorAdapter.getTextAndCaret(combo);
+        const r = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+        let start = curPos ? curPos.caretOffset : curText.length;
+        let end = start;
+        if (r && !r.collapsed) {
+          if (r.startContainer.nodeType === 3 && r.endContainer.nodeType === 3) {
+            start = r.startOffset;
+            end = r.endOffset;
+          } else {
+            start = 0;
+            end = curText.length;
+          }
+        }
+        start = Math.max(0, Math.min(start, curText.length));
+        end = Math.max(start, Math.min(end, curText.length));
+        pendingModel = curText.slice(0, start) + data + curText.slice(end);
+        pendingCaret = Math.min(start + data.length, pendingModel.length);
+        if (!scheduled) {
+          scheduled = true;
+          queueMicrotask(() => {
+            scheduled = false;
+            if (pendingModel !== null) {
+              model = pendingModel;
+              pendingModel = null;
+              render(model, pendingCaret);
+            }
+          });
+        }
+      };
+
+      combo.addEventListener('beforeinput', onBeforeInput);
+      const reset = (text: string) => {
+        model = text;
+        pendingModel = null;
+        pendingCaret = text.length;
+        scheduled = false;
+        combo.focus();
+        render(text, text.length);
+        combo.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      };
+      reset(initialText);
+      return {
+        getModel: () => pendingModel ?? model,
+        reset,
+        cleanup: () => combo.removeEventListener('beforeinput', onBeforeInput),
+      };
+    };
+
+    const editor = installAsyncParagraphEditor('看');
+    try {
+      // 1a. <p>看</p> + same-tick kj + ba -> must not re-anchor onto earlier '看' at offset 0
+      typeString(combo, 'kjba');
+      await flushMicrotasks();
+      expect(combo.textContent).toBe('看' + '看把');
+      expect(editor.getModel()).toBe('看看把');
+      expect(controller.getActiveClause()?.anchorOffset).toBe(1);
+      expect(controller.getActiveClause()?.renderedText).toBe('看把');
+
+      // 1b. <p>我觉得不错，</p> + same-tick wo + mf -> "我觉得不错，我们" (not "我们觉得不错，我")
+      editor.reset('我觉得不错，');
+      typeString(combo, 'womf');
+      await flushMicrotasks();
+      expect(combo.textContent).toBe('我觉得不错，我们');
+      expect(editor.getModel()).toBe('我觉得不错，我们');
+      expect(controller.getActiveClause()?.anchorOffset).toBe(6);
+
+      // 2. Shrinking async edit: <p>你好</p> + Backspace (splits to '你' + ghost 'h') + same-tick 'a' -> "你哈" (not "你h")
+      editor.reset('');
+      typeString(combo, 'nihc');
+      await flushMicrotasks();
+      expect(combo.textContent).toBe('你好');
+
+      fireKey(combo, 'Backspace');
+      fireKey(combo, 'a');
+      await flushMicrotasks();
+      await flushMicrotasks();
+      expect(combo.textContent).toBe('你哈');
+      expect(editor.getModel()).toBe('你哈');
+      expect(controller.getActiveClause()?.renderedText).toBe('你哈');
+
+      // 2b. Shrinking async edit without Backspace: <p>bug</p> + 'o' ('不过', len 2 < 3) + same-tick 'ba' -> '不过把'
+      editor.reset('');
+      typeString(combo, 'bug');
+      await flushMicrotasks();
+      expect(combo.textContent).toBe('bug');
+
+      typeString(combo, 'oba');
+      await flushMicrotasks();
+      await flushMicrotasks();
+      expect(combo.textContent).toBe('不过把');
+      expect(editor.getModel()).toBe('不过把');
+      expect(controller.getActiveClause()?.renderedText).toBe('不过把');
+    } finally {
+      editor.cleanup();
+      combo.remove();
+    }
+  });
+
+  it('R5 Fix 3 & 4: keeps same-tick lkwd + Enter in <p1>, preserves <p2> caret, and rebinds detached <p1> on immediate Enter after lk', async () => {
+    controller.destroy();
+    const rescoreReqs: RescoreRequest[] = [];
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 20,
+      },
+      rescoreTransport: async (req) => {
+        rescoreReqs.push(req);
+        const lkSeg = req.segments.find((s) => s.raw === 'lk' && s.text === '领');
+        if (lkSeg) {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 3,
+            patches: [{ segmentId: lkSeg.id, newText: '另', confidence: 0.96 }],
+          };
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 3, patches: [] };
+      },
+    });
+    await controller.init();
+
+    const createCombobox = () => {
+      const el = document.createElement('div');
+      el.setAttribute('contenteditable', 'true');
+      el.setAttribute('role', 'combobox');
+      document.body.appendChild(el);
+      return el;
+    };
+    const sel = window.getSelection()!;
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    };
+
+    const highlightSets = new Map<string, unknown>();
+    const origCss = (globalThis as { CSS?: unknown }).CSS;
+    class MockHighlight {
+      ranges: AbstractRange[];
+      constructor(...ranges: AbstractRange[]) {
+        this.ranges = ranges;
+      }
+    }
+    (globalThis as unknown as { CSS: unknown; Highlight: unknown }).CSS = {
+      highlights: highlightSets,
+    };
+    (globalThis as unknown as { Highlight: unknown }).Highlight = MockHighlight;
+
+    const installMultiParagraphLexical = (combo: HTMLElement, startEmptyHost: boolean) => {
+      let paragraphs: string[] = startEmptyHost ? [] : [''];
+      let pendingParagraphs: string[] | null = null;
+      let activeParaIdx = 0;
+      let pendingParaCaret = 0;
+      let scheduled = false;
+
+      const render = (lines: string[], caretParaIdx: number, caretOffset: number) => {
+        combo.innerHTML = '';
+        if (lines.length === 0) {
+          const ph = document.createElement('span');
+          ph.setAttribute('aria-hidden', 'true');
+          combo.appendChild(ph);
+          const r = document.createRange();
+          r.setStart(combo, 0);
+          r.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r);
+          return;
+        }
+        for (const line of lines) {
+          const p = document.createElement('p');
+          if (line === '') {
+            p.appendChild(document.createElement('br'));
+          } else {
+            const span = document.createElement('span');
+            span.setAttribute('data-lexical-text', 'true');
+            span.textContent = line;
+            p.appendChild(span);
+          }
+          combo.appendChild(p);
+        }
+        const targetP = combo.children[
+          Math.max(0, Math.min(caretParaIdx, combo.children.length - 1))
+        ] as HTMLElement | undefined;
+        if (targetP) {
+          const tn = targetP.querySelector('span')?.firstChild;
+          const r = document.createRange();
+          if (tn && tn.nodeType === 3) {
+            r.setStart(tn, Math.max(0, Math.min(caretOffset, tn.textContent?.length ?? 0)));
+          } else {
+            r.setStart(targetP, 0);
+          }
+          r.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r);
+        }
+      };
+
+      const scheduleFlush = () => {
+        if (scheduled) return;
+        scheduled = true;
+        queueMicrotask(() => {
+          scheduled = false;
+          if (pendingParagraphs) {
+            paragraphs = pendingParagraphs;
+            pendingParagraphs = null;
+            render(paragraphs, activeParaIdx, pendingParaCaret);
+          }
+        });
+      };
+
+      const onBeforeInput = (ev: Event) => {
+        const ie = ev as InputEvent;
+        if (ie.inputType !== 'insertText') return;
+        ev.preventDefault();
+        const base = pendingParagraphs ?? (paragraphs.length > 0 ? [...paragraphs] : ['']);
+        const r = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+        let pIdx = 0;
+        if (r) {
+          let curNode: Node | null = r.startContainer;
+          while (curNode && curNode !== combo) {
+            if (curNode.parentNode === combo && curNode instanceof HTMLElement && curNode.tagName === 'P') {
+              const foundIdx = Array.prototype.indexOf.call(combo.children, curNode);
+              if (foundIdx >= 0) pIdx = foundIdx;
+              break;
+            }
+            curNode = curNode.parentNode;
+          }
+        }
+        const curText = base[pIdx] ?? '';
+        let start = curText.length;
+        let end = curText.length;
+        if (r) {
+          if (r.startContainer.nodeType === 3 && r.endContainer.nodeType === 3) {
+            start = r.startOffset;
+            end = r.endOffset;
+          } else if (r.collapsed) {
+            start = curText.length;
+            end = curText.length;
+          } else {
+            start = 0;
+            end = curText.length;
+          }
+        }
+        start = Math.max(0, Math.min(start, curText.length));
+        end = Math.max(start, Math.min(end, curText.length));
+        base[pIdx] = curText.slice(0, start) + (ie.data ?? '') + curText.slice(end);
+        pendingParagraphs = base;
+        activeParaIdx = pIdx;
+        pendingParaCaret = start + (ie.data ?? '').length;
+        scheduleFlush();
+      };
+
+      const onKeyDown = (ev: KeyboardEvent) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          const base = pendingParagraphs ?? (paragraphs.length > 0 ? [...paragraphs] : ['']);
+          base.push('');
+          pendingParagraphs = base;
+          activeParaIdx = base.length - 1;
+          pendingParaCaret = 0;
+          scheduleFlush();
+        }
+      };
+
+      combo.addEventListener('beforeinput', onBeforeInput);
+      combo.addEventListener('keydown', onKeyDown);
+      combo.focus();
+      render(paragraphs, 0, 0);
+      combo.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      return {
+        getParagraphs: () => pendingParagraphs ?? paragraphs,
+        cleanup: () => {
+          combo.removeEventListener('beforeinput', onBeforeInput);
+          combo.removeEventListener('keydown', onKeyDown);
+          combo.remove();
+        },
+      };
+    };
+
+    try {
+      // 3a. Same-tick lkwd + Enter starting from <p><br></p> where <p1> is detached & replaced
+      const combo1 = createCombobox();
+      const pEditor = installMultiParagraphLexical(combo1, false);
+      try {
+        typeString(combo1, 'lkwd');
+        fireKey(combo1, 'Enter');
+        await flushMicrotasks();
+
+        expect(pEditor.getParagraphs()).toEqual(['另外', '']);
+        expect(combo1.children.length).toBe(2);
+        const p1 = combo1.children[0] as HTMLElement;
+        const p2 = combo1.children[1] as HTMLElement;
+        expect(p1.textContent).toBe('另外');
+        expect(p2.textContent).toBe('');
+        // EditorAdapter must restore outside selection to <p2> after patching <p1>
+        expect(EditorAdapter.getActiveBlock(combo1)).toBe(p2);
+        const tracked = controller.getTrackedClauses(combo1);
+        expect(tracked).toHaveLength(1);
+        expect(tracked[0]?.blockElement).toBe(p1);
+      } finally {
+        pEditor.cleanup();
+      }
+
+      // 3b. Same-tick lkwd + Enter starting from empty host (div[role=combobox])
+      const combo2 = createCombobox();
+      const hostEditor = installMultiParagraphLexical(combo2, true);
+      try {
+        typeString(combo2, 'lkwd');
+        fireKey(combo2, 'Enter');
+        await flushMicrotasks();
+
+        expect(hostEditor.getParagraphs()).toEqual(['另外', '']);
+        expect(combo2.children.length).toBe(2);
+        const p1 = combo2.children[0] as HTMLElement;
+        const p2 = combo2.children[1] as HTMLElement;
+        expect(p1.textContent).toBe('另外');
+        expect(p2.textContent).toBe('');
+        expect(EditorAdapter.getActiveBlock(combo2)).toBe(p2);
+        const tracked = controller.getTrackedClauses(combo2);
+        expect(tracked).toHaveLength(1);
+        expect(tracked[0]?.blockElement).toBe(p1);
+      } finally {
+        hostEditor.cleanup();
+      }
+
+      // 3c. Same-tick 3-syllable lkwdma + Enter starting from empty host
+      const combo3 = createCombobox();
+      const burstEditor = installMultiParagraphLexical(combo3, true);
+      try {
+        typeString(combo3, 'lkwdma');
+        fireKey(combo3, 'Enter');
+        await flushMicrotasks();
+        await flushMicrotasks();
+
+        expect(burstEditor.getParagraphs()).toEqual(['另外吗', '']);
+        expect(combo3.children.length).toBe(2);
+        const p1 = combo3.children[0] as HTMLElement;
+        const p2 = combo3.children[1] as HTMLElement;
+        expect(p1.textContent).toBe('另外吗');
+        expect(p2.textContent).toBe('');
+        expect(EditorAdapter.getActiveBlock(combo3)).toBe(p2);
+        const tracked = controller.getTrackedClauses(combo3);
+        expect(tracked).toHaveLength(1);
+        expect(tracked[0]?.blockElement).toBe(p1);
+      } finally {
+        burstEditor.cleanup();
+      }
+
+      // 4. Same-tick lk + Enter starting from <p><br></p> where <p1_old> is detached & replaced by [p1_new('领'), p2_new('')]
+      rescoreReqs.length = 0;
+      const combo4 = createCombobox();
+      const pCommitEditor = installMultiParagraphLexical(combo4, false);
+      try {
+        const oldP1 = combo4.children[0] as HTMLElement;
+        typeString(combo4, 'lk');
+        fireKey(combo4, 'Enter');
+        await flushMicrotasks();
+
+        expect(oldP1.isConnected).toBe(false);
+        const p1New = combo4.children[0] as HTMLElement;
+        const p2New = combo4.children[1] as HTMLElement;
+        expect(p1New.textContent).toBe('领');
+        expect(p2New.textContent).toBe('');
+        expect(EditorAdapter.getActiveBlock(combo4)).toBe(p2New);
+
+        const tracked = controller.getTrackedClauses(combo4);
+        expect(tracked).toHaveLength(1);
+        const committed = tracked[0]!;
+        expect(committed.blockElement).toBe(p1New);
+
+        // Layer 2 OpenJev rescore runs on recovered p1_new ('领' -> '另') while caret stays in p2_new
+        await new Promise((r) => setTimeout(r, 50));
+        await flushMicrotasks();
+        const p1AfterRescore = combo4.children[0] as HTMLElement;
+        const p2AfterRescore = combo4.children[1] as HTMLElement;
+        expect(rescoreReqs.some((req) => req.segments.some((s) => s.raw === 'lk'))).toBe(true);
+        expect(p1AfterRescore.textContent).toBe('另');
+        expect(p2AfterRescore.textContent).toBe('');
+        expect(EditorAdapter.getActiveBlock(combo4)).toBe(p2AfterRescore);
+      } finally {
+        pCommitEditor.cleanup();
+      }
+    } finally {
+      if (origCss !== undefined) {
+        (globalThis as unknown as { CSS: unknown }).CSS = origCss;
+      } else {
+        delete (globalThis as unknown as { CSS?: unknown }).CSS;
+      }
+      delete (globalThis as unknown as { Highlight?: unknown }).Highlight;
     }
   });
 });

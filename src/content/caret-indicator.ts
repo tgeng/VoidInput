@@ -797,9 +797,13 @@ export class CaretIndicator {
         this.ghostEl.style.color = cs.color || 'inherit';
       }
       const ghostLeft = Math.max(2, Math.min(rect.left + 1, vw - 24));
-      const ghostTop = Math.max(2, Math.min(rect.top, vh - 24));
+      const ghostHeight = this.ghostEl.getBoundingClientRect?.().height || rect.height;
+      const ghostTop = Math.max(
+        2,
+        Math.min(rect.top + (rect.height - ghostHeight) / 2, vh - Math.max(24, ghostHeight))
+      );
       this.ghostEl.style.left = `${Math.round(ghostLeft)}px`;
-      this.ghostEl.style.top = `${Math.round(ghostTop)}px`;
+      this.ghostEl.style.top = `${ghostTop.toFixed(1)}px`;
     }
   }
 

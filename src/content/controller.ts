@@ -7,6 +7,7 @@ import {
 } from '../ai/openjev';
 import {
   JointDecoder,
+  getEditableRightTargetKind,
   renderSegmentsWithSpans,
   type ClauseInitialSegmentSnapshot,
   type ClauseToken,
@@ -47,7 +48,7 @@ import type {
   VoidInputSettings,
 } from '../shared/types';
 import { CaretIndicator, getRangeClientRect } from './caret-indicator';
-import { EditorAdapter, isContentEditableElement } from './editor-adapter';
+import { EditorAdapter, isBlockElement, isContentEditableElement } from './editor-adapter';
 import { ReselectBar } from './reselect-bar';
 import { AppStateManager, ShiftTapDetector } from './state';
 
@@ -422,6 +423,8 @@ export interface VoidInputControllerOptions {
   idlePatchWindowMs?: number;
   /** Debounce delay before flushing manual-edit self-learning for a clause (default 1500ms) */
   learningFlushDelayMs?: number;
+  /** Explicit trusted VoidInput UI containers (e.g. virtual touch keyboard) whose focus/pointer events must not dismiss active input */
+  uiContainers?: HTMLElement[];
 }
 
 function isLetterKey(key: string): boolean {
@@ -610,6 +613,7 @@ export class VoidInputController {
   private readonly learningFlushDelayMs: number;
   private readonly initialSettingsOverride?: Partial<VoidInputSettings>;
   private readonly userLexicon = new UserLexicon();
+  private readonly uiContainers = new Set<HTMLElement>();
 
   /** Persistent spell-check-like history of committed clauses per editable element */
   private readonly clauseHistory = new WeakMap<HTMLElement, ActiveClause[]>();
@@ -625,10 +629,12 @@ export class VoidInputController {
 
   private lastKeystrokeAt = 0;
   private lastZhSyllableLandedAt = 0;
+  private activeClauseJustTyped = false;
   private lastNavWasVertical = false;
   private suppressSelectionSync = false;
   private suppressSelectionSyncUntil = 0;
   private lastProgrammaticCaret: { element: HTMLElement; offset: number } | null = null;
+  private lastHighlightBlock: HTMLElement | null = null;
   private suppressPreviewCloseUntil = 0;
   private pendingEnglishSwitch: { element: HTMLElement; offset: number } | null = null;
   private lastContextRefreshAt = 0;
@@ -675,6 +681,13 @@ export class VoidInputController {
     this.idlePatchWindowMs = options.idlePatchWindowMs ?? 450;
     this.learningFlushDelayMs = options.learningFlushDelayMs ?? 1500;
     this.customTransport = options.rescoreTransport;
+    if (options.uiContainers) {
+      for (const el of options.uiContainers) {
+        if (el) {
+          this.uiContainers.add(el);
+        }
+      }
+    }
 
     this.decoder = new JointDecoder(options.lexicon ?? createFallbackLexicon(), this.userLexicon);
     this.hotwords = {
@@ -791,6 +804,8 @@ export class VoidInputController {
     this.doc.addEventListener('keyup', this.onKeyUp, true);
     this.doc.addEventListener('selectionchange', this.onSelectionChange, true);
     this.doc.addEventListener('mousedown', this.onMouseDown, true);
+    this.doc.addEventListener('pointerdown', this.onPointerDown, { capture: true, passive: true });
+    this.doc.addEventListener('touchstart', this.onTouchStart, { capture: true, passive: true });
     this.doc.defaultView?.addEventListener('scroll', this.onViewportChange, true);
     this.doc.defaultView?.addEventListener('resize', this.onViewportChange, true);
 
@@ -815,6 +830,8 @@ export class VoidInputController {
     this.doc.removeEventListener('keyup', this.onKeyUp, true);
     this.doc.removeEventListener('selectionchange', this.onSelectionChange, true);
     this.doc.removeEventListener('mousedown', this.onMouseDown, true);
+    this.doc.removeEventListener('pointerdown', this.onPointerDown, true);
+    this.doc.removeEventListener('touchstart', this.onTouchStart, true);
     this.doc.defaultView?.removeEventListener('scroll', this.onViewportChange, true);
     this.doc.defaultView?.removeEventListener('resize', this.onViewportChange, true);
 
@@ -826,10 +843,27 @@ export class VoidInputController {
     this.reselectBar.destroy();
   }
 
-  async loadLexiconAsync(url: string): Promise<void> {
-    const data = await loadLexiconFromUrl(url);
+  registerUiContainer(el: HTMLElement | null | undefined): void {
+    if (el) {
+      this.uiContainers.add(el);
+    }
+  }
+
+  refreshContextNow(): void {
+    this.refreshWebpageContextNow(this.activeElement ?? this.doc.activeElement);
+  }
+
+  setLexicon(data: LexiconData): void {
     this.decoder = new JointDecoder(data, this.userLexicon);
     this.decoder.setHotwords(this.hotwords);
+    if (this.mounted) {
+      this.refreshWebpageContextNow(this.activeElement ?? this.doc.activeElement);
+    }
+  }
+
+  async loadLexiconAsync(url: string): Promise<void> {
+    const data = await loadLexiconFromUrl(url);
+    this.setLexicon(data);
   }
 
   applySettings(next: VoidInputSettings): void {
@@ -1092,14 +1126,40 @@ export class VoidInputController {
     }
   }
 
-  /** Re-bind a detached blockElement when an async rich editor recreated the active paragraph node. */
+  private shouldTryRebindBlock(
+    clause: ActiveClause,
+    activeBlock: HTMLElement | null
+  ): boolean {
+    if (!clause.blockElement || (clause.blockElement ?? null) === activeBlock) {
+      return false;
+    }
+    if (!clause.blockElement.isConnected) {
+      return true;
+    }
+    if (!activeBlock || !activeBlock.isConnected) {
+      return false;
+    }
+    return (
+      (clause.blockElement === clause.element ||
+        clause.blockElement.contains(activeBlock)) &&
+      this.editorAdapter.getBlockText(clause.element, clause.blockElement) === ''
+    );
+  }
+
+  /** Re-bind a detached (or transitioned ancestor/empty) blockElement when an async rich editor wraps/recreates the paragraph node. */
   private tryRebindDetachedBlock(
     clause: ActiveClause,
     activeBlock: HTMLElement | null,
     activeBlockText: string | null
   ): boolean {
-    if (!clause.blockElement || clause.blockElement.isConnected) {
-      return (clause.blockElement ?? null) === activeBlock;
+    if (!clause.blockElement) {
+      return activeBlock === null;
+    }
+    if ((clause.blockElement ?? null) === activeBlock) {
+      return true;
+    }
+    if (!this.shouldTryRebindBlock(clause, activeBlock)) {
+      return false;
     }
     if (!activeBlock || !activeBlock.isConnected || activeBlockText === null) {
       return false;
@@ -1342,30 +1402,42 @@ export class VoidInputController {
     }
   };
 
+  private clearActiveFocusSession(): void {
+    this.lastZhSyllableLandedAt = 0;
+    this.activeClauseJustTyped = false;
+    if (this.previewSession) {
+      this.confirmPreviewSession();
+    }
+    this.commitActiveClause();
+    this.flushPendingLearnings();
+    this.reselectBar.hide();
+    this.caretIndicator.hide();
+    this.lastHighlightBlock = null;
+    this.activeElement = null;
+  }
+
   private readonly onFocusOut = (e: FocusEvent): void => {
     const rawTarget = e.target;
     const targetHost = this.editorAdapter.isEditableElement(rawTarget)
       ? this.editorAdapter.getHostElement(rawTarget)
       : rawTarget;
-    if (targetHost === this.activeElement) {
-      const related = e.relatedTarget as Node | null;
-      if (
-        related &&
-        this.activeElement &&
-        (related === this.activeElement || this.activeElement.contains(related))
-      ) {
-        return;
-      }
-      this.lastZhSyllableLandedAt = 0;
-      if (this.previewSession) {
-        this.confirmPreviewSession();
-      }
-      this.commitActiveClause();
-      this.flushPendingLearnings();
-      this.reselectBar.hide();
-      this.caretIndicator.hide();
-      this.activeElement = null;
+    const leavingActiveOrUi =
+      targetHost === this.activeElement ||
+      (this.activeElement !== null && this.isEventInsideVoidInputUi(rawTarget));
+    if (!leavingActiveOrUi) {
+      return;
     }
+    const related = e.relatedTarget as Node | null;
+    if (
+      related &&
+      this.activeElement &&
+      (related === this.activeElement ||
+        this.activeElement.contains(related) ||
+        this.isEventInsideVoidInputUi(related))
+    ) {
+      return;
+    }
+    this.clearActiveFocusSession();
   };
 
   private repositionReselectDrum(el: HTMLElement): void {
@@ -1386,16 +1458,36 @@ export class VoidInputController {
     this.reselectBar.updatePosition(el);
   }
 
-  private readonly onMouseDown = (e: MouseEvent): void => {
-    // CRITICAL: Capture-phase document mousedown MUST ignore clicks inside the Slot-Machine
-    // ReselectBar Shadow DOM, otherwise `confirmPreviewSession()` clears `previewSession`
-    // before the clicked candidate's own handler executes!
+  private isEventInsideVoidInputUi(target: EventTarget | null, path?: EventTarget[]): boolean {
     const barHost = this.reselectBar.getHostElement();
-    if (
-      barHost &&
-      (e.target === barHost ||
-        (typeof e.composedPath === 'function' && e.composedPath().includes(barHost)))
-    ) {
+    const matchesContainer = (item: unknown): boolean => {
+      if (!item || typeof item !== 'object') return false;
+      if (barHost && item === barHost) return true;
+      if (this.uiContainers.has(item as HTMLElement)) return true;
+      if ('nodeType' in item) {
+        const node = item as Node;
+        if (barHost && barHost.contains(node)) return true;
+        for (const container of this.uiContainers) {
+          if (container.contains(node)) return true;
+        }
+      }
+      return false;
+    };
+    if (matchesContainer(target)) return true;
+    if (path) {
+      for (const item of path) {
+        if (matchesContainer(item)) return true;
+      }
+    }
+    return false;
+  }
+
+  private dismissPendingPreviewOnOutsidePointer(e: Event): void {
+    // CRITICAL: Capture-phase document mousedown/touchstart MUST ignore interactions inside
+    // the Slot-Machine ReselectBar Shadow DOM or virtual TouchKeyboard, otherwise
+    // `confirmPreviewSession()` clears `previewSession` before the target handler executes!
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : undefined;
+    if (this.isEventInsideVoidInputUi(e.target, path)) {
       return;
     }
 
@@ -1410,9 +1502,22 @@ export class VoidInputController {
     if (this.activeClause?.ghostKey) {
       this.flushGhostKeyToClause();
     }
+    this.activeClauseJustTyped = false;
     if (this.previewSession) {
       this.confirmPreviewSession();
     }
+  }
+
+  private readonly onMouseDown = (e: MouseEvent): void => {
+    this.dismissPendingPreviewOnOutsidePointer(e);
+  };
+
+  private readonly onPointerDown = (e: PointerEvent): void => {
+    this.dismissPendingPreviewOnOutsidePointer(e);
+  };
+
+  private readonly onTouchStart = (e: TouchEvent): void => {
+    this.dismissPendingPreviewOnOutsidePointer(e);
   };
 
   private readonly onViewportChange = (): void => {
@@ -1428,6 +1533,15 @@ export class VoidInputController {
       return;
     }
     this.caretIndicator.updatePosition(this.activeElement);
+
+    const host = this.editorAdapter.getHostElement(this.activeElement);
+    const activeBlock = this.editorAdapter.getActiveBlock(host);
+    if (
+      activeBlock !== this.lastHighlightBlock &&
+      !this.editorAdapter.isAsyncFlushPending(this.activeElement)
+    ) {
+      this.updateHighlightsForElement(this.activeElement);
+    }
 
     // If user moved caret outside the active preview target, auto-confirm the previewed choice!
     // Ignore Chrome's async selectionchange echo during programmatic ↑/↓ preview replacement.
@@ -1473,6 +1587,14 @@ export class VoidInputController {
         this.repositionReselectDrum(this.activeElement);
       }
       return;
+    }
+
+    if (
+      this.activeClauseJustTyped &&
+      !this.previewSession &&
+      !this.isCaretAtActiveClauseEnd(this.activeElement)
+    ) {
+      this.activeClauseJustTyped = false;
     }
 
     if (!this.lastNavWasVertical) {
@@ -1734,15 +1856,30 @@ export class VoidInputController {
       if (this.activeClause?.ghostKey) {
         this.flushGhostKeyToClause();
       }
+      this.activeClauseJustTyped = false;
       return;
     }
 
-    if (e.altKey) {
+    if (e.key === 'PageUp' || e.key === 'PageDown') {
+      this.lastZhSyllableLandedAt = 0;
+      this.lastNavWasVertical = true;
+      this.suppressPreviewCloseUntil = 0;
+      this.suppressSelectionSyncUntil = 0;
+      this.lastProgrammaticCaret = null;
+      this.pendingEnglishSwitch = null;
+      if (this.previewSession) {
+        this.confirmPreviewSession();
+      }
+      if (this.activeClause?.ghostKey) {
+        this.flushGhostKeyToClause();
+      }
+      this.activeClauseJustTyped = false;
+      this.applyPendingPatchesIfAny(true);
       return;
     }
 
     // 2. NEVER block ArrowLeft / ArrowRight / Home / End — native cursor movement is sacred!
-    // Moving caret away auto-confirms any active candidate preview.
+    // Moving caret away auto-confirms any active candidate preview and clears activeClauseJustTyped.
     if (
       e.key === 'ArrowLeft' ||
       e.key === 'ArrowRight' ||
@@ -1761,7 +1898,24 @@ export class VoidInputController {
       if (this.activeClause?.ghostKey) {
         this.flushGhostKeyToClause();
       }
+      this.activeClauseJustTyped = false;
       this.applyPendingPatchesIfAny(true);
+      return;
+    }
+
+    if (e.altKey) {
+      return;
+    }
+
+    if (e.key === 'Delete') {
+      this.lastZhSyllableLandedAt = 0;
+      if (this.previewSession) {
+        this.confirmPreviewSession();
+      }
+      if (this.activeClause?.ghostKey) {
+        this.flushGhostKeyToClause();
+      }
+      this.activeClauseJustTyped = false;
       return;
     }
 
@@ -1940,6 +2094,34 @@ export class VoidInputController {
     return isInsideMarkdownCode(pos.text.slice(0, pos.caretOffset));
   }
 
+  private isClauseSyncedWithPendingAsync(clause: ActiveClause, domText: string): boolean {
+    const pending = this.editorAdapter.getPendingAsyncFlush(clause.element);
+    if (!pending) return false;
+    if (
+      clause.blockElement &&
+      clause.blockElement !== pending.block &&
+      !(clause.blockElement === clause.element && clause.element.contains(pending.block))
+    ) {
+      return false;
+    }
+    const normDom = domText.replace(/\u00A0/g, ' ');
+    const normBefore = pending.beforeText.replace(/\u00A0/g, ' ');
+    const normExpected = pending.latestExpectedText.replace(/\u00A0/g, ' ');
+    const normClause = clause.renderedText.replace(/\u00A0/g, ' ');
+    if (
+      normDom !== normBefore ||
+      clause.anchorOffset !== pending.replaceStart ||
+      pending.replaceEnd > normDom.length
+    ) {
+      return false;
+    }
+    const expectedFromClause =
+      normDom.slice(0, pending.replaceStart) +
+      normClause +
+      normDom.slice(pending.replaceEnd);
+    return normExpected === expectedFromClause;
+  }
+
   private ensureClauseAtCaret(el: HTMLElement): ActiveClause | null {
     const host = this.editorAdapter.getHostElement(el);
     const pos = this.editorAdapter.getTextAndCaret(host);
@@ -1951,11 +2133,33 @@ export class VoidInputController {
       this.activeClause &&
       this.activeClause.element === host &&
       ((this.activeClause.blockElement ?? null) === activeBlock ||
-        this.tryRebindDetachedBlock(this.activeClause, activeBlock, pos.text)) &&
-      this.ensureClauseSyncedWithDom(this.activeClause, pos.text, !asyncPending) &&
-      pos.caretOffset === this.activeClause.anchorOffset + this.activeClause.renderedLength
+        this.tryRebindDetachedBlock(this.activeClause, activeBlock, pos.text))
     ) {
-      return this.activeClause;
+      const pendingAsync = asyncPending ? this.editorAdapter.getPendingAsyncFlush(host) : null;
+      const syncedPending = Boolean(
+        pendingAsync && this.isClauseSyncedWithPendingAsync(this.activeClause, pos.text)
+      );
+      if (syncedPending && pendingAsync) {
+        if (
+          this.activeClauseJustTyped &&
+          (this.activeClause.renderedLength > 0 || Boolean(this.activeClause.ghostKey)) &&
+          pos.caretOffset >= this.activeClause.anchorOffset &&
+          pos.caretOffset <=
+            Math.max(
+              this.activeClause.anchorOffset + this.activeClause.renderedLength,
+              pendingAsync.replaceEnd
+            )
+        ) {
+          return this.activeClause;
+        }
+      } else {
+        const synced = this.ensureClauseSyncedWithDom(this.activeClause, pos.text, !asyncPending);
+        const atEnd =
+          pos.caretOffset === this.activeClause.anchorOffset + this.activeClause.renderedLength;
+        if (synced && atEnd) {
+          return this.activeClause;
+        }
+      }
     }
 
     // Caret moved elsewhere: finalize previous clause and open fresh clause at caret.
@@ -2136,7 +2340,8 @@ export class VoidInputController {
       clause.trailingSpace = false;
       this.caretIndicator.hideGhostKey();
       this.appendLettersToTokens(clause, combined);
-      this.redecodeAndRenderClause(clause);
+      const ok = this.redecodeAndRenderClause(clause);
+      this.activeClauseJustTyped = ok && this.activeClause === clause;
       this.markZhSyllableLandedIfApplicable(clause);
       this.scheduleLayer2Rescore(clause);
       return;
@@ -2154,6 +2359,7 @@ export class VoidInputController {
       }
       this.lastZhSyllableLandedAt = 0;
       clause.ghostKey = ch;
+      this.activeClauseJustTyped = true;
       this.caretIndicator.showGhostKey(el, ch);
       return;
     }
@@ -2188,6 +2394,7 @@ export class VoidInputController {
           }
           this.lastZhSyllableLandedAt = 0;
           clause.ghostKey = ch;
+          this.activeClauseJustTyped = true;
           this.caretIndicator.showGhostKey(el, ch);
           return;
         }
@@ -2196,7 +2403,8 @@ export class VoidInputController {
 
     clause.trailingSpace = false;
     this.appendLettersToTokens(clause, ch);
-    this.redecodeAndRenderClause(clause);
+    const ok = this.redecodeAndRenderClause(clause);
+    this.activeClauseJustTyped = ok && this.activeClause === clause;
     this.markZhSyllableLandedIfApplicable(clause);
     this.scheduleLayer2Rescore(clause);
   }
@@ -2333,6 +2541,7 @@ export class VoidInputController {
         this.recordClauseInHistory(clause);
         if (this.activeClause === clause) {
           this.activeClause = null;
+          this.activeClauseJustTyped = false;
         }
         if (ok) {
           this.pendingEnglishSwitch = {
@@ -2462,6 +2671,7 @@ export class VoidInputController {
         this.rescoreTimer = null;
       }
       this.activeClause = null;
+      this.activeClauseJustTyped = false;
       if (this.clauseHasLayer2Targets(finished)) {
         const finishedRev = finished.revision;
         setTimeout(() => {
@@ -2505,6 +2715,9 @@ export class VoidInputController {
         }
         this.pendingPatches.delete(clause);
         this.activeClause = null;
+        this.activeClauseJustTyped = false;
+      } else {
+        this.activeClauseJustTyped = true;
       }
       return true;
     }
@@ -2655,6 +2868,7 @@ export class VoidInputController {
     } else {
       this.scheduleLayer2Rescore(clause);
     }
+    this.activeClauseJustTyped = wrote && this.activeClause === clause;
     return true;
   }
 
@@ -2665,7 +2879,7 @@ export class VoidInputController {
     replacement: string,
     newCaretOffset?: number,
     targetBlock?: HTMLElement | null,
-    onAsyncFlushSettled?: () => void
+    onAsyncFlushSettled?: (settledBlock?: HTMLElement) => void
   ): boolean {
     const prevSuppress = this.suppressSelectionSync;
     this.suppressSelectionSync = true;
@@ -2700,7 +2914,7 @@ export class VoidInputController {
       !clause.blockElement || (clause.blockElement ?? null) === currentBlock;
     const prevAnchor = clause.anchorOffset;
     if (!isInClauseBlock) {
-      if (clause.blockElement && !clause.blockElement.isConnected) {
+      if (this.shouldTryRebindBlock(clause, currentBlock)) {
         const curPos = this.editorAdapter.getTextAndCaret(clause.element);
         if (this.tryRebindDetachedBlock(clause, currentBlock, curPos?.text ?? null)) {
           isInClauseBlock = true;
@@ -2713,7 +2927,10 @@ export class VoidInputController {
           clause.blockElement
         );
         if (blockText !== null && clause.renderedLength > 0) {
-          if (!this.ensureClauseSyncedWithDom(clause, blockText)) {
+          const asyncPending = this.editorAdapter.isAsyncFlushPending(clause.element);
+          const syncedPending =
+            asyncPending && this.isClauseSyncedWithPendingAsync(clause, blockText);
+          if (!syncedPending && !this.ensureClauseSyncedWithDom(clause, blockText)) {
             return false;
           }
         }
@@ -2722,7 +2939,10 @@ export class VoidInputController {
     if (isInClauseBlock) {
       const pos = this.editorAdapter.getTextAndCaret(clause.element);
       if (pos && clause.renderedLength > 0) {
-        if (!this.ensureClauseSyncedWithDom(clause, pos.text)) {
+        const asyncPending = this.editorAdapter.isAsyncFlushPending(clause.element);
+        const syncedPending =
+          asyncPending && this.isClauseSyncedWithPendingAsync(clause, pos.text);
+        if (!syncedPending && !this.ensureClauseSyncedWithDom(clause, pos.text)) {
           return false;
         }
       }
@@ -2740,12 +2960,19 @@ export class VoidInputController {
       ? `${nextText}${trailingInsertAfterClause}`
       : nextText;
 
-    const onAsyncSettled = (): void => {
+    const onAsyncSettled = (settledBlock?: HTMLElement): void => {
       if (!this.mounted || !clause.element.isConnected) return;
-      if (clause.blockElement && !clause.blockElement.isConnected) {
-        const activeBlock = this.editorAdapter.getActiveBlock(clause.element);
+      const activeBlock =
+        settledBlock && settledBlock.isConnected
+          ? settledBlock
+          : this.editorAdapter.getActiveBlock(clause.element);
+      if (clause.blockElement && (clause.blockElement ?? null) !== activeBlock) {
         const posNow = this.editorAdapter.getTextAndCaret(clause.element);
-        this.tryRebindDetachedBlock(clause, activeBlock, posNow?.text ?? null);
+        const blockTextNow =
+          settledBlock && settledBlock.isConnected
+            ? this.editorAdapter.getBlockText(clause.element, settledBlock)
+            : posNow?.text ?? null;
+        this.tryRebindDetachedBlock(clause, activeBlock, blockTextNow);
       }
       this.updateHighlightsForElement(clause.element);
       if (this.activeElement === clause.element) {
@@ -2772,7 +2999,13 @@ export class VoidInputController {
     );
 
     if (ok) {
-      if (isInClauseBlock && clause.blockElement && !clause.blockElement.isConnected) {
+      if (
+        isInClauseBlock &&
+        clause.blockElement &&
+        (!clause.blockElement.isConnected ||
+          (clause.blockElement === clause.element &&
+            this.editorAdapter.getBlockText(clause.element, clause.element) === ''))
+      ) {
         const refreshedBlock = this.editorAdapter.getActiveBlock(clause.element);
         if (refreshedBlock && refreshedBlock.isConnected) {
           clause.blockElement = refreshedBlock;
@@ -2939,6 +3172,7 @@ export class VoidInputController {
           (pos && !this.ensureClauseSyncedWithDom(clause, pos.text, false))
         ) {
           this.activeClause = null;
+          this.activeClauseJustTyped = false;
         }
       }
     }
@@ -2952,6 +3186,7 @@ export class VoidInputController {
   private updateHighlightsForElement(el: HTMLElement): void {
     const host = this.editorAdapter.getHostElement(el);
     const activeBlock = this.editorAdapter.getActiveBlock(host);
+    this.lastHighlightBlock = activeBlock;
     const pos = this.editorAdapter.getTextAndCaret(host);
     const fullText = pos?.text ?? '';
     const clauses = this.getTrackedClauses(host);
@@ -3068,6 +3303,7 @@ export class VoidInputController {
 
   private commitActiveClause(preservePendingSpace = false): void {
     this.lastZhSyllableLandedAt = 0;
+    this.activeClauseJustTyped = false;
     if (!this.activeClause) return;
     if (this.activeClause.ghostKey) {
       this.flushGhostKeyToClause();
@@ -3080,9 +3316,58 @@ export class VoidInputController {
       this.isCaretAtActiveClauseEnd(this.activeClause.element);
 
     const committed = this.activeClause;
+    const wasAsyncPending = this.editorAdapter.isAsyncFlushPending(committed.element);
+    const host = committed.element;
+    const prevBlockIndex =
+      committed.blockElement &&
+      committed.blockElement !== host &&
+      committed.blockElement.parentElement === host
+        ? Array.prototype.indexOf.call(host.children, committed.blockElement)
+        : -1;
     this.recordClauseInHistory(committed);
     this.activeClause = null;
     this.applyPendingPatchesIfAny(true);
+
+    if (wasAsyncPending && typeof queueMicrotask === 'function') {
+      queueMicrotask(() => {
+        if (!this.mounted || !host.isConnected) return;
+        if (!this.clauseHistory.get(host)?.includes(committed)) return;
+        const activeBlock = this.editorAdapter.getActiveBlock(host);
+        if ((committed.blockElement ?? null) !== activeBlock) {
+          const posNow = this.editorAdapter.getTextAndCaret(host);
+          let rebound = this.tryRebindDetachedBlock(
+            committed,
+            activeBlock,
+            posNow?.text ?? null
+          );
+          if (
+            !rebound &&
+            ((committed.blockElement === host &&
+              this.editorAdapter.getBlockText(host, host) === '') ||
+              (committed.blockElement && !committed.blockElement.isConnected))
+          ) {
+            const indexedChild =
+              prevBlockIndex >= 0 && prevBlockIndex < host.children.length
+                ? host.children[prevBlockIndex]
+                : null;
+            if (indexedChild && isBlockElement(indexedChild)) {
+              const indexedText = this.editorAdapter.getBlockText(host, indexedChild);
+              rebound = this.tryRebindDetachedBlock(committed, indexedChild, indexedText);
+            }
+            if (!rebound) {
+              for (const child of Array.from(host.children)) {
+                if (child === indexedChild || !isBlockElement(child)) continue;
+                const childText = this.editorAdapter.getBlockText(host, child);
+                if (this.tryRebindDetachedBlock(committed, child, childText)) {
+                  break;
+                }
+              }
+            }
+          }
+        }
+        this.updateHighlightsForElement(host);
+      });
+    }
 
     if (hadUnrenderedSpace) {
       const spaceOffset = committed.anchorOffset + committed.renderedLength;
@@ -3143,11 +3428,13 @@ export class VoidInputController {
     let blockText: string | null = null;
     if (isInClauseBlock) {
       blockText = this.editorAdapter.getTextAndCaret(clause.element)?.text ?? null;
-    } else if (clause.blockElement && !clause.blockElement.isConnected) {
+    } else if (this.shouldTryRebindBlock(clause, currentBlock)) {
       const curPosText = this.editorAdapter.getTextAndCaret(clause.element)?.text ?? null;
       if (this.tryRebindDetachedBlock(clause, currentBlock, curPosText)) {
         isInClauseBlock = true;
         blockText = curPosText;
+      } else {
+        return;
       }
     } else {
       blockText = this.editorAdapter.getBlockText(clause.element, clause.blockElement);
@@ -4106,7 +4393,7 @@ export class VoidInputController {
       !clause.blockElement || (clause.blockElement ?? null) === currentBlock;
     let currentCaret: number;
     let currentBlockText: string | null = null;
-    if (!isInClauseBlock && clause.blockElement && !clause.blockElement.isConnected) {
+    if (!isInClauseBlock && this.shouldTryRebindBlock(clause, currentBlock)) {
       const posNow = this.editorAdapter.getTextAndCaret(clause.element);
       if (this.tryRebindDetachedBlock(clause, currentBlock, posNow?.text ?? null)) {
         isInClauseBlock = true;
@@ -4512,7 +4799,12 @@ export class VoidInputController {
         }
       }, 30);
       this.followUpTimers.add(timer);
-    } else if (ok && allowFollowUp && !spanChanged && !pass2Chained && pass2PatchedIds.length > 0) {
+    } else if (
+      ok &&
+      allowFollowUp &&
+      ((!spanChanged && !pass2Chained) || (spanChanged && pass2Chained)) &&
+      pass2PatchedIds.length > 0
+    ) {
       this.scheduleBoundedFollowUpPass2(clause, new Set(pass2PatchedIds));
     }
   }
@@ -4597,16 +4889,16 @@ export class VoidInputController {
     caretOffset: number,
     el: HTMLElement,
     opts: { force: boolean },
-    strictInsideOrEnd: boolean
+    preferRight: boolean
   ): boolean {
     let matchedSpan: RenderedSpan | null = null;
     for (const sp of clause.spans) {
-      if (strictInsideOrEnd) {
-        if (relCaret > sp.start && relCaret <= sp.end) {
+      if (preferRight) {
+        if (relCaret >= sp.start && relCaret < sp.end) {
           matchedSpan = sp;
           break;
         }
-      } else if (relCaret === sp.start && sp.end > sp.start) {
+      } else if (relCaret > sp.start && relCaret <= sp.end) {
         matchedSpan = sp;
         break;
       }
@@ -4630,19 +4922,31 @@ export class VoidInputController {
       clause.segments,
       matchedSpan.index,
       charOffsetInSeg,
-      tokenSpan
+      tokenSpan,
+      { preferRight }
     );
 
     if (slot.options.length <= 1) {
       return false;
     }
 
-    // If already open on the exact same clause, segment, AND character offset, just reposition
+    const resolvedCharOffset =
+      slot.targetMode === 'char'
+        ? Math.max(
+            0,
+            Math.min(
+              preferRight ? charOffsetInSeg : Math.max(0, charOffsetInSeg - 1),
+              [...seg.text].length - 1
+            )
+          )
+        : 0;
+
+    // If already open on the exact same clause, segment, AND resolved character offset, just reposition
     if (
       this.previewSession &&
       this.previewSession.clause === clause &&
       this.previewSession.targetSegIndex === matchedSpan.index &&
-      this.previewSession.targetCharOffset === charOffsetInSeg &&
+      this.previewSession.targetCharOffset === resolvedCharOffset &&
       this.reselectBar.isVisible()
     ) {
       this.repositionReselectDrum(el);
@@ -4663,7 +4967,7 @@ export class VoidInputController {
     this.previewSession = {
       clause,
       targetSegIndex: matchedSpan.index,
-      targetCharOffset: charOffsetInSeg,
+      targetCharOffset: resolvedCharOffset,
       baseSegments: cloneSegments(clause.segments),
       baseSpans: cloneSpans(clause.spans),
       baseRenderedText: clause.renderedText,
@@ -4752,49 +5056,84 @@ export class VoidInputController {
       eligible.push({ clause, relCaret });
     }
 
-    // Two-pass boundary precedence across ALL eligible clauses:
-    // Pass 1: character/word immediately before caret (relCaret > sp.start && relCaret <= sp.end)
-    for (const { clause, relCaret } of eligible) {
-      if (this.tryMatchClauseForReselect(clause, relCaret, pos.caretOffset, host, opts, true)) {
-        return true;
-      }
-    }
+    // Exception: user just typed/backspaced at the end of activeClause (e.g. `这是新打的|旧的文字`) ->
+    // keep targeting immediately BEFORE caret so tapping Shift edits what was just typed.
+    // Moving/clicking away clears `activeClauseJustTyped` so returning to the same offset resumes Look-Right-First.
+    const isAtActiveClauseEnd = Boolean(
+      this.activeClauseJustTyped &&
+        this.activeClause &&
+        this.activeClause.element === host &&
+        this.activeClause.renderedLength > 0 &&
+        !this.activeClause.trailingSpace &&
+        eligible.some((entry) => entry.clause === this.activeClause) &&
+        pos.caretOffset === this.activeClause.anchorOffset + this.activeClause.renderedLength
+    );
 
-    // Pass 2: fallback only when Pass 1 matched nothing (relCaret === sp.start)
-    for (const { clause, relCaret } of eligible) {
-      if (this.tryMatchClauseForReselect(clause, relCaret, pos.caretOffset, host, opts, false)) {
-        return true;
-      }
-    }
+    const hasEditableWordRight = getEditableRightTargetKind(pos.text, pos.caretOffset) !== null;
+    const preferRight = !isAtActiveClauseEnd && hasEditableWordRight;
 
-    // Stateless DOM-backed fallback on explicit force trigger (pasted, pre-existing, or evicted text)
-    if (opts.force && !asyncPending) {
-      const synth = this.decoder.synthesizeClauseFromDom(pos.text, pos.caretOffset);
-      if (synth) {
-        const synthClause: ActiveClause = {
-          id: `clause_${++this.nextClauseSeq}`,
-          element: host,
-          blockElement: activeBlock,
-          anchorOffset: synth.anchorOffset,
-          renderedLength: synth.renderedText.length,
-          renderedText: synth.renderedText,
-          trailingSpace: false,
-          tokens: synth.tokens,
-          segments: synth.segments,
-          spans: synth.spans,
-          lockedChoices: new Map(),
-          ghostKey: '',
-          revision: 0,
-          aiOverrides: [],
-          lastKeystrokeAt: Date.now(),
-        };
+    const tryMatchWithDirection = (dirPreferRight: boolean): boolean => {
+      for (const { clause, relCaret } of eligible) {
         if (
-          this.tryMatchClauseForReselect(synthClause, synth.relCaret, pos.caretOffset, host, opts, true) ||
-          this.tryMatchClauseForReselect(synthClause, synth.relCaret, pos.caretOffset, host, opts, false)
+          this.tryMatchClauseForReselect(
+            clause,
+            relCaret,
+            pos.caretOffset,
+            host,
+            opts,
+            dirPreferRight
+          )
         ) {
           return true;
         }
       }
+
+      // Stateless DOM-backed fallback on explicit force trigger (pasted, pre-existing, or evicted text)
+      if (opts.force && !asyncPending) {
+        const synth = this.decoder.synthesizeClauseFromDom(pos.text, pos.caretOffset, {
+          preferRight: dirPreferRight,
+        });
+        if (synth) {
+          const synthClause: ActiveClause = {
+            id: `clause_${++this.nextClauseSeq}`,
+            element: host,
+            blockElement: activeBlock,
+            anchorOffset: synth.anchorOffset,
+            renderedLength: synth.renderedText.length,
+            renderedText: synth.renderedText,
+            trailingSpace: false,
+            tokens: synth.tokens,
+            segments: synth.segments,
+            spans: synth.spans,
+            lockedChoices: new Map(),
+            ghostKey: '',
+            revision: 0,
+            aiOverrides: [],
+            lastKeystrokeAt: Date.now(),
+          };
+          if (
+            this.tryMatchClauseForReselect(
+              synthClause,
+              synth.relCaret,
+              pos.caretOffset,
+              host,
+              opts,
+              dirPreferRight
+            )
+          ) {
+            return true;
+          }
+        }
+      }
+
+      return false;
+    };
+
+    if (tryMatchWithDirection(preferRight)) {
+      return true;
+    }
+    if (opts.force && preferRight && tryMatchWithDirection(false)) {
+      return true;
     }
 
     this.reselectBar.hide();
@@ -4945,6 +5284,7 @@ export class VoidInputController {
           this.rescoreTimer = null;
         }
         this.activeClause = null;
+        this.activeClauseJustTyped = false;
         this.pendingEnglishSwitch = null;
       }
 

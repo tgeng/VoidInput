@@ -1055,6 +1055,79 @@ describe('CaretIndicator & ReselectBar', () => {
     }
   });
 
+  it('centers CaretIndicator ghost key vertically against tight caret glyph rect to prevent half-leading drop', () => {
+    const ce = document.createElement('div');
+    ce.setAttribute('contenteditable', 'true');
+    ce.textContent = '苹果';
+    document.body.appendChild(ce);
+
+    const sel = window.getSelection()!;
+    const r = document.createRange();
+    r.setStart(ce.firstChild as Text, 2);
+    r.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(r);
+
+    const caretRect = {
+      x: 50,
+      y: 100,
+      left: 50,
+      top: 100,
+      right: 50,
+      bottom: 117,
+      width: 0,
+      height: 17,
+      toJSON: () => ({}),
+    } as DOMRect;
+    const rangeProto = Range.prototype as unknown as { getClientRects?: () => DOMRectList };
+    const hadGetClientRects = Object.prototype.hasOwnProperty.call(rangeProto, 'getClientRects');
+    const origGetClientRects = rangeProto.getClientRects;
+    rangeProto.getClientRects = () => [caretRect] as unknown as DOMRectList;
+
+    const indicator = new CaretIndicator({ pulseDurationMs: 1100 });
+    try {
+      indicator.showGhostKey(ce, 'u');
+      const ghostEl = indicator.getGhostElement()!;
+
+      const ghostRectSpy = vi.spyOn(ghostEl, 'getBoundingClientRect').mockReturnValue({
+        x: 51,
+        y: 96.5,
+        left: 51,
+        top: 96.5,
+        right: 61,
+        bottom: 120.5,
+        width: 10,
+        height: 24,
+        toJSON: () => ({}),
+      } as DOMRect);
+
+      indicator.updatePosition(ce);
+      expect(ghostEl.style.top).toBe('96.5px');
+
+      ghostRectSpy.mockReturnValue({
+        x: 51,
+        y: 100,
+        left: 51,
+        top: 100,
+        right: 61,
+        bottom: 117,
+        width: 10,
+        height: 17,
+        toJSON: () => ({}),
+      } as DOMRect);
+
+      indicator.updatePosition(ce);
+      expect(parseFloat(ghostEl.style.top)).toBe(100);
+    } finally {
+      indicator.destroy();
+      if (hadGetClientRects) {
+        rangeProto.getClientRects = origGetClientRects;
+      } else {
+        delete rangeProto.getClientRects;
+      }
+    }
+  });
+
   it('renders ReselectBar with non-focus-stealing mousedown and context hints', () => {
     let capturedShadow: ShadowRoot | null = null;
     const origAttach = HTMLElement.prototype.attachShadow;
@@ -2607,7 +2680,16 @@ describe('Async contenteditable framework microtask & off-caret replacement safe
         await Promise.resolve();
         await Promise.resolve();
         await Promise.resolve();
-        // Should stop after the single queued retry rather than spinning an infinite microtask loop
+        // Should NOT spin in an infinite microtask loop while waiting for setTimeout(0)/rAF
+        expect(rafBeforeInputCount).toBe(1);
+
+        // Drain macrotask + rAF ticks -> bounded retry executes once and stops
+        await new Promise((r) => setTimeout(r, 10));
+        for (let i = 0; i < 6 && rafQueue.length > 0; i++) {
+          const cb = rafQueue.shift()!;
+          cb(16 * (i + 1));
+          await Promise.resolve();
+        }
         expect(rafBeforeInputCount).toBe(2);
       } finally {
         ce.removeEventListener('beforeinput', onRafBeforeInput);

@@ -110,15 +110,26 @@ function getChromeLanguageModel(): ChromeLanguageModelAPI | null {
   const direct = g.LanguageModel as ChromeLanguageModelAPI | undefined;
   if (direct && typeof direct.create === 'function') return direct;
 
-  // Fallback for Chrome builds exposing `self.ai.languageModel`
-  const aiNs = g.ai as { languageModel?: ChromeLanguageModelAPI } | undefined;
+  // Fallback for Chrome builds exposing `self.ai.languageModel` / `window.ai.languageModel`
+  const aiNs =
+    (g.ai as { languageModel?: ChromeLanguageModelAPI } | undefined) ??
+    (typeof window !== 'undefined'
+      ? ((window as unknown as { ai?: { languageModel?: ChromeLanguageModelAPI } }).ai ?? undefined)
+      : undefined);
   if (aiNs?.languageModel && typeof aiNs.languageModel.create === 'function') {
     return aiNs.languageModel;
   }
   return null;
 }
 
-async function probeChromeBuiltin(): Promise<{ available: boolean; detail: string }> {
+/**
+ * Zero-network capability probe for Chrome Built-in AI (`LanguageModel` / `window.ai`).
+ * Performs no `fetch()` calls so static web demos never trigger local-network prompts.
+ */
+export async function probeChromeBuiltinAvailability(): Promise<{
+  available: boolean;
+  detail: string;
+}> {
   const lm = getChromeLanguageModel();
   if (!lm) {
     return {
@@ -156,6 +167,56 @@ async function probeChromeBuiltin(): Promise<{ available: boolean; detail: strin
     return {
       available: false,
       detail: err instanceof Error ? err.message : 'Chrome LanguageModel probe failed',
+    };
+  }
+}
+
+/**
+ * Read-only health check for a custom/local OpenJev server (`GET /health`).
+ * Never blacklists live `rescore()` requests on failure.
+ */
+export async function probeOpenJevHealth(
+  openjevUrl: string = DEFAULT_SETTINGS.openjevUrl
+): Promise<{ reachable: boolean; detail: string }> {
+  const baseOpenJevUrl = normalizeBaseUrl(openjevUrl, DEFAULT_SETTINGS.openjevUrl);
+  if (typeof fetch !== 'function') {
+    return { reachable: false, detail: 'fetch unavailable' };
+  }
+  const controller = new AbortController();
+  try {
+    const res = await withTimeout(
+      fetch(`${baseOpenJevUrl}/health`, {
+        method: 'GET',
+        signal: controller.signal,
+      }),
+      DEFAULT_HEALTH_TIMEOUT_MS,
+      controller
+    );
+    if (!res.ok) {
+      return { reachable: false, detail: `HTTP ${res.status}` };
+    }
+    const data = (await res.json()) as {
+      status?: string;
+      service?: string;
+      model?: string;
+      mode?: string;
+      ready?: boolean;
+    };
+    const isOpenJev =
+      data?.service === 'openjev' ||
+      data?.status === 'ok' ||
+      data?.ready === true;
+    if (!isOpenJev) {
+      return { reachable: false, detail: 'Not an OpenJev endpoint' };
+    }
+    markOpenJevOnline(baseOpenJevUrl);
+    const modelLabel = data.model ? `${data.model}` : 'ready';
+    const modeLabel = data.mode ? ` · ${data.mode}` : '';
+    return { reachable: true, detail: `OpenJev ready (${modelLabel}${modeLabel})` };
+  } catch (err) {
+    return {
+      reachable: false,
+      detail: err instanceof Error ? err.message : 'Unreachable',
     };
   }
 }
@@ -216,52 +277,10 @@ export async function checkBackendHealth(
   openjevUrl: string = DEFAULT_SETTINGS.openjevUrl
 ): Promise<BackendHealthStatus> {
   const baseOllamaUrl = normalizeBaseUrl(ollamaUrl, DEFAULT_SETTINGS.ollamaUrl);
-  const baseOpenJevUrl = normalizeBaseUrl(openjevUrl, DEFAULT_SETTINGS.openjevUrl);
 
   const [chromeProbe, openjevProbe, ollamaProbe] = await Promise.all([
-    probeChromeBuiltin(),
-    (async (): Promise<{ reachable: boolean; detail: string }> => {
-      if (typeof fetch !== 'function') {
-        return { reachable: false, detail: 'fetch unavailable' };
-      }
-      const controller = new AbortController();
-      try {
-        const res = await withTimeout(
-          fetch(`${baseOpenJevUrl}/health`, {
-            method: 'GET',
-            signal: controller.signal,
-          }),
-          DEFAULT_HEALTH_TIMEOUT_MS,
-          controller
-        );
-        if (!res.ok) {
-          return { reachable: false, detail: `HTTP ${res.status}` };
-        }
-        const data = (await res.json()) as {
-          status?: string;
-          service?: string;
-          model?: string;
-          mode?: string;
-          ready?: boolean;
-        };
-        const isOpenJev =
-          data?.service === 'openjev' ||
-          data?.status === 'ok' ||
-          data?.ready === true;
-        if (!isOpenJev) {
-          return { reachable: false, detail: 'Not an OpenJev endpoint' };
-        }
-        markOpenJevOnline(baseOpenJevUrl);
-        const modelLabel = data.model ? `${data.model}` : 'ready';
-        const modeLabel = data.mode ? ` · ${data.mode}` : '';
-        return { reachable: true, detail: `OpenJev ready (${modelLabel}${modeLabel})` };
-      } catch (err) {
-        return {
-          reachable: false,
-          detail: err instanceof Error ? err.message : 'Unreachable',
-        };
-      }
-    })(),
+    probeChromeBuiltinAvailability(),
+    probeOpenJevHealth(openjevUrl),
     (async (): Promise<{ reachable: boolean; detail: string }> => {
       if (typeof fetch !== 'function') {
         return { reachable: false, detail: 'fetch unavailable' };
@@ -375,7 +394,7 @@ export class SemanticRescorer {
     externalSignal?: AbortSignal
   ): Promise<RescorePatch[] | null> {
     if (externalSignal?.aborted) return null;
-    const probe = await probeChromeBuiltin();
+    const probe = await probeChromeBuiltinAvailability();
     const lm = getChromeLanguageModel();
     if (!probe.available || !lm || externalSignal?.aborted) return null;
 

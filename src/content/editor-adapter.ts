@@ -144,10 +144,18 @@ function getNodeIndex(node: Node): number {
   return 0;
 }
 
-function isBlockElement(node: Node | null): node is HTMLElement {
+export function isBlockElement(node: Node | null): node is HTMLElement {
   return Boolean(
     node && node.nodeType === 1 && BLOCK_TAGS.has((node as Element).tagName.toUpperCase())
   );
+}
+
+function isEmptyOrPlaceholderNode(node: Node | null): boolean {
+  if (!node) return true;
+  if (node.nodeType === 1 && (node as Element).getAttribute('aria-hidden') === 'true') {
+    return true;
+  }
+  return !(node.textContent ?? '');
 }
 
 interface ResolvedBlockAnchor {
@@ -186,7 +194,10 @@ function resolveBlockAndAnchor(
     if (anchorOffset < children.length) {
       const childAt = children[anchorOffset];
       const prevChild = anchorOffset > 0 ? children[anchorOffset - 1] : null;
-      if (isBlockElement(childAt) && (!prevChild || isBlockElement(prevChild))) {
+      if (
+        isBlockElement(childAt) &&
+        (!prevChild || isBlockElement(prevChild) || isEmptyOrPlaceholderNode(prevChild))
+      ) {
         return { block: childAt, localAnchor: childAt, localOffset: 0 };
       }
     } else if (anchorOffset === children.length && anchorOffset > 0) {
@@ -213,10 +224,13 @@ function resolveBlockAndAnchor(
   return { block: host, localAnchor: anchorNode, localOffset: anchorOffset ?? 0 };
 }
 
-interface PendingAsyncFlushInfo {
+export interface PendingAsyncFlushInfo {
   block: HTMLElement;
   beforeText: string;
+  replaceStart: number;
+  replaceEnd: number;
   expectedText: string;
+  latestExpectedText: string;
 }
 
 const hostEditGen = new WeakMap<HTMLElement, number>();
@@ -304,6 +318,50 @@ function resolveTargetBlockAnchor(
     return { localAnchor: resolved.localAnchor, localOffset: resolved.localOffset };
   }
   return { localAnchor: null, localOffset: 0 };
+}
+
+function resolveHostChildTargetBlock(
+  host: HTMLElement,
+  targetBlock: HTMLElement | null | undefined,
+  selResolvedBlock: HTMLElement | null,
+  waitedAsyncGen: number | undefined,
+  start: number,
+  end: number
+): HTMLElement | null | undefined {
+  if (
+    targetBlock !== host ||
+    collectContentUnitsWithCaret(host, null, 0, false, host).text !== ''
+  ) {
+    return targetBlock;
+  }
+  const selBlockText =
+    selResolvedBlock && selResolvedBlock !== host
+      ? collectContentUnitsWithCaret(selResolvedBlock, null, 0, false, host).text
+      : '';
+  const minExpectedLen = Math.max(start, end);
+  if (
+    waitedAsyncGen !== undefined &&
+    minExpectedLen > 0 &&
+    (!selResolvedBlock || selResolvedBlock === host || selBlockText === '')
+  ) {
+    let nonEmptyChild: HTMLElement | null = null;
+    for (const child of Array.from(host.children)) {
+      if (!isBlockElement(child) || shouldSkipSubtree(child) || child === selResolvedBlock) {
+        continue;
+      }
+      const childText = collectContentUnitsWithCaret(child, null, 0, false, host).text;
+      if (childText.length >= minExpectedLen && childText.length > 0) {
+        return child;
+      }
+      if (!nonEmptyChild && childText.length > 0) {
+        nonEmptyChild = child;
+      }
+    }
+    if (nonEmptyChild) {
+      return nonEmptyChild;
+    }
+  }
+  return selResolvedBlock && selResolvedBlock !== host ? selResolvedBlock : targetBlock;
 }
 
 function resolveBlockContext(
@@ -847,6 +905,12 @@ export class EditorAdapter {
     return pendingGen !== undefined && pendingGen === hostEditGen.get(host);
   }
 
+  static getPendingAsyncFlush(el: HTMLElement): PendingAsyncFlushInfo | null {
+    if (!EditorAdapter.isAsyncFlushPending(el)) return null;
+    const host = isInputOrTextarea(el) ? el : getContentEditableHost(el) ?? el;
+    return hostExpectedAsyncText.get(host) ?? null;
+  }
+
   static isFrameworkMicrotaskPending(el: HTMLElement): boolean {
     const host = isInputOrTextarea(el) ? el : getContentEditableHost(el) ?? el;
     return hostFrameworkMicrotaskPending.has(host);
@@ -867,7 +931,7 @@ export class EditorAdapter {
     replacement: string,
     newCaretOffset?: number,
     targetBlock?: HTMLElement | null,
-    onAsyncFlushSettled?: () => void
+    onAsyncFlushSettled?: (settledBlock?: HTMLElement) => void
   ): boolean {
     return EditorAdapter.replaceRangeInternal(
       el,
@@ -887,10 +951,12 @@ export class EditorAdapter {
     replacement: string,
     newCaretOffset?: number,
     targetBlock?: HTMLElement | null,
-    onAsyncFlushSettled?: () => void,
+    onAsyncFlushSettled?: (settledBlock?: HTMLElement) => void,
     allowMisplacedRecovery = true,
     waitedAsyncGen?: number,
-    remainingQueueDefers = 4
+    remainingQueueDefers = 8,
+    sameGenDefers = 0,
+    queuedTargetMeta?: { targetBlockIndex: number; caretInTarget: boolean }
   ): boolean {
     if (!EditorAdapter.isEditableElement(el)) {
       return false;
@@ -1011,14 +1077,47 @@ export class EditorAdapter {
     }
 
     const host = getContentEditableHost(el) ?? el;
+    const sel = doc.getSelection?.() ?? doc.defaultView?.getSelection?.() ?? null;
+    const preQueueSelPos = getSelectionInHost(host, sel);
+    const preQueueResolvedBlock = preQueueSelPos
+      ? resolveBlockAndAnchor(host, preQueueSelPos.anchorNode, preQueueSelPos.anchorOffset).block
+      : null;
+
     if (targetBlock !== undefined && targetBlock !== null) {
-      if (!targetBlock.isConnected || (targetBlock !== host && !host.contains(targetBlock))) {
+      if (!targetBlock.isConnected) {
+        if (waitedAsyncGen !== undefined && queuedTargetMeta) {
+          const indexedCandidate =
+            queuedTargetMeta.targetBlockIndex >= 0 &&
+            queuedTargetMeta.targetBlockIndex < host.children.length
+              ? host.children[queuedTargetMeta.targetBlockIndex]
+              : null;
+          if (indexedCandidate && isBlockElement(indexedCandidate)) {
+            if (queuedTargetMeta.caretInTarget || indexedCandidate !== preQueueResolvedBlock) {
+              targetBlock = indexedCandidate;
+            } else {
+              return false;
+            }
+          } else if (
+            queuedTargetMeta.caretInTarget &&
+            preQueueResolvedBlock &&
+            preQueueResolvedBlock.isConnected &&
+            (preQueueResolvedBlock === host || host.contains(preQueueResolvedBlock))
+          ) {
+            targetBlock = preQueueResolvedBlock;
+          } else {
+            return false;
+          }
+        } else {
+          return false;
+        }
+      } else if (targetBlock !== host && !host.contains(targetBlock)) {
         return false;
       }
     }
 
     // Same-tick async flush queue: if a prior async framework edit has not flushed to the DOM
-    // yet, defer this edit onto a microtask so overlapping edits never collide or get dropped.
+    // yet, defer this edit onto a microtask (or macrotask if the prior edit still hasn't flushed)
+    // so overlapping edits never collide or get dropped.
     const prevGen = hostEditGen.get(host);
     const pendingAsyncGen = hostAsyncFlushPending.get(host);
     const pendingAsyncInfo = hostExpectedAsyncText.get(host);
@@ -1026,16 +1125,54 @@ export class EditorAdapter {
       remainingQueueDefers > 0 &&
       prevGen !== undefined &&
       pendingAsyncGen === prevGen &&
-      pendingAsyncGen !== waitedAsyncGen &&
       pendingAsyncInfo !== undefined &&
       pendingAsyncInfo.block.isConnected &&
       typeof queueMicrotask === 'function'
     ) {
+      const pendingSettledInChild =
+        pendingAsyncInfo.block === host &&
+        preQueueResolvedBlock !== null &&
+        preQueueResolvedBlock !== host &&
+        matchesBlockText(preQueueResolvedBlock, pendingAsyncInfo.expectedText, host);
+      const queuedTargetBlock =
+        resolveHostChildTargetBlock(
+          host,
+          targetBlock ?? preQueueResolvedBlock,
+          preQueueResolvedBlock,
+          waitedAsyncGen,
+          start,
+          end
+        ) ?? preQueueResolvedBlock;
+      const samePendingBlock =
+        queuedTargetBlock === pendingAsyncInfo.block ||
+        (targetBlock === host &&
+          preQueueResolvedBlock === pendingAsyncInfo.block &&
+          collectContentUnitsWithCaret(host, null, 0, false, host).text === '');
       if (
+        samePendingBlock &&
+        !pendingSettledInChild &&
         !matchesBlockText(pendingAsyncInfo.block, pendingAsyncInfo.expectedText, host) &&
         matchesBlockText(pendingAsyncInfo.block, pendingAsyncInfo.beforeText, host)
       ) {
-        queueMicrotask(() => {
+        const isFirstWaitForGen = pendingAsyncGen !== waitedAsyncGen;
+        const nextSameGenDefers = isFirstWaitForGen ? 0 : sameGenDefers + 1;
+        if (isFirstWaitForGen) {
+          const prevLatest = pendingAsyncInfo.latestExpectedText;
+          const qStart = Math.max(0, Math.min(start, prevLatest.length));
+          const qEnd = Math.max(qStart, Math.min(end, prevLatest.length));
+          pendingAsyncInfo.latestExpectedText =
+            prevLatest.slice(0, qStart) +
+            normalizeNbsp(replacement) +
+            prevLatest.slice(qEnd);
+        }
+        const nextTargetMeta = queuedTargetMeta ?? {
+          targetBlockIndex:
+            targetBlock && targetBlock !== host && targetBlock.parentElement === host
+              ? Array.prototype.indexOf.call(host.children, targetBlock)
+              : -1,
+          caretInTarget: !targetBlock || preQueueResolvedBlock === targetBlock,
+        };
+        const runDeferred = (): void => {
           EditorAdapter.replaceRangeInternal(
             el,
             start,
@@ -1046,9 +1183,27 @@ export class EditorAdapter {
             onAsyncFlushSettled,
             allowMisplacedRecovery,
             pendingAsyncGen,
-            remainingQueueDefers - 1
+            remainingQueueDefers - 1,
+            nextSameGenDefers,
+            nextTargetMeta
           );
-        });
+        };
+        if (isFirstWaitForGen) {
+          queueMicrotask(runDeferred);
+        } else if (nextSameGenDefers === 1 && typeof setTimeout === 'function') {
+          setTimeout(runDeferred, 0);
+        } else {
+          const raf =
+            doc.defaultView?.requestAnimationFrame?.bind(doc.defaultView) ??
+            (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : null);
+          if (raf) {
+            raf(runDeferred);
+          } else if (typeof setTimeout === 'function') {
+            setTimeout(runDeferred, 16);
+          } else {
+            queueMicrotask(runDeferred);
+          }
+        }
         return true;
       }
     }
@@ -1059,18 +1214,26 @@ export class EditorAdapter {
       host.focus?.({ preventScroll: true });
     }
 
-    const sel = doc.getSelection?.() ?? doc.defaultView?.getSelection?.() ?? null;
     const selPos = getSelectionInHost(host, sel);
     const selResolvedBlock = selPos
       ? resolveBlockAndAnchor(host, selPos.anchorNode, selPos.anchorOffset).block
       : null;
-    const { block, localAnchor, localOffset } = resolveBlockContext(host, sel, targetBlock);
+    const effectiveTargetBlock = resolveHostChildTargetBlock(
+      host,
+      targetBlock,
+      selResolvedBlock,
+      waitedAsyncGen,
+      start,
+      end
+    );
+    const { block, localAnchor, localOffset } = resolveBlockContext(host, sel, effectiveTargetBlock);
 
     const hasExplicitDifferentTargetBlock =
       targetBlock !== undefined &&
       targetBlock !== null &&
       selResolvedBlock !== null &&
-      selResolvedBlock !== block;
+      selResolvedBlock !== block &&
+      !(targetBlock === host && selResolvedBlock === host);
     const selInsideTargetBlock = !hasExplicitDifferentTargetBlock;
     const savedOutsideBlock = hasExplicitDifferentTargetBlock ? selResolvedBlock : null;
     const savedOutsideBlockIndex =
@@ -1091,6 +1254,7 @@ export class EditorAdapter {
       hasExplicitDifferentTargetBlock && sel && sel.rangeCount > 0
         ? sel.getRangeAt(0).cloneRange()
         : null;
+    const savedOutsideStartNode = savedOutsideRange?.startContainer ?? null;
     const targetBlockIndex =
       block.parentElement === host ? Array.prototype.indexOf.call(host.children, block) : -1;
 
@@ -1203,6 +1367,32 @@ export class EditorAdapter {
       afterText: string;
       domUnchanged: boolean;
     } => {
+      const readPostBlock = (
+        target: HTMLElement,
+        localAnchor: Node | null,
+        localOffset: number
+      ): { afterText: string; afterWithTrailing: string | null } => {
+        const afterCollected = collectContentUnitsWithCaret(
+          target,
+          localAnchor,
+          localOffset,
+          false,
+          host
+        );
+        const afterWithTrailing =
+          expectedText.length > afterCollected.text.length &&
+          beforeFullText !== expectedText
+            ? collectContentUnitsWithCaret(target, null, 0, true, host).text
+            : null;
+        const afterText =
+          afterCollected.text === expectedText
+            ? afterCollected.text
+            : afterWithTrailing === expectedText
+              ? expectedText
+              : afterCollected.text;
+        return { afterText, afterWithTrailing };
+      };
+
       // Re-resolve active block if a rich editor (ProseMirror/Lexical/Quill/Slate) replaced the <p> node
       let postBlock: HTMLElement;
       let postLocalAnchor: Node | null;
@@ -1217,24 +1407,36 @@ export class EditorAdapter {
         postLocalAnchor = postResolved.localAnchor;
         postLocalOffset = postResolved.localOffset;
       }
-      const afterCollected = collectContentUnitsWithCaret(
+      let { afterText, afterWithTrailing } = readPostBlock(
         postBlock,
         postLocalAnchor,
-        postLocalOffset,
-        false,
-        host
+        postLocalOffset
       );
-      const afterWithTrailing =
-        expectedText.length > afterCollected.text.length &&
-        beforeFullText !== expectedText
-          ? collectContentUnitsWithCaret(postBlock, null, 0, true, host).text
-          : null;
-      const afterText =
-        afterCollected.text === expectedText
-          ? afterCollected.text
-          : afterWithTrailing === expectedText
-            ? expectedText
-            : afterCollected.text;
+
+      // Re-measure against the resolved child block if synchronous beforeinput/execCommand
+      // wrapped an empty or inline host into a child paragraph (<p>).
+      if (
+        !hasExplicitDifferentTargetBlock &&
+        postBlock === host &&
+        block.isConnected &&
+        afterText === '' &&
+        afterText !== expectedText
+      ) {
+        const curResolved = resolveBlockContext(host, sel);
+        if (
+          curResolved.block &&
+          curResolved.block !== host &&
+          host.contains(curResolved.block)
+        ) {
+          postBlock = curResolved.block;
+          ({ afterText, afterWithTrailing } = readPostBlock(
+            postBlock,
+            curResolved.localAnchor,
+            curResolved.localOffset
+          ));
+        }
+      }
+
       const domUnchanged =
         !(hasExplicitDifferentTargetBlock && !block.isConnected) &&
         (afterText === beforeText ||
@@ -1426,6 +1628,8 @@ export class EditorAdapter {
       if (
         savedOutsideRange &&
         savedOutsideRange.startContainer.isConnected &&
+        savedOutsideRange.startContainer === savedOutsideStartNode &&
+        (!savedOutsideBlock || savedOutsideBlock.isConnected) &&
         (savedOutsideRange.startContainer === host ||
           host.contains(savedOutsideRange.startContainer))
       ) {
@@ -1499,7 +1703,10 @@ export class EditorAdapter {
       hostExpectedAsyncText.set(host, {
         block: liveBlock,
         beforeText,
+        replaceStart: safeStart,
+        replaceEnd: safeEnd,
         expectedText,
+        latestExpectedText: expectedText,
       });
     }
 
@@ -1556,7 +1763,10 @@ export class EditorAdapter {
         }
         cleanupInteraction();
       };
-      const onKeyDown = (): void => {
+      const onKeyDown = (ev?: KeyboardEvent): void => {
+        if (!savedOutsideRange && ev?.defaultPrevented) {
+          return;
+        }
         if (hostEditGen.get(host) === scheduledGen) {
           if (
             savedOutsideRange &&
@@ -1628,13 +1838,50 @@ export class EditorAdapter {
           false,
           host
         ).text;
-        const microText =
+        let microText =
           microCollected === expectedText ||
           (expectedText.length > microCollected.length &&
             collectContentUnitsWithCaret(microBlock, null, 0, true, host).text === expectedText)
             ? expectedText
             : microCollected;
-        if (microText === expectedText) {
+        if (
+          !hasExplicitDifferentTargetBlock &&
+          liveBlock.isConnected &&
+          microText !== expectedText
+        ) {
+          const curResolved = resolveBlockContext(host, sel).block;
+          if (
+            curResolved &&
+            curResolved !== liveBlock &&
+            curResolved !== savedOutsideBlock &&
+            (liveBlock === host || liveBlock.contains(curResolved)) &&
+            EditorAdapter.getBlockText(host, liveBlock) === ''
+          ) {
+            const resolvedAnchor = resolveTargetBlockAnchor(host, sel, curResolved);
+            const resolvedCollected = collectContentUnitsWithCaret(
+              curResolved,
+              resolvedAnchor.localAnchor,
+              resolvedAnchor.localOffset,
+              false,
+              host
+            ).text;
+            const resolvedMatches =
+              resolvedCollected === expectedText ||
+              (expectedText.length > resolvedCollected.length &&
+                collectContentUnitsWithCaret(curResolved, null, 0, true, host).text ===
+                  expectedText);
+            if (resolvedMatches) {
+              microBlock = curResolved;
+              microLocalAnchor = resolvedAnchor.localAnchor;
+              microLocalOffset = resolvedAnchor.localOffset;
+              microText = expectedText;
+            }
+          }
+        }
+        if (
+          microText === expectedText &&
+          !(hasExplicitDifferentTargetBlock && microBlock === savedOutsideBlock)
+        ) {
           if (hostAsyncFlushPending.get(host) === scheduledGen) {
             hostAsyncFlushPending.delete(host);
             hostExpectedAsyncText.delete(host);
@@ -1645,7 +1892,7 @@ export class EditorAdapter {
             restoreCaretOnBlock(microBlock, false);
           }
           if (asyncFrameworkPending) {
-            onAsyncFlushSettled?.();
+            onAsyncFlushSettled?.(microBlock);
           }
           return true;
         }
@@ -1866,6 +2113,10 @@ export class EditorAdapter {
     return EditorAdapter.isAsyncFlushPending(el);
   }
 
+  getPendingAsyncFlush(el: HTMLElement): PendingAsyncFlushInfo | null {
+    return EditorAdapter.getPendingAsyncFlush(el);
+  }
+
   isFrameworkMicrotaskPending(el: HTMLElement): boolean {
     return EditorAdapter.isFrameworkMicrotaskPending(el);
   }
@@ -1881,7 +2132,7 @@ export class EditorAdapter {
     replacement: string,
     newCaretOffset?: number,
     targetBlock?: HTMLElement | null,
-    onAsyncFlushSettled?: () => void
+    onAsyncFlushSettled?: (settledBlock?: HTMLElement) => void
   ): boolean {
     return EditorAdapter.replaceRange(
       el,

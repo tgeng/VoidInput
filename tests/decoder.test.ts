@@ -3,6 +3,7 @@ import { cleanOptionsForSlot } from '../src/ai/openjev';
 import lexiconJson from '../src/data/lexicon.generated.json';
 import {
   JointDecoder,
+  getEditableRightTargetKind,
   renderSegmentsWithSpans,
   type ClauseToken,
 } from '../src/core/decoder';
@@ -1777,6 +1778,111 @@ describe('Batch 3 (v0.3.4): 2-Letter Scraped Hotword Protection & Stateless DOM 
     // 6. Non-word positions return null
     expect(localDecoder.synthesizeClauseFromDom('   ', 2)).toBeNull();
     expect(localDecoder.synthesizeClauseFromDom('你好，', 3)).toBeNull();
+
+    // 7. Look-Right-First targeting in synthesizeClauseFromDom and getSlotMachineCandidatesForClause
+    // '粘贴的|汉子' (offset 3) -> selects '汉' (right!); '粘贴的汉子|' (offset 5) -> selects '子' (left fallback!)
+    const pastedMid = localDecoder.synthesizeClauseFromDom('粘贴的汉子', 3);
+    expect(pastedMid).not.toBeNull();
+    expect(pastedMid!.relCaret).toBe(3);
+    const hanSpan = pastedMid!.spans.find((sp) => sp.start <= pastedMid!.relCaret && pastedMid!.relCaret < sp.end)!;
+    expect(hanSpan).toBeDefined();
+    const hanSlot = localDecoder.getSlotMachineCandidatesForClause(
+      pastedMid!.segments,
+      hanSpan.index,
+      pastedMid!.relCaret - hanSpan.start,
+      undefined,
+      { preferRight: true }
+    );
+    expect(hanSlot.options[hanSlot.centerIndex]?.text).toBe('汉');
+
+    const pastedEnd = localDecoder.synthesizeClauseFromDom('粘贴的汉子', 5);
+    expect(pastedEnd).not.toBeNull();
+    expect(pastedEnd!.relCaret).toBe(5);
+    const ziSpan = pastedEnd!.spans.find((sp) => sp.start < pastedEnd!.relCaret && pastedEnd!.relCaret <= sp.end)!;
+    expect(ziSpan).toBeDefined();
+    const ziSlot = localDecoder.getSlotMachineCandidatesForClause(
+      pastedEnd!.segments,
+      ziSpan.index,
+      pastedEnd!.relCaret - ziSpan.start,
+      undefined,
+      { preferRight: false }
+    );
+    expect(ziSlot.options[ziSlot.centerIndex]?.text).toBe('子');
+
+    // explicit preferRight: false targets '的' at '粘贴的|汉子'
+    const pastedLeftOnly = localDecoder.synthesizeClauseFromDom('粘贴的汉子', 3, { preferRight: false });
+    expect(pastedLeftOnly).not.toBeNull();
+    const deSpan = pastedLeftOnly!.spans.find(
+      (sp) => sp.start < pastedLeftOnly!.relCaret && pastedLeftOnly!.relCaret <= sp.end
+    )!;
+    const deSlot = localDecoder.getSlotMachineCandidatesForClause(
+      pastedLeftOnly!.segments,
+      deSpan.index,
+      pastedLeftOnly!.relCaret - deSpan.start,
+      undefined,
+      { preferRight: false }
+    );
+    expect(deSlot.options[deSlot.centerIndex]?.text).toBe('的');
+
+    // Mode A inside multi-char segment '我们' (segStart=0, segEnd=2):
+    // localOffset=0 (|我们) -> '我', localOffset=1 (我|们) -> '们', localOffset=2 (我们|) -> '们'
+    const womfSegs = localDecoder.decodeClause(tokenize('womf'));
+    const slot0 = localDecoder.getSlotMachineCandidatesForClause(womfSegs, 0, 0, undefined, { preferRight: true });
+    expect(slot0.options[slot0.centerIndex]?.text).toBe('我');
+    expect(slot0.options[slot0.centerIndex]?.highlightRangeInReplacement).toEqual({ start: 0, end: 1 });
+    const slot1 = localDecoder.getSlotMachineCandidatesForClause(womfSegs, 0, 1, undefined, { preferRight: true });
+    expect(slot1.options[slot1.centerIndex]?.text).toBe('们');
+    expect(slot1.options[slot1.centerIndex]?.highlightRangeInReplacement).toEqual({ start: 1, end: 2 });
+    const slot2 = localDecoder.getSlotMachineCandidatesForClause(womfSegs, 0, 2, undefined, { preferRight: false });
+    expect(slot2.options[slot2.centerIndex]?.text).toBe('们');
+    expect(slot2.options[slot2.centerIndex]?.highlightRangeInReplacement).toEqual({ start: 1, end: 2 });
+
+    // 8. Pure digits right of caret must fall back left, while alphanumeric words containing letters target right
+    expect(getEditableRightTargetKind('今天3点', 2)).toBeNull();
+    expect(getEditableRightTargetKind('我们2026', 2)).toBeNull();
+    expect(getEditableRightTargetKind('今天3.14', 2)).toBeNull();
+    expect(getEditableRightTargetKind('hello123', 5)).toBeNull();
+    expect(getEditableRightTargetKind('今天3d', 2)).toBe('en');
+
+    const jintian3dian = localDecoder.synthesizeClauseFromDom('今天3点', 2);
+    expect(jintian3dian).not.toBeNull();
+    expect(jintian3dian!.renderedText).toBe('今天');
+    expect(jintian3dian!.relCaret).toBe(2);
+    const tianSpan = jintian3dian!.spans[jintian3dian!.spans.length - 1];
+    const tianSlot = localDecoder.getSlotMachineCandidatesForClause(
+      jintian3dian!.segments,
+      tianSpan.index,
+      jintian3dian!.relCaret - tianSpan.start,
+      undefined,
+      { preferRight: false }
+    );
+    expect(tianSlot.options[tianSlot.centerIndex]?.text).toBe('天');
+
+    const women2026 = localDecoder.synthesizeClauseFromDom('我们2026', 2);
+    expect(women2026).not.toBeNull();
+    expect(women2026!.renderedText).toBe('我们');
+    expect(women2026!.relCaret).toBe(2);
+
+    const hello123 = localDecoder.synthesizeClauseFromDom('hello123', 5);
+    expect(hello123).not.toBeNull();
+    expect(hello123!.renderedText).toBe('hello123');
+    expect(hello123!.segments[0].alternatives).toContain('Hello123');
+
+    expect(localDecoder.synthesizeClauseFromDom('hello 123', 6)).toBeNull();
+
+    const jintian3d = localDecoder.synthesizeClauseFromDom('今天3d', 2);
+    expect(jintian3d).not.toBeNull();
+    expect(jintian3d!.anchorOffset).toBe(2);
+    expect(jintian3d!.renderedText).toBe('3d');
+    expect(jintian3d!.segments[0].alternatives).toContain('3D');
+    const slot3d = localDecoder.getSlotMachineCandidatesForClause(
+      jintian3d!.segments,
+      0,
+      0,
+      undefined,
+      { preferRight: true }
+    );
+    expect(slot3d.options.map((o) => o.text)).toContain('3D');
   });
 
   it('preserves Pass 1 & Pass 2 candidate coverage on multi-syllable/compositional Chinese phrases and computes realistic 2-char margins', () => {
@@ -1936,5 +2042,21 @@ describe('Batch 3 (v0.3.4): 2-Letter Scraped Hotword Protection & Stateless DOM 
     expect(d.generateDiverseNBestChinese('antvgemwyzvi', '安推个没有之', 16).alternatives).toContain(
       '按退格没有只'
     );
+
+    // Micro-fixes: c2Counts diversity cap for moww, dictPhrase preference for ykjpdr, bigram-backed splitTwo for wubndmihju
+    const mowwSegs = d.decodeClause(tokenize('moww'));
+    expect(mowwSegs[0].alternatives).toContain('末未');
+
+    const ykNb = d.generateDiverseNBestChinese('ykjpdr', '硬阶段', 16);
+    expect(ykNb.alternatives).toContain('应截断');
+    const ykSegs = ykNb.alternativeSegments['应截断'];
+    expect(ykSegs).toBeDefined();
+    expect(ykSegs.some((s) => s.text === '截断' && s.isDictPhrase === true)).toBe(true);
+
+    const wuSegs = d.decodeClause(tokenize('wubndmihju'));
+    const wuNb = d.generateDiverseNBestChinese('wubndmihju', wuSegs.map((s) => s.text).join(''), 16);
+    expect(wuNb.alternatives).toContain('无标点长句');
+    const wuSpans = d.buildChineseSpanCandidates(wuSegs);
+    expect(wuSpans.some((sp) => sp.alternatives.includes('无标点长句'))).toBe(true);
   });
 });

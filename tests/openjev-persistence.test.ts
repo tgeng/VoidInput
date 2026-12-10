@@ -2224,7 +2224,7 @@ describe('VoidInputController persistent multi-round OpenJev feedback integratio
     expect(controller.getActiveClause()!.aiOverrides.find((o) => o.raw === 'code')?.text).toBe('code');
   });
 
-  it('Fix 5: handles pass2Chained single-round OpenJev responses (including in-flight retention) and flushes committed Clause 1 without idle starvation from Clause 2', async () => {
+  it('Fix 5: handles pass2Chained single-round OpenJev responses (including bounded 1-round neighbor follow-up on chained Pass 2 patch) and flushes committed Clause 1 without idle starvation from Clause 2', async () => {
     const reqs: RescoreRequest[] = [];
     controller = new VoidInputController({
       doc: document,
@@ -2261,7 +2261,16 @@ describe('VoidInputController persistent multi-round OpenJev feedback integratio
             };
           }
         }
-        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+        // Bounded 1-round neighbor follow-up re-verifies neighbors against '电' without looping
+        return {
+          requestId: req.requestId,
+          backendUsed: 'openjev',
+          latencyMs: 5,
+          patches: [],
+          confirmations: req.segments
+            .filter((s) => s.id === 'seg-2')
+            .map((s) => ({ segmentId: s.id, text: s.text, confidence: 0.95 })),
+        };
       },
     });
     await controller.init();
@@ -2273,14 +2282,75 @@ describe('VoidInputController persistent multi-round OpenJev feedback integratio
     typeString(input, 'vijpdmfuvitnui');
     expect(input.value).toBe('直接颠覆纸条是');
 
-    // pass2Chained applies BOTH Pass 1 span rewrite AND Pass 2 patch in 1 round (no second skipSpanResegment request!)
-    await waitFor(() => input.value === '直接电复制调试', 60, 15);
+    // pass2Chained applies BOTH Pass 1 span rewrite AND Pass 2 patch in 1 round,
+    // and schedules at most 1 bounded neighbor follow-up (skipSpanResegment=true) because seg-1 changed ('点' -> '电').
+    await waitFor(
+      () =>
+        input.value === '直接电复制调试' &&
+        Boolean(controller?.getActiveClause()?.segments[2]?.aiPass2Verified),
+      60,
+      15
+    );
+    await new Promise((r) => setTimeout(r, 35));
     expect(input.value).toBe('直接电复制调试');
-    expect(reqs.some((r) => r.skipSpanResegment === true)).toBe(false);
+    expect(reqs.filter((r) => r.skipSpanResegment === true).length).toBe(1);
     expect(controller.getActiveClause()!.segments[1]).toMatchObject({
       text: '电',
       aiPass2Verified: true,
     });
+    expect(controller.getActiveClause()!.segments[2]).toMatchObject({
+      text: '复制',
+      aiPass2Verified: true,
+    });
+
+    // When pass2Chained has patches: [], ZERO skipSpanResegment follow-up requests are sent!
+    controller.destroy();
+    const noPatchReqs: RescoreRequest[] = [];
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        noPatchReqs.push(req);
+        if (!req.skipSpanResegment && req.spanCandidates?.length) {
+          const sp = req.spanCandidates.find((s) => s.alternatives.includes('点复制调试'));
+          if (sp) {
+            return {
+              requestId: req.requestId,
+              backendUsed: 'openjev',
+              latencyMs: 5,
+              pass2Chained: true,
+              spanPatches: [
+                {
+                  spanId: sp.spanId,
+                  startSegIndex: sp.startSegIndex,
+                  endSegIndex: sp.endSegIndex,
+                  newText: '点复制调试',
+                  newSegments: sp.alternativeSegments?.['点复制调试'],
+                  confidence: 0.92,
+                },
+              ],
+              patches: [],
+              confirmations: [{ segmentId: 'seg-2', text: '复制', confidence: 0.95 }],
+            };
+          }
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+      },
+    });
+    await controller.init();
+    input.value = '';
+    input.setSelectionRange(0, 0);
+    typeString(input, 'vijpdmfuvitnui');
+    await waitFor(() => input.value === '直接点复制调试', 60, 15);
+    await new Promise((r) => setTimeout(r, 35));
+    expect(noPatchReqs.some((r) => r.skipSpanResegment === true)).toBe(false);
     expect(controller.getActiveClause()!.segments[2]).toMatchObject({
       text: '复制',
       aiPass2Verified: true,
@@ -3027,7 +3097,7 @@ describe('Scraped English casing protection, OpenJev Pass 2 gatekeeping & aiOver
     // Move caret to seg-0 ('安'), open ReselectBar & select next candidate via Alt+ArrowDown, then confirm via Enter
     const sel = window.getSelection()!;
     const textNode = ce.firstChild!;
-    sel.collapse(textNode, 1);
+    sel.collapse(textNode, 0);
     document.dispatchEvent(new Event('selectionchange'));
     fireKey(ce, 'ArrowDown', { altKey: true });
     const chosenText = ce.textContent!;

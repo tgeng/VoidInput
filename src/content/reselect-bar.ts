@@ -124,6 +124,16 @@ export class ReselectBar {
   private wheelAccumY = 0;
   private lastWheelAt = 0;
   private lastWheelStepAt = 0;
+  private touchSwipeActive = false;
+  private touchStartY = 0;
+  private touchLastY = 0;
+  private touchAccumY = 0;
+  private touchMoved = false;
+  private pendingTouchAction:
+    | { kind: 'candidate'; index: number }
+    | { kind: 'step'; delta: number }
+    | null = null;
+  private readonly handledTouchEvents = new WeakSet<Event>();
 
   constructor(options: ReselectBarOptions = {}) {
     this.reelRadius = Math.max(1, Math.min(4, options.reelRadius ?? 2));
@@ -225,6 +235,7 @@ export class ReselectBar {
         pointer-events: none;
         user-select: none;
         -webkit-user-select: none;
+        touch-action: none;
         opacity: 0;
         transition: opacity 80ms ease;
       }
@@ -254,6 +265,7 @@ export class ReselectBar {
         background: var(--vi-chip-bg);
         pointer-events: auto;
         cursor: pointer;
+        touch-action: none;
         opacity: 0.68;
         transition: opacity 70ms ease, background-color 70ms ease;
       }
@@ -294,6 +306,7 @@ export class ReselectBar {
         color: var(--vi-chip-fg);
         pointer-events: auto;
         cursor: pointer;
+        touch-action: none;
         transform-origin: center center;
         transition: background-color 70ms ease, opacity 70ms ease, transform 70ms ease;
       }
@@ -353,6 +366,7 @@ export class ReselectBar {
         font-variant-numeric: tabular-nums;
         pointer-events: auto;
         cursor: pointer;
+        touch-action: none;
         opacity: 0.68;
         white-space: nowrap;
         transition: opacity 70ms ease, background-color 70ms ease;
@@ -369,6 +383,26 @@ export class ReselectBar {
     barEl.setAttribute('data-visible', 'false');
     barEl.addEventListener('mousedown', (e) => {
       e.preventDefault();
+    });
+    barEl.addEventListener(
+      'touchstart',
+      (e) => {
+        this.handleTouchStart(e, null);
+      },
+      { passive: false }
+    );
+    barEl.addEventListener(
+      'touchmove',
+      (e) => {
+        this.handleTouchMove(e);
+      },
+      { passive: false }
+    );
+    barEl.addEventListener('touchend', (e) => {
+      this.handleTouchEnd(e);
+    });
+    barEl.addEventListener('touchcancel', (e) => {
+      this.handleTouchCancel(e);
     });
     barEl.addEventListener(
       'wheel',
@@ -413,6 +447,13 @@ export class ReselectBar {
       e.stopPropagation();
       this.stepBy(-1);
     });
+    topArrowEl.addEventListener(
+      'touchstart',
+      (e) => {
+        this.handleTouchStart(e, { kind: 'step', delta: -1 });
+      },
+      { passive: false }
+    );
 
     const listEl = doc.createElement('div');
     listEl.className = 'vi-cands';
@@ -424,6 +465,13 @@ export class ReselectBar {
       e.stopPropagation();
       this.stepBy(1);
     });
+    metaEl.addEventListener(
+      'touchstart',
+      (e) => {
+        this.handleTouchStart(e, { kind: 'step', delta: 1 });
+      },
+      { passive: false }
+    );
 
     barEl.appendChild(topArrowEl);
     barEl.appendChild(listEl);
@@ -441,6 +489,92 @@ export class ReselectBar {
     this.topArrowEl = topArrowEl;
     this.listEl = listEl;
     this.metaEl = metaEl;
+  }
+
+  private getTouchClientY(e: TouchEvent): number | null {
+    const t = e.touches?.[0] ?? e.changedTouches?.[0];
+    return t && typeof t.clientY === 'number' ? t.clientY : null;
+  }
+
+  private resetTouchState(): void {
+    this.touchSwipeActive = false;
+    this.touchStartY = 0;
+    this.touchLastY = 0;
+    this.touchAccumY = 0;
+    this.touchMoved = false;
+    this.pendingTouchAction = null;
+  }
+
+  private handleTouchStart(
+    e: TouchEvent,
+    pendingAction:
+      | { kind: 'candidate'; index: number }
+      | { kind: 'step'; delta: number }
+      | null
+  ): void {
+    if (this.handledTouchEvents.has(e)) return;
+    this.handledTouchEvents.add(e);
+    if (!this.visible || this.currentOptions.length <= 1) return;
+    e.preventDefault();
+    const y = this.getTouchClientY(e);
+    if (y === null) return;
+    this.touchSwipeActive = true;
+    this.touchStartY = y;
+    this.touchLastY = y;
+    this.touchAccumY = 0;
+    this.touchMoved = false;
+    this.pendingTouchAction = pendingAction;
+  }
+
+  private handleTouchMove(e: TouchEvent): void {
+    if (this.handledTouchEvents.has(e)) return;
+    this.handledTouchEvents.add(e);
+    if (!this.visible || this.currentOptions.length <= 1 || !this.touchSwipeActive) return;
+    const y = this.getTouchClientY(e);
+    if (y === null) return;
+    e.preventDefault();
+
+    const dy = y - this.touchLastY;
+    this.touchLastY = y;
+    if (!this.touchMoved && Math.abs(y - this.touchStartY) >= 8) {
+      this.touchMoved = true;
+    }
+    this.touchAccumY += dy;
+    if (!this.touchMoved) {
+      return;
+    }
+
+    e.stopPropagation();
+    const STEP_PX = 24;
+    let steps = 0;
+    const maxSteps = this.currentOptions.length;
+    while (Math.abs(this.touchAccumY) >= STEP_PX && steps < maxSteps) {
+      const delta = this.touchAccumY < 0 ? 1 : -1;
+      this.touchAccumY -= Math.sign(this.touchAccumY) * STEP_PX;
+      this.stepBy(delta);
+      steps++;
+    }
+  }
+
+  private handleTouchEnd(e: TouchEvent): void {
+    if (this.handledTouchEvents.has(e)) return;
+    this.handledTouchEvents.add(e);
+    const action =
+      this.touchSwipeActive && !this.touchMoved ? this.pendingTouchAction : null;
+    this.resetTouchState();
+    if (!action || !this.visible) return;
+    e.preventDefault();
+    if (action.kind === 'candidate') {
+      this.selectCandidate(action.index);
+    } else {
+      this.stepBy(action.delta);
+    }
+  }
+
+  private handleTouchCancel(e: TouchEvent): void {
+    if (this.handledTouchEvents.has(e)) return;
+    this.handledTouchEvents.add(e);
+    this.resetTouchState();
   }
 
   private stepBy(delta: number): void {
@@ -576,6 +710,28 @@ export class ReselectBar {
           e.stopPropagation();
           this.selectCandidate(idx);
         });
+        item.addEventListener(
+          'touchstart',
+          (e) => {
+            this.handleTouchStart(e, { kind: 'candidate', index: idx });
+          },
+          { passive: false }
+        );
+        // Attach move/end/cancel on the item directly too because stepping mid-swipe
+        // re-renders listEl and detaches the original touch target from barEl.
+        item.addEventListener(
+          'touchmove',
+          (e) => {
+            this.handleTouchMove(e);
+          },
+          { passive: false }
+        );
+        item.addEventListener('touchend', (e) => {
+          this.handleTouchEnd(e);
+        });
+        item.addEventListener('touchcancel', (e) => {
+          this.handleTouchCancel(e);
+        });
       }
 
       this.listEl.appendChild(item);
@@ -662,6 +818,7 @@ export class ReselectBar {
     this.currentTargetMode = options.targetMode ?? 'word';
     this.currentOnSelect = options.onSelect ?? this.defaultOnSelect;
     this.wheelAccumY = 0;
+    this.resetTouchState();
     this.visible = true;
 
     this.syncTypographyAndTheme(element);
@@ -709,6 +866,7 @@ export class ReselectBar {
     this.wheelAccumY = 0;
     this.lastWheelAt = 0;
     this.lastWheelStepAt = 0;
+    this.resetTouchState();
     this.currentRaw = '';
     this.currentOptions = [];
     this.currentSelectedIndex = -1;
