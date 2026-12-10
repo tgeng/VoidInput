@@ -366,4 +366,62 @@ describe('Numbers, Decimals, Brackets, Backticks & Coding E2E Suite', () => {
       expect(contentEditable.textContent, `[ce:${tc.id}]`).toBe(tc.expected);
     }
   }, 15_000);
+
+  it('Fixes C & E E2E: breaks dot ASCII glue on Chinese after identifiers, localizes prose commas after EN/units, and protects glued/Xiaohe hotwords', async () => {
+    document.body.innerHTML = `
+      <main>
+        <p>Use <code>openjev-server</code> and <code>antvge</code> with <code>OpenJev</code>.</p>
+        <textarea id="ta-hot"></textarea>
+      </main>
+    `;
+    const hotTa = document.getElementById('ta-hot') as HTMLTextAreaElement;
+    const hotCtrl = new VoidInputController({
+      doc: document,
+      lexicon,
+      settings: {
+        defaultActive: true,
+        autoPunctuation: true,
+        autoSpaceCjkLatin: true,
+        rescoreDelayMs: 10,
+      },
+      idlePatchWindowMs: 5,
+    });
+    await hotCtrl.init();
+
+    try {
+      // Fix E.1: strongRelativeWin.xlniviqm -> breaks dot glue into Chinese while keeping self.lock ASCII
+      typeKeysOnTextarea(hotTa, 'grdn strongRelativeWin.xlniviqm');
+      await new Promise((r) => setTimeout(r, 35));
+      expect(hotTa.value).toMatch(/^关掉 strongRelativeWin\.[\u4e00-\u9fff]{4}$/);
+      expect(hotTa.value).not.toContain('xlniviqm');
+
+      typeKeysOnTextarea(hotTa, 'zd self.lock hzpd ');
+      await new Promise((r) => setTimeout(r, 35));
+      expect(hotTa.value).toBe('在 self.lock 后排 ');
+
+      typeKeysOnTextarea(hotTa, 'zd self.lock hzpddv');
+      await new Promise((r) => setTimeout(r, 35));
+      expect(hotTa.value).toBe('在 self.lock 后派对');
+
+      // Fix E.2: Prose comma after unit / English word in Chinese sentence converts to Chinese comma
+      typeKeysOnTextarea(hotTa, 'tkdy 150ms,OpenJev kjdc');
+      await new Promise((r) => setTimeout(r, 35));
+      expect(hotTa.value).toBe('停顿 150ms，OpenJev 看到');
+
+      typeKeysOnTextarea(hotTa, 'mwzo abort,hvzd');
+      await new Promise((r) => setTimeout(r, 35));
+      expect(hotTa.value).toBe('没作 abort，会在');
+
+      // Fix C: lowercase openjev-server stays lowercase even with OpenJev hotword; lowercase antvge doesn't hijack
+      typeKeysOnTextarea(hotTa, 'openjev-server zd');
+      await new Promise((r) => setTimeout(r, 35));
+      expect(hotTa.value).toBe('openjev-server 在');
+
+      typeKeysOnTextarea(hotTa, 'zdbiruantvgebmig');
+      await new Promise((r) => setTimeout(r, 35));
+      expect(hotTa.value).not.toContain('antvge');
+    } finally {
+      hotCtrl.destroy();
+    }
+  }, 15_000);
 });

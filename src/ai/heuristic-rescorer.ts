@@ -1,4 +1,4 @@
-import { BILINGUAL_HOMOGRAPHS } from '../shared/constants';
+import { BILINGUAL_HOMOGRAPHS, isBilingualHomographRaw } from '../shared/constants';
 import type {
   DomainKind,
   RescorePatch,
@@ -48,6 +48,8 @@ interface HomophoneCandidateRule {
   any?: RegExp;
   summary?: RegExp;
   techDomainBoost?: number;
+  /** When true, `left` only boosts if `right` also matches (never matches bare clause end). */
+  requireRightWithLeft?: boolean;
 }
 
 const ASCII_WORD_RE = /^[A-Za-z][A-Za-z0-9_.-]*$/;
@@ -547,8 +549,10 @@ const CHINESE_HOMOPHONE_RULES: Record<string, HomophoneCandidateRule> = {
     right: /^(?:去|做|写|跑|看|想|说|走|运行|执行|处理|完成|解决|推进|工作|学习|生活)/,
   },
   得: {
-    left: /(?:跑|写|做|说|看|走|改|长|好|快|多|少|慢|早|晚|清楚|明白|开心|高兴)\s*$/,
-    right: /^(?:很|太|多|真|好|快|慢|早|晚|不错|不行|要命|更快|更好|清楚|出来|起来|下去)/,
+    left: /(?:跑|写|做|说|看|吃|听|玩|走|改|长|好|快|多|少|慢|早|晚|惨|清楚|明白|开心|高兴)\s*$/,
+    right:
+      /^(?:很|太|多|真|快|慢|极|少|惨|厉害|不错|不行|不得了|要命|更快|更好|清楚|出来|起来|下去|开心|高兴|明白|懂|饱|好(?:$|[\s，。？！,.?!]|了|啊|呀|吗|呢|吧|极|多|很)|(?:看|吃|听|玩)(?!(?:法|点|似|来|亏|饭|货|众|觉|力|具|家|意)))/,
+    requireRightWithLeft: true,
   },
   在: {
     right:
@@ -750,7 +754,7 @@ function isRawEscapeHatch(
 ): boolean {
   if (seg.lang !== 'zh') return false;
   const rawLower = seg.raw.toLowerCase();
-  if (BILINGUAL_HOMOGRAPHS[rawLower]) return false;
+  if (isBilingualHomographRaw(seg.raw)) return false;
   return cand === seg.raw && cand === rawLower && candIndex === totalAlts - 1;
 }
 
@@ -868,8 +872,14 @@ function scoreHomophoneCandidate(
 
   const rule = CHINESE_HOMOPHONE_RULES[cand];
   if (rule) {
-    if (rule.left?.test(ctx.leftJoined)) score += 2.8;
-    if (rule.right?.test(ctx.rightJoined)) score += 2.8;
+    const leftMatched = Boolean(rule.left?.test(ctx.leftJoined));
+    const rightMatched = Boolean(rule.right?.test(ctx.rightJoined));
+    if (rule.requireRightWithLeft) {
+      if (leftMatched && rightMatched) score += 3.2;
+    } else {
+      if (leftMatched) score += 2.8;
+      if (rightMatched) score += 2.8;
+    }
     if (rule.any?.test(combinedNeighbors)) score += 2.4;
     if (rule.summary?.test(ctx.pageSummary)) score += 1.5;
     if (rule.techDomainBoost && isTechDomain) score += rule.techDomainBoost;
@@ -883,7 +893,7 @@ function scoreHomophoneCandidate(
 }
 
 function isBilingualCandidateSet(seg: RescoreSegmentInput, uniqueAlts: string[]): boolean {
-  if (BILINGUAL_HOMOGRAPHS[seg.raw.toLowerCase()]) return true;
+  if (isBilingualHomographRaw(seg.raw)) return true;
   let hasEn = false;
   let hasZh = false;
   for (let idx = 0; idx < uniqueAlts.length; idx++) {
@@ -894,10 +904,6 @@ function isBilingualCandidateSet(seg: RescoreSegmentInput, uniqueAlts: string[])
     if (hasEn && hasZh) return true;
   }
   return false;
-}
-
-function hasKnownHomophoneRule(seg: RescoreSegmentInput): boolean {
-  return seg.alternatives.some((alt) => Boolean(CHINESE_HOMOPHONE_RULES[alt]));
 }
 
 /**
@@ -924,9 +930,11 @@ export function rescoreHeuristically(req: RescoreRequest): RescorePatch[] {
       if (uniqueAlts.length <= 1) continue;
 
       const bilingual = isBilingualCandidateSet(seg, uniqueAlts);
-      const hasBespokeBilingualRule = Boolean(BILINGUAL_RULES[seg.raw.toLowerCase()]);
-      const knownHomophone = hasKnownHomophoneRule(seg);
-      if (!seg.uncertain && !hasBespokeBilingualRule && !knownHomophone) continue;
+      const isExplicitHomograph = isBilingualHomographRaw(seg.raw);
+      if (!seg.uncertain && !isExplicitHomograph) continue;
+      // Pure English casing-only ambiguities (e.g. am/AM, build/BUILD, React/react)
+      // are gatekept by OpenJev Pass 2, never flipped by offline heuristic rules.
+      if (!bilingual && seg.lang === 'en') continue;
 
       const ctx = buildNeighborContext(req, workingTexts, i);
 

@@ -5,14 +5,24 @@ export interface SpellCandidate {
   lower: string;
   distance: number;
   freq: number;
+  /** Underlying base-lexicon frequency (0 if hotword-only), unaffected by HOTWORD_BOOST */
+  baseFreq: number;
+  /** Underlying base-lexicon canonical casing when present in the base dictionary */
+  baseWord?: string;
   score: number;
   isHotword: boolean;
+  isCustomHotword?: boolean;
 }
 
 interface LexiconWordEntry {
   lower: string;
   word: string;
   freq: number;
+}
+
+interface HotwordEntry extends LexiconWordEntry {
+  baseWord?: string;
+  isCustomHotword: boolean;
 }
 
 const HOTWORD_BASE_FREQ = 16.0;
@@ -111,7 +121,7 @@ export class EnglishSpellChecker {
   private readonly deleteIndex = new Map<string, number[]>();
   private readonly sortedLowers: string[] = [];
 
-  private readonly hotwordMap = new Map<string, LexiconWordEntry>();
+  private readonly hotwordMap = new Map<string, HotwordEntry>();
   private readonly hotwordDeleteIndex = new Map<string, string[]>();
   private readonly hotwordPrefixSet = new Set<string>();
 
@@ -151,19 +161,31 @@ export class EnglishSpellChecker {
     this.sortedLowers.sort();
   }
 
+  hasBaseWord(word: string): boolean {
+    const lower = word.toLowerCase();
+    return Boolean(lower && this.exactMap.has(lower));
+  }
+
   lookupExact(word: string): SpellCandidate | null {
     const lower = word.toLowerCase();
     if (!lower) return null;
 
     const hw = this.hotwordMap.get(lower);
     if (hw) {
+      const baseId = this.exactMap.get(lower);
+      const baseEntry = baseId !== undefined ? this.entries[baseId] : undefined;
+      const baseFreq = baseEntry ? baseEntry.freq : 0;
+      const baseWord = hw.baseWord ?? baseEntry?.word;
       return {
         word: hw.word,
         lower: hw.lower,
         distance: 0,
         freq: hw.freq,
+        baseFreq,
+        ...(baseWord !== undefined ? { baseWord } : {}),
         score: hw.freq,
         isHotword: true,
+        isCustomHotword: hw.isCustomHotword,
       };
     }
 
@@ -175,6 +197,8 @@ export class EnglishSpellChecker {
         lower: entry.lower,
         distance: 0,
         freq: entry.freq,
+        baseFreq: entry.freq,
+        baseWord: entry.word,
         score: entry.freq,
         isHotword: false,
       };
@@ -202,18 +226,29 @@ export class EnglishSpellChecker {
     return lo < arr.length && arr[lo].startsWith(lower);
   }
 
-  addHotwords(enMap: Record<string, string>): void {
+  addHotwords(enMap: Record<string, string>, isCustom = false): void {
     for (const [rawKey, canonical] of Object.entries(enMap)) {
       const lower = rawKey.trim().toLowerCase();
       const word = canonical.trim();
       if (!lower || !word || lower.length < 2) continue;
 
       const baseId = this.exactMap.get(lower);
-      const baseFreq = baseId !== undefined ? this.entries[baseId].freq : 0;
+      const baseEntry = baseId !== undefined ? this.entries[baseId] : undefined;
+      const baseFreq = baseEntry ? baseEntry.freq : 0;
+      const baseWord = baseEntry?.word;
       const freq = Math.max(baseFreq, HOTWORD_BASE_FREQ) + HOTWORD_BOOST;
 
-      const alreadyIndexed = this.hotwordMap.has(lower);
-      this.hotwordMap.set(lower, { lower, word, freq });
+      const existing = this.hotwordMap.get(lower);
+      const alreadyIndexed = existing !== undefined;
+      if (!existing || isCustom || !existing.isCustomHotword) {
+        this.hotwordMap.set(lower, {
+          lower,
+          word,
+          freq,
+          ...(baseWord !== undefined ? { baseWord } : {}),
+          isCustomHotword: isCustom || Boolean(existing?.isCustomHotword),
+        });
+      }
 
       if (!alreadyIndexed) {
         for (let k = 1; k <= lower.length; k++) {
@@ -232,11 +267,14 @@ export class EnglishSpellChecker {
     }
   }
 
-  setHotwords(enMap: Record<string, string>): void {
+  setHotwords(enMap: Record<string, string>, customEnMap?: Record<string, string>): void {
     this.hotwordMap.clear();
     this.hotwordDeleteIndex.clear();
     this.hotwordPrefixSet.clear();
-    this.addHotwords(enMap);
+    this.addHotwords(enMap, false);
+    if (customEnMap) {
+      this.addHotwords(customEnMap, true);
+    }
   }
 
   suggest(word: string, maxEditDistance = 2): SpellCandidate[] {
@@ -258,7 +296,7 @@ export class EnglishSpellChecker {
       const queryDeletes = [lower, ...generateDeletes(lower, effectiveMax)];
 
       const considerCandidate = (
-        entry: LexiconWordEntry,
+        entry: LexiconWordEntry | HotwordEntry,
         isHotword: boolean
       ): void => {
         const existing = resultsByLower.get(entry.lower);
@@ -267,13 +305,23 @@ export class EnglishSpellChecker {
         const dist = osaDistance(lower, entry.lower, effectiveMax);
         if (dist > effectiveMax) return;
 
+        const baseId = this.exactMap.get(entry.lower);
+        const baseEntry = baseId !== undefined ? this.entries[baseId] : undefined;
+        const baseFreq = baseEntry ? baseEntry.freq : 0;
+        const baseWord =
+          (isHotword && 'baseWord' in entry ? entry.baseWord : undefined) ?? baseEntry?.word;
+        const isCustomHotword =
+          isHotword && 'isCustomHotword' in entry ? entry.isCustomHotword : undefined;
         resultsByLower.set(entry.lower, {
           word: entry.word,
           lower: entry.lower,
           distance: dist,
           freq: entry.freq,
+          baseFreq,
+          ...(baseWord !== undefined ? { baseWord } : {}),
           score: entry.freq - dist * EDIT_DISTANCE_WEIGHT,
           isHotword,
+          ...(isCustomHotword !== undefined ? { isCustomHotword } : {}),
         });
       };
 

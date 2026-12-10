@@ -1,7 +1,12 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { rescoreHeuristically } from '../src/ai/heuristic-rescorer';
-import { buildRescorePrompt, parseAndValidatePatches } from '../src/ai/prompt';
+import {
+  buildRescorePrompt,
+  getAmbiguousSegments,
+  hasAmbiguousSegments,
+  parseAndValidatePatches,
+} from '../src/ai/prompt';
 import {
   SemanticRescorer,
   checkBackendHealth,
@@ -9,19 +14,28 @@ import {
   clearOpenJevHealthCache,
 } from '../src/ai/rescorer';
 import {
+  applySpanPatchesToRequest,
   buildOpenJevRequest,
   buildOpenJevSpanRequest,
+  getOpenJevTargetSlots,
+  isSettledAiSegment,
   parseOpenJevResponse,
+  parseOpenJevResponseWithConfirmations,
   parseOpenJevSpanResponse,
 } from '../src/ai/openjev';
-import { handleCommand, handleRuntimeMessage } from '../src/background/service-worker';
+import {
+  clearInFlightRescores,
+  handleCommand,
+  handleRuntimeMessage,
+  rescorer as swRescorer,
+} from '../src/background/service-worker';
 import {
   chineseTermToXiaohe,
   detectDomainKind,
   extractWebpageContext,
 } from '../src/context/extractor';
-import { DEFAULT_SETTINGS } from '../src/shared/constants';
-import type { RescoreRequest, RescoreSegmentInput } from '../src/shared/types';
+import { DEFAULT_SETTINGS, isCasingOnlyEnSegment } from '../src/shared/constants';
+import type { RescoreRequest, RescoreResponse, RescoreSegmentInput } from '../src/shared/types';
 
 function makeDoc(html: string, url: string): Document {
   const doc = new DOMParser().parseFromString(html, 'text/html');
@@ -883,7 +897,7 @@ describe('Layer 2: SemanticRescorer & Backend Health', () => {
       create: vi.fn(async () => ({ prompt: vi.fn(async () => '{"patches":[]}') })),
     };
 
-    const req = makeRequest(
+    const reqNoRight = makeRequest(
       [
         {
           id: 's0',
@@ -907,12 +921,47 @@ describe('Layer 2: SemanticRescorer & Backend Health', () => {
       }
     );
 
+    const req = makeRequest(
+      [
+        reqNoRight.segments[0],
+        {
+          id: 's1',
+          raw: 'de',
+          text: '的',
+          alternatives: ['的'],
+          uncertain: false,
+          userLocked: true,
+          lang: 'zh',
+        },
+      ],
+      {
+        settings: reqNoRight.settings,
+      }
+    );
+
     const payload = buildOpenJevRequest(req, 'openjev-local', true);
     expect(payload).not.toBeNull();
-    expect(payload!.questions.s0.options.length).toBe(8);
+    expect(payload!.questions.s0.options.length).toBe(9);
     expect(payload!.questions.s0.options).toContain('直出');
 
-    // Winner at 0.46 vs current at 0.10 (4.6x lead >= 2.5x) passes smart relative-lead gate among 8 options
+    // Without right context (mid-clause pause, suffix === ""), 0.46 relative lead MUST NOT prematurely lock
+    const blockedWithoutRight = parseOpenJevResponse(
+      {
+        answers: {
+          s0: {
+            type: 'choice',
+            answer: '直出',
+            confidence: 0.46,
+            probabilities: { 指出: 0.10, 直出: 0.46, 支出: 0.14 },
+          },
+        },
+      },
+      reqNoRight,
+      0.55
+    );
+    expect(blockedWithoutRight).toEqual([]);
+
+    // Winner at 0.46 vs current at 0.10 (4.6x lead >= 2.5x) passes smart relative-lead gate when right context exists
     const relPatches = parseOpenJevResponse(
       {
         answers: {
@@ -1117,7 +1166,23 @@ describe('Background Service Worker message & command handlers', () => {
     expect(sendMessage).toHaveBeenCalledTimes(2);
 
     await handleCommand('_execute_toggle');
+    expect(sendMessage).toHaveBeenCalledWith(1, { type: 'GET_TAB_IME_STATE' });
     expect(sendMessage).toHaveBeenCalledWith(1, { type: 'TOGGLE_TAB_IME_STATE' });
+
+    // When active frame responds with current active state, _execute_toggle broadcasts explicit boolean
+    const stateAwareSendMessage = vi.fn(async (_tabId: number, msg: { type: string }) => {
+      if (msg.type === 'GET_TAB_IME_STATE') return { active: true };
+      return undefined;
+    });
+    (globalThis as Record<string, unknown>).chrome = {
+      tabs: { query, sendMessage: stateAwareSendMessage },
+    };
+    await handleCommand('_execute_toggle');
+    expect(stateAwareSendMessage).toHaveBeenNthCalledWith(1, 1, { type: 'GET_TAB_IME_STATE' });
+    expect(stateAwareSendMessage).toHaveBeenNthCalledWith(2, 1, {
+      type: 'TOGGLE_TAB_IME_STATE',
+      payload: { active: false },
+    });
   });
 
   it('extracts tail recentContext & topHotwords from real 21-level ChatGPT footer + sibling <main> DOM topology', () => {
@@ -1203,5 +1268,1093 @@ describe('Background Service Worker message & command handlers', () => {
     const llmPrompt = buildRescorePrompt(req);
     expect(llmPrompt).toContain('Keywords:');
     expect(llmPrompt).toContain('Context:');
+  });
+});
+
+describe('Batch 2 Hardening: Heuristic Protection, Rescorer Health/Cooldown, Hotword Poisoning, & Chained OpenJev', () => {
+  const originalFetch = globalThis.fetch;
+  const originalLanguageModel = (globalThis as Record<string, unknown>).LanguageModel;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    if (originalLanguageModel === undefined) {
+      delete (globalThis as Record<string, unknown>).LanguageModel;
+    } else {
+      (globalThis as Record<string, unknown>).LanguageModel = originalLanguageModel;
+    }
+    clearOpenJevHealthCache();
+    clearOllamaHealthCache();
+    vi.restoreAllMocks();
+  });
+
+  it('protects confident (uncertain=false) segments and never turns hcde "好的" into "好得"', () => {
+    const confidentGoodAtEnd = makeRequest([
+      { id: 's0', raw: 'hc', text: '好', alternatives: ['好', '号'], uncertain: false, userLocked: false, lang: 'zh' },
+      { id: 's1', raw: 'de', text: '的', alternatives: ['的', '得', '地'], uncertain: false, userLocked: false, lang: 'zh' },
+    ]);
+    expect(rescoreHeuristically(confidentGoodAtEnd)).toEqual([]);
+
+    const uncertainGoodBeforeComma = makeRequest([
+      { id: 's0', raw: 'hc', text: '好', alternatives: ['好'], uncertain: false, userLocked: false, lang: 'zh' },
+      { id: 's1', raw: 'de', text: '的', alternatives: ['的', '得', '地'], uncertain: true, userLocked: false, lang: 'zh' },
+      { id: 's2', raw: '，', text: '，', alternatives: ['，'], uncertain: false, userLocked: false, lang: 'punct' },
+    ]);
+    expect(rescoreHeuristically(uncertainGoodBeforeComma)).toEqual([]);
+
+    // Actual degree/complement context ("跑得很快") STILL fixes uncertain "的" -> "得"
+    const runFast = makeRequest([
+      { id: 's0', raw: 'pc', text: '跑', alternatives: ['跑'], uncertain: false, userLocked: false, lang: 'zh' },
+      { id: 's1', raw: 'de', text: '的', alternatives: ['的', '得', '地'], uncertain: true, userLocked: false, lang: 'zh' },
+      { id: 's2', raw: 'hfkk', text: '很快', alternatives: ['很快'], uncertain: false, userLocked: false, lang: 'zh' },
+    ]);
+    expect(rescoreHeuristically(runFast)).toEqual([
+      { segmentId: 's1', newText: '得', reason: 'heuristic-context' },
+    ]);
+
+    // Confident non-homograph English word with accidental Chinese alt ("push" -> "普丧") stays untouched
+    const confidentEn = makeRequest([
+      { id: 's0', raw: 'dama', text: '代码', alternatives: ['代码'], uncertain: false, userLocked: false, lang: 'zh' },
+      { id: 's1', raw: 'push', text: 'push', alternatives: ['push', '普丧'], uncertain: false, userLocked: false, lang: 'en' },
+      { id: 's2', raw: 'dc', text: '到', alternatives: ['到'], uncertain: false, userLocked: false, lang: 'zh' },
+    ]);
+    expect(rescoreHeuristically(confidentEn)).toEqual([]);
+  });
+
+  it('returns empty patches on fallback when !hasAmbiguousSegments, orders openjev ahead of chrome-builtin, isolates health probe, and uses 5s cooldown', async () => {
+    delete (globalThis as Record<string, unknown>).LanguageModel;
+    globalThis.fetch = vi.fn(async () => {
+      throw new Error('offline');
+    }) as unknown as typeof fetch;
+
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(10_000);
+    const rescorer = new SemanticRescorer();
+    const unambiguousReq = makeRequest(
+      [
+        { id: 's0', raw: 'hc', text: '好', alternatives: ['好', '号'], uncertain: false, userLocked: false, lang: 'zh' },
+        { id: 's1', raw: 'de', text: '的', alternatives: ['的', '得', '地'], uncertain: false, userLocked: false, lang: 'zh' },
+      ],
+      {
+        settings: {
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          openjevModel: 'openjev-local',
+          ollamaUrl: DEFAULT_SETTINGS.ollamaUrl,
+          ollamaModel: DEFAULT_SETTINGS.ollamaModel,
+        },
+      }
+    );
+    const fallbackRes = await rescorer.rescore(unambiguousReq);
+    expect(fallbackRes.backendUsed).toBe('heuristic');
+    expect(fallbackRes.patches).toEqual([]);
+
+    // Cooldown recovery after 5_000ms (not 30_000ms)
+    let systemOneCalls = 0;
+    globalThis.fetch = vi.fn(async (url: string) => {
+      if (url.endsWith('/v1/systemone')) {
+        systemOneCalls++;
+        return {
+          ok: true,
+          json: async () => ({
+            answers: { s0: { type: 'choice', answer: '直出', confidence: 0.9 } },
+          }),
+        };
+      }
+      if (url.endsWith('/health')) {
+        return {
+          ok: true,
+          json: async () => ({ status: 'ok', service: 'openjev', ready: true, model: 'qwen2.5' }),
+        };
+      }
+      throw new Error('unexpected');
+    }) as unknown as typeof fetch;
+
+    const ambigReq = makeRequest(
+      [
+        {
+          id: 's0',
+          raw: 'viiu',
+          text: '指出',
+          alternatives: ['指出', '直出'],
+          uncertain: true,
+          userLocked: false,
+          lang: 'zh',
+        },
+      ],
+      {
+        settings: {
+          aiBackend: 'auto',
+          openjevUrl: 'http://127.0.0.1:8765',
+          openjevModel: 'openjev-local',
+          ollamaUrl: DEFAULT_SETTINGS.ollamaUrl,
+          ollamaModel: DEFAULT_SETTINGS.ollamaModel,
+        },
+      }
+    );
+
+    // Within 5s cooldown -> still skipped
+    nowSpy.mockReturnValue(14_000);
+    await rescorer.rescore(ambigReq);
+    expect(systemOneCalls).toBe(0);
+
+    // At 5.1s -> OpenJev is retried and succeeds!
+    nowSpy.mockReturnValue(15_100);
+    const recovered = await rescorer.rescore(ambigReq);
+    expect(recovered.backendUsed).toBe('openjev');
+    expect(recovered.patches[0]?.newText).toBe('直出');
+    expect(systemOneCalls).toBe(1);
+
+    // Failed popup health probe must NOT blacklist live rescore(), and when both OpenJev & Chrome Built-in
+    // are healthy, activePreferred chooses 'openjev' first.
+    (globalThis as Record<string, unknown>).LanguageModel = {
+      availability: vi.fn(async () => 'available'),
+      create: vi.fn(async () => ({ prompt: vi.fn(async () => '{"patches":[]}') })),
+    };
+    let failHealth = true;
+    let sawHealthTimeout = 0;
+    globalThis.fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/health')) {
+        if (init?.signal) sawHealthTimeout = 2000;
+        if (failHealth) throw new Error('slow health probe');
+        return {
+          ok: true,
+          json: async () => ({ status: 'ok', service: 'openjev', ready: true, model: 'qwen2.5' }),
+        };
+      }
+      if (url.endsWith('/v1/systemone')) {
+        return {
+          ok: true,
+          json: async () => ({
+            answers: { s0: { type: 'choice', answer: '直出', confidence: 0.91 } },
+          }),
+        };
+      }
+      throw new Error('unexpected');
+    }) as unknown as typeof fetch;
+
+    const failedHealth = await checkBackendHealth(DEFAULT_SETTINGS.ollamaUrl, 'http://127.0.0.1:8765');
+    expect(failedHealth.openjevReachable).toBe(false);
+    expect(sawHealthTimeout).toBe(2000);
+    // Live rescore still works immediately without 30s blacklist!
+    const liveRes = await rescorer.rescore(ambigReq);
+    expect(liveRes.backendUsed).toBe('openjev');
+
+    failHealth = false;
+    const bothHealthy = await checkBackendHealth(DEFAULT_SETTINGS.ollamaUrl, 'http://127.0.0.1:8765');
+    expect(bothHealthy.openjevReachable).toBe(true);
+    expect(bothHealthy.chromeBuiltinAvailable).toBe(true);
+    expect(bothHealthy.activePreferred).toBe('openjev');
+  });
+
+  it('prevents chat typo discussion phrases from poisoning scraped zhMap and topHotwords while preserving customHotwords', () => {
+    const doc = makeDoc(
+      `<!doctype html>
+      <html>
+        <head><title>输入法排查讨论</title></head>
+        <body>
+          <div class="msg">刚才打出「令外」、「资上屏」、「案删除」、「好得」、「地一个资」、「候选此」这些问题</div>
+          <div class="msg">请查一下候选此怎么触发的</div>
+          <textarea id="composer"></textarea>
+        </body>
+      </html>`,
+      'https://chat.example.com/room/1'
+    );
+
+    const bundle = extractWebpageContext(doc, doc.getElementById('composer'), ['忘筌', 'VoidInput']);
+    const scrapedTerms = Object.values(bundle.scrapedZhMap ?? {}).flat();
+    for (const poisoned of ['令外', '资上屏', '案删除', '好得', '地一个资', '候选此']) {
+      expect(scrapedTerms).not.toContain(poisoned);
+      expect(bundle.topHotwords).not.toContain(poisoned);
+    }
+    expect(Object.values(bundle.customZhMap ?? {}).flat()).toContain('忘筌');
+    expect(bundle.topHotwords).toContain('忘筌');
+  });
+
+  it('disables strongRelativeWin shortcut when suffix === "" (both responses & spans), keeps hadRightContext=false unsettled, and chains Pass 1 -> Pass 2 in-flight', async () => {
+    const reqNoRight = makeRequest([
+      { id: 's0', raw: 'yige', text: '一个', alternatives: ['一个'], uncertain: false, userLocked: false, lang: 'zh' },
+      { id: 's1', raw: 'zi', text: '字', alternatives: ['字', '资', '子'], uncertain: true, userLocked: false, lang: 'zh' },
+    ], {
+      spanCandidates: [
+        {
+          spanId: 'span:0..1',
+          startSegIndex: 0,
+          endSegIndex: 1,
+          raw: 'yigezi',
+          currentText: '一个字',
+          alternatives: ['一个字', '一个资', '一个子'],
+        },
+      ],
+    });
+
+    const spanBlocked = parseOpenJevSpanResponse(
+      {
+        answers: {
+          'span:0..1': {
+            type: 'choice',
+            answer: '一个资',
+            confidence: 0.45,
+            probabilities: { 一个字: 0.12, 一个资: 0.45 },
+          },
+        },
+      },
+      reqNoRight,
+      0.55
+    );
+    expect(spanBlocked).toEqual([]);
+
+    expect(
+      isSettledAiSegment(
+        { userLocked: false, aiPass2Verified: true, aiConfidence: 0.99, aiHadRightContext: false },
+        0,
+        3
+      )
+    ).toBe(false);
+
+    // Pass 1 -> Pass 2 in-flight chaining in SemanticRescorer
+    let calls = 0;
+    globalThis.fetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      calls++;
+      const body = JSON.parse(String(init?.body)) as { questions: Record<string, unknown> };
+      if (calls === 1) {
+        expect(Object.keys(body.questions)).toEqual(['span:1..3']);
+        return {
+          ok: true,
+          json: async () => ({
+            answers: {
+              'span:1..3': { type: 'choice', answer: '点复制调试', confidence: 0.92 },
+            },
+          }),
+        };
+      }
+      // Second call happens immediately in-flight inside runOpenJev over rewritten segments [seg-0..seg-3]
+      expect(body.questions['seg-1']).toBeDefined();
+      return {
+        ok: true,
+        json: async () => ({
+          answers: {
+            'seg-1': { type: 'choice', answer: '电', confidence: 0.91 },
+            'seg-2': { type: 'choice', answer: '复制', confidence: 0.95 },
+          },
+        }),
+      };
+    }) as unknown as typeof fetch;
+
+    const chainedReq = makeRequest(
+      [
+        { id: 'seg-0', raw: 'vijp', text: '直接', alternatives: ['直接'], uncertain: false, userLocked: false, lang: 'zh', aiPass2Verified: true, aiConfidence: 0.95, aiHadRightContext: true },
+        { id: 'seg-1', raw: 'dmfu', text: '颠覆', alternatives: ['颠覆', '点服'], uncertain: true, userLocked: false, lang: 'zh' },
+        { id: 'seg-2', raw: 'vitn', text: '纸条', alternatives: ['纸条'], uncertain: false, userLocked: false, lang: 'zh' },
+        { id: 'seg-3', raw: 'ui', text: '是', alternatives: ['是', '时'], uncertain: true, userLocked: false, lang: 'zh' },
+      ],
+      {
+        spanCandidates: [
+          {
+            spanId: 'span:1..3',
+            startSegIndex: 1,
+            endSegIndex: 3,
+            raw: 'dmfuvitnui',
+            currentText: '颠覆纸条是',
+            alternatives: ['颠覆纸条是', '点复制调试'],
+            alternativeSegments: {
+              点复制调试: [
+                { raw: 'dm', text: '点', alternatives: ['点', '电', '店'] },
+                { raw: 'fuvi', text: '复制', alternatives: ['复制', '付之'] },
+                { raw: 'tnui', text: '调试', alternatives: ['调试', '挑事'] },
+              ],
+            },
+          },
+        ],
+        settings: {
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          openjevModel: 'openjev-local',
+          openjevMinConfidence: 0.55,
+          ollamaUrl: DEFAULT_SETTINGS.ollamaUrl,
+          ollamaModel: DEFAULT_SETTINGS.ollamaModel,
+        },
+      }
+    );
+
+    const rescorer = new SemanticRescorer();
+    const chainedRes = await rescorer.rescore(chainedReq);
+    expect(calls).toBe(2);
+    expect(chainedRes.pass2Chained).toBe(true);
+    expect(chainedRes.spanPatches?.map((s) => s.newText)).toEqual(['点复制调试']);
+    expect(chainedRes.patches).toEqual([
+      { segmentId: 'seg-1', newText: '电', reason: 'openjev-direct-readout', confidence: 0.91 },
+    ]);
+    expect(chainedRes.confirmations).toContainEqual({
+      segmentId: 'seg-2',
+      text: '复制',
+      confidence: 0.95,
+    });
+  });
+});
+
+describe('English hotword stopword filtering, customEnMap isolation & casing gatekeeping', () => {
+  it('excludes chat timestamps, weekdays, months, timezones, and common 2-letter stopwords from enMap while preserving customEnMap', () => {
+    const doc = makeDoc(
+      `<!doctype html>
+      <html>
+        <head><title>Team Chat - Mon Jan 12 PST</title></head>
+        <body>
+          <div class="msg"><span>11:19 AM</span> Hey, OK! Check ID 42 and CC Bob.</div>
+          <div class="msg"><span>2:45 PM</span> Tue Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec EST EDT UTC GMT</div>
+          <div class="msg"><span>3:00 PM</span> AN BE MY UP US WE HI OH AH RE</div>
+          <div class="msg">Discussion about React, BUILD pipelines, and Build tools</div>
+          <textarea id="composer"></textarea>
+        </body>
+      </html>`,
+      'https://chat.example.com/room/42'
+    );
+
+    const bundle = extractWebpageContext(doc, doc.getElementById('composer'), [
+      'VoidInput',
+      'AM',
+      'BUILD',
+    ]);
+
+    for (const stop of [
+      'pm',
+      'an',
+      'be',
+      'my',
+      'up',
+      'us',
+      'we',
+      'ok',
+      'hi',
+      'oh',
+      'ah',
+      'id',
+      're',
+      'cc',
+      'pst',
+      'pdt',
+      'est',
+      'edt',
+      'utc',
+      'gmt',
+      'mon',
+      'tue',
+      'wed',
+      'thu',
+      'fri',
+      'sat',
+      'sun',
+      'jan',
+      'feb',
+      'mar',
+      'apr',
+      'may',
+      'jun',
+      'jul',
+      'aug',
+      'sep',
+      'oct',
+      'nov',
+      'dec',
+    ]) {
+      expect(bundle.enMap[stop]).toBeUndefined();
+      expect(bundle.topHotwords).not.toContain(stop.toUpperCase());
+    }
+
+    // Without customHotwords, AM from "11:19 AM" must NOT be scraped at all.
+    const scrapedOnly = extractWebpageContext(doc, doc.getElementById('composer'));
+    expect(scrapedOnly.enMap.am).toBeUndefined();
+    expect(scrapedOnly.topHotwords).not.toContain('AM');
+    expect(scrapedOnly.enMap.react).toBe('React');
+
+    // Explicit customHotwords preserve canonical casing in customEnMap & win over DOM mixed case ('Build')
+    expect(bundle.customEnMap).toEqual({
+      voidinput: 'VoidInput',
+      am: 'AM',
+      build: 'BUILD',
+    });
+    expect(bundle.enMap.am).toBe('AM');
+    expect(bundle.enMap.build).toBe('BUILD');
+    expect(bundle.enMap.voidinput).toBe('VoidInput');
+  });
+
+  it('never falsely flips English casing in heuristic fallback and routes casing slots cleanly through OpenJev Pass 2', () => {
+    const heuristicReq = makeRequest(
+      [
+        {
+          id: 'seg-0',
+          raw: 'we',
+          text: 'we',
+          alternatives: ['we'],
+          uncertain: false,
+          userLocked: false,
+          lang: 'en',
+        },
+        {
+          id: 'seg-1',
+          raw: 'should',
+          text: 'should',
+          alternatives: ['should'],
+          uncertain: false,
+          userLocked: false,
+          lang: 'en',
+        },
+        {
+          id: 'seg-2',
+          raw: 'build',
+          text: 'build',
+          alternatives: ['build', 'BUILD'],
+          uncertain: true,
+          userLocked: false,
+          lang: 'en',
+        },
+        {
+          id: 'seg-3',
+          raw: 'react',
+          text: 'React',
+          alternatives: ['React', 'react'],
+          uncertain: true,
+          userLocked: false,
+          lang: 'en',
+        },
+      ],
+      {
+        pageSummary: 'BUILD React AM',
+        hotwords: ['BUILD', 'React', 'AM'],
+      }
+    );
+    expect(rescoreHeuristically(heuristicReq)).toEqual([]);
+
+    // OpenJev Pass 2 sees ['build', 'BUILD'] and ['React', 'react'] cleanly and parses both patches & confirmations
+    const openJevPayload = buildOpenJevRequest(heuristicReq, 'openjev-local', true);
+    expect(openJevPayload).not.toBeNull();
+    expect(openJevPayload!.questions['seg-2']?.options).toEqual(['build', 'BUILD']);
+    expect(openJevPayload!.questions['seg-3']?.options).toEqual(['React', 'react']);
+
+    const parsed = parseOpenJevResponseWithConfirmations(
+      {
+        answers: {
+          'seg-2': { type: 'choice', answer: 'build', confidence: 0.91 },
+          'seg-3': { type: 'choice', answer: 'react', confidence: 0.93 },
+        },
+      },
+      heuristicReq,
+      0.55
+    );
+    expect(parsed).not.toBeNull();
+    expect(parsed!.confirmations).toEqual([
+      { segmentId: 'seg-2', text: 'build', confidence: 0.91 },
+    ]);
+    expect(parsed!.patches).toEqual([
+      { segmentId: 'seg-3', newText: 'react', reason: 'openjev-direct-readout', confidence: 0.93 },
+    ]);
+  });
+});
+
+describe('>=5-char ALL-CAPS stopword exclusion & silent casing-only EN ambiguity', () => {
+  const originalFetch = globalThis.fetch;
+  const originalLanguageModel = (globalThis as Record<string, unknown>).LanguageModel;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    if (originalLanguageModel === undefined) {
+      delete (globalThis as Record<string, unknown>).LanguageModel;
+    } else {
+      (globalThis as Record<string, unknown>).LanguageModel = originalLanguageModel;
+    }
+    clearOpenJevHealthCache();
+    clearOllamaHealthCache();
+    vi.restoreAllMocks();
+  });
+
+  it('excludes >=5-char ALL-CAPS stopwords (ERROR, WARNING, UPDATE, etc.) while keeping UI/AI/API/JSON/React', () => {
+    const doc = makeDoc(
+      `<!doctype html>
+      <html>
+        <head><title>UPDATE WARNING ERROR Console</title></head>
+        <body>
+          <div class="msg">PLEASE SUBMIT DEFAULT OBJECT STRING RETURN CHECK DELETE CREATE</div>
+          <div class="msg">UI AI API JSON React</div>
+          <textarea id="composer"></textarea>
+        </body>
+      </html>`,
+      'https://app.example.com/logs'
+    );
+
+    const bundle = extractWebpageContext(doc, doc.getElementById('composer'));
+    for (const stop of [
+      'error',
+      'warning',
+      'update',
+      'please',
+      'submit',
+      'return',
+      'default',
+      'object',
+      'string',
+      'check',
+      'delete',
+      'create',
+    ]) {
+      expect(bundle.enMap[stop]).toBeUndefined();
+      expect(bundle.topHotwords).not.toContain(stop.toUpperCase());
+    }
+
+    expect(bundle.enMap.ui).toBe('UI');
+    expect(bundle.enMap.ai).toBe('AI');
+    expect(bundle.enMap.api).toBe('API');
+    expect(bundle.enMap.json).toBe('JSON');
+    expect(bundle.enMap.react).toBe('React');
+  });
+
+  it('skips casing-only EN segments in non-OpenJev SLMs & prompt slots while keeping them in OpenJev Pass 2', async () => {
+    const casingSeg: RescoreSegmentInput = {
+      id: 'seg-1',
+      raw: 'build',
+      text: 'build',
+      alternatives: ['build', 'Build'],
+      uncertain: true,
+      userLocked: false,
+      lang: 'en',
+    };
+    const reactCasingSeg: RescoreSegmentInput = {
+      id: 'seg-2',
+      raw: 'react',
+      text: 'React',
+      alternatives: ['React', 'react'],
+      uncertain: true,
+      userLocked: false,
+      lang: 'en',
+    };
+    const homographSeg: RescoreSegmentInput = {
+      id: 'seg-3',
+      raw: 'ui',
+      text: '是',
+      alternatives: ['是', 'UI'],
+      uncertain: true,
+      userLocked: false,
+      lang: 'en',
+    };
+
+    expect(isCasingOnlyEnSegment(casingSeg)).toBe(true);
+    expect(isCasingOnlyEnSegment(reactCasingSeg)).toBe(true);
+    expect(isCasingOnlyEnSegment(homographSeg)).toBe(false);
+
+    const casingOnlyReq = makeRequest([
+      {
+        id: 'seg-0',
+        raw: 'we',
+        text: 'we',
+        alternatives: ['we'],
+        uncertain: false,
+        userLocked: false,
+        lang: 'en',
+      },
+      casingSeg,
+      reactCasingSeg,
+    ]);
+
+    expect(hasAmbiguousSegments(casingOnlyReq)).toBe(false);
+    expect(getAmbiguousSegments(casingOnlyReq)).toEqual([]);
+
+    // Mixed clause with real Chinese ambiguity + casing-only EN must omit [seg-1: build | Build] from generative SLM prompt
+    const mixedPromptReq = makeRequest([
+      {
+        id: 'seg-0',
+        raw: 'vege',
+        text: '这个',
+        alternatives: ['这个', '哲个'],
+        uncertain: true,
+        userLocked: false,
+        lang: 'zh',
+      },
+      casingSeg,
+    ]);
+    const prompt = buildRescorePrompt(mixedPromptReq);
+    expect(prompt).toContain('[seg-0: 这个 | 哲个]');
+    expect(prompt).not.toContain('[seg-1:');
+
+    // Non-OpenJev generative SLMs (chrome-builtin / ollama) do NOT fire on casing-only EN
+    const lmPromptMock = vi.fn(async () => '{"patches":[]}');
+    (globalThis as Record<string, unknown>).LanguageModel = {
+      availability: vi.fn(async () => 'available'),
+      create: vi.fn(async () => ({ prompt: lmPromptMock })),
+    };
+    const fetchSpy = vi.fn();
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    const rescorer = new SemanticRescorer();
+    const chromeRes = await rescorer.rescore({
+      ...casingOnlyReq,
+      settings: { ...casingOnlyReq.settings!, aiBackend: 'chrome-builtin' },
+    });
+    expect(chromeRes.backendUsed).toBe('heuristic');
+    expect(chromeRes.patches).toEqual([]);
+    expect(lmPromptMock).not.toHaveBeenCalled();
+
+    const ollamaRes = await rescorer.rescore({
+      ...casingOnlyReq,
+      settings: { ...casingOnlyReq.settings!, aiBackend: 'ollama' },
+    });
+    expect(ollamaRes.backendUsed).toBe('heuristic');
+    expect(ollamaRes.patches).toEqual([]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // OpenJev Pass 2 STILL includes casing-only EN at priority 0 and evaluates it
+    const openJevSlots = getOpenJevTargetSlots(casingOnlyReq, true);
+    expect(openJevSlots.map((s) => s.seg.id)).toEqual(['seg-1', 'seg-2']);
+    globalThis.fetch = vi.fn(async (url: string) => {
+      if (url.endsWith('/v1/systemone')) {
+        return {
+          ok: true,
+          json: async () => ({
+            answers: {
+              'seg-1': { type: 'choice', answer: 'Build', confidence: 0.92 },
+              'seg-2': { type: 'choice', answer: 'react', confidence: 0.94 },
+            },
+          }),
+        };
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }) as unknown as typeof fetch;
+
+    const openJevRes = await rescorer.rescore({
+      ...casingOnlyReq,
+      settings: {
+        ...casingOnlyReq.settings!,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        openjevModel: 'openjev-local',
+      },
+    });
+    expect(openJevRes.backendUsed).toBe('openjev');
+    expect(openJevRes.patches).toEqual([
+      { segmentId: 'seg-1', newText: 'Build', reason: 'openjev-direct-readout', confidence: 0.92 },
+      { segmentId: 'seg-2', newText: 'react', reason: 'openjev-direct-readout', confidence: 0.94 },
+    ]);
+  });
+
+  it('caps OpenJev options at 12 and slots at 16, relaxes 0.72 wall safely, and avoids offline cooldown on aborted requests', async () => {
+    clearInFlightRescores();
+    clearOpenJevHealthCache();
+    swRescorer.resetNegativeCache();
+
+    // 1. 16 options per slot & 16 slots on an 18-segment Chinese sentence
+    const manyAlts = [
+      '子', '自', '资', '滋', '仔', '紫', '姿', '姊', '咨', '孜', '字', '兹',
+      '崽', '淄', '梓', '滓', '耔', '茈',
+    ];
+    const longSegments: RescoreSegmentInput[] = Array.from({ length: 18 }, (_, i) => ({
+      id: `seg-${i}`,
+      raw: 'zi',
+      text: '子',
+      alternatives: i === 0 ? manyAlts : ['子', '字', '自', '资'],
+      uncertain: i < 16,
+      userLocked: false,
+      lang: 'zh',
+    }));
+    const longReq = makeRequest(longSegments, {
+      settings: { ...makeRequest([]).settings!, aiBackend: 'openjev', openjevUrl: 'http://127.0.0.1:8765' },
+    });
+    const longPayload = buildOpenJevRequest(longReq, 'openjev-local', true);
+    expect(longPayload).not.toBeNull();
+    expect(Object.keys(longPayload!.questions).length).toBe(16);
+    expect(longPayload!.questions['seg-0'].options.length).toBe(16);
+    expect(longPayload!.questions['seg-0'].options).toContain('字');
+
+    // 2. Relaxed hasRightContext === false threshold: accepts 0.6619 vs 0.0027 (and >= 0.50 * 2.5x or >= 0.62)
+    // while still blocking weak < 0.50 (0.46) or close non-dominant (0.56 vs 0.44) flips.
+    const noRightReq = makeRequest([
+      {
+        id: 's0',
+        raw: 'zi',
+        text: '资',
+        alternatives: ['资', '字', '自', '子'],
+        uncertain: true,
+        userLocked: false,
+        lang: 'zh',
+      },
+    ]);
+    expect(
+      parseOpenJevResponse(
+        {
+          answers: {
+            s0: { type: 'choice', answer: '字', confidence: 0.6619, probabilities: { 资: 0.0027, 字: 0.6619 } },
+          },
+        },
+        noRightReq,
+        0.55
+      )
+    ).toEqual([{ segmentId: 's0', newText: '字', reason: 'openjev-direct-readout', confidence: 0.662 }]);
+
+    expect(
+      parseOpenJevResponse(
+        {
+          answers: {
+            s0: { type: 'choice', answer: '字', confidence: 0.52, probabilities: { 资: 0.15, 字: 0.52 } },
+          },
+        },
+        noRightReq,
+        0.55
+      )
+    ).toEqual([{ segmentId: 's0', newText: '字', reason: 'openjev-direct-readout', confidence: 0.52 }]);
+
+    expect(
+      parseOpenJevResponse(
+        {
+          answers: {
+            s0: { type: 'choice', answer: '字', confidence: 0.56, probabilities: { 资: 0.44, 字: 0.56 } },
+          },
+        },
+        noRightReq,
+        0.55
+      )
+    ).toEqual([]);
+
+    // Pass 1 span relaxation without right context (e.g. "一个汉子" -> "一个汉字" at 0.64)
+    const noRightSpanReq = makeRequest(
+      [
+        { id: 's0', raw: 'yige', text: '一个', alternatives: ['一个'], uncertain: false, userLocked: false, lang: 'zh' },
+        { id: 's1', raw: 'hjzi', text: '汉子', alternatives: ['汉子', '汉字'], uncertain: true, userLocked: false, lang: 'zh' },
+      ],
+      {
+        spanCandidates: [
+          {
+            spanId: 'span:0..1',
+            startSegIndex: 0,
+            endSegIndex: 1,
+            raw: 'yigehjzi',
+            currentText: '一个汉子',
+            alternatives: ['一个汉子', '一个汉字'],
+          },
+        ],
+      }
+    );
+    expect(
+      parseOpenJevSpanResponse(
+        {
+          answers: {
+            'span:0..1': {
+              type: 'choice',
+              answer: '一个汉字',
+              confidence: 0.64,
+              probabilities: { 一个汉子: 0.18, 一个汉字: 0.64 },
+            },
+          },
+        },
+        noRightSpanReq,
+        0.55
+      )
+    ).toEqual([
+      {
+        spanId: 'span:0..1',
+        startSegIndex: 0,
+        endSegIndex: 1,
+        newText: '一个汉字',
+        newSegments: undefined,
+        reason: 'openjev-nbest-lattice',
+        confidence: 0.64,
+      },
+    ]);
+
+    // 3. Aborted superseded requests in rescorer & service-worker do NOT mark OpenJev offline
+    //    and isolate coalescing per (tabId, clauseId) without aborting other clauses.
+    let callIdx = 0;
+    const abortedSignals: boolean[] = [];
+    globalThis.fetch = vi.fn((_url: string, init?: RequestInit) => {
+      const idx = ++callIdx;
+      const sig = init?.signal;
+      return new Promise((resolve, reject) => {
+        if (idx === 1) {
+          sig?.addEventListener('abort', () => {
+            abortedSignals.push(true);
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        } else {
+          resolve({
+            ok: true,
+            json: async () => ({
+              answers: {
+                s0: { type: 'choice', answer: '字', confidence: 0.91, probabilities: { 资: 0.05, 字: 0.91 } },
+              },
+            }),
+          });
+        }
+      });
+    }) as unknown as typeof fetch;
+
+    const reqA1 = makeRequest(noRightReq.segments, {
+      requestId: 'a1',
+      clauseId: 'clause-A',
+      settings: { ...noRightReq.settings!, aiBackend: 'auto', openjevUrl: 'http://127.0.0.1:8765' },
+    });
+    const reqA2 = makeRequest(noRightReq.segments, {
+      requestId: 'a2',
+      clauseId: 'clause-A',
+      settings: { ...noRightReq.settings!, aiBackend: 'auto', openjevUrl: 'http://127.0.0.1:8765' },
+    });
+    const reqB1 = makeRequest(noRightReq.segments, {
+      requestId: 'b1',
+      clauseId: 'clause-B',
+      settings: { ...noRightReq.settings!, aiBackend: 'auto', openjevUrl: 'http://127.0.0.1:8765' },
+    });
+
+    const pA1 = handleRuntimeMessage({ type: 'RESCORE_CLAUSE', payload: reqA1 }, { tab: { id: 7 } } as chrome.runtime.MessageSender);
+    const pB1 = handleRuntimeMessage({ type: 'RESCORE_CLAUSE', payload: reqB1 }, { tab: { id: 7 } } as chrome.runtime.MessageSender);
+    // Supersede only (tab 7, clause-A) — must NOT abort clause-B!
+    const pA2 = handleRuntimeMessage({ type: 'RESCORE_CLAUSE', payload: reqA2 }, { tab: { id: 7 } } as chrome.runtime.MessageSender);
+
+    const [rA1, rB1, rA2] = (await Promise.all([pA1, pB1, pA2])) as Array<RescoreResponse | null>;
+    expect(abortedSignals.length).toBe(1);
+    expect(rA1?.aborted).toBe(true);
+    expect(rB1?.backendUsed).toBe('openjev');
+    expect(rB1?.aborted).toBeUndefined();
+    expect(rA2?.backendUsed).toBe('openjev');
+    expect(rA2?.aborted).toBeUndefined();
+
+    // Separate frameIds in the same tab using identical clauseId ("clause_1") must NOT abort each other!
+    let frameReqCount = 0;
+    const frameAborted: boolean[] = [];
+    globalThis.fetch = vi.fn((_url: string, init?: RequestInit) => {
+      frameReqCount++;
+      const sig = init?.signal;
+      return new Promise((resolve, reject) => {
+        sig?.addEventListener('abort', () => {
+          frameAborted.push(true);
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+        setTimeout(() => {
+          resolve({
+            ok: true,
+            json: async () => ({
+              answers: {
+                s0: { type: 'choice', answer: '字', confidence: 0.91, probabilities: { 资: 0.05, 字: 0.91 } },
+              },
+            }),
+          });
+        }, 5);
+      });
+    }) as unknown as typeof fetch;
+
+    const reqF0 = makeRequest(noRightReq.segments, {
+      requestId: 'f0',
+      clauseId: 'clause_1',
+      settings: { ...noRightReq.settings!, aiBackend: 'auto', openjevUrl: 'http://127.0.0.1:8765' },
+    });
+    const reqF2 = makeRequest(noRightReq.segments, {
+      requestId: 'f2',
+      clauseId: 'clause_1',
+      settings: { ...noRightReq.settings!, aiBackend: 'auto', openjevUrl: 'http://127.0.0.1:8765' },
+    });
+    const [resF0, resF2] = (await Promise.all([
+      handleRuntimeMessage({ type: 'RESCORE_CLAUSE', payload: reqF0 }, { tab: { id: 7 }, frameId: 0 } as chrome.runtime.MessageSender),
+      handleRuntimeMessage({ type: 'RESCORE_CLAUSE', payload: reqF2 }, { tab: { id: 7 }, frameId: 2 } as chrome.runtime.MessageSender),
+    ])) as Array<RescoreResponse | null>;
+    expect(frameReqCount).toBe(2);
+    expect(frameAborted).toEqual([]);
+    expect(resF0?.aborted).toBeUndefined();
+    expect(resF2?.aborted).toBeUndefined();
+    expect(resF0?.backendUsed).toBe('openjev');
+    expect(resF2?.backendUsed).toBe('openjev');
+  });
+
+  it('Fix F & Fix A: protects verified dictionary phrases from non-dict compositional flips (<0.95) and splits non-dict 4-key span items', async () => {
+    const dictReq = makeRequest([
+      {
+        id: 's0',
+        raw: 'hzxr',
+        text: '候选',
+        alternatives: ['候选', '侯选', '后选'],
+        uncertain: true,
+        userLocked: false,
+        lang: 'zh',
+        isDictPhrase: true,
+        dictPhrases: ['候选'],
+      },
+      {
+        id: 's1',
+        raw: 'hjzi',
+        text: '汉子',
+        alternatives: ['汉子', '汉字'],
+        uncertain: true,
+        userLocked: false,
+        lang: 'zh',
+        isDictPhrase: true,
+        dictPhrases: ['汉子', '汉字'],
+      },
+    ]);
+
+    // 0.882 flip to non-dictionary compositional "侯选" is blocked; verified dict flip "汉字" at 0.78 is accepted
+    const parsedBlocked = parseOpenJevResponse(
+      {
+        answers: {
+          s0: { type: 'choice', answer: '侯选', confidence: 0.882, probabilities: { 候选: 0.118, 侯选: 0.882 } },
+          s1: { type: 'choice', answer: '汉字', confidence: 0.78, probabilities: { 汉子: 0.22, 汉字: 0.78 } },
+        },
+      },
+      dictReq,
+      0.55
+    );
+    expect(parsedBlocked).toEqual([
+      { segmentId: 's1', newText: '汉字', reason: 'openjev-direct-readout', confidence: 0.78 },
+    ]);
+
+    // High confidence (>= 0.95) still allows override
+    const parsedOverride = parseOpenJevResponse(
+      {
+        answers: {
+          s0: { type: 'choice', answer: '后选', confidence: 0.96, probabilities: { 候选: 0.04, 后选: 0.96 } },
+        },
+      },
+      dictReq,
+      0.55
+    );
+    expect(parsedOverride).toHaveLength(1);
+    expect(parsedOverride![0].newText).toBe('后选');
+
+    // applySpanPatchesToRequest splits non-dict 4-key item (isDictPhrase: false) into two 1-char segments
+    const spanReq = makeRequest([
+      { id: 'seg-0', raw: 'ih', text: '常', alternatives: ['常', '长'], uncertain: true, userLocked: false, lang: 'zh' },
+      { id: 'seg-1', raw: 'ju', text: '居', alternatives: ['居', '句'], uncertain: true, userLocked: false, lang: 'zh' },
+    ]);
+    const applied = applySpanPatchesToRequest(spanReq, [
+      {
+        spanId: 'span:0..1',
+        startSegIndex: 0,
+        endSegIndex: 1,
+        newText: '长据',
+        newSegments: [{ raw: 'ihju', text: '长据', isDictPhrase: false }],
+        confidence: 0.9,
+      },
+    ]);
+    expect(applied).not.toBeNull();
+    expect(applied!.hasUnenrichedReplacement).toBe(true);
+    expect(applied!.nextReq.segments.map((s) => `${s.raw}:${s.text}`)).toEqual(['ih:长', 'ju:据']);
+
+    // When SemanticRescorer runs Pass 1 producing unenriched split replacements, pass2Chained MUST be false
+    // so controller hydrates single-char options before running Pass 2.
+    let splitCalls = 0;
+    globalThis.fetch = vi.fn(async () => {
+      splitCalls++;
+      return {
+        ok: true,
+        json: async () => ({
+          answers: {
+            'span:0..1': { type: 'choice', answer: '长据', confidence: 0.91 },
+          },
+        }),
+      };
+    }) as unknown as typeof fetch;
+
+    const splitRescoreReq = makeRequest(
+      [
+        { id: 'seg-0', raw: 'ih', text: '常', alternatives: ['常', '长'], uncertain: true, userLocked: false, lang: 'zh' },
+        { id: 'seg-1', raw: 'ju', text: '居', alternatives: ['居', '句'], uncertain: true, userLocked: false, lang: 'zh' },
+        { id: 'seg-2', raw: 'de', text: '的', alternatives: ['的', '地'], uncertain: true, userLocked: false, lang: 'zh' },
+      ],
+      {
+        spanCandidates: [
+          {
+            spanId: 'span:0..1',
+            startSegIndex: 0,
+            endSegIndex: 1,
+            raw: 'ihju',
+            currentText: '常居',
+            alternatives: ['常居', '长据'],
+            alternativeSegments: {
+              长据: [{ raw: 'ihju', text: '长据', isDictPhrase: false }],
+            },
+          },
+        ],
+        settings: {
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          openjevModel: 'openjev-local',
+          openjevMinConfidence: 0.55,
+          ollamaUrl: DEFAULT_SETTINGS.ollamaUrl,
+          ollamaModel: DEFAULT_SETTINGS.ollamaModel,
+        },
+      }
+    );
+    const splitRescorer = new SemanticRescorer();
+    const splitRes = await splitRescorer.rescore(splitRescoreReq);
+    expect(splitCalls).toBe(1);
+    expect(splitRes.spanPatches?.map((s) => s.newText)).toEqual(['长据']);
+    expect(splitRes.pass2Chained).toBe(false);
+
+    // Fix C: Pure-lowercase non-dict complete-Xiaohe tokens (antvge) are excluded when base english lexicon is provided
+    const xhDoc = makeDoc(
+      `<html><body><code>antvge</code> <code>bash</code> <code>vitest</code> <code>OpenJev</code><textarea id="ed"></textarea></body></html>`,
+      'https://github.com/org/repo'
+    );
+    const xhBundle = extractWebpageContext(xhDoc, xhDoc.getElementById('ed'), [], {
+      bash: ['bash', 10],
+    });
+    expect(xhBundle.enMap.antvge).toBeUndefined();
+    expect(xhBundle.enMap.bash).toBe('bash');
+    expect(xhBundle.enMap.vitest).toBe('vitest');
+    expect(xhBundle.enMap.openjev).toBe('OpenJev');
+
+    // Fix F Pass-1 guard: reject borderline (<0.80) Pass-1 splits breaking a verified dictionary phrase into non-dict 1+1
+    const spanGuardReq = makeRequest([
+      {
+        id: 's0',
+        raw: 'hzxr',
+        text: '候选',
+        alternatives: ['候选', '后选', '后旋'],
+        uncertain: true,
+        userLocked: false,
+        lang: 'zh',
+        isDictPhrase: true,
+        dictPhrases: ['候选'],
+      },
+    ]);
+    spanGuardReq.spanCandidates = [
+      {
+        spanId: 'span:0..0',
+        startSegIndex: 0,
+        endSegIndex: 0,
+        raw: 'hzxr',
+        currentText: '候选',
+        alternatives: ['候选', '后旋'],
+        alternativeSegments: {
+          候选: [{ raw: 'hzxr', text: '候选', isDictPhrase: true, dictPhrases: ['候选'] }],
+          后旋: [
+            { raw: 'hz', text: '后' },
+            { raw: 'xr', text: '旋' },
+          ],
+        },
+      },
+    ];
+    expect(
+      parseOpenJevSpanResponse(
+        {
+          answers: {
+            'span:0..0': {
+              type: 'choice',
+              answer: '后旋',
+              confidence: 0.583,
+              probabilities: { 候选: 0.417, 后旋: 0.583 },
+            },
+          },
+        },
+        spanGuardReq,
+        0.55
+      )
+    ).toEqual([]);
+    expect(
+      parseOpenJevSpanResponse(
+        {
+          answers: {
+            'span:0..0': {
+              type: 'choice',
+              answer: '后旋',
+              confidence: 0.88,
+              probabilities: { 候选: 0.12, 后旋: 0.88 },
+            },
+          },
+        },
+        spanGuardReq,
+        0.55
+      )
+    ).toHaveLength(1);
   });
 });

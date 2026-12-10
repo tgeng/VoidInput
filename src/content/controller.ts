@@ -1,5 +1,11 @@
 import { rescoreHeuristically } from '../ai/heuristic-rescorer';
 import {
+  applySpanPatchesToRequest,
+  cleanOptionsForSlot,
+  getOpenJevTargetSlots,
+  normalizeSpanPatchItems,
+} from '../ai/openjev';
+import {
   JointDecoder,
   renderSegmentsWithSpans,
   type ClauseInitialSegmentSnapshot,
@@ -8,34 +14,54 @@ import {
   type RenderedSpan,
   type ReselectOption,
   type SurfacedUserWord,
+  type TokenSpanInfo,
 } from '../core/decoder';
 import { createFallbackLexicon, loadLexiconFromUrl } from '../core/lexicon-loader';
 import { UserLexicon } from '../core/user-lexicon';
+import { isCompleteXiaoheSequence } from '../core/xiaohe';
 import { extractWebpageContext } from '../context/extractor';
-import { CHINESE_PUNCTUATION_MAP, DEFAULT_SETTINGS } from '../shared/constants';
+import {
+  AI_SETTLED_CONFIDENCE_THRESHOLD,
+  AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD,
+  CHINESE_PUNCTUATION_MAP,
+  DEFAULT_SETTINGS,
+  countRightNonPunctChars,
+  isBilingualHomographRaw,
+  isCasingOnlyEnSegment,
+} from '../shared/constants';
 import type { DebugLogSnapshot, RuntimeMessage, TabImeStateSnapshot } from '../shared/messages';
 import { loadSettings, loadUserLexicon, saveUserLexicon } from '../shared/storage';
 import type {
+  AIBackendUsed,
+  AiSpanOverride,
+  AiSpanPrior,
   DecodedSegment,
   HotwordBundle,
   LexiconData,
+  RescoreConfirmation,
   RescorePatch,
   RescoreRequest,
   RescoreResponse,
   RescoreSpanPatch,
+  SpanSegmentBreakdownItem,
   VoidInputSettings,
 } from '../shared/types';
 import { CaretIndicator, getRangeClientRect } from './caret-indicator';
-import { EditorAdapter } from './editor-adapter';
+import { EditorAdapter, isContentEditableElement } from './editor-adapter';
 import { ReselectBar } from './reselect-bar';
 import { AppStateManager, ShiftTapDetector } from './state';
 
-const MAX_HISTORY_CLAUSES_PER_ELEMENT = 50;
+const MAX_HISTORY_CLAUSES_PER_ELEMENT = 300;
 const CONTEXT_REFRESH_COOLDOWN_MS = 4000;
 const MAX_DEBUG_LOG_EVENTS = 80;
+const ZH_FINAL_BACKSPACE_WINDOW_MS = 1000;
 
 export interface ActiveClause {
+  /** Unique ID for per-clause background request coalescing */
+  id?: string;
   element: HTMLElement;
+  /** Active paragraph/block element inside contenteditable (null for input/textarea) */
+  blockElement?: HTMLElement | null;
   /** UTF-16 offset inside element/active block where this clause starts */
   anchorOffset: number;
   /** Length of text currently written to DOM for this clause */
@@ -58,6 +84,10 @@ export interface ActiveClause {
   preferEnglishAfterSpace?: boolean;
   /** Monotonic revision counter to drop stale async Layer 2 responses */
   revision: number;
+  /** Monotonic guard for bounded 1-round Pass 2 neighbor follow-ups */
+  followUpGen?: number;
+  /** Persistent Layer 2 overrides/confirmations keyed by token-stream [rawStart, rawEnd) + raw */
+  aiOverrides: AiSpanOverride[];
   /** Pre-edit segment snapshot captured ONCE before the first manual correction on this clause */
   initialSnapshot?: ClauseInitialSegmentSnapshot[];
   /** Learned UserLexicon words that surfaced in Layer 1 on this clause (for mistake demotion) */
@@ -66,6 +96,297 @@ export interface ActiveClause {
   learningDirty?: boolean;
   /** Last learnings committed from THIS clause so subsequent re-edits rewind intermediate drafts */
   lastCommittedLearnings?: EditedClauseLearnItem[];
+  /** True while Backspace is shrinking an English word so accidental 2-letter Xiaohe decodes keep 1-char deletion */
+  shrunkFromEnglish?: boolean;
+  /** Timestamp of the most recent keystroke targeting this specific clause */
+  lastKeystrokeAt: number;
+}
+
+interface SegmentStreamRange {
+  segIndex: number;
+  rawStart: number;
+  rawEnd: number;
+  raw: string;
+}
+
+function getTokenStreamText(tokens: ClauseToken[]): string {
+  let out = '';
+  for (const tok of tokens) {
+    if (tok.raw) out += tok.raw;
+  }
+  return out;
+}
+
+function computeSegmentStreamRanges(
+  tokens: ClauseToken[],
+  segments: DecodedSegment[]
+): SegmentStreamRange[] | null {
+  const ranges: SegmentStreamRange[] = [];
+  let streamCursor = 0;
+  let segIdx = 0;
+
+  for (const tok of tokens) {
+    if (!tok.raw) continue;
+    if (tok.kind === 'space') {
+      streamCursor += tok.raw.length;
+      continue;
+    }
+    if (tok.kind === 'punct') {
+      const seg = segments[segIdx];
+      if (!seg || seg.raw !== tok.raw) return null;
+      ranges.push({
+        segIndex: segIdx,
+        rawStart: streamCursor,
+        rawEnd: streamCursor + tok.raw.length,
+        raw: seg.raw,
+      });
+      streamCursor += tok.raw.length;
+      segIdx++;
+      continue;
+    }
+    const tokLower = tok.raw.toLowerCase();
+    let consumed = 0;
+    while (consumed < tok.raw.length && segIdx < segments.length) {
+      const seg = segments[segIdx];
+      if (!seg.raw) return null;
+      const nextConsumed = consumed + seg.raw.length;
+      if (nextConsumed > tok.raw.length) return null;
+      if (tokLower.slice(consumed, nextConsumed) !== seg.raw.toLowerCase()) {
+        return null;
+      }
+      ranges.push({
+        segIndex: segIdx,
+        rawStart: streamCursor + consumed,
+        rawEnd: streamCursor + nextConsumed,
+        raw: seg.raw,
+      });
+      consumed = nextConsumed;
+      segIdx++;
+    }
+    if (consumed !== tok.raw.length) return null;
+    streamCursor += tok.raw.length;
+  }
+
+  return segIdx === segments.length ? ranges : null;
+}
+
+function isRangeInsideSingleWordToken(
+  rawStart: number,
+  rawEnd: number,
+  tokens: ClauseToken[]
+): boolean {
+  let cursor = 0;
+  for (const tok of tokens) {
+    if (!tok.raw) continue;
+    const tokEnd = cursor + tok.raw.length;
+    if (tok.kind === 'word' && rawStart >= cursor && rawEnd <= tokEnd) {
+      return true;
+    }
+    cursor = tokEnd;
+    if (cursor > rawStart) return false;
+  }
+  return false;
+}
+
+function findSplitWordTokenSpan(
+  tokens: ClauseToken[],
+  segments: DecodedSegment[],
+  targetSegIndex: number
+): TokenSpanInfo | undefined {
+  let segIdx = 0;
+  for (const tok of tokens) {
+    if (!tok.raw) continue;
+    if (tok.kind === 'space') continue;
+    if (tok.kind === 'punct') {
+      const seg = segments[segIdx];
+      if (!seg || seg.raw !== tok.raw) return undefined;
+      if (segIdx === targetSegIndex) return undefined;
+      segIdx++;
+      continue;
+    }
+    const tokLower = tok.raw.toLowerCase();
+    const startSegIdx = segIdx;
+    let consumed = 0;
+    while (consumed < tok.raw.length && segIdx < segments.length) {
+      const seg = segments[segIdx];
+      if (!seg.raw) return undefined;
+      const nextConsumed = consumed + seg.raw.length;
+      if (nextConsumed > tok.raw.length) return undefined;
+      if (tokLower.slice(consumed, nextConsumed) !== seg.raw.toLowerCase()) {
+        return undefined;
+      }
+      consumed = nextConsumed;
+      segIdx++;
+    }
+    if (consumed !== tok.raw.length) return undefined;
+    const endSegIdx = segIdx - 1;
+    if (targetSegIndex >= startSegIdx && targetSegIndex <= endSegIdx) {
+      return endSegIdx > startSegIdx
+        ? { startSegIndex: startSegIdx, endSegIndex: endSegIdx, raw: tok.raw }
+        : undefined;
+    }
+  }
+  return undefined;
+}
+
+function isOverrideValidForTokens(
+  ov: AiSpanOverride,
+  tokens: ClauseToken[],
+  streamText: string
+): boolean {
+  if (ov.rawStart < 0 || ov.rawEnd > streamText.length || ov.rawStart >= ov.rawEnd) {
+    return false;
+  }
+  if (streamText.slice(ov.rawStart, ov.rawEnd).toLowerCase() !== ov.raw.toLowerCase()) {
+    return false;
+  }
+  return isRangeInsideSingleWordToken(ov.rawStart, ov.rawEnd, tokens);
+}
+
+function upsertAiOverride(overrides: AiSpanOverride[], next: AiSpanOverride): void {
+  for (let i = overrides.length - 1; i >= 0; i--) {
+    const o = overrides[i];
+    if (o.rawStart < next.rawEnd && o.rawEnd > next.rawStart) {
+      overrides.splice(i, 1);
+    }
+  }
+  overrides.push({ ...next });
+  overrides.sort((a, b) => a.rawStart - b.rawStart);
+}
+
+function removeOverlappingAiOverrides(
+  overrides: AiSpanOverride[],
+  start: number,
+  end: number
+): AiSpanOverride[] {
+  return overrides.filter((o) => !(o.rawStart < end && o.rawEnd > start));
+}
+
+function markSingleOptionSegmentsVerified(segments: DecodedSegment[]): boolean {
+  let updated = false;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (seg.userLocked) continue;
+    if (seg.lang !== 'zh' && seg.lang !== 'en') continue;
+    if (cleanOptionsForSlot(seg).length >= 2) continue;
+    const rightLenNow = countRightNonPunctChars(segments, i);
+    const hadRightNow = rightLenNow > 0;
+    const prevRightLen = seg.aiRightContextLen;
+    if (
+      seg.aiPass2Verified &&
+      (seg.aiHadRightContext || !hadRightNow) &&
+      (prevRightLen !== undefined ? rightLenNow <= prevRightLen : true)
+    ) {
+      continue;
+    }
+    seg.aiResolved = true;
+    seg.aiPass2Verified = true;
+    seg.aiConfidence = seg.aiConfidence ?? 1;
+    seg.aiHadRightContext = Boolean(seg.aiHadRightContext || hadRightNow);
+    seg.aiRightContextLen =
+      prevRightLen !== undefined ? Math.max(prevRightLen, rightLenNow) : rightLenNow;
+    seg.uncertain = false;
+    updated = true;
+  }
+  return updated;
+}
+
+function hasOverlappingOverrideWithRevision(
+  overrides: AiSpanOverride[],
+  start: number,
+  end: number,
+  targetRevision: number,
+  inclusive: boolean
+): boolean {
+  return overrides.some(
+    (o) =>
+      o.rawStart < end &&
+      o.rawEnd > start &&
+      (inclusive ? o.sourceRevision >= targetRevision : o.sourceRevision > targetRevision)
+  );
+}
+
+function hasOverlappingPass2VerifiedOverride(
+  overrides: AiSpanOverride[],
+  start: number,
+  end: number
+): boolean {
+  return overrides.some(
+    (o) => o.rawStart < end && o.rawEnd > start && o.pass2Verified
+  );
+}
+
+function resolvePatchedUncertain(
+  currentUncertain: boolean,
+  confidence: number | undefined,
+  isOpenJev: boolean,
+  clearConf: number
+): boolean {
+  if (isOpenJev && (confidence ?? 0) >= clearConf) {
+    return false;
+  }
+  if (confidence !== undefined && confidence < AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD) {
+    return true;
+  }
+  return currentUncertain;
+}
+
+function persistSingleOptionZhOverrides(
+  segments: DecodedSegment[],
+  ranges: SegmentStreamRange[] | null,
+  overrides: AiSpanOverride[],
+  targetRevision: number
+): boolean {
+  if (!ranges) return false;
+  let updated = false;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const segRange = ranges[i];
+    if (!segRange || seg.userLocked || seg.lang !== 'zh' || !seg.aiPass2Verified) continue;
+    if (seg.pinnedChars && Object.keys(seg.pinnedChars).length > 0) continue;
+    if (cleanOptionsForSlot(seg).length >= 2) continue;
+    if (
+      hasOverlappingOverrideWithRevision(
+        overrides,
+        segRange.rawStart,
+        segRange.rawEnd,
+        targetRevision,
+        false
+      )
+    ) {
+      continue;
+    }
+    const hadRightContext = Boolean(seg.aiHadRightContext);
+    const rightContextLen =
+      seg.aiRightContextLen ?? (hadRightContext ? countRightNonPunctChars(segments, i) : 0);
+    const existing = overrides.find(
+      (o) =>
+        o.rawStart === segRange.rawStart &&
+        o.rawEnd === segRange.rawEnd &&
+        o.raw === seg.raw &&
+        o.text === seg.text &&
+        o.pass2Verified === true &&
+        o.hadRightContext === hadRightContext &&
+        o.rightContextLen === rightContextLen &&
+        o.uncertain === false
+    );
+    if (existing) continue;
+    upsertAiOverride(overrides, {
+      rawStart: segRange.rawStart,
+      rawEnd: segRange.rawEnd,
+      raw: seg.raw,
+      text: seg.text,
+      lang: 'zh',
+      confidence: seg.aiConfidence ?? 1,
+      pass2Verified: true,
+      hadRightContext,
+      rightContextLen,
+      uncertain: false,
+      sourceRevision: targetRevision,
+    });
+    updated = true;
+  }
+  return updated;
 }
 
 interface ReselectPreviewSession {
@@ -171,6 +492,21 @@ export function findUnclosedBracketPair(
   return null;
 }
 
+function hasUnclosedSquareOrCurlyOrQuote(lineBeforeCaret: string): boolean {
+  let squareDepth = 0;
+  let curlyDepth = 0;
+  let doubleQuotes = 0;
+  for (let i = 0; i < lineBeforeCaret.length; i++) {
+    const ch = lineBeforeCaret[i];
+    if (ch === '[') squareDepth++;
+    else if (ch === ']' && squareDepth > 0) squareDepth--;
+    else if (ch === '{') curlyDepth++;
+    else if (ch === '}' && curlyDepth > 0) curlyDepth--;
+    else if (ch === '"') doubleQuotes++;
+  }
+  return squareDepth > 0 || curlyDepth > 0 || doubleQuotes % 2 === 1;
+}
+
 function isDropdownExpanded(el: HTMLElement): boolean {
   if (el.getAttribute('aria-expanded') === 'true') return true;
   const role = el.getAttribute('role');
@@ -191,6 +527,27 @@ function cloneSegments(segments: DecodedSegment[]): DecodedSegment[] {
 
 function cloneSpans(spans: RenderedSpan[]): RenderedSpan[] {
   return spans.map((sp) => ({ ...sp }));
+}
+
+function rebuildTokensFromSegments(segments: DecodedSegment[]): ClauseToken[] {
+  const tokens: ClauseToken[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (i > 0 && seg.spaceBefore) {
+      tokens.push({ kind: 'space', raw: ' ' });
+    }
+    if (seg.lang === 'punct') {
+      tokens.push({ kind: 'punct', raw: seg.raw });
+    } else {
+      const last = tokens[tokens.length - 1];
+      if (last && last.kind === 'word') {
+        last.raw += seg.raw;
+      } else {
+        tokens.push({ kind: 'word', raw: seg.raw });
+      }
+    }
+  }
+  return tokens;
 }
 
 /**
@@ -267,6 +624,7 @@ export class VoidInputController {
   private previewSession: ReselectPreviewSession | null = null;
 
   private lastKeystrokeAt = 0;
+  private lastZhSyllableLandedAt = 0;
   private lastNavWasVertical = false;
   private suppressSelectionSync = false;
   private suppressSelectionSyncUntil = 0;
@@ -279,7 +637,10 @@ export class VoidInputController {
 
   private rescoreTimer: ReturnType<typeof setTimeout> | null = null;
   private idlePatchTimer: ReturnType<typeof setTimeout> | null = null;
+  private retainedRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private learningFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly followUpTimers = new Set<ReturnType<typeof setTimeout>>();
+  private nextClauseSeq = 0;
   private readonly pendingPatches = new Map<
     ActiveClause,
     {
@@ -287,12 +648,23 @@ export class VoidInputController {
       revision: number;
       patches: RescorePatch[];
       spanPatches?: RescoreSpanPatch[];
+      confirmations?: RescoreConfirmation[];
+      backendUsed: AIBackendUsed;
+      minConfidence: number;
       triggerPass2?: boolean;
+      reqTokens?: ClauseToken[];
+      reqSegments?: RescoreRequest['segments'];
+      reqSegRanges?: SegmentStreamRange[] | null;
+      res?: RescoreResponse;
+      pass2Chained?: boolean;
+      allowFollowUp?: boolean;
     }
   >();
   private lastBackendUsed?: string;
   private lastLatencyMs?: number;
   private lastConfirmAt = 0;
+  private lastFocusedAt = 0;
+  private lastEditorMeta: { tag: string; isContentEditable: boolean } | null = null;
   private readonly debugEvents: string[] = [];
   private mounted = false;
 
@@ -308,6 +680,7 @@ export class VoidInputController {
     this.hotwords = {
       zhMap: {},
       enMap: {},
+      customEnMap: {},
       pageSummary: '',
       domainKind: 'generic',
       extractedAt: 0,
@@ -506,12 +879,15 @@ export class VoidInputController {
         : 'dev';
     const editorTag = el
       ? `${el.tagName.toLowerCase()}${el.getAttribute('role') ? `[role=${el.getAttribute('role')}]` : ''}`
-      : 'none';
+      : this.lastEditorMeta?.tag ?? 'none';
+    const isContentEditable = el
+      ? Boolean(el.isContentEditable || isContentEditableElement(el))
+      : Boolean(this.lastEditorMeta?.isContentEditable);
     return {
       version,
       scopeKey: this.stateManager.getScopeKey(),
       editorTag,
-      isContentEditable: Boolean(el?.isContentEditable),
+      isContentEditable,
       active: this.stateManager.isActive(),
       events: [...this.debugEvents],
     };
@@ -522,11 +898,12 @@ export class VoidInputController {
   }
 
   getTrackedClauses(el: HTMLElement): ActiveClause[] {
+    const host = this.editorAdapter.getHostElement(el);
     const list: ActiveClause[] = [];
-    if (this.activeClause && this.activeClause.element === el) {
+    if (this.activeClause && this.activeClause.element === host) {
       list.push(this.activeClause);
     }
-    const hist = this.clauseHistory.get(el);
+    const hist = this.clauseHistory.get(host);
     if (hist) {
       for (let i = hist.length - 1; i >= 0; i--) {
         if (hist[i] !== this.activeClause) {
@@ -554,6 +931,7 @@ export class VoidInputController {
   }
 
   async handleToggleActivation(explicitActive?: boolean): Promise<TabImeStateSnapshot> {
+    this.lastZhSyllableLandedAt = 0;
     if (this.previewSession) {
       this.confirmPreviewSession();
     }
@@ -575,7 +953,12 @@ export class VoidInputController {
 
   private refreshWebpageContextNow(target: Element | null): void {
     try {
-      this.hotwords = extractWebpageContext(this.doc, target, this.settings.customHotwords);
+      this.hotwords = extractWebpageContext(
+        this.doc,
+        target,
+        this.settings.customHotwords,
+        this.decoder.getEnglishLexicon()
+      );
       this.decoder.setHotwords(this.hotwords);
       this.lastContextRefreshAt = Date.now();
       this.lastContextUrl = this.doc.location?.href || this.doc.URL || '';
@@ -636,10 +1019,18 @@ export class VoidInputController {
       clearTimeout(this.idlePatchTimer);
       this.idlePatchTimer = null;
     }
+    if (this.retainedRefreshTimer !== null) {
+      clearTimeout(this.retainedRefreshTimer);
+      this.retainedRefreshTimer = null;
+    }
     if (this.learningFlushTimer !== null) {
       clearTimeout(this.learningFlushTimer);
       this.learningFlushTimer = null;
     }
+    for (const timer of this.followUpTimers) {
+      clearTimeout(timer);
+    }
+    this.followUpTimers.clear();
     if (this.contextIdleHandle !== null) {
       const win = this.doc.defaultView as
         | (Window & { cancelIdleCallback?: (id: number) => void })
@@ -653,6 +1044,13 @@ export class VoidInputController {
     }
   }
 
+  private isChineseBearingClause(clause: ActiveClause): boolean {
+    const CJK_RE = /[\u4e00-\u9fff]/;
+    return clause.segments.some(
+      (s) => s.lang === 'zh' || s.alternatives.some((alt) => CJK_RE.test(alt))
+    );
+  }
+
   private recordClauseInHistory(clause: ActiveClause): void {
     if (clause.segments.length === 0 || clause.renderedLength === 0) return;
     this.markClauseSurfacedUserWords(clause);
@@ -663,26 +1061,116 @@ export class VoidInputController {
     }
     if (!hist.includes(clause)) {
       hist.push(clause);
-      if (hist.length > MAX_HISTORY_CLAUSES_PER_ELEMENT) {
-        hist.splice(0, hist.length - MAX_HISTORY_CLAUSES_PER_ELEMENT);
+      while (hist.length > MAX_HISTORY_CLAUSES_PER_ELEMENT) {
+        const evictIdx = hist.findIndex((c) => !this.isChineseBearingClause(c));
+        hist.splice(evictIdx >= 0 ? evictIdx : 0, 1);
       }
     }
   }
 
-  /** Shift anchorOffset of all tracked clauses after `editedClause` when its length changes */
+  /** Shift anchorOffset of all tracked clauses in the same block after `editedClause` when its length changes */
   private shiftSubsequentClauses(editedClause: ActiveClause, delta: number): void {
     if (delta === 0) return;
+    const editedBlock = editedClause.blockElement ?? null;
     const all = this.getTrackedClauses(editedClause.element);
+    const hist = this.clauseHistory.get(editedClause.element) ?? [];
+    const editedIdx = hist.indexOf(editedClause);
+    const editedChron = editedClause === this.activeClause ? hist.length : editedIdx;
     for (const c of all) {
       if (c === editedClause) continue;
+      if ((c.blockElement ?? null) !== editedBlock) continue;
       if (c.anchorOffset > editedClause.anchorOffset) {
         c.anchorOffset = Math.max(0, c.anchorOffset + delta);
+      } else if (c.anchorOffset === editedClause.anchorOffset) {
+        const cIdx = hist.indexOf(c);
+        const cChron = c === this.activeClause ? hist.length : cIdx;
+        const isSubsequentAtSameAnchor = editedChron >= 0 && cChron > editedChron;
+        if (isSubsequentAtSameAnchor) {
+          c.anchorOffset = Math.max(0, c.anchorOffset + delta);
+        }
       }
     }
   }
 
-  /** Verify clause anchor matches current DOM text; attempt bounded re-anchor if user edited earlier text */
-  private ensureClauseSyncedWithDom(clause: ActiveClause, fullText: string): boolean {
+  /** Re-bind a detached blockElement when an async rich editor recreated the active paragraph node. */
+  private tryRebindDetachedBlock(
+    clause: ActiveClause,
+    activeBlock: HTMLElement | null,
+    activeBlockText: string | null
+  ): boolean {
+    if (!clause.blockElement || clause.blockElement.isConnected) {
+      return (clause.blockElement ?? null) === activeBlock;
+    }
+    if (!activeBlock || !activeBlock.isConnected || activeBlockText === null) {
+      return false;
+    }
+    const normFull = activeBlockText.replace(/\u00A0/g, ' ');
+    const expected = clause.renderedText.replace(/\u00A0/g, ' ');
+    if (!expected) {
+      if (
+        clause === this.activeClause &&
+        clause.renderedLength === 0 &&
+        normFull.length >= clause.anchorOffset
+      ) {
+        clause.blockElement = activeBlock;
+        return true;
+      }
+      return false;
+    }
+    const exactSlice = normFull.slice(clause.anchorOffset, clause.anchorOffset + expected.length);
+    const matchIdx =
+      exactSlice === expected
+        ? clause.anchorOffset
+        : this.findClosestOccurrence(normFull, expected, clause.anchorOffset);
+    if (matchIdx < 0) {
+      return false;
+    }
+    const matchEnd = matchIdx + expected.length;
+    const conflict = this.getTrackedClauses(clause.element).some(
+      (other) =>
+        other !== clause &&
+        other.blockElement === activeBlock &&
+        other.anchorOffset < matchEnd &&
+        other.anchorOffset + other.renderedLength > matchIdx
+    );
+    if (conflict) {
+      return false;
+    }
+    clause.blockElement = activeBlock;
+    clause.anchorOffset = matchIdx;
+    clause.renderedLength = expected.length;
+    return true;
+  }
+
+  private findClosestOccurrence(
+    haystack: string,
+    needle: string,
+    targetOffset: number
+  ): number {
+    if (!needle) return -1;
+    let bestIdx = -1;
+    let bestDist = Infinity;
+    let from = 0;
+    while (from <= haystack.length - needle.length) {
+      const idx = haystack.indexOf(needle, from);
+      if (idx === -1) break;
+      const dist = Math.abs(idx - targetOffset);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = idx;
+        if (dist === 0) break;
+      }
+      from = idx + 1;
+    }
+    return bestIdx;
+  }
+
+  /** Verify clause anchor matches current DOM text; re-anchor anywhere in block or salvage intact Chinese slices */
+  private ensureClauseSyncedWithDom(
+    clause: ActiveClause,
+    fullText: string,
+    allowSalvage = false
+  ): boolean {
     if (!clause.renderedText) return clause.renderedLength === 0;
     const normFull = fullText.replace(/\u00A0/g, ' ');
     const expected = clause.renderedText.replace(/\u00A0/g, ' ');
@@ -692,46 +1180,183 @@ export class VoidInputController {
       return true;
     }
 
-    // Bounded local search within ±96 chars to recover from native edits earlier in the box
-    const searchStart = Math.max(0, clause.anchorOffset - 96);
-    const searchEnd = Math.min(normFull.length, clause.anchorOffset + expected.length + 96);
-    const windowStr = normFull.slice(searchStart, searchEnd);
-    const foundIdx = windowStr.indexOf(expected);
+    const foundIdx = this.findClosestOccurrence(normFull, expected, clause.anchorOffset);
     if (foundIdx >= 0) {
-      clause.anchorOffset = searchStart + foundIdx;
+      clause.anchorOffset = foundIdx;
       clause.renderedLength = expected.length;
       return true;
+    }
+
+    if (!allowSalvage) {
+      return false;
+    }
+
+    // Whole-clause exact text no longer matches (e.g. user natively edited trailing English/punctuation).
+    // Salvage the longest intact contiguous Chinese-bearing segment slice so earlier Chinese remains reselectable.
+    if (clause.segments.length === 0) {
+      return false;
+    }
+
+    const CJK_RE = /[\u4e00-\u9fff]/;
+    const trySalvageSlice = (startIdx: number, endIdx: number): boolean => {
+      const slice = clause.segments.slice(startIdx, endIdx + 1);
+      if (
+        !slice.some(
+          (s) => s.lang === 'zh' || s.alternatives.some((alt) => CJK_RE.test(alt))
+        )
+      ) {
+        return false;
+      }
+      const cloned = cloneSegments(slice);
+      cloned[0].spaceBefore = false;
+      for (let i = 0; i < cloned.length; i++) {
+        cloned[i].id = `seg-${i}`;
+      }
+      const rendered = renderSegmentsWithSpans(cloned, this.settings.autoSpaceCjkLatin);
+      const sliceText = rendered.text.replace(/\u00A0/g, ' ');
+      if (!sliceText) return false;
+
+      const expectedStart = clause.anchorOffset + (clause.spans[startIdx]?.start ?? 0);
+      let matchIdx = -1;
+      if (normFull.slice(expectedStart, expectedStart + sliceText.length) === sliceText) {
+        matchIdx = expectedStart;
+      } else {
+        const candidateIdx = this.findClosestOccurrence(normFull, sliceText, expectedStart);
+        if (
+          candidateIdx >= 0 &&
+          (sliceText.length >= 2 || Math.abs(candidateIdx - expectedStart) <= 256)
+        ) {
+          matchIdx = candidateIdx;
+        }
+      }
+      if (matchIdx < 0) {
+        return false;
+      }
+
+      const oldRanges =
+        startIdx > 0 ? computeSegmentStreamRanges(clause.tokens, clause.segments) : null;
+      const removedRawLen =
+        startIdx > 0
+          ? (oldRanges?.[startIdx]?.rawStart ??
+              clause.segments
+                .slice(0, startIdx)
+                .reduce(
+                  (sum, s, idx) => sum + s.raw.length + (idx > 0 && s.spaceBefore ? 1 : 0),
+                  0
+                ) + (slice[0]?.spaceBefore ? 1 : 0))
+          : 0;
+
+      const nextLocked = new Map<string, string>();
+      for (let i = 0; i < cloned.length; i++) {
+        const oldIdx = startIdx + i;
+        const val = clause.lockedChoices.get(`${oldIdx}:${cloned[i].raw}`);
+        if (val !== undefined) {
+          nextLocked.set(`${i}:${cloned[i].raw}`, val);
+        }
+      }
+
+      const nextTokens = rebuildTokensFromSegments(cloned);
+      const newStream = getTokenStreamText(nextTokens);
+      clause.anchorOffset = matchIdx;
+      clause.segments = cloned;
+      clause.spans = rendered.spans;
+      clause.renderedText = rendered.text;
+      clause.renderedLength = rendered.text.length;
+      clause.trailingSpace = false;
+      clause.ghostKey = '';
+      clause.lockedChoices = nextLocked;
+      clause.tokens = nextTokens;
+      clause.initialSnapshot = undefined;
+      clause.surfacedUserWords = undefined;
+      clause.revision += 1;
+      this.pendingPatches.delete(clause);
+      if (clause.aiOverrides.length > 0) {
+        clause.aiOverrides = clause.aiOverrides
+          .map((ov) =>
+            removedRawLen > 0
+              ? {
+                  ...ov,
+                  rawStart: ov.rawStart - removedRawLen,
+                  rawEnd: ov.rawEnd - removedRawLen,
+                }
+              : ov
+          )
+          .filter(
+            (ov) =>
+              ov.rawStart >= 0 &&
+              ov.rawEnd <= newStream.length &&
+              isOverrideValidForTokens(ov, nextTokens, newStream)
+          );
+      }
+      return true;
+    };
+
+    // 1. Longest intact contiguous segment prefix (0 .. endIdx)
+    for (let endIdx = clause.segments.length - 1; endIdx >= 0; endIdx--) {
+      if (trySalvageSlice(0, endIdx)) {
+        return true;
+      }
+    }
+
+    // 2. Fallback: longest intact non-prefix Chinese-bearing slice (startIdx .. endIdx)
+    for (let len = clause.segments.length - 1; len >= 1; len--) {
+      for (let startIdx = 1; startIdx <= clause.segments.length - len; startIdx++) {
+        if (trySalvageSlice(startIdx, startIdx + len - 1)) {
+          return true;
+        }
+      }
     }
 
     return false;
   }
 
   private handleElementFocused(el: HTMLElement): void {
-    if (this.activeElement !== el) {
+    const host = this.editorAdapter.getHostElement(el);
+    const role = host.getAttribute('role');
+    this.lastFocusedAt = Date.now();
+    this.lastEditorMeta = {
+      tag: `${host.tagName.toLowerCase()}${role ? `[role=${role}]` : ''}`,
+      isContentEditable: Boolean(host.isContentEditable || isContentEditableElement(host)),
+    };
+    if (this.activeElement !== host) {
+      this.lastZhSyllableLandedAt = 0;
       if (this.previewSession) {
         this.confirmPreviewSession();
       }
       this.commitActiveClause();
       this.flushPendingLearnings();
       this.reselectBar.hide();
-      this.activeElement = el;
+      this.activeElement = host;
     }
 
-    this.scheduleWebpageContextRefresh(el);
-    const mode = this.stateManager.getEffectiveMode(el);
-    this.caretIndicator.showPulse(el, mode, this.settings.caretIndicatorStyle);
-    this.updateHighlightsForElement(el);
+    this.scheduleWebpageContextRefresh(host);
+    const mode = this.stateManager.getEffectiveMode(host);
+    this.caretIndicator.showPulse(host, mode, this.settings.caretIndicatorStyle);
+    this.updateHighlightsForElement(host);
   }
 
   private readonly onFocusIn = (e: FocusEvent): void => {
     const target = e.target;
     if (this.editorAdapter.isEditableElement(target)) {
-      this.handleElementFocused(target);
+      this.handleElementFocused(this.editorAdapter.getHostElement(target));
     }
   };
 
   private readonly onFocusOut = (e: FocusEvent): void => {
-    if (e.target === this.activeElement) {
+    const rawTarget = e.target;
+    const targetHost = this.editorAdapter.isEditableElement(rawTarget)
+      ? this.editorAdapter.getHostElement(rawTarget)
+      : rawTarget;
+    if (targetHost === this.activeElement) {
+      const related = e.relatedTarget as Node | null;
+      if (
+        related &&
+        this.activeElement &&
+        (related === this.activeElement || this.activeElement.contains(related))
+      ) {
+        return;
+      }
+      this.lastZhSyllableLandedAt = 0;
       if (this.previewSession) {
         this.confirmPreviewSession();
       }
@@ -750,7 +1375,8 @@ export class VoidInputController {
       const rect = getRangeClientRect(
         el,
         clause.anchorOffset + highlightRelStart,
-        clause.anchorOffset + highlightRelEnd
+        clause.anchorOffset + highlightRelEnd,
+        clause.blockElement
       );
       if (rect) {
         this.reselectBar.updatePosition(rect);
@@ -775,6 +1401,7 @@ export class VoidInputController {
 
     this.shiftDetector.cancel();
     this.reselectShiftDetector.cancel();
+    this.lastZhSyllableLandedAt = 0;
     this.lastNavWasVertical = false;
     this.suppressPreviewCloseUntil = 0;
     this.suppressSelectionSyncUntil = 0;
@@ -841,6 +1468,13 @@ export class VoidInputController {
       }
     }
 
+    if (this.editorAdapter.isAsyncFlushPending(this.activeElement)) {
+      if (this.previewSession) {
+        this.repositionReselectDrum(this.activeElement);
+      }
+      return;
+    }
+
     if (!this.lastNavWasVertical) {
       this.syncReselectBarWithCaret({ force: false });
     }
@@ -852,16 +1486,84 @@ export class VoidInputController {
     sendResponse: (response?: unknown) => void
   ): boolean | void => {
     if (!message || typeof message !== 'object') return;
-    if (message.type === 'GET_TAB_IME_STATE') {
-      sendResponse(this.getStateSnapshot());
-      return;
+    const win = this.doc.defaultView;
+    let isTopFrame = true;
+    try {
+      isTopFrame = !win || win === win.top;
+    } catch {
+      isTopFrame = false;
     }
-    if (message.type === 'GET_DEBUG_LOG') {
-      sendResponse(this.getDebugLogSnapshot());
+    const isFocused = this.activeElement !== null;
+    const hasHistory = this.debugEvents.length > 0 || this.lastFocusedAt > 0;
+    const hasIframes = isTopFrame && this.doc.querySelector('iframe') !== null;
+
+    if (message.type === 'GET_TAB_IME_STATE' || message.type === 'GET_DEBUG_LOG') {
+      const respond = (): void => {
+        sendResponse(
+          message.type === 'GET_TAB_IME_STATE'
+            ? this.getStateSnapshot()
+            : this.getDebugLogSnapshot()
+        );
+      };
+      if (isFocused) {
+        respond();
+        return;
+      }
+      if (!isTopFrame) {
+        if (!hasHistory) {
+          return;
+        }
+        setTimeout(() => {
+          if (!this.mounted) return;
+          respond();
+        }, 10);
+        return true;
+      }
+      if (hasIframes) {
+        setTimeout(() => {
+          if (!this.mounted) return;
+          respond();
+        }, 25);
+        return true;
+      }
+      respond();
       return;
     }
     if (message.type === 'TOGGLE_TAB_IME_STATE') {
-      void this.handleToggleActivation(message.payload?.active).then((snap) => {
+      const togglePromise = this.handleToggleActivation(message.payload?.active);
+      if (isFocused) {
+        void togglePromise.then((snap) => {
+          if (!this.mounted) return;
+          sendResponse(snap);
+        });
+        return true;
+      }
+      if (!isTopFrame) {
+        if (!hasHistory) {
+          void togglePromise;
+          return;
+        }
+        void Promise.all([
+          togglePromise,
+          new Promise<void>((resolve) => setTimeout(resolve, 10)),
+        ]).then(([snap]) => {
+          if (!this.mounted) return;
+          sendResponse(snap);
+        });
+        return true;
+      }
+      if (hasIframes) {
+        void Promise.all([
+          togglePromise,
+          new Promise<void>((resolve) => setTimeout(resolve, 25)),
+        ]).then(([snap]) => {
+          if (!this.mounted) return;
+          sendResponse(snap);
+        });
+        return true;
+      }
+      void togglePromise.then((snap) => {
+        if (!this.mounted) return;
         sendResponse(snap);
       });
       return true;
@@ -896,9 +1598,13 @@ export class VoidInputController {
       return;
     }
 
-    const target = this.editorAdapter.isEditableElement(e.target)
+    const rawTarget = this.editorAdapter.isEditableElement(e.target)
       ? e.target
       : this.activeElement;
+    const target = rawTarget ? this.editorAdapter.getHostElement(rawTarget) : null;
+    if (target && isContentEditableElement(target)) {
+      this.editorAdapter.restorePendingOutsideSelection(target);
+    }
 
     // Track single-tap Shift force-reselect (fires cleanly on keyup when no other key was pressed)
     this.reselectShiftDetector.handleKeyDown(e);
@@ -940,6 +1646,7 @@ export class VoidInputController {
       this.reselectShiftDetector.cancel();
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation?.();
       return;
     }
 
@@ -967,6 +1674,7 @@ export class VoidInputController {
 
     // Never intercept OS/browser shortcut chords (Cmd/Ctrl + key)
     if (e.metaKey || e.ctrlKey) {
+      this.lastZhSyllableLandedAt = 0;
       if (this.previewSession) {
         this.confirmPreviewSession();
       }
@@ -980,6 +1688,7 @@ export class VoidInputController {
     // When menu is NOT visible, bare ↑/↓ is NEVER intercepted and sets `lastNavWasVertical = true`
     // so normal multiline line-by-line scrolling never triggers popups.
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      this.lastZhSyllableLandedAt = 0;
       if (this.previewSession && this.reselectBar.isVisible() && !isDropdownExpanded(target)) {
         const opts = this.previewSession.options;
         if (opts.length > 1) {
@@ -1000,6 +1709,9 @@ export class VoidInputController {
 
       // Allow Alt+↑/↓ to force-open and step into English (↑) or Chinese (↓) on any word
       if (e.altKey && !this.reselectBar.isVisible()) {
+        if (this.activeClause?.ghostKey) {
+          this.flushGhostKeyToClause();
+        }
         const opened = this.syncReselectBarWithCaret({ force: true });
         if (opened && this.previewSession && this.previewSession.options.length > 1) {
           e.preventDefault();
@@ -1037,6 +1749,7 @@ export class VoidInputController {
       e.key === 'Home' ||
       e.key === 'End'
     ) {
+      this.lastZhSyllableLandedAt = 0;
       this.lastNavWasVertical = false;
       this.suppressPreviewCloseUntil = 0;
       this.suppressSelectionSyncUntil = 0;
@@ -1048,15 +1761,17 @@ export class VoidInputController {
       if (this.activeClause?.ghostKey) {
         this.flushGhostKeyToClause();
       }
-      this.applyPendingPatchesIfAny();
+      this.applyPendingPatchesIfAny(true);
       return;
     }
 
     // 3. Escape cancels live candidate preview & hides menu, or flushes raw ghost key
     if (e.key === 'Escape') {
+      this.lastZhSyllableLandedAt = 0;
       if (this.previewSession || this.reselectBar.isVisible()) {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation?.();
         this.cancelPreviewSession();
         return;
       }
@@ -1069,12 +1784,14 @@ export class VoidInputController {
     // 4. Enter confirms active preview (preventing accidental form submit if user was actively previewing)
     // or commits active clause and lets host handle submit/newline natively
     if (e.key === 'Enter') {
+      this.lastZhSyllableLandedAt = 0;
       if (this.previewSession) {
         const wasDirty = this.previewSession.dirty;
         this.confirmPreviewSession();
         if (wasDirty) {
           e.preventDefault();
           e.stopPropagation();
+          e.stopImmediatePropagation?.();
           return;
         }
       }
@@ -1087,12 +1804,20 @@ export class VoidInputController {
 
     // 5. Backspace inside active clause (or clear ghost key)
     if (e.key === 'Backspace') {
-      if (this.previewSession) {
+      if (
+        this.previewSession &&
+        !this.previewSession.dirty &&
+        this.activeClause &&
+        this.previewSession.clause === this.activeClause
+      ) {
+        this.dismissPassivePreviewSession();
+      } else if (this.previewSession) {
         this.confirmPreviewSession();
       }
-      if (this.handleBackspace(target)) {
+      if (this.handleBackspace(target, e.repeat)) {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation?.();
       }
       return;
     }
@@ -1100,6 +1825,7 @@ export class VoidInputController {
     // 5b. Inside Markdown inline code (`...`) or fenced code blocks (```...```),
     // pass printable keys straight through as verbatim ASCII code (zero Chinese hijack / zero punctuation conversion).
     if (e.key.length === 1 && this.isCaretInsideMarkdownCode(target)) {
+      this.lastZhSyllableLandedAt = 0;
       if (this.previewSession) {
         this.confirmPreviewSession();
       }
@@ -1117,26 +1843,31 @@ export class VoidInputController {
         if (wasDirty) {
           e.preventDefault();
           e.stopPropagation();
+          e.stopImmediatePropagation?.();
           return;
         }
       }
       if (this.activeClause && this.isCaretAtActiveClauseEnd(target)) {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation?.();
         this.handleSpaceKey(target);
         return;
       }
+      this.lastZhSyllableLandedAt = 0;
       return;
     }
 
     // 7. Punctuation commits/extends active clause with Chinese punctuation when in Chinese context
     if (isBoundaryPunctuation(e.key)) {
+      this.lastZhSyllableLandedAt = 0;
       if (this.previewSession) {
         this.confirmPreviewSession();
       }
       if (this.settings.autoPunctuation && this.shouldConvertPunctuation(e.key)) {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation?.();
         this.handlePunctuationKey(target, e.key);
         return;
       }
@@ -1157,6 +1888,7 @@ export class VoidInputController {
       }
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation?.();
       this.handleLetterKey(target, e.key);
       return;
     }
@@ -1164,6 +1896,7 @@ export class VoidInputController {
     // 9. Any other printable char (digits, backticks, brackets, operators) commits active clause first
     //    while preserving any explicit Space the user typed before the digit/symbol (e.g. "圆周率是 3.14", "用 `name`").
     if (e.key.length === 1) {
+      this.lastZhSyllableLandedAt = 0;
       if (this.previewSession) {
         this.confirmPreviewSession();
       }
@@ -1190,7 +1923,11 @@ export class VoidInputController {
     if (!lastSeg || !lastSpan || lastSeg.lang !== 'en') return;
     if (lastSeg.raw === lastSeg.raw.toLowerCase() && lastSeg.text !== lastSeg.raw) {
       const nextSegs = cloneSegments(clause.segments);
-      nextSegs[nextSegs.length - 1].text = lastSeg.raw;
+      const targetSeg = nextSegs[nextSegs.length - 1];
+      targetSeg.text = lastSeg.raw;
+      targetSeg.alternatives = [lastSeg.raw];
+      targetSeg.uncertain = false;
+      targetSeg.userLocked = true;
       const rendered = renderSegmentsWithSpans(nextSegs, this.settings.autoSpaceCjkLatin);
       const nextCaret = clause.anchorOffset + rendered.text.length;
       this.writeClauseToDom(clause, nextSegs, rendered.spans, rendered.text, nextCaret);
@@ -1204,13 +1941,18 @@ export class VoidInputController {
   }
 
   private ensureClauseAtCaret(el: HTMLElement): ActiveClause | null {
-    const pos = this.editorAdapter.getTextAndCaret(el);
+    const host = this.editorAdapter.getHostElement(el);
+    const pos = this.editorAdapter.getTextAndCaret(host);
     if (!pos) return null;
+    const activeBlock = this.editorAdapter.getActiveBlock(host);
+    const asyncPending = this.editorAdapter.isAsyncFlushPending(host);
 
     if (
       this.activeClause &&
-      this.activeClause.element === el &&
-      this.ensureClauseSyncedWithDom(this.activeClause, pos.text) &&
+      this.activeClause.element === host &&
+      ((this.activeClause.blockElement ?? null) === activeBlock ||
+        this.tryRebindDetachedBlock(this.activeClause, activeBlock, pos.text)) &&
+      this.ensureClauseSyncedWithDom(this.activeClause, pos.text, !asyncPending) &&
       pos.caretOffset === this.activeClause.anchorOffset + this.activeClause.renderedLength
     ) {
       return this.activeClause;
@@ -1220,17 +1962,19 @@ export class VoidInputController {
     // Refresh webpage context lazily (4s cooldown, idle callback) so new chat replies
     // arriving without blur immediately feed hotwords & recentContext to Layer 1 & Layer 2.
     this.commitActiveClause();
-    this.scheduleWebpageContextRefresh(el);
+    this.scheduleWebpageContextRefresh(host);
     const normBefore = pos.text.slice(0, pos.caretOffset).replace(/\u00A0/g, ' ');
     const matchedPendingSwitch =
       this.pendingEnglishSwitch !== null &&
-      this.pendingEnglishSwitch.element === el &&
+      this.pendingEnglishSwitch.element === host &&
       this.pendingEnglishSwitch.offset === pos.caretOffset;
     const afterChineseSpace = /[\u4e00-\u9fff] $/.test(normBefore);
     this.pendingEnglishSwitch = null;
 
     const clause: ActiveClause = {
-      element: el,
+      id: `clause_${++this.nextClauseSeq}`,
+      element: host,
+      blockElement: activeBlock,
       anchorOffset: pos.caretOffset,
       renderedLength: 0,
       renderedText: '',
@@ -1242,17 +1986,73 @@ export class VoidInputController {
       ghostKey: '',
       preferEnglishAfterSpace: matchedPendingSwitch || afterChineseSpace,
       revision: 0,
+      aiOverrides: [],
+      lastKeystrokeAt: Date.now(),
     };
     this.activeClause = clause;
     return clause;
   }
 
+  private getSpanPriorsForClause(clause: ActiveClause): AiSpanPrior[] {
+    if (clause.aiOverrides.length === 0) return [];
+    const streamText = getTokenStreamText(clause.tokens);
+    clause.aiOverrides = clause.aiOverrides.filter((ov) =>
+      isOverrideValidForTokens(ov, clause.tokens, streamText)
+    );
+    return clause.aiOverrides.map((ov) => ({
+      start: ov.rawStart,
+      end: ov.rawEnd,
+      raw: ov.raw,
+      text: ov.text,
+      lang: ov.lang,
+      confidence: ov.confidence,
+      pass2Verified: ov.pass2Verified,
+      hadRightContext: ov.hadRightContext,
+      ...(ov.rightContextLen !== undefined ? { rightContextLen: ov.rightContextLen } : {}),
+      ...(ov.uncertain !== undefined ? { uncertain: ov.uncertain } : {}),
+    }));
+  }
+
   private isCaretAtActiveClauseEnd(el: HTMLElement): boolean {
-    if (!this.activeClause || this.activeClause.element !== el) return false;
-    const pos = this.editorAdapter.getTextAndCaret(el);
+    const host = this.editorAdapter.getHostElement(el);
+    if (!this.activeClause || this.activeClause.element !== host) return false;
+    const activeBlock = this.editorAdapter.getActiveBlock(host);
+    const pos = this.editorAdapter.getTextAndCaret(host);
     if (!pos) return false;
+    if (
+      (this.activeClause.blockElement ?? null) !== activeBlock &&
+      !this.tryRebindDetachedBlock(this.activeClause, activeBlock, pos.text)
+    ) {
+      return false;
+    }
     if (!this.ensureClauseSyncedWithDom(this.activeClause, pos.text)) return false;
     return pos.caretOffset === this.activeClause.anchorOffset + this.activeClause.renderedLength;
+  }
+
+  private isSegmentGluedToAsciiCodeInBlock(
+    blockText: string | null,
+    clauseAnchor: number,
+    spanStart: number | undefined,
+    spanEnd: number | undefined
+  ): boolean {
+    if (blockText === null || spanStart === undefined || spanEnd === undefined) return false;
+    const absStart = clauseAnchor + spanStart;
+    const absEnd = clauseAnchor + spanEnd;
+    const leftCh = absStart > 0 ? blockText[absStart - 1] : '';
+    const left2Ch = absStart > 1 ? blockText[absStart - 2] : '';
+    const rightCh = absEnd < blockText.length ? blockText[absEnd] : '';
+    const right2Ch = absEnd + 1 < blockText.length ? blockText[absEnd + 1] : '';
+    const gluedLeft =
+      leftCh === '-' ||
+      leftCh === '_' ||
+      leftCh === '/' ||
+      (leftCh === '.' && /[A-Za-z0-9]/.test(left2Ch));
+    const gluedRight =
+      rightCh === '-' ||
+      rightCh === '_' ||
+      rightCh === '/' ||
+      (rightCh === '.' && /[A-Za-z0-9]/.test(right2Ch));
+    return gluedLeft || gluedRight;
   }
 
   private isClauseContinuingAsciiGlue(clause: ActiveClause): boolean {
@@ -1261,8 +2061,26 @@ export class VoidInputController {
     if (!pos) return false;
     const beforeAll = pos.text.slice(0, clause.anchorOffset).replace(/\u00A0/g, ' ');
     const before = beforeAll.slice(Math.max(0, beforeAll.length - 16));
+    if (/[A-Za-z0-9]\.$/.test(before)) {
+      const afterDotRaw =
+        clause.tokens.length > 0 && clause.tokens[0].kind === 'word'
+          ? clause.tokens[0].raw
+          : clause.ghostKey;
+      // Break out of `.` ASCII glue once a >=4-char pure-lowercase legal Xiaohe sequence appears
+      // that is NOT a known English word or prefix (e.g. `strongRelativeWin.xlniviqm` -> "像你之前").
+      if (
+        afterDotRaw.length >= 4 &&
+        /^[a-z]+$/.test(afterDotRaw) &&
+        isCompleteXiaoheSequence(afterDotRaw) &&
+        !this.decoder.isExactEnglishWord(afterDotRaw) &&
+        !this.decoder.isValidEnglishPrefix(afterDotRaw)
+      ) {
+        return false;
+      }
+      return true;
+    }
     if (
-      /[A-Za-z0-9]['/_.-]$/.test(before) ||
+      /[A-Za-z0-9]['/_-]$/.test(before) ||
       /[A-Za-z0-9][(\[{<]$/.test(before) ||
       /(?:^|[\s])[{\[]\s*$/.test(before) ||
       /(?:^|[\s(])(?:<\/?|--|@|\$)$/.test(before) ||
@@ -1281,6 +2099,23 @@ export class VoidInputController {
     return false;
   }
 
+  private markZhSyllableLandedIfApplicable(clause: ActiveClause): void {
+    const lastSeg = clause.segments[clause.segments.length - 1];
+    const lastTok = clause.tokens[clause.tokens.length - 1];
+    if (
+      lastSeg?.lang === 'zh' &&
+      lastTok?.kind === 'word' &&
+      lastTok.raw.length >= 2 &&
+      /^[a-z]{2}$/.test(lastTok.raw.slice(-2)) &&
+      lastSeg.raw.length >= 2 &&
+      lastSeg.raw.length % 2 === 0
+    ) {
+      this.lastZhSyllableLandedAt = Date.now();
+    } else {
+      this.lastZhSyllableLandedAt = 0;
+    }
+  }
+
   private handleLetterKey(el: HTMLElement, key: string): void {
     this.lastKeystrokeAt = Date.now();
     this.lastNavWasVertical = false;
@@ -1288,6 +2123,7 @@ export class VoidInputController {
 
     const clause = this.ensureClauseAtCaret(el);
     if (!clause) return;
+    clause.lastKeystrokeAt = this.lastKeystrokeAt;
 
     // Preserve capitalization for English words (e.g. "I", "Hello", "React") while Xiaohe uses lowercase internally
     const ch = key;
@@ -1301,6 +2137,7 @@ export class VoidInputController {
       this.caretIndicator.hideGhostKey();
       this.appendLettersToTokens(clause, combined);
       this.redecodeAndRenderClause(clause);
+      this.markZhSyllableLandedIfApplicable(clause);
       this.scheduleLayer2Rescore(clause);
       return;
     }
@@ -1311,6 +2148,11 @@ export class VoidInputController {
     const startingNewWord = !lastTok || lastTok.kind !== 'word';
     const isUpperChar = ch >= 'A' && ch <= 'Z';
     if (startingNewWord && !isUpperChar) {
+      if (this.rescoreTimer !== null) {
+        clearTimeout(this.rescoreTimer);
+        this.rescoreTimer = null;
+      }
+      this.lastZhSyllableLandedAt = 0;
       clause.ghostKey = ch;
       this.caretIndicator.showGhostKey(el, ch);
       return;
@@ -1336,9 +2178,15 @@ export class VoidInputController {
           autoPunctuation: this.settings.autoPunctuation,
           preferEnglish: this.isClauseContinuingAsciiGlue(clause),
           preferEnglishAfterSpace: Boolean(clause.preferEnglishAfterSpace),
+          spanPriors: this.getSpanPriorsForClause(clause),
         });
         const trialLast = trialSegs[trialSegs.length - 1];
         if (trialLast && trialLast.lang === 'raw' && trialLast.raw.length === 1) {
+          if (this.rescoreTimer !== null) {
+            clearTimeout(this.rescoreTimer);
+            this.rescoreTimer = null;
+          }
+          this.lastZhSyllableLandedAt = 0;
           clause.ghostKey = ch;
           this.caretIndicator.showGhostKey(el, ch);
           return;
@@ -1349,10 +2197,12 @@ export class VoidInputController {
     clause.trailingSpace = false;
     this.appendLettersToTokens(clause, ch);
     this.redecodeAndRenderClause(clause);
+    this.markZhSyllableLandedIfApplicable(clause);
     this.scheduleLayer2Rescore(clause);
   }
 
   private appendLettersToTokens(clause: ActiveClause, letters: string): void {
+    clause.shrunkFromEnglish = false;
     const lastTok = clause.tokens[clause.tokens.length - 1];
     if (lastTok && lastTok.kind === 'word') {
       lastTok.raw += letters;
@@ -1362,6 +2212,7 @@ export class VoidInputController {
   }
 
   private flushGhostKeyToClause(): void {
+    this.lastZhSyllableLandedAt = 0;
     const clause = this.activeClause;
     if (!clause || !clause.ghostKey) return;
     const ch = clause.ghostKey;
@@ -1374,8 +2225,11 @@ export class VoidInputController {
 
   private handleSpaceKey(el: HTMLElement): void {
     this.lastKeystrokeAt = Date.now();
+    this.lastZhSyllableLandedAt = 0;
     const clause = this.activeClause;
     if (!clause || clause.element !== el) return;
+    clause.lastKeystrokeAt = this.lastKeystrokeAt;
+    clause.shrunkFromEnglish = false;
 
     // Atomically fold any pending 1-letter ghostKey (e.g. 'a' or 'i') into tokens WITHOUT
     // performing an intermediate DOM write — avoids 2 back-to-back execCommands that caused
@@ -1395,15 +2249,16 @@ export class VoidInputController {
       const alreadyHadSpace = clause.trailingSpace;
       this.commitActiveClause();
       if (!alreadyHadSpace) {
-        const pos = this.editorAdapter.getTextAndCaret(el);
-        if (pos) {
-          this.editorAdapter.replaceRange(
-            el,
-            pos.caretOffset,
-            pos.caretOffset,
-            ' ',
-            pos.caretOffset + 1
-          );
+        const spaceOffset = clause.anchorOffset + clause.renderedLength;
+        const ok = this.replaceRangeSuppressed(
+          el,
+          spaceOffset,
+          spaceOffset,
+          ' ',
+          spaceOffset + 1,
+          clause.blockElement
+        );
+        if (ok) {
           this.shiftSubsequentClauses(clause, 1);
           this.caretIndicator.updatePosition(el);
         }
@@ -1412,16 +2267,45 @@ export class VoidInputController {
     }
 
     // If a ghost key was folded in (without decoding yet), check its decoded segments once
-    const effectiveSegs = hadGhost
+    let effectiveSegs = hadGhost
       ? this.decoder.decodeClause(clause.tokens, {
           autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
           autoPunctuation: this.settings.autoPunctuation,
           preferEnglish: this.isClauseContinuingAsciiGlue(clause),
           preferEnglishAfterSpace: Boolean(clause.preferEnglishAfterSpace),
+          spanPriors: this.getSpanPriorsForClause(clause),
         })
       : clause.segments;
 
-    const lastSeg = effectiveSegs[effectiveSegs.length - 1];
+    let lastSeg = effectiveSegs[effectiveSegs.length - 1];
+    let needRenderBeforeCommit = hadGhost;
+
+    // Prevent space-after-Chinese fusion: when `preferEnglishAfterSpace` kept a single trailing
+    // non-exact-English word (e.g. "这个 da ") in English solely due to live-prefix heuristics,
+    // re-decode on Space without trailing-prefix bias so Chinese commits cleanly and English starts fresh.
+    if (
+      clause.preferEnglishAfterSpace &&
+      clause.tokens.length === 1 &&
+      lastTok.kind === 'word' &&
+      !this.decoder.isExactEnglishWord(lastTok.raw) &&
+      lastSeg?.lang === 'en'
+    ) {
+      const neutralSegs = this.decoder.decodeClause(clause.tokens, {
+        autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
+        autoPunctuation: this.settings.autoPunctuation,
+        preferEnglish: this.isClauseContinuingAsciiGlue(clause),
+        preferEnglishAfterSpace: false,
+        spanPriors: this.getSpanPriorsForClause(clause),
+      });
+      const neutralLast = neutralSegs[neutralSegs.length - 1];
+      if (neutralLast?.lang === 'zh') {
+        clause.preferEnglishAfterSpace = false;
+        effectiveSegs = neutralSegs;
+        lastSeg = neutralLast;
+        needRenderBeforeCommit = true;
+      }
+    }
+
     const isStandaloneBilingualHomograph =
       effectiveSegs.length === 1 &&
       lastSeg?.lang === 'zh' &&
@@ -1432,30 +2316,55 @@ export class VoidInputController {
     // (Only a standalone clause-initial bilingual homograph like "he" / "name" stays in-clause
     // with `trailingSpace = true` so "he made a new file" can disambiguate retroactively.)
     if (lastSeg?.lang === 'zh' && !isStandaloneBilingualHomograph) {
-      if (hadGhost) {
-        this.redecodeAndRenderClause(clause);
-      }
-      this.commitActiveClause(false);
-      const pos = this.editorAdapter.getTextAndCaret(el);
-      if (pos) {
-        this.suppressSelectionSync = true;
-        let ok = false;
-        try {
-          ok = this.editorAdapter.replaceRange(
-            el,
-            pos.caretOffset,
-            pos.caretOffset,
-            ' ',
-            pos.caretOffset + 1
-          );
-        } finally {
-          this.suppressSelectionSync = false;
+      if (needRenderBeforeCommit) {
+        this.lastZhSyllableLandedAt = 0;
+        const { decoded, spans, finalText } = this.computeRedecodedClause(clause);
+        const spaceCaret = clause.anchorOffset + finalText.length + 1;
+        const ok = this.writeClauseToDom(
+          clause,
+          decoded,
+          spans,
+          finalText,
+          spaceCaret,
+          ' '
+        );
+        this.pendingPatches.delete(clause);
+        this.applyPendingPatchesIfAny(true);
+        this.recordClauseInHistory(clause);
+        if (this.activeClause === clause) {
+          this.activeClause = null;
         }
         if (ok) {
-          this.shiftSubsequentClauses(clause, 1);
-          this.pendingEnglishSwitch = { element: el, offset: pos.caretOffset + 1 };
+          this.pendingEnglishSwitch = {
+            element: el,
+            offset: clause.anchorOffset + clause.renderedLength + 1,
+          };
           this.caretIndicator.updatePosition(el);
         }
+        if (this.clauseHasLayer2Targets(clause)) {
+          const targetRev = clause.revision;
+          setTimeout(() => {
+            if (this.mounted) {
+              void this.executeLayer2Rescore(clause, targetRev);
+            }
+          }, Math.min(20, this.settings.rescoreDelayMs));
+        }
+        return;
+      }
+      this.commitActiveClause(false);
+      const spaceOffset = clause.anchorOffset + clause.renderedLength;
+      const ok = this.replaceRangeSuppressed(
+        el,
+        spaceOffset,
+        spaceOffset,
+        ' ',
+        spaceOffset + 1,
+        clause.blockElement
+      );
+      if (ok) {
+        this.shiftSubsequentClauses(clause, 1);
+        this.pendingEnglishSwitch = { element: el, offset: spaceOffset + 1 };
+        this.caretIndicator.updatePosition(el);
       }
       return;
     }
@@ -1465,7 +2374,7 @@ export class VoidInputController {
     clause.trailingSpace = true;
 
     this.redecodeAndRenderClause(clause);
-    this.applyPendingPatchesIfAny();
+    this.applyPendingPatchesIfAny(true);
     this.scheduleLayer2Rescore(clause, 40);
   }
 
@@ -1499,50 +2408,104 @@ export class VoidInputController {
     if (CODING_ASCII_AFTER_LATIN.has(key) && lastSeg && (lastSeg.lang === 'en' || lastSeg.lang === 'raw')) {
       return false;
     }
-    return this.activeClause.segments.some((s) => s.lang === 'zh');
+    if (this.activeClause.segments.some((s) => s.lang === 'zh')) {
+      return true;
+    }
+    // 5. After a standalone English/unit token inside a Chinese prose sentence (e.g. "停顿 150ms,", "没做 abort,"),
+    //    convert sentence `,` / `?` / `!` to Chinese punctuation unless inside ASCII brackets or quotes.
+    if (
+      (key === ',' || key === '?' || key === '!') &&
+      this.activeClause.segments.length === 1 &&
+      lastSeg?.lang === 'en' &&
+      beforeCaret
+    ) {
+      if (
+        findUnclosedBracketPair(beforeCaret, ')') === 'ascii' ||
+        findUnclosedBracketPair(beforeCaret, '>') === 'ascii'
+      ) {
+        return false;
+      }
+      const lineStart = beforeCaret.lastIndexOf('\n') + 1;
+      const lineBefore = beforeCaret.slice(lineStart);
+      if (hasUnclosedSquareOrCurlyOrQuote(lineBefore)) {
+        return false;
+      }
+      const beforeAnchor = beforeCaret.slice(
+        lineStart,
+        Math.max(lineStart, Math.min(this.activeClause.anchorOffset, beforeCaret.length))
+      );
+      return /[\u4e00-\u9fff](?:\s+[0-9]*|\s*[0-9]+)?$/.test(beforeAnchor);
+    }
+    return false;
   }
 
   private handlePunctuationKey(el: HTMLElement, key: string): void {
     this.lastKeystrokeAt = Date.now();
+    this.lastZhSyllableLandedAt = 0;
     const mapped = CHINESE_PUNCTUATION_MAP[key] ?? key;
 
     if (this.activeClause && this.isCaretAtActiveClauseEnd(el)) {
+      this.activeClause.lastKeystrokeAt = this.lastKeystrokeAt;
       if (this.activeClause.ghostKey) {
         this.flushGhostKeyToClause();
       }
       this.activeClause.trailingSpace = false;
       this.activeClause.tokens.push({ kind: 'punct', raw: mapped });
       this.redecodeAndRenderClause(this.activeClause);
-      // Trigger fast final rescore on clause boundary, and persist clause in editor history
+      // Trigger fast independent final rescore on clause boundary (cannot be cancelled by next clause),
+      // and persist clause in editor history
       const finished = this.activeClause;
       this.recordClauseInHistory(finished);
       this.flushPendingLearnings();
-      this.scheduleLayer2Rescore(finished, 20);
+      if (this.rescoreTimer !== null) {
+        clearTimeout(this.rescoreTimer);
+        this.rescoreTimer = null;
+      }
       this.activeClause = null;
+      if (this.clauseHasLayer2Targets(finished)) {
+        const finishedRev = finished.revision;
+        setTimeout(() => {
+          if (this.mounted) {
+            void this.executeLayer2Rescore(finished, finishedRev);
+          }
+        }, Math.min(20, this.settings.rescoreDelayMs));
+      }
       return;
     }
 
     this.flushPendingLearnings();
     const pos = this.editorAdapter.getTextAndCaret(el);
     if (pos) {
-      this.editorAdapter.replaceRange(
+      this.replaceRangeSuppressed(
         el,
         pos.caretOffset,
         pos.caretOffset,
         mapped,
-        pos.caretOffset + mapped.length
+        pos.caretOffset + mapped.length,
+        this.editorAdapter.getActiveBlock(el)
       );
       this.caretIndicator.updatePosition(el);
     }
   }
 
-  private handleBackspace(el: HTMLElement): boolean {
+  private handleBackspace(el: HTMLElement, isRepeat = false): boolean {
+    const prevZhLandedAt = this.lastZhSyllableLandedAt;
+    this.lastZhSyllableLandedAt = 0;
+
     const clause = this.activeClause;
     if (!clause || clause.element !== el) return false;
 
     if (clause.ghostKey) {
       clause.ghostKey = '';
       this.caretIndicator.hideGhostKey();
+      if (clause.tokens.length === 0) {
+        if (this.rescoreTimer !== null) {
+          clearTimeout(this.rescoreTimer);
+          this.rescoreTimer = null;
+        }
+        this.pendingPatches.delete(clause);
+        this.activeClause = null;
+      }
       return true;
     }
 
@@ -1552,21 +2515,72 @@ export class VoidInputController {
     }
 
     this.lastKeystrokeAt = Date.now();
+    clause.lastKeystrokeAt = this.lastKeystrokeAt;
     const lastTok = clause.tokens[clause.tokens.length - 1];
+    let restoredGhostKey = '';
+    let nextShrunkFromEnglish = false;
     if (lastTok.kind === 'space') {
       clause.tokens.pop();
       clause.trailingSpace = false;
     } else if (lastTok.kind === 'word' && lastTok.raw.length > 1) {
       const lastSeg = clause.segments[clause.segments.length - 1];
-      const prevSeg = clause.segments.length >= 2 ? clause.segments[clause.segments.length - 2] : null;
-      const inEnglishContext = prevSeg?.lang === 'en' || this.isClauseContinuingAsciiGlue(clause);
-      const trimLen = !inEnglishContext && lastSeg?.lang === 'zh' && lastTok.raw.length >= 2 ? 2 : 1;
-      lastTok.raw = lastTok.raw.slice(0, -trimLen);
-      if (lastTok.raw.length === 0) {
-        clause.tokens.pop();
+      const wasEnglishWord = lastSeg?.lang === 'en';
+      const isResumedFromEnglishBackspace =
+        Boolean(clause.shrunkFromEnglish) && lastSeg?.lang === 'zh';
+      const inEnglishContext =
+        wasEnglishWord ||
+        lastSeg?.lang !== 'zh' ||
+        isResumedFromEnglishBackspace;
+      const isCleanXiaoheTail =
+        !inEnglishContext &&
+        lastSeg?.lang === 'zh' &&
+        lastTok.raw.length >= 2 &&
+        /^[a-z]{2}$/.test(lastTok.raw.slice(-2)) &&
+        lastSeg.raw.length >= 2 &&
+        lastSeg.raw.length % 2 === 0;
+      const shouldSplitToInitial =
+        isCleanXiaoheTail &&
+        !isRepeat &&
+        prevZhLandedAt > 0 &&
+        Date.now() - prevZhLandedAt < ZH_FINAL_BACKSPACE_WINDOW_MS;
+
+      if (shouldSplitToInitial) {
+        restoredGhostKey = lastTok.raw.slice(-2, -1);
+        lastTok.raw = lastTok.raw.slice(0, -2);
+        if (lastTok.raw.length === 0) {
+          clause.tokens.pop();
+        }
+      } else {
+        const trimLen = !inEnglishContext && lastSeg?.lang === 'zh' && lastTok.raw.length >= 2 ? 2 : 1;
+        nextShrunkFromEnglish =
+          trimLen === 1 && (wasEnglishWord || isResumedFromEnglishBackspace);
+        lastTok.raw = lastTok.raw.slice(0, -trimLen);
+        if (lastTok.raw.length === 0) {
+          clause.tokens.pop();
+          nextShrunkFromEnglish = false;
+        }
       }
     } else {
       clause.tokens.pop();
+    }
+    clause.shrunkFromEnglish = nextShrunkFromEnglish;
+
+    // Invalidate any AI override touched by Backspace while preserving earlier intact overrides.
+    const newStream = getTokenStreamText(clause.tokens);
+    const newStreamLen = newStream.length;
+    if (clause.tokens.length === 0) {
+      clause.aiOverrides = [];
+    } else if (clause.aiOverrides.length > 0) {
+      clause.aiOverrides = clause.aiOverrides.filter(
+        (ov) => ov.rawEnd <= newStreamLen && isOverrideValidForTokens(ov, clause.tokens, newStream)
+      );
+      // Clear `hadRightContext` / `rightContextLen` if an override's right-hand context was removed.
+      for (const ov of clause.aiOverrides) {
+        if (newStream.slice(ov.rawEnd).trim().length === 0) {
+          ov.hadRightContext = false;
+          ov.rightContextLen = 0;
+        }
+      }
     }
 
     // Re-sync trailingSpace: if deleting the word exposed a preceding space token,
@@ -1577,16 +2591,100 @@ export class VoidInputController {
 
     this.logDebug(
       'backspace',
-      `tokens=${clause.tokens.length} trailingSpace=${clause.trailingSpace} lastKind=${newLastTok?.kind ?? 'none'}`
+      `tokens=${clause.tokens.length} trailingSpace=${clause.trailingSpace} lastKind=${newLastTok?.kind ?? 'none'} ghost=${restoredGhostKey}`
     );
 
-    this.redecodeAndRenderClause(clause);
-    if (clause.tokens.length === 0) {
-      this.activeClause = null;
+    const wrote = this.redecodeAndRenderClause(clause);
+    if (wrote && clause.aiOverrides.length > 0) {
+      const curRanges = computeSegmentStreamRanges(clause.tokens, clause.segments);
+      if (curRanges) {
+        for (const ov of clause.aiOverrides) {
+          const matched = curRanges.find(
+            (r) => r.rawStart === ov.rawStart && r.rawEnd === ov.rawEnd
+          );
+          if (matched) {
+            const curRightLen = countRightNonPunctChars(clause.segments, matched.segIndex);
+            if (ov.rightContextLen === undefined || curRightLen < ov.rightContextLen) {
+              ov.rightContextLen = curRightLen;
+            }
+            ov.hadRightContext = curRightLen > 0;
+            const seg = clause.segments[matched.segIndex];
+            if (seg) {
+              seg.aiHadRightContext = curRightLen > 0;
+              seg.aiRightContextLen = ov.rightContextLen;
+            }
+          }
+        }
+      }
+    }
+    if (wrote && restoredGhostKey) {
+      clause.ghostKey = restoredGhostKey;
+      this.caretIndicator.showGhostKey(el, restoredGhostKey);
+      const refreshGhost = (): void => {
+        if (
+          this.mounted &&
+          this.activeElement === el &&
+          this.activeClause === clause &&
+          clause.ghostKey === restoredGhostKey
+        ) {
+          this.caretIndicator.showGhostKey(el, restoredGhostKey);
+        }
+      };
+      if (typeof queueMicrotask === 'function') {
+        queueMicrotask(refreshGhost);
+      }
+      const raf =
+        this.doc.defaultView?.requestAnimationFrame?.bind(this.doc.defaultView) ??
+        (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : null);
+      if (raf) {
+        raf(refreshGhost);
+      }
+    }
+
+    if (clause.tokens.length === 0 || clause.ghostKey) {
+      if (this.rescoreTimer !== null) {
+        clearTimeout(this.rescoreTimer);
+        this.rescoreTimer = null;
+      }
+      if (clause.tokens.length === 0) {
+        this.pendingPatches.delete(clause);
+        if (!clause.ghostKey) {
+          this.activeClause = null;
+        }
+      }
     } else {
       this.scheduleLayer2Rescore(clause);
     }
     return true;
+  }
+
+  private replaceRangeSuppressed(
+    el: HTMLElement,
+    start: number,
+    end: number,
+    replacement: string,
+    newCaretOffset?: number,
+    targetBlock?: HTMLElement | null,
+    onAsyncFlushSettled?: () => void
+  ): boolean {
+    const prevSuppress = this.suppressSelectionSync;
+    this.suppressSelectionSync = true;
+    if (newCaretOffset !== undefined) {
+      this.lastProgrammaticCaret = { element: el, offset: newCaretOffset };
+    }
+    try {
+      return this.editorAdapter.replaceRange(
+        el,
+        start,
+        end,
+        replacement,
+        newCaretOffset,
+        targetBlock,
+        onAsyncFlushSettled
+      );
+    } finally {
+      this.suppressSelectionSync = prevSuppress;
+    }
   }
 
   private writeClauseToDom(
@@ -1594,56 +2692,197 @@ export class VoidInputController {
     nextSegments: DecodedSegment[],
     nextSpans: RenderedSpan[],
     nextText: string,
-    nextCaret: number
+    nextCaret: number,
+    trailingInsertAfterClause = ''
   ): boolean {
-    const pos = this.editorAdapter.getTextAndCaret(clause.element);
-    if (pos && clause.renderedLength > 0) {
-      if (!this.ensureClauseSyncedWithDom(clause, pos.text)) {
-        return false;
+    const currentBlock = this.editorAdapter.getActiveBlock(clause.element);
+    let isInClauseBlock =
+      !clause.blockElement || (clause.blockElement ?? null) === currentBlock;
+    const prevAnchor = clause.anchorOffset;
+    if (!isInClauseBlock) {
+      if (clause.blockElement && !clause.blockElement.isConnected) {
+        const curPos = this.editorAdapter.getTextAndCaret(clause.element);
+        if (this.tryRebindDetachedBlock(clause, currentBlock, curPos?.text ?? null)) {
+          isInClauseBlock = true;
+        } else {
+          return false;
+        }
+      } else {
+        const blockText = this.editorAdapter.getBlockText(
+          clause.element,
+          clause.blockElement
+        );
+        if (blockText !== null && clause.renderedLength > 0) {
+          if (!this.ensureClauseSyncedWithDom(clause, blockText)) {
+            return false;
+          }
+        }
       }
+    }
+    if (isInClauseBlock) {
+      const pos = this.editorAdapter.getTextAndCaret(clause.element);
+      if (pos && clause.renderedLength > 0) {
+        if (!this.ensureClauseSyncedWithDom(clause, pos.text)) {
+          return false;
+        }
+      }
+    }
+
+    const anchorDelta = clause.anchorOffset - prevAnchor;
+    if (anchorDelta !== 0) {
+      nextCaret = Math.max(0, nextCaret + anchorDelta);
     }
 
     const start = clause.anchorOffset;
     const prevLen = clause.renderedLength;
     const end = start + prevLen;
+    const domReplacement = trailingInsertAfterClause
+      ? `${nextText}${trailingInsertAfterClause}`
+      : nextText;
 
-    this.suppressSelectionSync = true;
+    const onAsyncSettled = (): void => {
+      if (!this.mounted || !clause.element.isConnected) return;
+      if (clause.blockElement && !clause.blockElement.isConnected) {
+        const activeBlock = this.editorAdapter.getActiveBlock(clause.element);
+        const posNow = this.editorAdapter.getTextAndCaret(clause.element);
+        this.tryRebindDetachedBlock(clause, activeBlock, posNow?.text ?? null);
+      }
+      this.updateHighlightsForElement(clause.element);
+      if (this.activeElement === clause.element) {
+        this.caretIndicator.updatePosition(clause.element);
+        this.repositionReselectDrum(clause.element);
+      }
+    };
+
     this.suppressSelectionSyncUntil = Math.max(this.suppressSelectionSyncUntil, Date.now() + 80);
-    this.lastProgrammaticCaret = { element: clause.element, offset: nextCaret };
-    let ok = false;
-    try {
-      ok = this.editorAdapter.replaceRange(clause.element, start, end, nextText, nextCaret);
-    } finally {
-      this.suppressSelectionSync = false;
-    }
+    const ok = this.replaceRangeSuppressed(
+      clause.element,
+      start,
+      end,
+      domReplacement,
+      nextCaret,
+      clause.blockElement,
+      onAsyncSettled
+    );
 
     const afterPos = this.editorAdapter.getTextAndCaret(clause.element);
     this.logDebug(
       'writeDom',
-      `ok=${ok} anchor=${start} len=${prevLen}->${nextText.length} targetCaret=${nextCaret} actualCaret=${afterPos?.caretOffset ?? -1}`
+      `ok=${ok} anchor=${start} len=${prevLen}->${domReplacement.length} targetCaret=${nextCaret} actualCaret=${afterPos?.caretOffset ?? -1}`
     );
 
     if (ok) {
-      const delta = nextText.length - prevLen;
+      if (isInClauseBlock && clause.blockElement && !clause.blockElement.isConnected) {
+        const refreshedBlock = this.editorAdapter.getActiveBlock(clause.element);
+        if (refreshedBlock && refreshedBlock.isConnected) {
+          clause.blockElement = refreshedBlock;
+        }
+      }
+      const delta = domReplacement.length - prevLen;
       clause.segments = nextSegments;
       clause.spans = nextSpans;
       clause.renderedLength = nextText.length;
       clause.renderedText = nextText;
       this.shiftSubsequentClauses(clause, delta);
-      this.updateHighlightsForElement(clause.element);
-      this.caretIndicator.updatePosition(clause.element);
+
+      const postBlockText = isInClauseBlock
+        ? afterPos?.text ?? null
+        : this.editorAdapter.getBlockText(clause.element, clause.blockElement);
+      const normDomReplacement = domReplacement.replace(/\u00A0/g, ' ');
+      const domMatchedSync =
+        postBlockText !== null &&
+        postBlockText
+          .replace(/\u00A0/g, ' ')
+          .slice(start, start + normDomReplacement.length) === normDomReplacement;
+      if (domMatchedSync) {
+        this.updateHighlightsForElement(clause.element);
+        this.caretIndicator.updatePosition(clause.element);
+      } else if (
+        !this.editorAdapter.isAsyncFlushPending(clause.element) &&
+        typeof queueMicrotask === 'function'
+      ) {
+        queueMicrotask(onAsyncSettled);
+      }
     }
     return ok;
   }
 
-  private redecodeAndRenderClause(clause: ActiveClause): void {
+  private computeRedecodedClause(clause: ActiveClause): {
+    decoded: DecodedSegment[];
+    spans: RenderedSpan[];
+    finalText: string;
+  } {
+    const pending = this.pendingPatches.get(clause);
+    if (
+      pending &&
+      pending.clause === clause &&
+      pending.revision === clause.revision &&
+      pending.reqTokens &&
+      pending.reqSegments &&
+      pending.reqSegRanges &&
+      pending.res
+    ) {
+      this.pendingPatches.delete(clause);
+      this.retainSafeOverridesFromResponse(
+        clause,
+        pending.reqTokens,
+        pending.reqSegments,
+        pending.reqSegRanges,
+        pending.res,
+        pending.revision,
+        true
+      );
+    }
+
     clause.revision += 1;
+    const spanPriors = this.getSpanPriorsForClause(clause);
     const decoded = this.decoder.decodeClause(clause.tokens, {
       autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
       autoPunctuation: this.settings.autoPunctuation,
       preferEnglish: this.isClauseContinuingAsciiGlue(clause),
       preferEnglishAfterSpace: Boolean(clause.preferEnglishAfterSpace),
+      spanPriors,
     });
+
+    const decodedRanges = computeSegmentStreamRanges(clause.tokens, decoded);
+
+    // Evict stale overrides bypassed by English word growth (e.g., "go" -> "good", "code" -> "codes")
+    // or multi-syllable Chinese lexicon phrase growth (e.g., "令"+"wd" -> "另外", "地"+"yi" -> "第一", "候选"+"ci" -> "候选词").
+    if (decodedRanges && clause.aiOverrides.length > 0) {
+      clause.aiOverrides = clause.aiOverrides.filter((ov) => {
+        for (const r of decodedRanges) {
+          if (
+            r.rawStart <= ov.rawStart &&
+            r.rawEnd >= ov.rawEnd &&
+            (r.rawStart < ov.rawStart || r.rawEnd > ov.rawEnd)
+          ) {
+            const seg = decoded[r.segIndex];
+            if (
+              seg &&
+              seg.lang === 'en' &&
+              !seg.aiResolved &&
+              (this.decoder.isExactEnglishWord(seg.raw) ||
+                /[a-z][A-Z]/.test(seg.raw) ||
+                seg.text.toLowerCase() !== seg.raw.toLowerCase())
+            ) {
+              return false;
+            }
+            if (
+              seg &&
+              seg.lang === 'zh' &&
+              ov.lang === 'zh' &&
+              !ov.hadRightContext &&
+              !seg.aiResolved &&
+              !seg.userLocked &&
+              this.decoder.hasExactChinesePhrase(seg.raw)
+            ) {
+              return false;
+            }
+          }
+        }
+        return true;
+      });
+    }
 
     // Preserve any user-locked choices from earlier manual selection
     for (let i = 0; i < decoded.length; i++) {
@@ -1658,6 +2897,14 @@ export class VoidInputController {
         seg.selectedIndex = seg.alternatives.indexOf(lockedText);
         seg.userLocked = true;
         seg.uncertain = false;
+        const r = decodedRanges?.[i];
+        if (r && clause.aiOverrides.length > 0) {
+          clause.aiOverrides = removeOverlappingAiOverrides(
+            clause.aiOverrides,
+            r.rawStart,
+            r.rawEnd
+          );
+        }
       }
     }
 
@@ -1668,8 +2915,34 @@ export class VoidInputController {
     const finalText = shouldRenderTrailingSpace ? `${rendered.text} ` : rendered.text;
     clause.trailingSpace = shouldRenderTrailingSpace;
 
+    return { decoded, spans: rendered.spans, finalText };
+  }
+
+  private redecodeAndRenderClause(clause: ActiveClause): boolean {
+    const { decoded, spans, finalText } = this.computeRedecodedClause(clause);
     const nextCaret = clause.anchorOffset + finalText.length;
-    this.writeClauseToDom(clause, decoded, rendered.spans, finalText, nextCaret);
+    const ok = this.writeClauseToDom(clause, decoded, spans, finalText, nextCaret);
+    if (!ok) {
+      const rebuilt = rebuildTokensFromSegments(clause.segments);
+      const lastSeg = clause.segments[clause.segments.length - 1];
+      const hadRenderedTrailingSpace =
+        clause.renderedText.endsWith(' ') && !(lastSeg?.text.endsWith(' ') ?? false);
+      if (hadRenderedTrailingSpace) {
+        rebuilt.push({ kind: 'space', raw: ' ' });
+      }
+      clause.tokens = rebuilt;
+      clause.trailingSpace = hadRenderedTrailingSpace;
+      if (clause === this.activeClause) {
+        const pos = this.editorAdapter.getTextAndCaret(clause.element);
+        if (
+          clause.renderedLength === 0 ||
+          (pos && !this.ensureClauseSyncedWithDom(clause, pos.text, false))
+        ) {
+          this.activeClause = null;
+        }
+      }
+    }
+    return ok;
   }
 
   /**
@@ -1677,18 +2950,42 @@ export class VoidInputController {
    * in ALL valid tracked clauses of the editor (persistent spell-check experience).
    */
   private updateHighlightsForElement(el: HTMLElement): void {
-    const pos = this.editorAdapter.getTextAndCaret(el);
+    const host = this.editorAdapter.getHostElement(el);
+    const activeBlock = this.editorAdapter.getActiveBlock(host);
+    const pos = this.editorAdapter.getTextAndCaret(host);
     const fullText = pos?.text ?? '';
-    const clauses = this.getTrackedClauses(el);
+    const clauses = this.getTrackedClauses(host);
     const ranges: Array<{ start: number; end: number }> = [];
 
     for (const clause of clauses) {
-      if (fullText && !this.ensureClauseSyncedWithDom(clause, fullText)) {
+      const hasUncertain = clause.segments.some(
+        (seg) =>
+          seg.uncertain &&
+          !seg.userLocked &&
+          seg.alternatives.length > 1 &&
+          !isCasingOnlyEnSegment(seg)
+      );
+      if (!hasUncertain) {
+        continue;
+      }
+      if (
+        (clause.blockElement ?? null) !== activeBlock &&
+        !this.tryRebindDetachedBlock(clause, activeBlock, fullText || null)
+      ) {
+        continue;
+      }
+      if (fullText && !this.ensureClauseSyncedWithDom(clause, fullText, false)) {
         continue;
       }
       for (const sp of clause.spans) {
         const seg = clause.segments[sp.index];
-        if (seg && seg.uncertain && !seg.userLocked && seg.alternatives.length > 1) {
+        if (
+          seg &&
+          seg.uncertain &&
+          !seg.userLocked &&
+          seg.alternatives.length > 1 &&
+          !isCasingOnlyEnSegment(seg)
+        ) {
           ranges.push({
             start: clause.anchorOffset + sp.start,
             end: clause.anchorOffset + sp.end,
@@ -1697,7 +2994,12 @@ export class VoidInputController {
       }
     }
 
-    this.editorAdapter.updateUncertainHighlights(el, ranges);
+    this.editorAdapter.updateUncertainHighlights(host, ranges, activeBlock);
+  }
+
+  private isClauseTracked(clause: ActiveClause): boolean {
+    if (this.activeClause === clause) return true;
+    return Boolean(this.clauseHistory.get(clause.element)?.includes(clause));
   }
 
   private clauseHasLayer2Targets(clause: ActiveClause): boolean {
@@ -1705,25 +3007,71 @@ export class VoidInputController {
       this.settings.aiBackend === 'openjev' ||
       this.lastBackendUsed === 'openjev' ||
       (this.settings.aiBackend === 'auto' && Boolean(this.settings.openjevUrl));
+    const segs = clause.segments;
     if (openjevLikelyActive) {
-      return clause.segments.some(
-        (s) =>
-          !s.userLocked &&
-          s.lang !== 'punct' &&
-          s.lang !== 'raw' &&
-          s.alternatives.length > 1 &&
-          (s.uncertain || s.lang === 'zh')
+      const reqLike: RescoreRequest = {
+        requestId: 'check',
+        pageSummary: '',
+        domainKind: this.hotwords.domainKind,
+        leftContext: '',
+        segments: segs.map((s) => ({
+          id: s.id,
+          raw: s.raw,
+          text: s.text,
+          alternatives: s.alternatives,
+          uncertain: s.uncertain,
+          userLocked: s.userLocked,
+          lang: s.lang,
+          aiResolved: s.aiResolved,
+          aiConfidence: s.aiConfidence,
+          aiHadRightContext: s.aiHadRightContext,
+          aiRightContextLen: s.aiRightContextLen,
+          aiPass2Verified: s.aiPass2Verified,
+        })),
+        settings: {
+          aiBackend: this.settings.aiBackend,
+          ollamaUrl: this.settings.ollamaUrl,
+          ollamaModel: this.settings.ollamaModel,
+        },
+      };
+      const slots = getOpenJevTargetSlots(reqLike, true);
+      const hasUnverifiedNeighbor = segs.some(
+        (other) =>
+          !other.aiPass2Verified &&
+          other.lang !== 'punct' &&
+          other.lang !== 'raw'
       );
+      const needsSlotEval = slots.some(({ seg, index }) => {
+        if (!seg.aiPass2Verified) return true;
+        const curRightLen = countRightNonPunctChars(segs, index);
+        const prevRightLen = seg.aiRightContextLen;
+        if (prevRightLen !== undefined) {
+          if (curRightLen > prevRightLen) return true;
+        } else {
+          if (!seg.aiHadRightContext && curRightLen > 0) return true;
+        }
+        if (
+          (seg.uncertain || (seg.aiConfidence ?? 0) < AI_SETTLED_CONFIDENCE_THRESHOLD) &&
+          hasUnverifiedNeighbor
+        ) {
+          return true;
+        }
+        return false;
+      });
+      if (needsSlotEval) return true;
+      return this.decoder.buildChineseSpanCandidates(segs).length > 0;
     }
-    return clause.segments.some(
-      (s) => !s.userLocked && s.alternatives.length > 1 && s.uncertain
+    return segs.some(
+      (s) => !s.userLocked && s.alternatives.length > 1 && s.uncertain && !isCasingOnlyEnSegment(s)
     );
   }
 
   private commitActiveClause(preservePendingSpace = false): void {
+    this.lastZhSyllableLandedAt = 0;
     if (!this.activeClause) return;
     if (this.activeClause.ghostKey) {
       this.flushGhostKeyToClause();
+      if (!this.activeClause) return;
     }
     const hadUnrenderedSpace =
       preservePendingSpace &&
@@ -1731,21 +3079,22 @@ export class VoidInputController {
       this.activeClause.tokens[this.activeClause.tokens.length - 1]?.kind === 'space' &&
       this.isCaretAtActiveClauseEnd(this.activeClause.element);
 
-    this.applyPendingPatchesIfAny();
     const committed = this.activeClause;
     this.recordClauseInHistory(committed);
     this.activeClause = null;
+    this.applyPendingPatchesIfAny(true);
 
     if (hadUnrenderedSpace) {
-      const pos = this.editorAdapter.getTextAndCaret(committed.element);
-      if (pos) {
-        this.editorAdapter.replaceRange(
-          committed.element,
-          pos.caretOffset,
-          pos.caretOffset,
-          ' ',
-          pos.caretOffset + 1
-        );
+      const spaceOffset = committed.anchorOffset + committed.renderedLength;
+      const ok = this.replaceRangeSuppressed(
+        committed.element,
+        spaceOffset,
+        spaceOffset,
+        ' ',
+        spaceOffset + 1,
+        committed.blockElement
+      );
+      if (ok) {
         this.shiftSubsequentClauses(committed, 1);
       }
     }
@@ -1782,22 +3131,38 @@ export class VoidInputController {
   private async executeLayer2Rescore(
     clause: ActiveClause,
     targetRevision: number,
-    skipSpanResegment = false
+    skipSpanResegment = false,
+    allowFollowUp = true
   ): Promise<void> {
     if (clause.revision !== targetRevision) return;
     if (this.previewSession?.clause === clause) return; // Don't interfere while user is previewing candidates
 
-    const pos = this.editorAdapter.getTextAndCaret(clause.element);
-    if (pos && !this.ensureClauseSyncedWithDom(clause, pos.text)) return;
+    const currentBlock = this.editorAdapter.getActiveBlock(clause.element);
+    let isInClauseBlock =
+      !clause.blockElement || (clause.blockElement ?? null) === currentBlock;
+    let blockText: string | null = null;
+    if (isInClauseBlock) {
+      blockText = this.editorAdapter.getTextAndCaret(clause.element)?.text ?? null;
+    } else if (clause.blockElement && !clause.blockElement.isConnected) {
+      const curPosText = this.editorAdapter.getTextAndCaret(clause.element)?.text ?? null;
+      if (this.tryRebindDetachedBlock(clause, currentBlock, curPosText)) {
+        isInClauseBlock = true;
+        blockText = curPosText;
+      }
+    } else {
+      blockText = this.editorAdapter.getBlockText(clause.element, clause.blockElement);
+    }
+    if (blockText !== null && !this.ensureClauseSyncedWithDom(clause, blockText)) return;
 
     // Keep Layer 2 context fresh for long-lived focused chat composers (respects 4s cooldown)
     if (Date.now() - this.lastContextRefreshAt >= CONTEXT_REFRESH_COOLDOWN_MS) {
       this.refreshWebpageContextNow(clause.element);
     }
 
-    const leftContext = pos
-      ? pos.text.slice(Math.max(0, clause.anchorOffset - 220), clause.anchorOffset)
-      : '';
+    const leftContext =
+      blockText !== null
+        ? blockText.slice(Math.max(0, clause.anchorOffset - 220), clause.anchorOffset)
+        : '';
 
     const openjevLikelyActive =
       this.settings.aiBackend === 'openjev' ||
@@ -1809,8 +3174,14 @@ export class VoidInputController {
         ? this.decoder.buildChineseSpanCandidates(clause.segments)
         : undefined;
 
+    const reqTokensSnapshot = clause.tokens.map((t) => ({ kind: t.kind, raw: t.raw }));
+    const reqSegRanges = computeSegmentStreamRanges(reqTokensSnapshot, clause.segments);
+    const minConfidence =
+      this.settings.openjevMinConfidence ?? DEFAULT_SETTINGS.openjevMinConfidence;
+
     const req: RescoreRequest = {
       requestId: `req_${Date.now()}_${targetRevision}`,
+      ...(clause.id ? { clauseId: clause.id } : {}),
       pageSummary: this.hotwords.pageSummary,
       domainKind: this.hotwords.domainKind,
       leftContext,
@@ -1818,15 +3189,45 @@ export class VoidInputController {
       ...(this.hotwords.topHotwords && this.hotwords.topHotwords.length > 0
         ? { hotwords: this.hotwords.topHotwords }
         : {}),
-      segments: clause.segments.map((s) => ({
-        id: s.id,
-        raw: s.raw,
-        text: s.text,
-        alternatives: s.alternatives,
-        uncertain: s.uncertain,
-        userLocked: s.userLocked,
-        lang: s.lang,
-      })),
+      segments: clause.segments.map((s, segIdx) => {
+        const span = clause.spans[segIdx];
+        const gluedCodeLower =
+          s.lang === 'en' &&
+          s.raw === s.raw.toLowerCase() &&
+          this.isSegmentGluedToAsciiCodeInBlock(
+            blockText,
+            clause.anchorOffset,
+            span?.start,
+            span?.end
+          );
+        if (gluedCodeLower) {
+          return {
+            id: s.id,
+            raw: s.raw,
+            text: s.raw,
+            alternatives: [s.raw],
+            uncertain: false,
+            userLocked: true,
+            lang: s.lang,
+          };
+        }
+        return {
+          id: s.id,
+          raw: s.raw,
+          text: s.text,
+          alternatives: s.alternatives,
+          uncertain: s.uncertain,
+          userLocked: s.userLocked,
+          lang: s.lang,
+          ...(s.aiResolved !== undefined ? { aiResolved: s.aiResolved } : {}),
+          ...(s.aiConfidence !== undefined ? { aiConfidence: s.aiConfidence } : {}),
+          ...(s.aiHadRightContext !== undefined ? { aiHadRightContext: s.aiHadRightContext } : {}),
+          ...(s.aiRightContextLen !== undefined ? { aiRightContextLen: s.aiRightContextLen } : {}),
+          ...(s.aiPass2Verified !== undefined ? { aiPass2Verified: s.aiPass2Verified } : {}),
+          ...(s.isDictPhrase !== undefined ? { isDictPhrase: s.isDictPhrase } : {}),
+          ...(s.dictPhrases && s.dictPhrases.length > 0 ? { dictPhrases: s.dictPhrases } : {}),
+        };
+      }),
       ...(spanCandidates && spanCandidates.length > 0 ? { spanCandidates } : {}),
       ...(skipSpanResegment ? { skipSpanResegment: true } : {}),
       settings: {
@@ -1840,47 +3241,716 @@ export class VoidInputController {
     };
 
     const res = await this.dispatchRescoreRequest(req);
-    if (!res || clause.revision !== targetRevision) return;
+    if (!res || res.aborted || !this.isClauseTracked(clause)) return;
 
     this.lastBackendUsed = res.backendUsed;
     this.lastLatencyMs = res.latencyMs;
     const spanPatchCount = res.spanPatches?.length ?? 0;
+    const confCount = res.confirmations?.length ?? 0;
     this.logDebug(
       'layer2Res',
-      `backend=${res.backendUsed} ms=${res.latencyMs} patches=${res.patches.length} spanPatches=${spanPatchCount} pass=${skipSpanResegment ? 2 : 1}`
+      `backend=${res.backendUsed} ms=${res.latencyMs} patches=${res.patches.length} spanPatches=${spanPatchCount} confs=${confCount} pass=${skipSpanResegment ? 2 : 1}`
     );
-    if (res.patches.length === 0 && spanPatchCount === 0) return;
+    if (res.patches.length === 0 && spanPatchCount === 0 && confCount === 0) {
+      if (res.backendUsed === 'openjev') {
+        if (clause.revision === targetRevision && this.previewSession?.clause !== clause) {
+          const marked = markSingleOptionSegmentsVerified(clause.segments);
+          const curRanges = computeSegmentStreamRanges(clause.tokens, clause.segments);
+          const persisted = persistSingleOptionZhOverrides(
+            clause.segments,
+            curRanges,
+            clause.aiOverrides,
+            targetRevision
+          );
+          if (marked || persisted) {
+            this.updateHighlightsForElement(clause.element);
+          }
+        } else if (
+          clause.revision > targetRevision &&
+          this.activeClause === clause &&
+          this.previewSession?.clause !== clause &&
+          reqSegRanges
+        ) {
+          this.retainSafeOverridesFromResponse(
+            clause,
+            reqTokensSnapshot,
+            req.segments,
+            reqSegRanges,
+            res,
+            targetRevision
+          );
+        }
+      }
+      return;
+    }
 
-    const triggerPass2 = !skipSpanResegment && spanPatchCount > 0 && res.backendUsed === 'openjev';
+    // Handle in-flight revision race: if user kept typing on this active clause while OpenJev was
+    // in flight, retain safe non-tail overrides into `clause.aiOverrides` without splicing stale indices.
+    if (clause.revision !== targetRevision) {
+      if (
+        clause.revision > targetRevision &&
+        this.activeClause === clause &&
+        this.previewSession?.clause !== clause &&
+        reqSegRanges
+      ) {
+        this.retainSafeOverridesFromResponse(
+          clause,
+          reqTokensSnapshot,
+          req.segments,
+          reqSegRanges,
+          res,
+          targetRevision
+        );
+      }
+      return;
+    }
 
-    // Layer 3 Idle-Window Patching: avoid mutating DOM mid-burst keystrokes,
-    // and queue per-clause so typing clause 2 NEVER overwrites clause 1's Pass 1 / Pass 2 patch!
-    const sinceLastKey = Date.now() - this.lastKeystrokeAt;
-    if (sinceLastKey >= this.idlePatchWindowMs) {
-      this.applyPatchesToClause(clause, res.patches, res.spanPatches, triggerPass2);
+    const triggerPass2 =
+      !skipSpanResegment &&
+      spanPatchCount > 0 &&
+      res.backendUsed === 'openjev' &&
+      !res.pass2Chained;
+
+    // Confirmations-only responses never rewrite DOM text, so apply them immediately without idle gating.
+    if (res.patches.length === 0 && spanPatchCount === 0 && confCount > 0) {
+      this.applyPatchesToClause(
+        clause,
+        [],
+        undefined,
+        false,
+        res.confirmations,
+        res.backendUsed,
+        minConfidence,
+        targetRevision,
+        Boolean(res.pass2Chained),
+        allowFollowUp
+      );
+      return;
+    }
+
+    // Layer 3 Idle-Window Patching: avoid mutating DOM mid-burst keystrokes on the active clause,
+    // and on contenteditable editors avoid yanking Selection onto a committed clause while the user
+    // is actively typing in the same editor (so fast typing + async reconciliation never collide).
+    const now = Date.now();
+    const { defer, waitMs } = this.shouldDeferPatchForTyping(clause, now);
+    if (!defer) {
+      this.applyPatchesToClause(
+        clause,
+        res.patches,
+        res.spanPatches,
+        triggerPass2,
+        res.confirmations,
+        res.backendUsed,
+        minConfidence,
+        targetRevision,
+        Boolean(res.pass2Chained),
+        allowFollowUp,
+        {
+          reqTokens: reqTokensSnapshot,
+          reqSegments: req.segments,
+          reqSegRanges,
+          res,
+        }
+      );
     } else {
-      this.pendingPatches.set(clause, {
+      this.enqueuePendingPatch({
         clause,
         revision: targetRevision,
         patches: res.patches,
         spanPatches: res.spanPatches,
+        confirmations: res.confirmations,
+        backendUsed: res.backendUsed,
+        minConfidence,
         triggerPass2,
+        reqTokens: reqTokensSnapshot,
+        reqSegments: req.segments,
+        reqSegRanges,
+        res,
+        pass2Chained: Boolean(res.pass2Chained),
+        allowFollowUp,
       });
-      this.scheduleIdlePatchFlush(this.idlePatchWindowMs - sinceLastKey + 10);
+      this.scheduleIdlePatchFlush(waitMs <= 2 ? 0 : waitMs + 10);
     }
+  }
+
+  private retainSafeOverridesFromResponse(
+    clause: ActiveClause,
+    reqTokens: ClauseToken[],
+    reqSegments: RescoreRequest['segments'],
+    reqSegRanges: SegmentStreamRange[],
+    res: RescoreResponse,
+    targetRevision: number,
+    skipRefresh = false
+  ): void {
+    const reqStream = getTokenStreamText(reqTokens);
+    const curStream = getTokenStreamText(clause.tokens);
+    if (!reqStream || !curStream) return;
+
+    let identicalPrefixEnd = 0;
+    const minTokCount = Math.min(reqTokens.length, clause.tokens.length);
+    for (let ti = 0; ti < minTokCount; ti++) {
+      if (
+        reqTokens[ti].kind === clause.tokens[ti].kind &&
+        reqTokens[ti].raw === clause.tokens[ti].raw
+      ) {
+        identicalPrefixEnd += clause.tokens[ti].raw.length;
+      } else {
+        break;
+      }
+    }
+
+    let commonCharPrefixLen = 0;
+    const minChars = Math.min(reqStream.length, curStream.length);
+    while (
+      commonCharPrefixLen < minChars &&
+      reqStream[commonCharPrefixLen] === curStream[commonCharPrefixLen]
+    ) {
+      commonCharPrefixLen++;
+    }
+
+    const curSegRanges = computeSegmentStreamRanges(clause.tokens, clause.segments);
+    const segmentsMatchReq =
+      clause.segments.length === reqSegments.length &&
+      clause.segments.every(
+        (s, i) => s.id === reqSegments[i].id && s.raw === reqSegments[i].raw
+      );
+    const lockRanges = curSegRanges ?? (segmentsMatchReq ? reqSegRanges : null);
+    const hasLockedInRange = (start: number, end: number): boolean => {
+      if (!lockRanges) return true;
+      for (const r of lockRanges) {
+        if (r.rawStart < end && r.rawEnd > start) {
+          const seg = clause.segments[r.segIndex];
+          const reqSeg = segmentsMatchReq ? reqSegments[r.segIndex] : undefined;
+          if (
+            seg?.userLocked ||
+            reqSeg?.userLocked ||
+            (seg?.pinnedChars && Object.keys(seg.pinnedChars).length > 0)
+          ) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    const pureForwardAppended = commonCharPrefixLen === reqStream.length;
+    const isSafeInflightRange = (rawStart: number, rawEnd: number, raw: string): boolean => {
+      if (rawStart < 0 || rawEnd > curStream.length || rawStart >= rawEnd) return false;
+      if (pureForwardAppended) {
+        // Strictly before the growing boundary OR inside a token strictly unchanged before a boundary.
+        if (rawEnd > identicalPrefixEnd && rawEnd >= reqStream.length) return false;
+      } else {
+        // Backspaced / edited: only retain strictly before the divergence offset.
+        if (rawEnd >= commonCharPrefixLen) return false;
+      }
+      if (curStream.slice(rawStart, rawEnd).toLowerCase() !== raw.toLowerCase()) return false;
+      if (!isRangeInsideSingleWordToken(rawStart, rawEnd, clause.tokens)) return false;
+      if (hasLockedInRange(rawStart, rawEnd)) return false;
+      return true;
+    };
+
+    const reqSegIndexById = new Map<string, number>();
+    for (let i = 0; i < reqSegments.length; i++) {
+      reqSegIndexById.set(reqSegments[i].id, i);
+    }
+
+    let retainedTextMismatch = false;
+    let retainedMetadataUpdate = false;
+    const isOpenJev = res.backendUsed === 'openjev';
+    const hasSpanResponses = Boolean(res.spanPatches && res.spanPatches.length > 0);
+    const minConfidence =
+      this.settings.openjevMinConfidence ?? DEFAULT_SETTINGS.openjevMinConfidence;
+    const clearConf = Math.max(minConfidence, AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD);
+    const rejectedSpanRanges: Array<{ start: number; end: number }> = [];
+    let retainedSpanCount = 0;
+
+    // 1. Retain safe Pass-1 span patches
+    if (res.spanPatches && res.spanPatches.length > 0 && isOpenJev) {
+      for (const sp of res.spanPatches) {
+        if (
+          sp.startSegIndex < 0 ||
+          sp.endSegIndex >= reqSegments.length ||
+          sp.startSegIndex > sp.endSegIndex
+        ) {
+          continue;
+        }
+        const startRange = reqSegRanges[sp.startSegIndex];
+        const endRange = reqSegRanges[sp.endSegIndex];
+        const recordRejected = (): void => {
+          if (startRange && endRange) {
+            rejectedSpanRanges.push({ start: startRange.rawStart, end: endRange.rawEnd });
+          }
+        };
+        let reqHasLocked = false;
+        for (let k = sp.startSegIndex; k <= sp.endSegIndex; k++) {
+          if (reqSegments[k]?.userLocked) {
+            reqHasLocked = true;
+            break;
+          }
+        }
+        if (reqHasLocked) {
+          recordRejected();
+          continue;
+        }
+
+        if (!startRange || !endRange) continue;
+        const spanStart = startRange.rawStart;
+        const spanEnd = endRange.rawEnd;
+        const spanRaw = reqStream.slice(spanStart, spanEnd);
+        if (!isSafeInflightRange(spanStart, spanEnd, spanRaw)) {
+          recordRejected();
+          continue;
+        }
+        if (
+          hasOverlappingOverrideWithRevision(
+            clause.aiOverrides,
+            spanStart,
+            spanEnd,
+            targetRevision,
+            true
+          )
+        ) {
+          recordRejected();
+          continue;
+        }
+
+        const origText = reqSegments
+          .slice(sp.startSegIndex, sp.endSegIndex + 1)
+          .map((s) => s.text)
+          .join('');
+        if (!sp.newText || sp.newText === origText) {
+          recordRejected();
+          continue;
+        }
+
+        const validBreakdown =
+          Array.isArray(sp.newSegments) &&
+          sp.newSegments.length > 0 &&
+          sp.newSegments.map((s) => s.text).join('') === sp.newText &&
+          sp.newSegments.map((s) => s.raw).join('').toLowerCase() === spanRaw.toLowerCase();
+
+        const subItems = validBreakdown
+          ? sp.newSegments!
+          : [{ raw: spanRaw, text: sp.newText }];
+
+        const outerRightNonPunctChars = countRightNonPunctChars(reqSegments, sp.endSegIndex);
+        const hasOuterRight =
+          outerRightNonPunctChars > 0 && curStream.slice(spanEnd).trim().length > 0;
+        clause.aiOverrides = removeOverlappingAiOverrides(clause.aiOverrides, spanStart, spanEnd);
+        let subCursor = spanStart;
+        for (let subIdx = 0; subIdx < subItems.length; subIdx++) {
+          const item = subItems[subIdx];
+          const subEnd = subCursor + item.raw.length;
+          const hadRight = subIdx < subItems.length - 1 || hasOuterRight;
+          let innerRightChars = 0;
+          for (let j = subIdx + 1; j < subItems.length; j++) {
+            const trimmed = subItems[j].text.trim();
+            if (trimmed.length > 0 && !/^[。，、；：？！…—·.,;:!?()[\]{}"'“”‘’/\\+\-*=<>~`@#$%^&|_]+$/.test(trimmed)) {
+              innerRightChars += trimmed.length;
+            }
+          }
+          const rightContextLen = hadRight
+            ? innerRightChars + (hasOuterRight ? outerRightNonPunctChars : 0)
+            : 0;
+          const rSeg = this.decoder.buildDecodedSegmentFromRawText(
+            `tmp-${sp.spanId}-${subIdx}`,
+            item.raw,
+            item.text,
+            false
+          );
+          upsertAiOverride(clause.aiOverrides, {
+            rawStart: subCursor,
+            rawEnd: subEnd,
+            raw: item.raw,
+            text: item.text,
+            lang: /^[\x00-\x7F]+$/.test(item.text) ? 'en' : 'zh',
+            confidence: sp.confidence,
+            pass2Verified: false,
+            hadRightContext: hadRight,
+            rightContextLen,
+            uncertain: rSeg.alternatives.length > 1,
+            sourceRevision: targetRevision,
+          });
+          subCursor = subEnd;
+        }
+        retainedSpanCount++;
+        retainedTextMismatch = true;
+      }
+    }
+
+    // Resolve segment index/range table for Step 2..4 (using post-span indices when Pass 2 ran in-flight)
+    let evalReqSegments = reqSegments;
+    let evalReqSegRanges = reqSegRanges;
+    let evalSegIndexById = reqSegIndexById;
+    if (isOpenJev && res.pass2Chained && hasSpanResponses && res.spanPatches) {
+      const postApplied = applySpanPatchesToRequest(
+        {
+          requestId: res.requestId,
+          pageSummary: '',
+          domainKind: 'generic',
+          leftContext: '',
+          segments: reqSegments,
+          settings: {
+            aiBackend: 'openjev',
+            ollamaUrl: DEFAULT_SETTINGS.ollamaUrl,
+            ollamaModel: DEFAULT_SETTINGS.ollamaModel,
+          },
+        },
+        res.spanPatches
+      );
+      if (postApplied) {
+        const postRanges = computeSegmentStreamRanges(
+          reqTokens,
+          postApplied.nextReq.segments as unknown as DecodedSegment[]
+        );
+        if (postRanges) {
+          evalReqSegments = postApplied.nextReq.segments;
+          evalReqSegRanges = postRanges;
+          evalSegIndexById = new Map<string, number>();
+          for (let i = 0; i < evalReqSegments.length; i++) {
+            evalSegIndexById.set(evalReqSegments[i].id, i);
+          }
+        }
+      }
+    }
+    const overlapsRejectedSpan = (start: number, end: number): boolean =>
+      rejectedSpanRanges.some((rr) => rr.start < end && rr.end > start);
+
+    // 2. Retain safe single-segment patches
+    for (const patch of res.patches) {
+      const idx = evalSegIndexById.get(patch.segmentId);
+      if (idx === undefined) continue;
+      const r = evalReqSegRanges[idx];
+      const reqSeg = evalReqSegments[idx];
+      if (!r || !reqSeg || reqSeg.userLocked) continue;
+      if (overlapsRejectedSpan(r.rawStart, r.rawEnd)) continue;
+      if (!reqSeg.alternatives.includes(patch.newText)) continue;
+      if (!isSafeInflightRange(r.rawStart, r.rawEnd, r.raw)) continue;
+      if (
+        hasOverlappingOverrideWithRevision(
+          clause.aiOverrides,
+          r.rawStart,
+          r.rawEnd,
+          targetRevision,
+          !res.pass2Chained
+        ) ||
+        (!isOpenJev &&
+          hasOverlappingPass2VerifiedOverride(clause.aiOverrides, r.rawStart, r.rawEnd))
+      ) {
+        continue;
+      }
+
+      const evalRightChars = countRightNonPunctChars(evalReqSegments, idx);
+      const hadRight = evalRightChars > 0 && curStream.slice(r.rawEnd).trim().length > 0;
+      const rightContextLen = hadRight ? evalRightChars : 0;
+      const nextUncertain = resolvePatchedUncertain(
+        reqSeg.uncertain,
+        patch.confidence,
+        isOpenJev,
+        clearConf
+      );
+      upsertAiOverride(clause.aiOverrides, {
+        rawStart: r.rawStart,
+        rawEnd: r.rawEnd,
+        raw: r.raw,
+        text: patch.newText,
+        lang: /^[\x00-\x7F]+$/.test(patch.newText) ? 'en' : 'zh',
+        confidence: patch.confidence,
+        pass2Verified: isOpenJev,
+        hadRightContext: hadRight,
+        rightContextLen,
+        uncertain: nextUncertain,
+        sourceRevision: targetRevision,
+      });
+      const matchingCur = curSegRanges?.find(
+        (cr) => cr.rawStart === r.rawStart && cr.rawEnd === r.rawEnd
+      );
+      if (!matchingCur || clause.segments[matchingCur.segIndex]?.text !== patch.newText) {
+        retainedTextMismatch = true;
+      }
+    }
+
+    // 3. Retain safe confirmations
+    for (const conf of res.confirmations ?? []) {
+      const idx = evalSegIndexById.get(conf.segmentId);
+      if (idx === undefined) continue;
+      const r = evalReqSegRanges[idx];
+      const reqSeg = evalReqSegments[idx];
+      if (!r || !reqSeg || reqSeg.userLocked) continue;
+      if (overlapsRejectedSpan(r.rawStart, r.rawEnd)) continue;
+      if (reqSeg.lang !== 'zh' && reqSeg.lang !== 'en') continue;
+      if (!isSafeInflightRange(r.rawStart, r.rawEnd, r.raw)) continue;
+      if (
+        hasOverlappingOverrideWithRevision(
+          clause.aiOverrides,
+          r.rawStart,
+          r.rawEnd,
+          targetRevision,
+          !res.pass2Chained
+        ) ||
+        (!isOpenJev &&
+          hasOverlappingPass2VerifiedOverride(clause.aiOverrides, r.rawStart, r.rawEnd))
+      ) {
+        continue;
+      }
+
+      const evalRightChars = countRightNonPunctChars(evalReqSegments, idx);
+      const hadRight = evalRightChars > 0 && curStream.slice(r.rawEnd).trim().length > 0;
+      const rightContextLen = hadRight ? evalRightChars : 0;
+      const nextUncertain =
+        reqSeg.uncertain && conf.confidence < AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD;
+      upsertAiOverride(clause.aiOverrides, {
+        rawStart: r.rawStart,
+        rawEnd: r.rawEnd,
+        raw: r.raw,
+        text: conf.text,
+        lang: reqSeg.lang,
+        confidence: conf.confidence,
+        pass2Verified: true,
+        hadRightContext: hadRight,
+        rightContextLen,
+        uncertain: nextUncertain,
+        sourceRevision: targetRevision,
+      });
+
+      const matchingCur = curSegRanges?.find(
+        (cr) => cr.rawStart === r.rawStart && cr.rawEnd === r.rawEnd
+      );
+      const curSeg = matchingCur ? clause.segments[matchingCur.segIndex] : undefined;
+      if (curSeg && curSeg.text === conf.text && !curSeg.userLocked) {
+        curSeg.aiResolved = true;
+        curSeg.aiPass2Verified = true;
+        curSeg.aiConfidence = conf.confidence;
+        curSeg.aiHadRightContext = hadRight;
+        curSeg.aiRightContextLen = rightContextLen;
+        curSeg.uncertain = curSeg.uncertain && conf.confidence < AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD;
+        retainedMetadataUpdate = true;
+      } else if (!curSeg || curSeg.text !== conf.text) {
+        retainedTextMismatch = true;
+      }
+    }
+
+    // 4. Persist verified 1-option Chinese segments on non-span-changing (or pass2Chained) OpenJev evaluation
+    if (isOpenJev && (!hasSpanResponses || (Boolean(res.pass2Chained) && retainedSpanCount > 0))) {
+      for (let idx = 0; idx < evalReqSegments.length; idx++) {
+        const r = evalReqSegRanges[idx];
+        const reqSeg = evalReqSegments[idx];
+        if (!r || !reqSeg || reqSeg.userLocked || reqSeg.lang !== 'zh') continue;
+        if (overlapsRejectedSpan(r.rawStart, r.rawEnd)) continue;
+        if (cleanOptionsForSlot(reqSeg).length >= 2) continue;
+        if (!isSafeInflightRange(r.rawStart, r.rawEnd, r.raw)) continue;
+        if (
+          hasOverlappingOverrideWithRevision(
+            clause.aiOverrides,
+            r.rawStart,
+            r.rawEnd,
+            targetRevision,
+            !res.pass2Chained
+          )
+        ) {
+          continue;
+        }
+
+        const evalRightChars = countRightNonPunctChars(evalReqSegments, idx);
+        const hadRight = evalRightChars > 0 && curStream.slice(r.rawEnd).trim().length > 0;
+        const rightContextLen = hadRight ? evalRightChars : 0;
+        const conf = reqSeg.aiConfidence ?? 1;
+        upsertAiOverride(clause.aiOverrides, {
+          rawStart: r.rawStart,
+          rawEnd: r.rawEnd,
+          raw: r.raw,
+          text: reqSeg.text,
+          lang: 'zh',
+          confidence: conf,
+          pass2Verified: true,
+          hadRightContext: hadRight,
+          rightContextLen,
+          uncertain: false,
+          sourceRevision: targetRevision,
+        });
+
+        if (!skipRefresh) {
+          const matchingCur = curSegRanges?.find(
+            (cr) => cr.rawStart === r.rawStart && cr.rawEnd === r.rawEnd
+          );
+          const curSeg = matchingCur ? clause.segments[matchingCur.segIndex] : undefined;
+          if (curSeg && curSeg.text === reqSeg.text && !curSeg.userLocked) {
+            curSeg.aiResolved = true;
+            curSeg.aiPass2Verified = true;
+            curSeg.aiConfidence = conf;
+            curSeg.aiHadRightContext = hadRight;
+            curSeg.aiRightContextLen = rightContextLen;
+            curSeg.uncertain = false;
+            retainedMetadataUpdate = true;
+          } else if (!curSeg || curSeg.text !== reqSeg.text) {
+            retainedTextMismatch = true;
+          }
+        }
+      }
+    }
+
+    if (skipRefresh) return;
+
+    if (retainedMetadataUpdate && !retainedTextMismatch) {
+      this.updateHighlightsForElement(clause.element);
+    }
+
+    if (retainedTextMismatch && !clause.ghostKey && this.isCaretAtActiveClauseEnd(clause.element)) {
+      const sinceLastKey = Date.now() - clause.lastKeystrokeAt;
+      if (sinceLastKey >= this.idlePatchWindowMs) {
+        this.redecodeAndRenderClause(clause);
+        if (this.rescoreTimer === null && this.clauseHasLayer2Targets(clause)) {
+          this.scheduleLayer2Rescore(clause, 20);
+        }
+      } else {
+        this.scheduleRetainedRefresh(clause, this.idlePatchWindowMs - sinceLastKey + 10);
+      }
+    }
+  }
+
+  private scheduleRetainedRefresh(clause: ActiveClause, delayMs: number): void {
+    if (this.retainedRefreshTimer !== null) {
+      clearTimeout(this.retainedRefreshTimer);
+      this.retainedRefreshTimer = null;
+    }
+    this.retainedRefreshTimer = setTimeout(() => {
+      this.retainedRefreshTimer = null;
+      if (
+        !this.mounted ||
+        this.activeClause !== clause ||
+        this.previewSession?.clause === clause ||
+        clause.ghostKey ||
+        !this.isCaretAtActiveClauseEnd(clause.element)
+      ) {
+        return;
+      }
+      const sinceLastKey = Date.now() - clause.lastKeystrokeAt;
+      if (sinceLastKey < this.idlePatchWindowMs) {
+        this.scheduleRetainedRefresh(clause, this.idlePatchWindowMs - sinceLastKey + 10);
+        return;
+      }
+      const curRanges = computeSegmentStreamRanges(clause.tokens, clause.segments);
+      const needsRender =
+        !curRanges ||
+        clause.aiOverrides.some((ov) => {
+          const matched = curRanges.find(
+            (r) => r.rawStart === ov.rawStart && r.rawEnd === ov.rawEnd
+          );
+          return !matched || clause.segments[matched.segIndex]?.text !== ov.text;
+        });
+      if (needsRender) {
+        this.redecodeAndRenderClause(clause);
+        if (this.rescoreTimer === null && this.clauseHasLayer2Targets(clause)) {
+          this.scheduleLayer2Rescore(clause, 20);
+        }
+      }
+    }, Math.max(10, delayMs));
+  }
+
+  private enqueuePendingPatch(entry: {
+    clause: ActiveClause;
+    revision: number;
+    patches: RescorePatch[];
+    spanPatches?: RescoreSpanPatch[];
+    confirmations?: RescoreConfirmation[];
+    backendUsed: AIBackendUsed;
+    minConfidence: number;
+    triggerPass2?: boolean;
+    reqTokens?: ClauseToken[];
+    reqSegments?: RescoreRequest['segments'];
+    reqSegRanges?: SegmentStreamRange[] | null;
+    res?: RescoreResponse;
+    pass2Chained?: boolean;
+    allowFollowUp?: boolean;
+  }): void {
+    const existingPending = this.pendingPatches.get(entry.clause);
+    if (
+      existingPending &&
+      (existingPending.revision > entry.revision ||
+        (existingPending.revision === entry.revision &&
+          existingPending.backendUsed === 'openjev' &&
+          entry.backendUsed !== 'openjev'))
+    ) {
+      return;
+    }
+    this.pendingPatches.set(entry.clause, entry);
+  }
+
+  private shouldDeferPatchForTyping(
+    clause: ActiveClause,
+    now: number
+  ): { defer: boolean; waitMs: number } {
+    if (clause === this.activeClause) {
+      const sinceClauseKey = now - clause.lastKeystrokeAt;
+      if (sinceClauseKey < this.idlePatchWindowMs) {
+        return { defer: true, waitMs: this.idlePatchWindowMs - sinceClauseKey };
+      }
+      if (clause.ghostKey) {
+        return { defer: true, waitMs: 40 };
+      }
+      if (isContentEditableElement(clause.element)) {
+        if (this.editorAdapter.isAsyncFlushPending(clause.element)) {
+          return { defer: true, waitMs: Math.max(20, this.idlePatchWindowMs) };
+        }
+        if (this.editorAdapter.isFrameworkMicrotaskPending(clause.element)) {
+          return { defer: true, waitMs: 1 };
+        }
+      }
+      return { defer: false, waitMs: 0 };
+    }
+    if (isContentEditableElement(clause.element)) {
+      if (this.editorAdapter.isAsyncFlushPending(clause.element)) {
+        return { defer: true, waitMs: Math.max(20, this.idlePatchWindowMs) };
+      }
+      if (this.editorAdapter.isFrameworkMicrotaskPending(clause.element)) {
+        const sinceAnyKey =
+          this.activeElement === clause.element ? now - this.lastKeystrokeAt : Infinity;
+        const waitMs =
+          sinceAnyKey < this.idlePatchWindowMs ? this.idlePatchWindowMs - sinceAnyKey : 1;
+        return { defer: true, waitMs };
+      }
+      if (this.activeElement === clause.element) {
+        const sinceAnyKey = now - this.lastKeystrokeAt;
+        if (sinceAnyKey < this.idlePatchWindowMs) {
+          return { defer: true, waitMs: this.idlePatchWindowMs - sinceAnyKey };
+        }
+        if (this.activeClause?.element === clause.element && this.activeClause.ghostKey) {
+          return { defer: true, waitMs: 40 };
+        }
+      }
+    }
+    return { defer: false, waitMs: 0 };
   }
 
   private scheduleIdlePatchFlush(delayMs: number): void {
     if (this.idlePatchTimer !== null) clearTimeout(this.idlePatchTimer);
     this.idlePatchTimer = setTimeout(() => {
       this.idlePatchTimer = null;
-      const sinceLastKey = Date.now() - this.lastKeystrokeAt;
-      if (sinceLastKey < this.idlePatchWindowMs && this.pendingPatches.size > 0) {
-        this.scheduleIdlePatchFlush(this.idlePatchWindowMs - sinceLastKey + 10);
-        return;
+      if (this.pendingPatches.size === 0) return;
+      const now = Date.now();
+      let minRemaining = Infinity;
+      const readyKeys: ActiveClause[] = [];
+
+      for (const [clause, item] of this.pendingPatches.entries()) {
+        const { defer, waitMs } = this.shouldDeferPatchForTyping(item.clause, now);
+        if (!defer) {
+          readyKeys.push(clause);
+        } else {
+          minRemaining = Math.min(minRemaining, waitMs);
+        }
       }
-      this.applyPendingPatchesIfAny();
-    }, Math.max(10, delayMs));
+
+      for (const clause of readyKeys) {
+        const item = this.pendingPatches.get(clause);
+        if (!item) continue;
+        this.pendingPatches.delete(clause);
+        this.applyPendingQueueItem(item);
+      }
+
+      if (this.pendingPatches.size > 0 && Number.isFinite(minRemaining)) {
+        this.scheduleIdlePatchFlush(minRemaining <= 2 ? 0 : Math.max(10, minRemaining + 10));
+      }
+    }, delayMs <= 2 ? 0 : Math.max(10, delayMs));
   }
 
   private async dispatchRescoreRequest(req: RescoreRequest): Promise<RescoreResponse | null> {
@@ -1910,14 +3980,80 @@ export class VoidInputController {
     };
   }
 
-  private applyPendingPatchesIfAny(): void {
+  private applyPendingQueueItem(item: {
+    clause: ActiveClause;
+    revision: number;
+    patches: RescorePatch[];
+    spanPatches?: RescoreSpanPatch[];
+    confirmations?: RescoreConfirmation[];
+    backendUsed: AIBackendUsed;
+    minConfidence: number;
+    triggerPass2?: boolean;
+    reqTokens?: ClauseToken[];
+    reqSegments?: RescoreRequest['segments'];
+    reqSegRanges?: SegmentStreamRange[] | null;
+    res?: RescoreResponse;
+    pass2Chained?: boolean;
+    allowFollowUp?: boolean;
+  }): void {
+    if (this.previewSession?.clause === item.clause) return;
+    if (item.clause.revision === item.revision) {
+      this.applyPatchesToClause(
+        item.clause,
+        item.patches,
+        item.spanPatches,
+        item.triggerPass2,
+        item.confirmations,
+        item.backendUsed,
+        item.minConfidence,
+        item.revision,
+        Boolean(item.pass2Chained),
+        item.allowFollowUp ?? true,
+        item.reqTokens && item.reqSegments && item.res
+          ? {
+              reqTokens: item.reqTokens,
+              reqSegments: item.reqSegments,
+              reqSegRanges: item.reqSegRanges ?? null,
+              res: item.res,
+            }
+          : undefined
+      );
+    } else if (
+      item.clause.revision > item.revision &&
+      this.activeClause === item.clause &&
+      item.reqTokens &&
+      item.reqSegments &&
+      item.reqSegRanges &&
+      item.res
+    ) {
+      this.retainSafeOverridesFromResponse(
+        item.clause,
+        item.reqTokens,
+        item.reqSegments,
+        item.reqSegRanges,
+        item.res,
+        item.revision
+      );
+    }
+  }
+
+  private applyPendingPatchesIfAny(skipActiveTyping = false): void {
     if (this.pendingPatches.size === 0) return;
-    const queued = Array.from(this.pendingPatches.values());
-    this.pendingPatches.clear();
-    for (const item of queued) {
-      if (item.clause.revision === item.revision && this.previewSession?.clause !== item.clause) {
-        this.applyPatchesToClause(item.clause, item.patches, item.spanPatches, item.triggerPass2);
+    const now = Date.now();
+    let minWait = Infinity;
+    for (const [clause, item] of Array.from(this.pendingPatches.entries())) {
+      if (skipActiveTyping) {
+        const { defer, waitMs } = this.shouldDeferPatchForTyping(item.clause, now);
+        if (defer) {
+          minWait = Math.min(minWait, waitMs);
+          continue;
+        }
       }
+      this.pendingPatches.delete(clause);
+      this.applyPendingQueueItem(item);
+    }
+    if (this.pendingPatches.size > 0 && Number.isFinite(minWait)) {
+      this.scheduleIdlePatchFlush(minWait <= 2 ? 0 : Math.max(10, minWait + 10));
     }
   }
 
@@ -1925,19 +4061,86 @@ export class VoidInputController {
     clause: ActiveClause,
     patches: RescorePatch[],
     spanPatches?: RescoreSpanPatch[],
-    triggerPass2 = false
+    triggerPass2 = false,
+    confirmations?: RescoreConfirmation[],
+    backendUsed: AIBackendUsed = 'openjev',
+    minConfidence: number = this.settings.openjevMinConfidence ?? DEFAULT_SETTINGS.openjevMinConfidence,
+    targetRevision: number = clause.revision,
+    pass2Chained = false,
+    allowFollowUp = true,
+    pendingMeta?: {
+      reqTokens: ClauseToken[];
+      reqSegments: RescoreRequest['segments'];
+      reqSegRanges: SegmentStreamRange[] | null;
+      res: RescoreResponse;
+    }
   ): void {
     if (this.previewSession?.clause === clause) return;
 
-    const pos = this.editorAdapter.getTextAndCaret(clause.element);
-    if (!pos) return;
-    if (!this.ensureClauseSyncedWithDom(clause, pos.text)) return;
+    if (
+      isContentEditableElement(clause.element) &&
+      targetRevision === clause.revision &&
+      (this.editorAdapter.isAsyncFlushPending(clause.element) ||
+        this.editorAdapter.isFrameworkMicrotaskPending(clause.element)) &&
+      (patches.length > 0 || (spanPatches && spanPatches.length > 0))
+    ) {
+      this.enqueuePendingPatch({
+        clause,
+        revision: targetRevision,
+        patches,
+        spanPatches,
+        confirmations,
+        backendUsed,
+        minConfidence,
+        triggerPass2,
+        ...(pendingMeta ?? {}),
+        pass2Chained,
+        allowFollowUp,
+      });
+      this.scheduleIdlePatchFlush(1);
+      return;
+    }
 
-    const currentCaret = pos.caretOffset;
+    const currentBlock = this.editorAdapter.getActiveBlock(clause.element);
+    let isInClauseBlock =
+      !clause.blockElement || (clause.blockElement ?? null) === currentBlock;
+    let currentCaret: number;
+    let currentBlockText: string | null = null;
+    if (!isInClauseBlock && clause.blockElement && !clause.blockElement.isConnected) {
+      const posNow = this.editorAdapter.getTextAndCaret(clause.element);
+      if (this.tryRebindDetachedBlock(clause, currentBlock, posNow?.text ?? null)) {
+        isInClauseBlock = true;
+      } else {
+        return;
+      }
+    }
+    if (isInClauseBlock) {
+      const pos = this.editorAdapter.getTextAndCaret(clause.element);
+      if (!pos) return;
+      if (!this.ensureClauseSyncedWithDom(clause, pos.text)) return;
+      currentBlockText = pos.text;
+      currentCaret = pos.caretOffset;
+    } else {
+      if (clause.blockElement && !clause.blockElement.isConnected) return;
+      const blockText = this.editorAdapter.getBlockText(
+        clause.element,
+        clause.blockElement
+      );
+      if (blockText === null) return;
+      if (!this.ensureClauseSyncedWithDom(clause, blockText)) return;
+      currentBlockText = blockText;
+      currentCaret = clause.anchorOffset + clause.renderedLength;
+    }
     const nextSegments = cloneSegments(clause.segments);
+    let nextOverrides: AiSpanOverride[] = clause.aiOverrides.map((ov) => ({ ...ov }));
+    const preSpanRanges = computeSegmentStreamRanges(clause.tokens, nextSegments);
     const patchedIds: string[] = [];
+    const pass2PatchedIds: string[] = [];
     let changed = false;
     let spanChanged = false;
+    let appliedSpanCount = 0;
+    let metadataChanged = false;
+    const isOpenJev = backendUsed === 'openjev';
 
     // 1. Apply Pass-1 cross-boundary N-Best span patches in reverse index order
     if (spanPatches && spanPatches.length > 0) {
@@ -1968,6 +4171,28 @@ export class VoidInputController {
         if (hasLockedOrPinned) continue;
         if (!sp.newText || sp.newText === origText) continue;
 
+        const spanStartOffset = preSpanRanges?.[sp.startSegIndex]?.rawStart;
+        const spanEndOffset = preSpanRanges?.[sp.endSegIndex]?.rawEnd;
+        if (
+          spanStartOffset !== undefined &&
+          spanEndOffset !== undefined &&
+          (hasOverlappingOverrideWithRevision(
+            nextOverrides,
+            spanStartOffset,
+            spanEndOffset,
+            targetRevision,
+            false
+          ) ||
+            (!isOpenJev &&
+              hasOverlappingPass2VerifiedOverride(
+                nextOverrides,
+                spanStartOffset,
+                spanEndOffset
+              )))
+        ) {
+          continue;
+        }
+
         const firstSpaceBefore = nextSegments[sp.startSegIndex].spaceBefore;
         const validBreakdown =
           Array.isArray(sp.newSegments) &&
@@ -1975,29 +4200,83 @@ export class VoidInputController {
           sp.newSegments.map((s) => s.text).join('') === sp.newText &&
           sp.newSegments.map((s) => s.raw).join('').toLowerCase() === origRaw.toLowerCase();
 
-        const replacementSegs: DecodedSegment[] = validBreakdown
-          ? sp.newSegments!.map((item, idx) =>
-              this.decoder.buildDecodedSegmentFromRawText(
-                `seg-re-${sp.startSegIndex}-${idx}`,
-                item.raw,
-                item.text,
-                idx === 0 ? firstSpaceBefore : false
-              )
-            )
-          : [
-              this.decoder.buildDecodedSegmentFromRawText(
-                `seg-re-${sp.startSegIndex}`,
-                origRaw,
-                sp.newText,
-                firstSpaceBefore
-              ),
-            ];
+        const rawItems: SpanSegmentBreakdownItem[] = validBreakdown
+          ? sp.newSegments!
+          : [{ raw: origRaw, text: sp.newText }];
+        const items = normalizeSpanPatchItems(rawItems);
+        const outerLeftSeg = sp.startSegIndex > 0 ? nextSegments[sp.startSegIndex - 1] : undefined;
+        const outerRightSeg =
+          sp.endSegIndex + 1 < nextSegments.length ? nextSegments[sp.endSegIndex + 1] : undefined;
+        const replacementSegs: DecodedSegment[] = items.map((item, idx) => {
+          const leftNeighbor =
+            idx > 0 ? items[idx - 1] : outerLeftSeg?.lang === 'zh' ? outerLeftSeg : undefined;
+          const rightNeighbor =
+            idx + 1 < items.length
+              ? items[idx + 1]
+              : outerRightSeg?.lang === 'zh'
+                ? outerRightSeg
+                : undefined;
+          return this.decoder.buildDecodedSegmentFromRawText(
+            `seg-re-${sp.startSegIndex}-${idx}`,
+            item.raw,
+            item.text,
+            idx === 0 ? firstSpaceBefore : false,
+            {
+              preferredAlts: item.alternatives,
+              leftRaw: leftNeighbor?.raw,
+              leftText: leftNeighbor?.text,
+              rightRaw: rightNeighbor?.raw,
+              rightText: rightNeighbor?.text,
+            }
+          );
+        });
+
+        const outerRightLen = countRightNonPunctChars(nextSegments, sp.endSegIndex);
+        if (spanStartOffset !== undefined && spanEndOffset !== undefined) {
+          nextOverrides = removeOverlappingAiOverrides(
+            nextOverrides,
+            spanStartOffset,
+            spanEndOffset
+          );
+        }
+
+        let subCursor = spanStartOffset;
+        for (let idx = 0; idx < replacementSegs.length; idx++) {
+          const rSeg = replacementSegs[idx];
+          const innerRightLen = countRightNonPunctChars(replacementSegs, idx);
+          const rightContextLen = innerRightLen + outerRightLen;
+          const rSegHasRight = rightContextLen > 0;
+          rSeg.aiResolved = true;
+          rSeg.aiPass2Verified = false;
+          rSeg.aiConfidence = sp.confidence;
+          rSeg.aiHadRightContext = rSegHasRight;
+          rSeg.aiRightContextLen = rightContextLen;
+          rSeg.uncertain = rSeg.alternatives.length > 1;
+          if (subCursor !== undefined) {
+            const subEnd = subCursor + rSeg.raw.length;
+            upsertAiOverride(nextOverrides, {
+              rawStart: subCursor,
+              rawEnd: subEnd,
+              raw: rSeg.raw,
+              text: rSeg.text,
+              lang: rSeg.lang === 'en' ? 'en' : 'zh',
+              confidence: sp.confidence,
+              pass2Verified: false,
+              hadRightContext: rSegHasRight,
+              rightContextLen,
+              uncertain: rSeg.alternatives.length > 1,
+              sourceRevision: targetRevision,
+            });
+            subCursor = subEnd;
+          }
+        }
 
         nextSegments.splice(sp.startSegIndex, sp.endSegIndex - sp.startSegIndex + 1, ...replacementSegs);
         lastTouchedStart = sp.startSegIndex;
         patchedIds.push(sp.spanId);
         changed = true;
         spanChanged = true;
+        appliedSpanCount++;
       }
 
       if (spanChanged) {
@@ -2007,23 +4286,189 @@ export class VoidInputController {
       }
     }
 
-    // 2. Apply single-segment patches
-    for (const patch of patches) {
-      const seg = nextSegments.find((s) => s.id === patch.segmentId);
-      if (!seg || seg.userLocked) continue; // NEVER overwrite user-locked words!
-      if (seg.pinnedChars && Object.keys(seg.pinnedChars).length > 0) continue;
-      if (!seg.alternatives.includes(patch.newText)) continue; // 0% hallucination guard
-      if (seg.text === patch.newText) continue;
+    const pass2SegsAligned =
+      !pass2Chained || !spanPatches || spanPatches.length === 0
+        ? true
+        : appliedSpanCount === spanPatches.length;
 
-      seg.text = patch.newText;
-      seg.lang = /^[\x00-\x7F]+$/.test(patch.newText) ? 'en' : 'zh';
-      seg.selectedIndex = seg.alternatives.indexOf(patch.newText);
-      seg.patched = true;
-      patchedIds.push(patch.segmentId);
-      changed = true;
+    const activeRanges = spanChanged
+      ? computeSegmentStreamRanges(clause.tokens, nextSegments)
+      : preSpanRanges;
+
+    // 2. Apply single-segment patches
+    if (pass2SegsAligned) {
+      for (const patch of patches) {
+        const segIdx = nextSegments.findIndex((s) => s.id === patch.segmentId);
+        const seg = segIdx >= 0 ? nextSegments[segIdx] : undefined;
+        if (!seg || seg.userLocked) continue; // NEVER overwrite user-locked words!
+        if (seg.pinnedChars && Object.keys(seg.pinnedChars).length > 0) continue;
+        if (!seg.alternatives.includes(patch.newText)) continue; // 0% hallucination guard
+        if (seg.text === patch.newText) continue;
+        const curSegSpan = spanChanged
+          ? renderSegmentsWithSpans(nextSegments, this.settings.autoSpaceCjkLatin).spans[segIdx]
+          : clause.spans[segIdx];
+        const isGluedCodeCasingPatch =
+          seg.lang === 'en' &&
+          seg.raw === seg.raw.toLowerCase() &&
+          patch.newText.toLowerCase() === seg.raw &&
+          patch.newText !== seg.raw &&
+          this.isSegmentGluedToAsciiCodeInBlock(
+            currentBlockText,
+            clause.anchorOffset,
+            curSegSpan?.start,
+            curSegSpan?.end
+          );
+        if (isGluedCodeCasingPatch) continue;
+
+        const segRange = activeRanges?.[segIdx];
+        if (
+          segRange &&
+          (hasOverlappingOverrideWithRevision(
+            nextOverrides,
+            segRange.rawStart,
+            segRange.rawEnd,
+            targetRevision,
+            !pass2Chained
+          ) ||
+            (!isOpenJev &&
+              hasOverlappingPass2VerifiedOverride(
+                nextOverrides,
+                segRange.rawStart,
+                segRange.rawEnd
+              )))
+        ) {
+          continue;
+        }
+
+        const rightContextLen = countRightNonPunctChars(nextSegments, segIdx);
+        const hadRightContext = rightContextLen > 0;
+        const nextLang: DecodedSegment['lang'] = /^[\x00-\x7F]+$/.test(patch.newText) ? 'en' : 'zh';
+        seg.text = patch.newText;
+        seg.lang = nextLang;
+        seg.selectedIndex = seg.alternatives.indexOf(patch.newText);
+        seg.patched = true;
+        seg.aiResolved = true;
+        seg.aiPass2Verified = isOpenJev;
+        seg.aiConfidence = patch.confidence;
+        seg.aiHadRightContext = hadRightContext;
+        seg.aiRightContextLen = rightContextLen;
+        const clearConf = Math.max(minConfidence, AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD);
+        seg.uncertain = resolvePatchedUncertain(
+          seg.uncertain,
+          patch.confidence,
+          isOpenJev,
+          clearConf
+        );
+
+        if (segRange) {
+          upsertAiOverride(nextOverrides, {
+            rawStart: segRange.rawStart,
+            rawEnd: segRange.rawEnd,
+            raw: seg.raw,
+            text: seg.text,
+            lang: nextLang === 'en' ? 'en' : 'zh',
+            confidence: patch.confidence,
+            pass2Verified: isOpenJev,
+            hadRightContext,
+            rightContextLen,
+            uncertain: seg.uncertain,
+            sourceRevision: targetRevision,
+          });
+        }
+
+        patchedIds.push(patch.segmentId);
+        pass2PatchedIds.push(patch.segmentId);
+        changed = true;
+      }
     }
 
-    if (!changed) return;
+    // 3. Record Pass-2 confirmations (even when patches.length === 0 and spanPatches.length === 0!)
+    if (pass2SegsAligned && confirmations && confirmations.length > 0) {
+      for (const conf of confirmations) {
+        const segIdx = nextSegments.findIndex((s) => s.id === conf.segmentId);
+        const seg = segIdx >= 0 ? nextSegments[segIdx] : undefined;
+        if (!seg || seg.userLocked) continue;
+        if (seg.lang !== 'zh' && seg.lang !== 'en') continue;
+        if (seg.text !== conf.text) continue;
+
+        const segRange = activeRanges?.[segIdx];
+        if (
+          segRange &&
+          (hasOverlappingOverrideWithRevision(
+            nextOverrides,
+            segRange.rawStart,
+            segRange.rawEnd,
+            targetRevision,
+            !pass2Chained
+          ) ||
+            (!isOpenJev &&
+              hasOverlappingPass2VerifiedOverride(
+                nextOverrides,
+                segRange.rawStart,
+                segRange.rawEnd
+              )))
+        ) {
+          continue;
+        }
+
+        const rightContextLen = countRightNonPunctChars(nextSegments, segIdx);
+        const hadRightContext = rightContextLen > 0;
+        const nextUncertain =
+          seg.uncertain && conf.confidence < AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD;
+        seg.aiResolved = true;
+        seg.aiPass2Verified = true;
+        seg.aiConfidence = conf.confidence;
+        seg.aiHadRightContext = hadRightContext;
+        seg.aiRightContextLen = rightContextLen;
+        seg.uncertain = nextUncertain;
+        metadataChanged = true;
+
+        if (segRange) {
+          upsertAiOverride(nextOverrides, {
+            rawStart: segRange.rawStart,
+            rawEnd: segRange.rawEnd,
+            raw: seg.raw,
+            text: seg.text,
+            lang: seg.lang === 'en' ? 'en' : 'zh',
+            confidence: conf.confidence,
+            pass2Verified: true,
+            hadRightContext,
+            rightContextLen,
+            uncertain: nextUncertain,
+            sourceRevision: targetRevision,
+          });
+        }
+      }
+    }
+
+    if (
+      isOpenJev &&
+      ((!spanChanged && (!spanPatches || spanPatches.length === 0)) ||
+        (pass2Chained && pass2SegsAligned))
+    ) {
+      if (markSingleOptionSegmentsVerified(nextSegments)) {
+        metadataChanged = true;
+      }
+      if (
+        persistSingleOptionZhOverrides(
+          nextSegments,
+          activeRanges,
+          nextOverrides,
+          targetRevision
+        )
+      ) {
+        metadataChanged = true;
+      }
+    }
+
+    if (!changed) {
+      if (metadataChanged) {
+        clause.segments = nextSegments;
+        clause.aiOverrides = nextOverrides;
+        this.updateHighlightsForElement(clause.element);
+      }
+      return;
+    }
 
     const prevEnd = clause.anchorOffset + clause.renderedLength;
     const rendered = renderSegmentsWithSpans(nextSegments, this.settings.autoSpaceCjkLatin);
@@ -2050,19 +4495,214 @@ export class VoidInputController {
       `active=${clause === this.activeClause} ids=${patchedIds.join(',')} caret=${currentCaret}->${nextCaret} delta=${delta}`
     );
     const ok = this.writeClauseToDom(clause, nextSegments, rendered.spans, finalText, nextCaret);
+    if (ok) {
+      clause.aiOverrides = nextOverrides;
+    }
 
     // After Pass 1 fixes cross-boundary segmentation (e.g. 为人物理 -> 为|任务|里),
     // automatically schedule ONE fast Pass-2 per-slot polish (skipSpanResegment=true) to
     // fix any remaining single-segment homophones (e.g. 为 -> 微 => 微任务里)!
-    if (ok && spanChanged && triggerPass2) {
+    if (ok && spanChanged && (triggerPass2 || !pass2SegsAligned)) {
       clause.revision += 1;
       const pass2Rev = clause.revision;
-      setTimeout(() => {
+      const timer = setTimeout(() => {
+        this.followUpTimers.delete(timer);
         if (this.mounted && clause.revision === pass2Rev) {
-          void this.executeLayer2Rescore(clause, pass2Rev, true);
+          void this.executeLayer2Rescore(clause, pass2Rev, true, true);
         }
       }, 30);
+      this.followUpTimers.add(timer);
+    } else if (ok && allowFollowUp && !spanChanged && !pass2Chained && pass2PatchedIds.length > 0) {
+      this.scheduleBoundedFollowUpPass2(clause, new Set(pass2PatchedIds));
     }
+  }
+
+  /**
+   * Schedule at most ONE bounded Pass-2 neighbor follow-up (skipSpanResegment=true, allowFollowUp=false)
+   * when Pass 2 changes a segment's text or the user manually edits a multi-segment clause.
+   */
+  private scheduleBoundedFollowUpPass2(
+    clause: ActiveClause,
+    changedSegIds: Set<string>
+  ): boolean {
+    if (!this.mounted || !this.isClauseTracked(clause)) return false;
+    const openjevLikelyActive =
+      this.settings.aiBackend === 'openjev' ||
+      this.lastBackendUsed === 'openjev' ||
+      (this.settings.aiBackend === 'auto' && Boolean(this.settings.openjevUrl));
+
+    const neighborTargets = clause.segments.filter((seg) => {
+      if (changedSegIds.has(seg.id)) return false;
+      if (seg.userLocked || seg.lang === 'punct' || seg.lang === 'raw') return false;
+      if (openjevLikelyActive) {
+        const opts = cleanOptionsForSlot(seg);
+        return (
+          opts.length >= 2 &&
+          (seg.lang === 'zh' ||
+            seg.uncertain ||
+            isBilingualHomographRaw(seg.raw))
+        );
+      }
+      return seg.alternatives.length > 1 && seg.uncertain && !isCasingOnlyEnSegment(seg);
+    });
+    if (neighborTargets.length === 0) return false;
+
+    const targetIds = new Set(neighborTargets.map((s) => s.id));
+    const ranges = computeSegmentStreamRanges(clause.tokens, clause.segments);
+    for (let i = 0; i < clause.segments.length; i++) {
+      const seg = clause.segments[i];
+      if (!targetIds.has(seg.id)) continue;
+      seg.aiPass2Verified = false;
+      seg.aiConfidence = undefined;
+      seg.aiRightContextLen = undefined;
+      const r = ranges?.[i];
+      if (r) {
+        for (const ov of clause.aiOverrides) {
+          if (ov.rawStart < r.rawEnd && ov.rawEnd > r.rawStart) {
+            ov.pass2Verified = false;
+            ov.rightContextLen = undefined;
+          }
+        }
+      }
+    }
+
+    clause.revision += 1;
+    clause.followUpGen = (clause.followUpGen ?? 0) + 1;
+    const followUpRev = clause.revision;
+    const followUpGen = clause.followUpGen;
+    const delay = Math.min(20, this.settings.rescoreDelayMs);
+
+    const scheduleAttempt = (waitMs: number, remainingDefers: number): void => {
+      const timer = setTimeout(() => {
+        this.followUpTimers.delete(timer);
+        if (!this.mounted || !this.isClauseTracked(clause)) return;
+        if (clause.revision !== followUpRev || clause.followUpGen !== followUpGen) return;
+        if (this.previewSession?.clause === clause) return;
+        const typingCheck = this.shouldDeferPatchForTyping(clause, Date.now());
+        if (typingCheck.defer && remainingDefers > 0) {
+          scheduleAttempt(Math.max(10, typingCheck.waitMs + 10), remainingDefers - 1);
+          return;
+        }
+        void this.executeLayer2Rescore(clause, followUpRev, true, false);
+      }, Math.max(5, waitMs));
+      this.followUpTimers.add(timer);
+    };
+    scheduleAttempt(delay, 5);
+    return true;
+  }
+
+  private tryMatchClauseForReselect(
+    clause: ActiveClause,
+    relCaret: number,
+    caretOffset: number,
+    el: HTMLElement,
+    opts: { force: boolean },
+    strictInsideOrEnd: boolean
+  ): boolean {
+    let matchedSpan: RenderedSpan | null = null;
+    for (const sp of clause.spans) {
+      if (strictInsideOrEnd) {
+        if (relCaret > sp.start && relCaret <= sp.end) {
+          matchedSpan = sp;
+          break;
+        }
+      } else if (relCaret === sp.start && sp.end > sp.start) {
+        matchedSpan = sp;
+        break;
+      }
+    }
+
+    if (!matchedSpan) return false;
+    const seg = clause.segments[matchedSpan.index];
+    if (!seg || seg.lang === 'punct') return false;
+
+    // Confidence gating: auto-popup ONLY for uncertain, unlocked words (never casing-only EN);
+    // high-confidence, locked, or casing-only EN words require explicit `force` (`Shift`).
+    const allowPopup =
+      opts.force || (seg.uncertain && !seg.userLocked && !isCasingOnlyEnSegment(seg));
+    if (!allowPopup) {
+      return false;
+    }
+
+    const charOffsetInSeg = Math.max(0, relCaret - matchedSpan.start);
+    const tokenSpan = findSplitWordTokenSpan(clause.tokens, clause.segments, matchedSpan.index);
+    const slot = this.decoder.getSlotMachineCandidatesForClause(
+      clause.segments,
+      matchedSpan.index,
+      charOffsetInSeg,
+      tokenSpan
+    );
+
+    if (slot.options.length <= 1) {
+      return false;
+    }
+
+    // If already open on the exact same clause, segment, AND character offset, just reposition
+    if (
+      this.previewSession &&
+      this.previewSession.clause === clause &&
+      this.previewSession.targetSegIndex === matchedSpan.index &&
+      this.previewSession.targetCharOffset === charOffsetInSeg &&
+      this.reselectBar.isVisible()
+    ) {
+      this.repositionReselectDrum(el);
+      return true;
+    }
+
+    const centerOpt = slot.options[slot.centerIndex];
+    const runStartSpan = clause.spans[centerOpt.startSegIndex] ?? matchedSpan;
+    const runEndSpan = clause.spans[centerOpt.endSegIndex] ?? matchedSpan;
+    const hlRelStart =
+      runStartSpan.start + (centerOpt.highlightRangeInReplacement?.start ?? 0);
+    const hlRelEnd =
+      runStartSpan.start +
+      (centerOpt.highlightRangeInReplacement?.end ?? centerOpt.replacementText.length);
+
+    this.captureInitialLearningState(clause);
+
+    this.previewSession = {
+      clause,
+      targetSegIndex: matchedSpan.index,
+      targetCharOffset: charOffsetInSeg,
+      baseSegments: cloneSegments(clause.segments),
+      baseSpans: cloneSpans(clause.spans),
+      baseRenderedText: clause.renderedText,
+      baseRenderedLength: clause.renderedLength,
+      baseTrailingSpace: clause.trailingSpace,
+      options: slot.options,
+      centerIndex: slot.centerIndex,
+      previewIndex: slot.centerIndex,
+      dirty: false,
+      previewRelStart: runStartSpan.start,
+      previewRelEnd: runEndSpan.end,
+      highlightRelStart: hlRelStart,
+      highlightRelEnd: hlRelEnd,
+    };
+
+    const targetRect = getRangeClientRect(
+      el,
+      clause.anchorOffset + hlRelStart,
+      clause.anchorOffset + hlRelEnd,
+      clause.blockElement
+    );
+
+    this.reselectBar.show({
+      element: el,
+      segment: seg,
+      options: slot.options,
+      selectedIndex: slot.centerIndex,
+      enCount: slot.enCount,
+      zhCount: slot.zhCount,
+      targetMode: slot.targetMode,
+      targetRaw: slot.targetRaw,
+      isMultiline: this.editorAdapter.isMultiline(el),
+      rect: targetRect,
+    });
+    this.logDebug(
+      'previewOpen',
+      `mode=${slot.targetMode} raw=${slot.targetRaw} caret=${caretOffset} hl=${hlRelStart}..${hlRelEnd} opts=${slot.options.length}`
+    );
+    return true;
   }
 
   /**
@@ -2076,127 +4716,85 @@ export class VoidInputController {
     const el = this.activeElement;
     if (!el) return false;
 
-    const pos = this.editorAdapter.getTextAndCaret(el);
+    const host = this.editorAdapter.getHostElement(el);
+    const asyncPending = this.editorAdapter.isAsyncFlushPending(host);
+    if (!opts.force && (this.activeClause?.ghostKey || asyncPending)) {
+      if (this.activeClause?.ghostKey) {
+        this.reselectBar.hide();
+        this.previewSession = null;
+      }
+      return false;
+    }
+
+    const pos = this.editorAdapter.getTextAndCaret(host);
     if (!pos) {
       this.reselectBar.hide();
       this.previewSession = null;
       return false;
     }
 
-    const clauses = this.getTrackedClauses(el);
+    const activeBlock = this.editorAdapter.getActiveBlock(host);
+    const clauses = this.getTrackedClauses(host);
+    const eligible: Array<{ clause: ActiveClause; relCaret: number }> = [];
 
     for (const clause of clauses) {
-      if (!this.ensureClauseSyncedWithDom(clause, pos.text)) {
+      if (
+        (clause.blockElement ?? null) !== activeBlock &&
+        !this.tryRebindDetachedBlock(clause, activeBlock, pos.text)
+      ) {
         continue;
       }
-
+      if (!this.ensureClauseSyncedWithDom(clause, pos.text, !asyncPending)) {
+        continue;
+      }
       const relCaret = pos.caretOffset - clause.anchorOffset;
       if (relCaret < 0 || relCaret > clause.renderedLength) continue;
+      eligible.push({ clause, relCaret });
+    }
 
-      // Prefer the segment the caret is strictly inside; fall back to the segment ending right at caret
-      let matchedSpan: RenderedSpan | null = null;
-      for (const sp of clause.spans) {
-        if (relCaret > sp.start && relCaret <= sp.end) {
-          matchedSpan = sp;
-          break;
-        }
-      }
-      if (!matchedSpan) {
-        for (const sp of clause.spans) {
-          if (relCaret === sp.start && sp.end > sp.start) {
-            matchedSpan = sp;
-            break;
-          }
-        }
-      }
-
-      if (!matchedSpan) continue;
-      const seg = clause.segments[matchedSpan.index];
-      if (!seg || seg.lang === 'punct') continue;
-
-      // Confidence gating: auto-popup ONLY for uncertain, unlocked words;
-      // high-confidence or locked words require explicit `force` (`Ctrl+Space`).
-      const allowPopup = opts.force || (seg.uncertain && !seg.userLocked);
-      if (!allowPopup) {
-        continue;
-      }
-
-      const charOffsetInSeg = Math.max(0, relCaret - matchedSpan.start);
-      const slot = this.decoder.getSlotMachineCandidatesForClause(
-        clause.segments,
-        matchedSpan.index,
-        charOffsetInSeg
-      );
-
-      if (slot.options.length <= 1) {
-        continue;
-      }
-
-      // If already open on the exact same clause, segment, AND character offset, just reposition
-      if (
-        this.previewSession &&
-        this.previewSession.clause === clause &&
-        this.previewSession.targetSegIndex === matchedSpan.index &&
-        this.previewSession.targetCharOffset === charOffsetInSeg &&
-        this.reselectBar.isVisible()
-      ) {
-        this.repositionReselectDrum(el);
+    // Two-pass boundary precedence across ALL eligible clauses:
+    // Pass 1: character/word immediately before caret (relCaret > sp.start && relCaret <= sp.end)
+    for (const { clause, relCaret } of eligible) {
+      if (this.tryMatchClauseForReselect(clause, relCaret, pos.caretOffset, host, opts, true)) {
         return true;
       }
+    }
 
-      const centerOpt = slot.options[slot.centerIndex];
-      const runStartSpan = clause.spans[centerOpt.startSegIndex] ?? matchedSpan;
-      const runEndSpan = clause.spans[centerOpt.endSegIndex] ?? matchedSpan;
-      const hlRelStart =
-        runStartSpan.start + (centerOpt.highlightRangeInReplacement?.start ?? 0);
-      const hlRelEnd =
-        runStartSpan.start +
-        (centerOpt.highlightRangeInReplacement?.end ?? centerOpt.replacementText.length);
+    // Pass 2: fallback only when Pass 1 matched nothing (relCaret === sp.start)
+    for (const { clause, relCaret } of eligible) {
+      if (this.tryMatchClauseForReselect(clause, relCaret, pos.caretOffset, host, opts, false)) {
+        return true;
+      }
+    }
 
-      this.captureInitialLearningState(clause);
-
-      this.previewSession = {
-        clause,
-        targetSegIndex: matchedSpan.index,
-        targetCharOffset: charOffsetInSeg,
-        baseSegments: cloneSegments(clause.segments),
-        baseSpans: cloneSpans(clause.spans),
-        baseRenderedText: clause.renderedText,
-        baseRenderedLength: clause.renderedLength,
-        baseTrailingSpace: clause.trailingSpace,
-        options: slot.options,
-        centerIndex: slot.centerIndex,
-        previewIndex: slot.centerIndex,
-        dirty: false,
-        previewRelStart: runStartSpan.start,
-        previewRelEnd: runEndSpan.end,
-        highlightRelStart: hlRelStart,
-        highlightRelEnd: hlRelEnd,
-      };
-
-      const targetRect = getRangeClientRect(
-        el,
-        clause.anchorOffset + hlRelStart,
-        clause.anchorOffset + hlRelEnd
-      );
-
-      this.reselectBar.show({
-        element: el,
-        segment: seg,
-        options: slot.options,
-        selectedIndex: slot.centerIndex,
-        enCount: slot.enCount,
-        zhCount: slot.zhCount,
-        targetMode: slot.targetMode,
-        targetRaw: slot.targetRaw,
-        isMultiline: this.editorAdapter.isMultiline(el),
-        rect: targetRect,
-      });
-      this.logDebug(
-        'previewOpen',
-        `mode=${slot.targetMode} raw=${slot.targetRaw} caret=${pos.caretOffset} hl=${hlRelStart}..${hlRelEnd} opts=${slot.options.length}`
-      );
-      return true;
+    // Stateless DOM-backed fallback on explicit force trigger (pasted, pre-existing, or evicted text)
+    if (opts.force && !asyncPending) {
+      const synth = this.decoder.synthesizeClauseFromDom(pos.text, pos.caretOffset);
+      if (synth) {
+        const synthClause: ActiveClause = {
+          id: `clause_${++this.nextClauseSeq}`,
+          element: host,
+          blockElement: activeBlock,
+          anchorOffset: synth.anchorOffset,
+          renderedLength: synth.renderedText.length,
+          renderedText: synth.renderedText,
+          trailingSpace: false,
+          tokens: synth.tokens,
+          segments: synth.segments,
+          spans: synth.spans,
+          lockedChoices: new Map(),
+          ghostKey: '',
+          revision: 0,
+          aiOverrides: [],
+          lastKeystrokeAt: Date.now(),
+        };
+        if (
+          this.tryMatchClauseForReselect(synthClause, synth.relCaret, pos.caretOffset, host, opts, true) ||
+          this.tryMatchClauseForReselect(synthClause, synth.relCaret, pos.caretOffset, host, opts, false)
+        ) {
+          return true;
+        }
+      }
     }
 
     this.reselectBar.hide();
@@ -2293,7 +4891,15 @@ export class VoidInputController {
    * and schedules debounced final-state self-learning for the edited clause (only remembering the
    * user's LAST edit after auto-segmentation, and demoting any low-count accidental user words).
    */
+  /** Dismiss a passively auto-opened preview session without committing activeClause or clearing lastZhSyllableLandedAt. */
+  private dismissPassivePreviewSession(): void {
+    this.previewSession = null;
+    this.reselectBar.hide();
+    this.logDebug('previewDismiss', 'passive-backspace');
+  }
+
   private confirmPreviewSession(): void {
+    this.lastZhSyllableLandedAt = 0;
     const session = this.previewSession;
     this.previewSession = null;
     this.reselectBar.hide();
@@ -2308,12 +4914,27 @@ export class VoidInputController {
       if (chosenSeg) {
         chosenSeg.userLocked = true;
         chosenSeg.uncertain = false;
+        const rebuiltTokens = rebuildTokensFromSegments(session.clause.segments);
+        if (session.clause.trailingSpace) {
+          rebuiltTokens.push({ kind: 'space', raw: ' ' });
+        }
+        session.clause.tokens = rebuiltTokens;
         session.clause.lockedChoices.set(`${opt.startSegIndex}:${chosenSeg.raw}`, chosenSeg.text);
+        const ranges = computeSegmentStreamRanges(session.clause.tokens, session.clause.segments);
+        const chosenRange = ranges?.[opt.startSegIndex];
+        if (chosenRange && session.clause.aiOverrides.length > 0) {
+          session.clause.aiOverrides = removeOverlappingAiOverrides(
+            session.clause.aiOverrides,
+            chosenRange.rawStart,
+            chosenRange.rawEnd
+          );
+        }
         session.clause.revision += 1; // Drop any in-flight stale Layer 2 rescore for this clause
         this.scheduleClauseLearningFlush(session.clause);
       }
 
       this.pendingPatches.delete(session.clause);
+      this.recordClauseInHistory(session.clause);
 
       // CRITICAL: Commit the active clause immediately after a manual candidate confirmation so
       // subsequent keystrokes open a fresh clause at the caret instead of appending to `clause.tokens`
@@ -2323,7 +4944,6 @@ export class VoidInputController {
           clearTimeout(this.rescoreTimer);
           this.rescoreTimer = null;
         }
-        this.recordClauseInHistory(session.clause);
         this.activeClause = null;
         this.pendingEnglishSwitch = null;
       }
@@ -2335,6 +4955,10 @@ export class VoidInputController {
         `dirty=true kind=${opt.kind} raw=${opt.raw} caret=${postPos?.caretOffset ?? -1}`
       );
       this.updateHighlightsForElement(session.clause.element);
+      if (session.clause.segments.length > 1) {
+        const changedIds = new Set<string>(chosenSeg ? [chosenSeg.id] : []);
+        this.scheduleBoundedFollowUpPass2(session.clause, changedIds);
+      }
     } else {
       this.logDebug('previewConfirm', 'dirty=false');
     }

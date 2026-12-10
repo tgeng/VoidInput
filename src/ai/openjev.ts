@@ -1,15 +1,25 @@
-import { BILINGUAL_HOMOGRAPHS } from '../shared/constants';
+import {
+  AI_HYSTERESIS_MARGIN,
+  AI_HYSTERESIS_MIN_CONFIDENCE,
+  countRightNonPunctChars,
+  isBilingualHomographRaw,
+  isSettledAiSegment,
+} from '../shared/constants';
 import type {
+  RescoreConfirmation,
   RescorePatch,
   RescoreRequest,
   RescoreSegmentInput,
   RescoreSpanCandidate,
   RescoreSpanPatch,
+  SpanSegmentBreakdownItem,
 } from '../shared/types';
 import { getAmbiguousSegments } from './prompt';
 
-const MAX_OPENJEV_OPTIONS = 8;
-const MAX_OPENJEV_SLOTS = 10;
+export { isSettledAiSegment };
+
+const MAX_OPENJEV_OPTIONS = 16;
+const MAX_OPENJEV_SLOTS = 16;
 const MAX_STATE_SUMMARY_LEN = 200;
 const MAX_STATE_LEFT_LEN = 180;
 const MAX_STATE_CONTEXT_LEN = 360;
@@ -75,10 +85,10 @@ export interface OpenJevChoiceAnswer {
   probabilities?: Record<string, number>;
 }
 
-function cleanOptionsForSlot(seg: RescoreSegmentInput): string[] {
+export function cleanOptionsForSlot(seg: RescoreSegmentInput): string[] {
   const seen = new Set<string>();
   const rawLower = seg.raw.toLowerCase();
-  const isHomograph = Boolean(BILINGUAL_HOMOGRAPHS[rawLower]);
+  const isHomograph = isBilingualHomographRaw(seg.raw);
   const deduped: string[] = [];
 
   const isExactTypedEnglish =
@@ -156,7 +166,9 @@ export function getOpenJevTargetSlots(
   req: RescoreRequest,
   broadenToMultiAlt = false
 ): Array<{ seg: RescoreSegmentInput; index: number; options: string[] }> {
-  const uncertainIds = new Set(getAmbiguousSegments(req).map((s) => s.id));
+  const uncertainIds = new Set(
+    getAmbiguousSegments(req, { includeCasingOnlyEn: true }).map((s) => s.id)
+  );
   const candidates: Array<{
     seg: RescoreSegmentInput;
     index: number;
@@ -167,22 +179,26 @@ export function getOpenJevTargetSlots(
   for (let i = 0; i < req.segments.length; i++) {
     const seg = req.segments[i];
     if (seg.userLocked || seg.lang === 'punct' || seg.lang === 'raw') continue;
+    if (isSettledAiSegment(seg, i, req.segments.length, req.segments)) continue;
 
     const options = cleanOptionsForSlot(seg);
     if (options.length < 2) continue;
 
     const isUncertain = uncertainIds.has(seg.id);
-    const isHomograph = Boolean(BILINGUAL_HOMOGRAPHS[seg.raw.toLowerCase()]);
+    const isHomograph = isBilingualHomographRaw(seg.raw);
     // In OpenJev mode, also evaluate unlocked Chinese segments that have real homophone choices
     // (avoiding pure-English tokens that are already exact dictionary words unless uncertain/homograph).
     const isBroadCandidate =
       broadenToMultiAlt &&
       (seg.lang === 'zh' || isHomograph) &&
       options.some((o) => CJK_RE.test(o));
+    const isRevisableAiWithRightContext =
+      Boolean(seg.aiResolved) && i < req.segments.length - 1;
 
-    if (isUncertain || isHomograph || isBroadCandidate) {
+    if (isUncertain || isHomograph || isBroadCandidate || isRevisableAiWithRightContext) {
       // Priority: 0 = uncertain/homograph, 1 = 2-char zh phrase (often compositional), 2 = single-char zh, 3 = other
-      const priority =
+      // Defer already Pass-2-verified slots with right context behind unverified / newly-contexted slots.
+      const basePriority =
         isUncertain || isHomograph
           ? 0
           : seg.raw.length === 4
@@ -190,6 +206,17 @@ export function getOpenJevTargetSlots(
             : seg.raw.length === 2
               ? 2
               : 3;
+      const currentRightChars = countRightNonPunctChars(req.segments, i);
+      const prevRightChars =
+        seg.aiRightContextLen ?? (seg.aiHadRightContext ? currentRightChars : 0);
+      const hasRightGrowth =
+        currentRightChars > prevRightChars || (!seg.aiHadRightContext && currentRightChars > 0);
+      const priority =
+        seg.aiPass2Verified && seg.aiHadRightContext
+          ? hasRightGrowth
+            ? basePriority + 2
+            : basePriority + 4
+          : basePriority;
       candidates.push({ seg, index: i, options, priority });
     }
   }
@@ -261,7 +288,8 @@ export function buildOpenJevRequest(
 export function parseOpenJevResponse(
   rawJson: unknown,
   req: RescoreRequest,
-  minConfidence = 0.55
+  minConfidence = 0.55,
+  outConfirmations?: RescoreConfirmation[]
 ): RescorePatch[] | null {
   if (!rawJson || typeof rawJson !== 'object') return null;
 
@@ -271,17 +299,19 @@ export function parseOpenJevResponse(
     (obj.results && typeof obj.results === 'object' ? (obj.results as Record<string, unknown>) : null) ??
     obj;
 
-  const segById = new Map<string, RescoreSegmentInput>();
-  for (const seg of req.segments) {
-    segById.set(seg.id, seg);
+  const segById = new Map<string, { seg: RescoreSegmentInput; index: number }>();
+  for (let i = 0; i < req.segments.length; i++) {
+    const seg = req.segments[i];
+    segById.set(seg.id, { seg, index: i });
   }
 
   const patches: RescorePatch[] = [];
   let sawAnyValidAnswerObj = false;
 
   for (const [segId, rawAnswer] of Object.entries(answersMap)) {
-    const seg = segById.get(segId);
-    if (!seg) continue;
+    const entry = segById.get(segId);
+    if (!entry) continue;
+    const { seg, index: segIndex } = entry;
 
     let chosen: string | null = null;
     let confidence: number | undefined;
@@ -317,16 +347,70 @@ export function parseOpenJevResponse(
     if (!chosen) continue;
     if (seg.userLocked) continue; // NEVER overwrite user-locked words
     if (!seg.alternatives.includes(chosen)) continue; // 0% hallucination guard
-    if (chosen === seg.text) continue; // No-op
+    if (chosen === seg.text) {
+      if (outConfirmations) {
+        const topProb = confidence ?? currentProb ?? minConfidence;
+        outConfirmations.push({
+          segmentId: segId,
+          text: chosen,
+          confidence: Math.round(topProb * 1000) / 1000,
+        });
+      }
+      continue;
+    }
 
-    // Confidence gating: accept if calibrated posterior >= minConfidence, OR when choosing among
-    // 5-8 options and the winner beats Layer 1's current text by >= 2.5x with >= 0.40 posterior.
+    const currentRightChars = countRightNonPunctChars(req.segments, segIndex);
+    const prevRightChars =
+      seg.aiRightContextLen ?? (seg.aiHadRightContext ? currentRightChars : 0);
+    const hasRightGrowth =
+      currentRightChars > prevRightChars || (!seg.aiHadRightContext && currentRightChars > 0);
+
+    // Oscillation hysteresis: once a slot was Pass-2 verified, require stronger evidence to flip
+    // when right-hand context has not grown since the prior Pass-2 decision.
+    if (seg.aiPass2Verified === true) {
+      const hysteresisMin = Math.max(minConfidence, AI_HYSTERESIS_MIN_CONFIDENCE);
+      if (confidence === undefined) {
+        if (seg.aiHadRightContext && !hasRightGrowth) continue;
+      } else {
+        if (confidence < hysteresisMin) continue;
+        if (
+          seg.aiHadRightContext &&
+          !hasRightGrowth &&
+          confidence < Math.min(0.90, (seg.aiConfidence ?? 0.5) + AI_HYSTERESIS_MARGIN)
+        ) {
+          continue;
+        }
+      }
+    }
+
+    // Guard against replacing a verified multi-char dictionary phrase (e.g. "候选")
+    // with a non-dictionary compositional fake pair (e.g. "侯选", "后选") unless posterior >= 0.95.
+    const isNonDictFlipFromVerifiedPhrase =
+      seg.lang === 'zh' &&
+      [...seg.text].length >= 2 &&
+      seg.isDictPhrase === true &&
+      !(seg.dictPhrases?.includes(chosen));
+    if (isNonDictFlipFromVerifiedPhrase && (confidence ?? 0) < 0.95) {
+      continue;
+    }
+
+    const hasRightContext =
+      segIndex < req.segments.length - 1 &&
+      req.segments.slice(segIndex + 1).some((s) => s.lang !== 'raw' && s.text.trim().length > 0);
+    const effectiveMinConfidence = hasRightContext
+      ? minConfidence
+      : Math.max(minConfidence, 0.62);
+
+    // Confidence gating: accept if calibrated posterior >= effectiveMinConfidence, OR when choosing
+    // among multiple options the winner beats current text by >= 2.5x (>= 0.40 with right context,
+    // >= 0.50 without right context).
     const strongRelativeWin =
       confidence !== undefined &&
       currentProb !== undefined &&
-      confidence >= Math.min(minConfidence, 0.40) &&
+      currentProb > 0 &&
+      confidence >= (hasRightContext ? Math.min(minConfidence, 0.40) : 0.50) &&
       confidence >= currentProb * 2.5;
-    if (confidence !== undefined && confidence < minConfidence && !strongRelativeWin) {
+    if (confidence !== undefined && confidence < effectiveMinConfidence && !strongRelativeWin) {
       continue;
     }
 
@@ -344,6 +428,17 @@ export function parseOpenJevResponse(
   }
 
   return patches;
+}
+
+export function parseOpenJevResponseWithConfirmations(
+  rawJson: unknown,
+  req: RescoreRequest,
+  minConfidence = 0.55
+): { patches: RescorePatch[]; confirmations: RescoreConfirmation[] } | null {
+  const confirmations: RescoreConfirmation[] = [];
+  const patches = parseOpenJevResponse(rawJson, req, minConfidence, confirmations);
+  if (patches === null) return null;
+  return { patches, confirmations };
 }
 
 /**
@@ -423,6 +518,35 @@ export function buildOpenJevSpanRequest(
  * Parse Pass-1 OpenJev N-Best span responses with strict 0%-hallucination validation,
  * userLocked protection, and calibrated confidence / relative-lead gating.
  */
+function breaksVerifiedDictPhraseIntoNonDict(
+  curSegs: SpanSegmentBreakdownItem[] | undefined,
+  newSegs: SpanSegmentBreakdownItem[] | undefined
+): boolean {
+  if (!curSegs || !newSegs || curSegs.length === 0 || newSegs.length === 0) return false;
+  const newVerifiedRanges = new Set<string>();
+  let nOff = 0;
+  for (const ns of newSegs) {
+    const nLen = [...ns.text].length;
+    if (ns.isDictPhrase && nLen >= 2) {
+      newVerifiedRanges.add(`${nOff}:${nOff + nLen}`);
+    }
+    nOff += nLen;
+  }
+  let cOff = 0;
+  for (const cs of curSegs) {
+    const cLen = [...cs.text].length;
+    if (cs.isDictPhrase && cLen >= 2) {
+      const rangeKey = `${cOff}:${cOff + cLen}`;
+      const newTextSlice = newSegs.map((s) => s.text).join('').slice(cOff, cOff + cLen);
+      if (newTextSlice !== cs.text && !newVerifiedRanges.has(rangeKey)) {
+        return true;
+      }
+    }
+    cOff += cLen;
+  }
+  return false;
+}
+
 export function parseOpenJevSpanResponse(
   rawJson: unknown,
   req: RescoreRequest,
@@ -493,12 +617,26 @@ export function parseOpenJevSpanResponse(
     }
     if (anyLocked) continue;
 
+    const hasRightContext =
+      sp.endSegIndex < req.segments.length - 1 &&
+      req.segments.slice(sp.endSegIndex + 1).some((s) => s.lang !== 'raw' && s.text.trim().length > 0);
+    const breaksDictPhrase = breaksVerifiedDictPhraseIntoNonDict(
+      sp.alternativeSegments?.[sp.currentText],
+      sp.alternativeSegments?.[chosen]
+    );
+    const effectiveMinConfidence = breaksDictPhrase
+      ? Math.max(minConfidence, 0.80)
+      : hasRightContext
+        ? minConfidence
+        : Math.max(minConfidence, 0.62);
     const strongRelativeWin =
+      !breaksDictPhrase &&
       confidence !== undefined &&
       currentProb !== undefined &&
-      confidence >= Math.min(minConfidence, 0.40) &&
+      currentProb > 0 &&
+      confidence >= (hasRightContext ? Math.min(minConfidence, 0.40) : 0.50) &&
       confidence >= currentProb * 2.5;
-    if (confidence !== undefined && confidence < minConfidence && !strongRelativeWin) {
+    if (confidence !== undefined && confidence < effectiveMinConfidence && !strongRelativeWin) {
       continue;
     }
 
@@ -518,4 +656,148 @@ export function parseOpenJevSpanResponse(
   }
 
   return patches;
+}
+
+export function normalizeSpanPatchItems(
+  items: SpanSegmentBreakdownItem[]
+): SpanSegmentBreakdownItem[] {
+  const normalized: SpanSegmentBreakdownItem[] = [];
+  for (const item of items) {
+    const rawLower = item.raw.toLowerCase();
+    const chars = [...item.text];
+    if (
+      item.isDictPhrase === false &&
+      /^[a-z]{4}$/.test(rawLower) &&
+      chars.length === 2 &&
+      !/^[\x00-\x7F]+$/.test(item.text)
+    ) {
+      normalized.push({ raw: item.raw.slice(0, 2), text: chars[0] });
+      normalized.push({ raw: item.raw.slice(2, 4), text: chars[1] });
+    } else {
+      normalized.push(item);
+    }
+  }
+  return normalized;
+}
+
+/**
+ * Apply Pass-1 `spanPatches` to a `RescoreRequest` in-flight so Pass 2 per-slot
+ * evaluation can run immediately on the rewritten segments without waiting for
+ * another controller round-trip or idle window.
+ */
+export function applySpanPatchesToRequest(
+  req: RescoreRequest,
+  spanPatches: RescoreSpanPatch[]
+): {
+  nextReq: RescoreRequest;
+  hasRichAlternatives: boolean;
+  hasUnenrichedReplacement: boolean;
+  appliedSpans: RescoreSpanPatch[];
+} | null {
+  if (!spanPatches || spanPatches.length === 0) return null;
+  const nextSegments: RescoreSegmentInput[] = req.segments.map((s) => ({
+    ...s,
+    alternatives: [...s.alternatives],
+  }));
+  const sorted = [...spanPatches].sort((a, b) => b.startSegIndex - a.startSegIndex);
+  let lastTouchedStart = Infinity;
+  const appliedSpans: RescoreSpanPatch[] = [];
+  let hasRichAlternatives = false;
+  let hasUnenrichedReplacement = false;
+
+  for (const sp of sorted) {
+    if (
+      sp.startSegIndex < 0 ||
+      sp.endSegIndex >= nextSegments.length ||
+      sp.startSegIndex > sp.endSegIndex ||
+      sp.endSegIndex >= lastTouchedStart
+    ) {
+      continue;
+    }
+    let hasLocked = false;
+    let origRaw = '';
+    let origText = '';
+    for (let k = sp.startSegIndex; k <= sp.endSegIndex; k++) {
+      const seg = nextSegments[k];
+      if (seg.userLocked) {
+        hasLocked = true;
+        break;
+      }
+      origRaw += seg.raw;
+      origText += seg.text;
+    }
+    if (hasLocked || !sp.newText || sp.newText === origText) continue;
+
+    const validBreakdown =
+      Array.isArray(sp.newSegments) &&
+      sp.newSegments.length > 0 &&
+      sp.newSegments.map((s) => s.text).join('') === sp.newText &&
+      sp.newSegments.map((s) => s.raw).join('').toLowerCase() === origRaw.toLowerCase();
+
+    const rawItems: SpanSegmentBreakdownItem[] = validBreakdown
+      ? sp.newSegments!
+      : [{ raw: origRaw, text: sp.newText }];
+    const items = normalizeSpanPatchItems(rawItems);
+    if (items.length !== rawItems.length) {
+      hasUnenrichedReplacement = true;
+    }
+    const replacementSegs: RescoreSegmentInput[] = items.map((item) => {
+      const hasPreAttachedAlts =
+        Array.isArray(item.alternatives) && item.alternatives.length > 0;
+      if (!hasPreAttachedAlts) {
+        hasUnenrichedReplacement = true;
+      }
+      const alts = hasPreAttachedAlts
+        ? Array.from(new Set([item.text, ...item.alternatives!]))
+        : [item.text];
+      if (alts.length > 1) hasRichAlternatives = true;
+      return {
+        id: 'tmp',
+        raw: item.raw,
+        text: item.text,
+        alternatives: alts,
+        uncertain: alts.length > 1,
+        userLocked: false,
+        lang: /^[\x00-\x7F]+$/.test(item.text) ? 'en' : 'zh',
+        aiResolved: true,
+        aiPass2Verified: false,
+        aiConfidence: sp.confidence,
+        aiHadRightContext: false,
+        ...(item.isDictPhrase !== undefined ? { isDictPhrase: item.isDictPhrase } : {}),
+        ...(item.dictPhrases && item.dictPhrases.length > 0
+          ? { dictPhrases: item.dictPhrases }
+          : {}),
+      };
+    });
+
+    nextSegments.splice(
+      sp.startSegIndex,
+      sp.endSegIndex - sp.startSegIndex + 1,
+      ...replacementSegs
+    );
+    lastTouchedStart = sp.startSegIndex;
+    appliedSpans.push(sp);
+  }
+
+  if (appliedSpans.length === 0) return null;
+
+  for (let i = 0; i < nextSegments.length; i++) {
+    nextSegments[i].id = `seg-${i}`;
+    if (nextSegments[i].aiResolved && !nextSegments[i].aiPass2Verified) {
+      const rightLen = countRightNonPunctChars(nextSegments, i);
+      nextSegments[i].aiHadRightContext = rightLen > 0;
+      nextSegments[i].aiRightContextLen = rightLen;
+    }
+  }
+
+  return {
+    nextReq: {
+      ...req,
+      segments: nextSegments,
+      skipSpanResegment: true,
+    },
+    hasRichAlternatives,
+    hasUnenrichedReplacement,
+    appliedSpans: appliedSpans.reverse(),
+  };
 }

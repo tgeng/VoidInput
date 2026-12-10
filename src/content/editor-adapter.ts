@@ -13,6 +13,16 @@ interface DomPosition {
   offset: number;
 }
 
+export type ContentUnit =
+  | { kind: 'text'; node: Text; length: number }
+  | { kind: 'br'; node: HTMLBRElement; length: 1 };
+
+interface UnitsAndCaret {
+  units: ContentUnit[];
+  text: string;
+  caretOffset: number;
+}
+
 interface HighlightRegistryLike {
   set(name: string, highlight: unknown): void;
   delete(name: string): boolean;
@@ -115,134 +125,514 @@ function shouldSkipSubtree(node: Node): boolean {
   if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') {
     return true;
   }
+  if (el.hasAttribute('data-voidinput-ui')) {
+    return true;
+  }
   if (el.getAttribute('contenteditable')?.toLowerCase() === 'false') {
     return true;
   }
   return false;
 }
 
-function collectTextNodes(container: HTMLElement): Text[] {
-  const result: Text[] = [];
-  const visit = (node: Node): void => {
-    if (node.nodeType === 3) {
-      result.push(node as Text);
-      return;
-    }
-    if (node !== container && shouldSkipSubtree(node)) {
-      return;
-    }
-    const children = node.childNodes;
-    for (let i = 0; i < children.length; i++) {
-      visit(children[i]);
-    }
-  };
-  visit(container);
-  return result;
+function getNodeIndex(node: Node): number {
+  const parent = node.parentNode;
+  if (!parent) return 0;
+  const children = parent.childNodes;
+  for (let i = 0; i < children.length; i++) {
+    if (children[i] === node) return i;
+  }
+  return 0;
 }
 
-function getActiveBlockContainer(host: HTMLElement, anchorNode: Node | null): HTMLElement {
+function isBlockElement(node: Node | null): node is HTMLElement {
+  return Boolean(
+    node && node.nodeType === 1 && BLOCK_TAGS.has((node as Element).tagName.toUpperCase())
+  );
+}
+
+interface ResolvedBlockAnchor {
+  block: HTMLElement;
+  localAnchor: Node | null;
+  localOffset: number;
+}
+
+function resolveBlockAndAnchor(
+  host: HTMLElement,
+  anchorNode: Node | null,
+  anchorOffset?: number
+): ResolvedBlockAnchor {
   if (!anchorNode || (anchorNode !== host && !host.contains(anchorNode))) {
-    return host;
+    let hasDirectInline = false;
+    let firstBlock: HTMLElement | null = null;
+    for (let i = 0; i < host.childNodes.length; i++) {
+      const child = host.childNodes[i];
+      if (shouldSkipSubtree(child)) continue;
+      if (isBlockElement(child)) {
+        if (!firstBlock) firstBlock = child;
+      } else if (child.nodeType === 1 || (child.nodeType === 3 && (child as Text).length > 0)) {
+        hasDirectInline = true;
+        break;
+      }
+    }
+    return {
+      block: !hasDirectInline && firstBlock ? firstBlock : host,
+      localAnchor: null,
+      localOffset: 0,
+    };
   }
+
+  if (anchorNode === host && anchorOffset !== undefined) {
+    const children = host.childNodes;
+    if (anchorOffset < children.length) {
+      const childAt = children[anchorOffset];
+      const prevChild = anchorOffset > 0 ? children[anchorOffset - 1] : null;
+      if (isBlockElement(childAt) && (!prevChild || isBlockElement(prevChild))) {
+        return { block: childAt, localAnchor: childAt, localOffset: 0 };
+      }
+    } else if (anchorOffset === children.length && anchorOffset > 0) {
+      const prevChild = children[anchorOffset - 1];
+      if (isBlockElement(prevChild)) {
+        return {
+          block: prevChild,
+          localAnchor: prevChild,
+          localOffset: prevChild.childNodes.length,
+        };
+      }
+    }
+    return { block: host, localAnchor: host, localOffset: anchorOffset };
+  }
+
   let cur: HTMLElement | null =
     anchorNode.nodeType === 1 ? (anchorNode as HTMLElement) : anchorNode.parentElement;
   while (cur && cur !== host) {
     if (BLOCK_TAGS.has(cur.tagName.toUpperCase())) {
-      return cur;
+      return { block: cur, localAnchor: anchorNode, localOffset: anchorOffset ?? 0 };
     }
     cur = cur.parentElement;
   }
-  return host;
+  return { block: host, localAnchor: anchorNode, localOffset: anchorOffset ?? 0 };
 }
 
-function getFlatOffset(container: HTMLElement, targetNode: Node, targetOffset: number): number {
-  let total = 0;
-  let found = false;
+interface PendingAsyncFlushInfo {
+  block: HTMLElement;
+  beforeText: string;
+  expectedText: string;
+}
 
-  const accumulateAll = (node: Node): void => {
-    if (node.nodeType === 3) {
-      total += (node as Text).length;
-      return;
-    }
-    if (node !== container && shouldSkipSubtree(node)) {
-      return;
-    }
-    const children = node.childNodes;
-    for (let i = 0; i < children.length; i++) {
-      accumulateAll(children[i]);
-    }
-  };
+const hostEditGen = new WeakMap<HTMLElement, number>();
+const hostAsyncFlushPending = new WeakMap<HTMLElement, number>();
+const hostFrameworkMicrotaskPending = new WeakMap<HTMLElement, number>();
+const hostExpectedAsyncText = new WeakMap<HTMLElement, PendingAsyncFlushInfo>();
+const hostPendingOutsideRestore = new WeakMap<HTMLElement, () => void>();
+let nextFrameworkMicrotaskToken = 0;
 
-  const visit = (node: Node): void => {
-    if (found) {
-      return;
+function bumpHostEditGen(host: HTMLElement): number {
+  const next = (hostEditGen.get(host) ?? 0) + 1;
+  hostEditGen.set(host, next);
+  hostAsyncFlushPending.delete(host);
+  hostExpectedAsyncText.delete(host);
+  hostPendingOutsideRestore.delete(host);
+  return next;
+}
+
+function matchesBlockText(block: HTMLElement, targetText: string, host: HTMLElement): boolean {
+  const plain = collectContentUnitsWithCaret(block, null, 0, false, host).text;
+  if (plain === targetText) return true;
+  if (targetText.length > plain.length) {
+    return collectContentUnitsWithCaret(block, null, 0, true, host).text === targetText;
+  }
+  return false;
+}
+
+function findMisplacedInsertionOffset(
+  beforeText: string,
+  diffReplacement: string,
+  diffStart: number,
+  diffEnd: number,
+  actualText: string,
+  preferredOffset: number
+): number {
+  if (!diffReplacement || actualText.length !== beforeText.length + diffReplacement.length) {
+    return -1;
+  }
+  let bestIdx = -1;
+  let bestDist = Infinity;
+  let from = 0;
+  while (from <= beforeText.length) {
+    const idx = actualText.indexOf(diffReplacement, from);
+    if (idx === -1) break;
+    if (
+      idx !== diffStart &&
+      (idx >= diffEnd || idx + diffReplacement.length <= diffStart) &&
+      idx <= beforeText.length &&
+      beforeText.slice(0, idx) + diffReplacement + beforeText.slice(idx) === actualText
+    ) {
+      const dist = Math.abs(idx - preferredOffset);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = idx;
+      }
     }
-    if (node === targetNode) {
-      if (node.nodeType === 3) {
-        total += Math.max(0, Math.min(targetOffset, (node as Text).length));
+    from = idx + 1;
+  }
+  return bestIdx;
+}
+
+function getSelectionInHost(
+  host: HTMLElement,
+  sel: Selection | null
+): { anchorNode: Node; anchorOffset: number } | null {
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (range.startContainer !== host && !host.contains(range.startContainer)) {
+    return null;
+  }
+  return { anchorNode: range.startContainer, anchorOffset: range.startOffset };
+}
+
+function resolveTargetBlockAnchor(
+  host: HTMLElement,
+  sel: Selection | null,
+  targetBlock: HTMLElement
+): { localAnchor: Node | null; localOffset: number } {
+  const selPos = getSelectionInHost(host, sel);
+  if (!selPos) {
+    return { localAnchor: null, localOffset: 0 };
+  }
+  const resolved = resolveBlockAndAnchor(host, selPos.anchorNode, selPos.anchorOffset);
+  if (resolved.block === targetBlock) {
+    return { localAnchor: resolved.localAnchor, localOffset: resolved.localOffset };
+  }
+  return { localAnchor: null, localOffset: 0 };
+}
+
+function resolveBlockContext(
+  host: HTMLElement,
+  sel: Selection | null,
+  targetBlock?: HTMLElement | null
+): ResolvedBlockAnchor {
+  if (
+    targetBlock &&
+    targetBlock.isConnected &&
+    (targetBlock === host || host.contains(targetBlock))
+  ) {
+    const { localAnchor, localOffset } = resolveTargetBlockAnchor(host, sel, targetBlock);
+    return { block: targetBlock, localAnchor, localOffset };
+  }
+  const selPos = getSelectionInHost(host, sel);
+  return resolveBlockAndAnchor(host, selPos?.anchorNode ?? null, selPos?.anchorOffset);
+}
+
+function getActiveBlockContainer(
+  host: HTMLElement,
+  anchorNode: Node | null,
+  anchorOffset?: number
+): HTMLElement {
+  return resolveBlockAndAnchor(host, anchorNode, anchorOffset).block;
+}
+
+function collectContentUnitsWithCaret(
+  block: HTMLElement,
+  localAnchor: Node | null,
+  localOffset: number,
+  includeTrailingBr = false,
+  hostElement?: HTMLElement
+): UnitsAndCaret {
+  const units: ContentUnit[] = [];
+  let rawText = '';
+  let totalLen = 0;
+  let caretOffset: number | null = null;
+  let lastBrUnitIndex = -1;
+  let caretLenAtLastBrEnd = -1;
+
+  const isHostRunIsolation = Boolean(hostElement && block === hostElement);
+  let childStart = 0;
+  let childEnd = block.childNodes.length;
+
+  if (isHostRunIsolation && block.childNodes.length > 0) {
+    let activeTopIdx = -1;
+    if (localAnchor) {
+      if (localAnchor === block) {
+        if (
+          localOffset < block.childNodes.length &&
+          !isBlockElement(block.childNodes[localOffset])
+        ) {
+          activeTopIdx = localOffset;
+        } else if (
+          localOffset > 0 &&
+          !isBlockElement(block.childNodes[localOffset - 1])
+        ) {
+          activeTopIdx = localOffset - 1;
+        }
       } else {
-        const children = node.childNodes;
-        const limit = Math.max(0, Math.min(targetOffset, children.length));
-        for (let i = 0; i < limit; i++) {
-          accumulateAll(children[i]);
+        let top: Node | null = localAnchor;
+        while (top && top.parentNode !== block) {
+          top = top.parentNode;
+        }
+        if (top) {
+          activeTopIdx = getNodeIndex(top);
         }
       }
-      found = true;
-      return;
     }
-    if (node.nodeType === 3) {
-      total += (node as Text).length;
-      return;
-    }
-    if (node !== container && shouldSkipSubtree(node)) {
-      return;
-    }
-    const children = node.childNodes;
-    for (let i = 0; i < children.length; i++) {
-      visit(children[i]);
-      if (found) {
-        return;
+
+    if (activeTopIdx >= 0) {
+      childStart = activeTopIdx;
+      while (childStart > 0 && !isBlockElement(block.childNodes[childStart - 1])) {
+        childStart--;
       }
+      childEnd = activeTopIdx + 1;
+      while (childEnd < block.childNodes.length && !isBlockElement(block.childNodes[childEnd])) {
+        childEnd++;
+      }
+    } else if (localAnchor === null) {
+      const hasDirectInline = Array.from(block.childNodes).some(
+        (c) =>
+          !isBlockElement(c) &&
+          (c.nodeType === 1 || (c.nodeType === 3 && (c as Text).length > 0))
+      );
+      if (hasDirectInline) {
+        while (childStart < childEnd && isBlockElement(block.childNodes[childStart])) {
+          childStart++;
+        }
+        let scan = childStart;
+        while (scan < childEnd && !isBlockElement(block.childNodes[scan])) {
+          scan++;
+        }
+        childEnd = scan;
+      }
+    }
+  }
+
+  const visit = (node: Node): void => {
+    if (node.nodeType === 3) {
+      const tn = node as Text;
+      if (node === localAnchor && caretOffset === null) {
+        caretOffset = totalLen + Math.max(0, Math.min(localOffset, tn.length));
+      }
+      units.push({ kind: 'text', node: tn, length: tn.length });
+      rawText += tn.data;
+      totalLen += tn.length;
+      return;
+    }
+
+    if (node !== block && shouldSkipSubtree(node)) {
+      return;
+    }
+    if (isHostRunIsolation && node !== block && isBlockElement(node)) {
+      return;
+    }
+
+    if (node.nodeType === 1 && (node as Element).tagName.toUpperCase() === 'BR') {
+      const br = node as HTMLBRElement;
+      if (node === localAnchor && caretOffset === null && localOffset <= 0) {
+        caretOffset = totalLen;
+      }
+      units.push({ kind: 'br', node: br, length: 1 });
+      rawText += '\n';
+      totalLen += 1;
+      lastBrUnitIndex = units.length - 1;
+      caretLenAtLastBrEnd = totalLen;
+      if (node === localAnchor && caretOffset === null && localOffset > 0) {
+        caretOffset = totalLen;
+      }
+      return;
+    }
+
+    const children = node.childNodes;
+    const isTargetParent = node === localAnchor && caretOffset === null;
+    const clampedTargetOffset = isTargetParent
+      ? Math.max(0, Math.min(localOffset, children.length))
+      : -1;
+
+    for (let i = 0; i < children.length; i++) {
+      if (isTargetParent && i === clampedTargetOffset && caretOffset === null) {
+        caretOffset = totalLen;
+      }
+      visit(children[i]);
+    }
+    if (isTargetParent && clampedTargetOffset === children.length && caretOffset === null) {
+      caretOffset = totalLen;
     }
   };
 
-  visit(container);
+  const isBlockTarget = block === localAnchor && caretOffset === null;
+  const clampedBlockOffset = isBlockTarget
+    ? Math.max(0, Math.min(localOffset, block.childNodes.length))
+    : -1;
+
+  for (let i = childStart; i < childEnd; i++) {
+    if (isBlockTarget && i === clampedBlockOffset && caretOffset === null) {
+      caretOffset = totalLen;
+    }
+    visit(block.childNodes[i]);
+  }
+  if (isBlockTarget && clampedBlockOffset >= childEnd && caretOffset === null) {
+    caretOffset = totalLen;
+  }
+
+  if (!includeTrailingBr && lastBrUnitIndex >= 0) {
+    let onlyEmptyTextAfter = true;
+    for (let i = lastBrUnitIndex + 1; i < units.length; i++) {
+      const u = units[i];
+      if (u.kind === 'br' || (u.kind === 'text' && u.length > 0)) {
+        onlyEmptyTextAfter = false;
+        break;
+      }
+    }
+    if (onlyEmptyTextAfter) {
+      const hasAnyText = units.some((u) => u.kind === 'text' && u.length > 0);
+      const hasEarlierBr = units.some((u, idx) => idx < lastBrUnitIndex && u.kind === 'br');
+      const isLoneEmptyBlockBr = !hasAnyText && !hasEarlierBr;
+      const caretExplicitlyAfterBr =
+        caretOffset !== null && caretOffset >= caretLenAtLastBrEnd;
+      if (!caretExplicitlyAfterBr || isLoneEmptyBlockBr) {
+        units.splice(lastBrUnitIndex, 1);
+        let trimmedRaw = '';
+        for (const u of units) {
+          trimmedRaw += u.kind === 'br' ? '\n' : u.node.data;
+        }
+        rawText = trimmedRaw;
+        totalLen = rawText.length;
+        if (caretOffset !== null && caretOffset > totalLen) {
+          caretOffset = totalLen;
+        }
+      }
+    }
+  }
+
+  return {
+    units,
+    text: normalizeNbsp(rawText),
+    caretOffset: caretOffset ?? totalLen,
+  };
+}
+
+function sumUnitLengths(units: ContentUnit[]): number {
+  let total = 0;
+  for (const u of units) {
+    total += u.length;
+  }
   return total;
 }
 
 function resolveOffsetPosition(
-  textNodes: Text[],
+  units: ContentUnit[],
   container: HTMLElement,
   targetOffset: number,
   preferNextAtBoundary: boolean
 ): DomPosition {
-  if (textNodes.length === 0) {
+  if (units.length === 0) {
     return { node: container, offset: 0 };
   }
 
   let totalLen = 0;
-  for (const tn of textNodes) {
-    totalLen += tn.length;
+  let lastNonEmptyIdx = -1;
+  for (let i = 0; i < units.length; i++) {
+    totalLen += units[i].length;
+    if (units[i].length > 0) {
+      lastNonEmptyIdx = i;
+    }
   }
-  const clamped = Math.max(0, Math.min(targetOffset, totalLen));
+  if (lastNonEmptyIdx === -1) {
+    return {
+      node: units[0].kind === 'text' ? units[0].node : container,
+      offset: 0,
+    };
+  }
 
+  const clamped = Math.max(0, Math.min(targetOffset, totalLen));
   let acc = 0;
-  for (let i = 0; i < textNodes.length; i++) {
-    const tn = textNodes[i];
-    const len = tn.length;
-    const isLast = i === textNodes.length - 1;
-    if (preferNextAtBoundary) {
-      if (clamped < acc + len || (isLast && clamped <= acc + len)) {
-        return { node: tn, offset: Math.max(0, clamped - acc) };
+
+  for (let i = 0; i < units.length; i++) {
+    const u = units[i];
+    const len = u.length;
+    if (len === 0) {
+      continue;
+    }
+    const isLast = i === lastNonEmptyIdx;
+
+    if (u.kind === 'text') {
+      if (preferNextAtBoundary) {
+        if (clamped < acc + len || (isLast && clamped <= acc + len)) {
+          return { node: u.node, offset: Math.max(0, clamped - acc) };
+        }
+      } else if (clamped <= acc + len) {
+        return { node: u.node, offset: Math.max(0, clamped - acc) };
       }
-    } else if (clamped <= acc + len) {
-      return { node: tn, offset: Math.max(0, clamped - acc) };
+    } else {
+      const parent = u.node.parentNode ?? container;
+      const brIdx = getNodeIndex(u.node);
+      if (clamped === acc) {
+        if (preferNextAtBoundary || isLast || acc === 0) {
+          return { node: parent, offset: brIdx };
+        }
+      }
+      if (preferNextAtBoundary) {
+        if (clamped < acc + len) {
+          return { node: parent, offset: brIdx };
+        }
+        if (isLast && clamped <= acc + len) {
+          return { node: parent, offset: brIdx + 1 };
+        }
+      } else if (clamped <= acc + len) {
+        return { node: parent, offset: clamped > acc ? brIdx + 1 : brIdx };
+      }
     }
     acc += len;
   }
 
-  const last = textNodes[textNodes.length - 1];
-  return { node: last, offset: last.length };
+  const last = units[lastNonEmptyIdx];
+  if (last.kind === 'text') {
+    return { node: last.node, offset: last.length };
+  }
+  return {
+    node: last.node.parentNode ?? container,
+    offset: getNodeIndex(last.node) + 1,
+  };
+}
+
+export function resolveContentEditableDomRange(
+  el: HTMLElement,
+  startOffset: number,
+  endOffset: number,
+  targetBlock?: HTMLElement | null
+): Range | null {
+  if (!isContentEditableElement(el)) {
+    return null;
+  }
+  const doc = el.ownerDocument;
+  if (!doc) {
+    return null;
+  }
+
+  const host = getContentEditableHost(el) ?? el;
+  const sel = doc.getSelection?.() ?? doc.defaultView?.getSelection?.() ?? null;
+  const { block, localAnchor, localOffset } = resolveBlockContext(host, sel, targetBlock);
+
+  const { units } = collectContentUnitsWithCaret(
+    block,
+    localAnchor,
+    localOffset,
+    false,
+    host
+  );
+  const totalLen = sumUnitLengths(units);
+  if (totalLen === 0) {
+    return null;
+  }
+
+  const start = Math.max(0, Math.min(startOffset, totalLen));
+  const end = Math.max(start, Math.min(endOffset, totalLen));
+  if (end <= start) {
+    return null;
+  }
+
+  const startPos = resolveOffsetPosition(units, block, start, true);
+  const endPos = resolveOffsetPosition(units, block, end, false);
+  const domRange = doc.createRange();
+  domRange.setStart(startPos.node, startPos.offset);
+  domRange.setEnd(endPos.node, endPos.offset);
+  return domRange;
 }
 
 function isInputOrTextarea(
@@ -252,7 +642,11 @@ function isInputOrTextarea(
   return tag === 'INPUT' || tag === 'TEXTAREA';
 }
 
-function dispatchSafeInputEvent(target: HTMLElement, data: string): void {
+function dispatchSafeInputEvent(
+  target: HTMLElement,
+  data: string,
+  inputType: 'insertText' | 'deleteContentBackward' = 'insertText'
+): void {
   const win = target.ownerDocument?.defaultView;
   const InputEventCtor = win?.InputEvent ?? (typeof InputEvent !== 'undefined' ? InputEvent : undefined);
   if (typeof InputEventCtor === 'function') {
@@ -261,8 +655,8 @@ function dispatchSafeInputEvent(target: HTMLElement, data: string): void {
         new InputEventCtor('input', {
           bubbles: true,
           cancelable: false,
-          inputType: 'insertText',
-          data,
+          inputType,
+          ...(inputType === 'deleteContentBackward' ? {} : { data }),
         })
       );
       return;
@@ -339,6 +733,62 @@ export class EditorAdapter {
     return isContentEditableElement(el);
   }
 
+  static getHostElement(el: HTMLElement): HTMLElement {
+    if (isInputOrTextarea(el)) {
+      return el;
+    }
+    return getContentEditableHost(el) ?? el;
+  }
+
+  static getActiveBlock(el: HTMLElement): HTMLElement | null {
+    if (isInputOrTextarea(el) || !isContentEditableElement(el)) {
+      return null;
+    }
+    const doc = el.ownerDocument;
+    const host = getContentEditableHost(el) ?? el;
+    const sel = doc?.getSelection?.() ?? doc?.defaultView?.getSelection?.() ?? null;
+    if (sel && sel.rangeCount > 0) {
+      const range = sel.getRangeAt(0);
+      if (range.startContainer === host || host.contains(range.startContainer)) {
+        const useFocus =
+          !sel.isCollapsed &&
+          sel.focusNode &&
+          (sel.focusNode === host || host.contains(sel.focusNode));
+        const anchorNode = useFocus ? sel.focusNode! : range.startContainer;
+        const anchorOffset = useFocus ? sel.focusOffset : range.startOffset;
+        return getActiveBlockContainer(host, anchorNode, anchorOffset);
+      }
+    }
+    return getActiveBlockContainer(host, el, 0);
+  }
+
+  static getBlockText(el: HTMLElement, targetBlock?: HTMLElement | null): string | null {
+    if (!EditorAdapter.isEditableElement(el)) {
+      return null;
+    }
+    if (isInputOrTextarea(el)) {
+      return el.value ?? '';
+    }
+    const host = getContentEditableHost(el) ?? el;
+    const block =
+      targetBlock &&
+      targetBlock.isConnected &&
+      (targetBlock === host || host.contains(targetBlock))
+        ? targetBlock
+        : EditorAdapter.getActiveBlock(el) ?? host;
+    const doc = el.ownerDocument;
+    const sel = doc?.getSelection?.() ?? doc?.defaultView?.getSelection?.() ?? null;
+    const { localAnchor, localOffset } = resolveTargetBlockAnchor(host, sel, block);
+    const collected = collectContentUnitsWithCaret(
+      block,
+      localAnchor,
+      localOffset,
+      false,
+      host
+    );
+    return collected.text;
+  }
+
   static getTextAndCaret(el: HTMLElement): TextAndCaret | null {
     if (!EditorAdapter.isEditableElement(el)) {
       return null;
@@ -358,27 +808,56 @@ export class EditorAdapter {
     if (sel && sel.rangeCount > 0) {
       const range = sel.getRangeAt(0);
       if (range.startContainer === host || host.contains(range.startContainer)) {
-        const block = getActiveBlockContainer(host, range.startContainer);
-        const textNodes = collectTextNodes(block);
-        const text = normalizeNbsp(textNodes.map((n) => n.data).join(''));
         const useFocus =
           !sel.isCollapsed &&
           sel.focusNode &&
-          (sel.focusNode === block || block.contains(sel.focusNode));
+          (sel.focusNode === host || host.contains(sel.focusNode));
         const anchorNode = useFocus ? sel.focusNode! : range.startContainer;
         const anchorOffset = useFocus ? sel.focusOffset : range.startOffset;
-        const caretOffset = getFlatOffset(block, anchorNode, anchorOffset);
-        return { text, caretOffset };
+        const resolved = resolveBlockAndAnchor(host, anchorNode, anchorOffset);
+        const collected = collectContentUnitsWithCaret(
+          resolved.block,
+          resolved.localAnchor,
+          resolved.localOffset,
+          false,
+          host
+        );
+        return { text: collected.text, caretOffset: collected.caretOffset };
       }
     }
 
     if (doc?.activeElement === host || host.contains(doc?.activeElement ?? null)) {
-      const textNodes = collectTextNodes(host);
-      const text = normalizeNbsp(textNodes.map((n) => n.data).join(''));
-      return { text, caretOffset: text.length };
+      const resolved = resolveBlockAndAnchor(host, doc?.activeElement ?? host, 0);
+      const collected = collectContentUnitsWithCaret(
+        resolved.block,
+        null,
+        0,
+        false,
+        host
+      );
+      return { text: collected.text, caretOffset: collected.text.length };
     }
 
     return null;
+  }
+
+  static isAsyncFlushPending(el: HTMLElement): boolean {
+    const host = isInputOrTextarea(el) ? el : getContentEditableHost(el) ?? el;
+    const pendingGen = hostAsyncFlushPending.get(host);
+    return pendingGen !== undefined && pendingGen === hostEditGen.get(host);
+  }
+
+  static isFrameworkMicrotaskPending(el: HTMLElement): boolean {
+    const host = isInputOrTextarea(el) ? el : getContentEditableHost(el) ?? el;
+    return hostFrameworkMicrotaskPending.has(host);
+  }
+
+  static restorePendingOutsideSelection(el: HTMLElement): void {
+    const host = isInputOrTextarea(el) ? el : getContentEditableHost(el) ?? el;
+    const restoreFn = hostPendingOutsideRestore.get(host);
+    if (restoreFn) {
+      restoreFn();
+    }
   }
 
   static replaceRange(
@@ -386,7 +865,32 @@ export class EditorAdapter {
     start: number,
     end: number,
     replacement: string,
-    newCaretOffset?: number
+    newCaretOffset?: number,
+    targetBlock?: HTMLElement | null,
+    onAsyncFlushSettled?: () => void
+  ): boolean {
+    return EditorAdapter.replaceRangeInternal(
+      el,
+      start,
+      end,
+      replacement,
+      newCaretOffset,
+      targetBlock,
+      onAsyncFlushSettled
+    );
+  }
+
+  private static replaceRangeInternal(
+    el: HTMLElement,
+    start: number,
+    end: number,
+    replacement: string,
+    newCaretOffset?: number,
+    targetBlock?: HTMLElement | null,
+    onAsyncFlushSettled?: () => void,
+    allowMisplacedRecovery = true,
+    waitedAsyncGen?: number,
+    remainingQueueDefers = 4
   ): boolean {
     if (!EditorAdapter.isEditableElement(el)) {
       return false;
@@ -402,6 +906,7 @@ export class EditorAdapter {
         return false;
       }
 
+      const scheduledInputGen = bumpHostEditGen(el);
       if (doc.activeElement !== el) {
         el.focus?.({ preventScroll: true });
       }
@@ -485,6 +990,7 @@ export class EditorAdapter {
       if (isOutOfBandInputEdit && typeof queueMicrotask === 'function') {
         queueMicrotask(() => {
           if (
+            hostEditGen.get(el) === scheduledInputGen &&
             doc.activeElement === el &&
             el.value === expectedValue &&
             (el.selectionStart !== targetCaret || el.selectionEnd !== targetCaret)
@@ -505,21 +1011,99 @@ export class EditorAdapter {
     }
 
     const host = getContentEditableHost(el) ?? el;
+    if (targetBlock !== undefined && targetBlock !== null) {
+      if (!targetBlock.isConnected || (targetBlock !== host && !host.contains(targetBlock))) {
+        return false;
+      }
+    }
+
+    // Same-tick async flush queue: if a prior async framework edit has not flushed to the DOM
+    // yet, defer this edit onto a microtask so overlapping edits never collide or get dropped.
+    const prevGen = hostEditGen.get(host);
+    const pendingAsyncGen = hostAsyncFlushPending.get(host);
+    const pendingAsyncInfo = hostExpectedAsyncText.get(host);
+    if (
+      remainingQueueDefers > 0 &&
+      prevGen !== undefined &&
+      pendingAsyncGen === prevGen &&
+      pendingAsyncGen !== waitedAsyncGen &&
+      pendingAsyncInfo !== undefined &&
+      pendingAsyncInfo.block.isConnected &&
+      typeof queueMicrotask === 'function'
+    ) {
+      if (
+        !matchesBlockText(pendingAsyncInfo.block, pendingAsyncInfo.expectedText, host) &&
+        matchesBlockText(pendingAsyncInfo.block, pendingAsyncInfo.beforeText, host)
+      ) {
+        queueMicrotask(() => {
+          EditorAdapter.replaceRangeInternal(
+            el,
+            start,
+            end,
+            replacement,
+            newCaretOffset,
+            targetBlock,
+            onAsyncFlushSettled,
+            allowMisplacedRecovery,
+            pendingAsyncGen,
+            remainingQueueDefers - 1
+          );
+        });
+        return true;
+      }
+    }
+
+    const scheduledGen = bumpHostEditGen(host);
+
     if (doc.activeElement !== host && !host.contains(doc.activeElement)) {
       host.focus?.({ preventScroll: true });
     }
 
     const sel = doc.getSelection?.() ?? doc.defaultView?.getSelection?.() ?? null;
-    const activeAnchor =
-      sel &&
-      sel.rangeCount > 0 &&
-      (sel.getRangeAt(0).startContainer === host || host.contains(sel.getRangeAt(0).startContainer))
-        ? sel.getRangeAt(0).startContainer
+    const selPos = getSelectionInHost(host, sel);
+    const selResolvedBlock = selPos
+      ? resolveBlockAndAnchor(host, selPos.anchorNode, selPos.anchorOffset).block
+      : null;
+    const { block, localAnchor, localOffset } = resolveBlockContext(host, sel, targetBlock);
+
+    const hasExplicitDifferentTargetBlock =
+      targetBlock !== undefined &&
+      targetBlock !== null &&
+      selResolvedBlock !== null &&
+      selResolvedBlock !== block;
+    const selInsideTargetBlock = !hasExplicitDifferentTargetBlock;
+    const savedOutsideBlock = hasExplicitDifferentTargetBlock ? selResolvedBlock : null;
+    const savedOutsideBlockIndex =
+      savedOutsideBlock && savedOutsideBlock.parentElement === host
+        ? Array.prototype.indexOf.call(host.children, savedOutsideBlock)
+        : -1;
+    const savedOutsideCaretOffset =
+      hasExplicitDifferentTargetBlock && savedOutsideBlock && selPos
+        ? collectContentUnitsWithCaret(
+            savedOutsideBlock,
+            resolveBlockAndAnchor(host, selPos.anchorNode, selPos.anchorOffset).localAnchor,
+            resolveBlockAndAnchor(host, selPos.anchorNode, selPos.anchorOffset).localOffset,
+            false,
+            host
+          ).caretOffset
+        : 0;
+    const savedOutsideRange =
+      hasExplicitDifferentTargetBlock && sel && sel.rangeCount > 0
+        ? sel.getRangeAt(0).cloneRange()
         : null;
-    const block = getActiveBlockContainer(host, activeAnchor);
-    const textNodes = collectTextNodes(block);
+    const targetBlockIndex =
+      block.parentElement === host ? Array.prototype.indexOf.call(host.children, block) : -1;
+
+    const beforeCollected = collectContentUnitsWithCaret(
+      block,
+      localAnchor,
+      localOffset,
+      false,
+      host
+    );
+    const units = beforeCollected.units;
     // Normalize Chrome's NBSP (\u00A0) -> ASCII space so prefix/suffix diffs never break at English/CJK boundaries!
-    const beforeText = normalizeNbsp(textNodes.map((n) => n.data).join(''));
+    const beforeText = beforeCollected.text;
 
     const safeStart = Math.max(0, Math.min(start, beforeText.length));
     const safeEnd = Math.max(safeStart, Math.min(end, beforeText.length));
@@ -559,30 +1143,33 @@ export class EditorAdapter {
     );
 
     if (diffStart === diffEnd && diffReplacement.length === 0) {
-      if (sel) {
-        const curCaret =
-          sel.rangeCount > 0
-            ? getFlatOffset(block, sel.getRangeAt(0).startContainer, sel.getRangeAt(0).startOffset)
-            : -1;
-        if (!sel.isCollapsed || curCaret !== targetCaret) {
-          const caretPos = resolveOffsetPosition(textNodes, block, targetCaret, false);
+      if (sel && selInsideTargetBlock) {
+        const curCaret = beforeCollected.caretOffset;
+        if (
+          sel.rangeCount === 0 ||
+          localAnchor === null ||
+          !sel.isCollapsed ||
+          curCaret !== targetCaret
+        ) {
+          const caretPos = resolveOffsetPosition(units, block, targetCaret, false);
           const caretRange = doc.createRange();
           caretRange.setStart(caretPos.node, caretPos.offset);
           caretRange.collapse(true);
           sel.removeAllRanges();
           sel.addRange(caretRange);
+          doc.dispatchEvent(new Event('selectionchange'));
         }
       }
       return true;
     }
 
     const startPos = resolveOffsetPosition(
-      textNodes,
+      units,
       block,
       diffStart,
       diffStart < diffEnd
     );
-    const endPos = resolveOffsetPosition(textNodes, block, diffEnd, false);
+    const endPos = resolveOffsetPosition(units, block, diffEnd, false);
 
     const range = doc.createRange();
     range.setStart(startPos.node, startPos.offset);
@@ -592,61 +1179,288 @@ export class EditorAdapter {
     const alreadyCollapsedAtInsert =
       diffStart === diffEnd &&
       sel !== null &&
-      sel.isCollapsed &&
       sel.rangeCount > 0 &&
-      getFlatOffset(block, sel.getRangeAt(0).startContainer, sel.getRangeAt(0).startOffset) ===
-        diffStart;
+      sel.isCollapsed &&
+      selInsideTargetBlock &&
+      localAnchor !== null &&
+      beforeCollected.caretOffset === diffStart;
 
     if (sel && !alreadyCollapsedAtInsert) {
       sel.removeAllRanges();
       sel.addRange(range);
+      doc.dispatchEvent(new Event('selectionchange'));
     }
 
     let applied = false;
     let asyncFrameworkPending = false;
+    let synchronousMismatch = false;
     let liveBlock: HTMLElement = block;
-    if (typeof doc.execCommand === 'function') {
-      let beforeInputPrevented = false;
-      const onBeforeInputCheck = (ev: Event): void => {
-        if (ev.defaultPrevented) {
+    const isPureDelete = diffReplacement === '' && diffStart < diffEnd;
+    const beforeFullText = collectContentUnitsWithCaret(block, null, 0, true, host).text;
+
+    const measureDomResult = (): {
+      postBlock: HTMLElement;
+      afterText: string;
+      domUnchanged: boolean;
+    } => {
+      // Re-resolve active block if a rich editor (ProseMirror/Lexical/Quill/Slate) replaced the <p> node
+      let postBlock: HTMLElement;
+      let postLocalAnchor: Node | null;
+      let postLocalOffset: number;
+      if (block.isConnected) {
+        postBlock = block;
+        ({ localAnchor: postLocalAnchor, localOffset: postLocalOffset } =
+          resolveTargetBlockAnchor(host, sel, postBlock));
+      } else {
+        const postResolved = resolveBlockContext(host, sel);
+        postBlock = postResolved.block;
+        postLocalAnchor = postResolved.localAnchor;
+        postLocalOffset = postResolved.localOffset;
+      }
+      const afterCollected = collectContentUnitsWithCaret(
+        postBlock,
+        postLocalAnchor,
+        postLocalOffset,
+        false,
+        host
+      );
+      const afterWithTrailing =
+        expectedText.length > afterCollected.text.length &&
+        beforeFullText !== expectedText
+          ? collectContentUnitsWithCaret(postBlock, null, 0, true, host).text
+          : null;
+      const afterText =
+        afterCollected.text === expectedText
+          ? afterCollected.text
+          : afterWithTrailing === expectedText
+            ? expectedText
+            : afterCollected.text;
+      const domUnchanged =
+        !(hasExplicitDifferentTargetBlock && !block.isConnected) &&
+        (afterText === beforeText ||
+          (!(afterText === expectedText && beforeText !== expectedText) &&
+            postBlock === block &&
+            (afterWithTrailing ??
+              collectContentUnitsWithCaret(postBlock, null, 0, true, host).text) ===
+              beforeFullText));
+      return { postBlock, afterText, domUnchanged };
+    };
+
+    let beforeInputFired = false;
+    let beforeInputPrevented = false;
+    let inputFired = false;
+    let frameworkPendingMicrotask = false;
+    const onBeforeInputCapture = (ev: Event): void => {
+      beforeInputFired = true;
+      if (ev.defaultPrevented) {
+        beforeInputPrevented = true;
+      }
+    };
+    const onBeforeInputBubble = (ev: Event): void => {
+      if (ev.defaultPrevented) {
+        beforeInputPrevented = true;
+      }
+    };
+    const onInputCapture = (): void => {
+      inputFired = true;
+    };
+    const onInputBubble = (): void => {
+      inputFired = true;
+    };
+    const bubbleTarget: EventTarget = doc.defaultView ?? doc;
+    host.addEventListener('beforeinput', onBeforeInputCapture, true);
+    host.addEventListener('beforeinput', onBeforeInputBubble, false);
+    bubbleTarget.addEventListener('beforeinput', onBeforeInputBubble, false);
+    host.addEventListener('input', onInputCapture, true);
+    host.addEventListener('input', onInputBubble, false);
+    bubbleTarget.addEventListener('input', onInputBubble, false);
+
+    try {
+      const win = doc.defaultView;
+      const InputEventCtor =
+        win?.InputEvent ?? (typeof InputEvent === 'function' ? InputEvent : undefined);
+      let step1DomUnchanged = true;
+
+      // 1. Primary beforeinput-first dispatch: Chrome's doc.execCommand('insertText'/'delete')
+      //    does NOT emit `beforeinput`, so dispatching a single cancelable `beforeinput` directly
+      //    lets modern editors (Lexical/ProseMirror/Slate) handle text insertion and last-char
+      //    deletion cleanly without creating unkeyed DOM nodes or stale internal models.
+      if (typeof InputEventCtor === 'function') {
+        const StaticRangeCtor =
+          win?.StaticRange ?? (typeof StaticRange === 'function' ? StaticRange : undefined);
+        let targetRanges: StaticRange[] | undefined;
+        if (typeof StaticRangeCtor === 'function') {
+          try {
+            targetRanges = [new StaticRangeCtor(range)];
+          } catch {
+            targetRanges = undefined;
+          }
+        }
+        const rawTarget =
+          range.startContainer.nodeType === 1
+            ? range.startContainer
+            : range.startContainer.parentElement ?? host;
+        const eventTarget =
+          rawTarget === host || host.contains(rawTarget) ? rawTarget : host;
+        const init: InputEventInit = {
+          inputType: isPureDelete ? 'deleteContentBackward' : 'insertText',
+          ...(isPureDelete ? {} : { data: diffReplacement }),
+          bubbles: true,
+          cancelable: true,
+          ...(targetRanges ? { targetRanges } : {}),
+        };
+        let biEvent: InputEvent;
+        try {
+          biEvent = new InputEventCtor('beforeinput', init);
+        } catch {
+          const { targetRanges: _ignored, ...fallbackInit } = init;
+          biEvent = new InputEventCtor('beforeinput', fallbackInit);
+        }
+        const notCanceled = eventTarget.dispatchEvent(biEvent);
+        if (!notCanceled || biEvent.defaultPrevented) {
           beforeInputPrevented = true;
         }
-      };
-      host.addEventListener('beforeinput', onBeforeInputCheck, false);
-      try {
-        const ok = doc.execCommand('insertText', false, diffReplacement);
-        // Re-resolve active block if a rich editor (ProseMirror/Lexical/Quill/Slate) replaced the <p> node
-        const postAnchor =
-          sel &&
-          sel.rangeCount > 0 &&
-          (sel.getRangeAt(0).startContainer === host || host.contains(sel.getRangeAt(0).startContainer))
-            ? sel.getRangeAt(0).startContainer
-            : null;
-        liveBlock = block.isConnected ? block : getActiveBlockContainer(host, postAnchor);
-        const afterText = normalizeNbsp(
-          collectTextNodes(liveBlock)
-            .map((n) => n.data)
-            .join('')
-        );
-        // Modern rich editors (Lexical, ProseMirror, TipTap, Slate) handle `beforeinput`, update DOM
-        // (synchronously or on microtask), and call `beforeinput.preventDefault()`, which causes Chrome
-        // to return `ok === false`. Never run raw DOM fallback when the edit already landed or the host
-        // framework explicitly claimed `beforeinput` — doing so causes text duplication (e.g. "alal").
-        if (
-          afterText === expectedText ||
-          beforeInputPrevented ||
-          (ok &&
-            afterText !== beforeText &&
-            (diffReplacement !== '' || diffStart !== diffEnd))
-        ) {
+
+        const step1 = measureDomResult();
+        liveBlock = step1.postBlock;
+        step1DomUnchanged = step1.domUnchanged;
+
+        if (step1.afterText === expectedText) {
           applied = true;
-          asyncFrameworkPending = beforeInputPrevented && afterText !== expectedText;
+          asyncFrameworkPending = false;
+        } else if (beforeInputPrevented && step1.domUnchanged) {
+          applied = true;
+          asyncFrameworkPending = true;
+        } else if (!step1.domUnchanged) {
+          synchronousMismatch = true;
         }
-      } catch {
-        applied = false;
-      } finally {
-        host.removeEventListener('beforeinput', onBeforeInputCheck, false);
+        if (beforeInputPrevented || inputFired) {
+          frameworkPendingMicrotask = true;
+        }
       }
+
+      // 2. Fallback to doc.execCommand ONLY if beforeinput was not prevented and DOM is still unchanged
+      if (
+        !applied &&
+        !synchronousMismatch &&
+        !beforeInputPrevented &&
+        step1DomUnchanged &&
+        typeof doc.execCommand === 'function'
+      ) {
+        beforeInputFired = false;
+        beforeInputPrevented = false;
+        inputFired = false;
+        const ok = isPureDelete
+          ? doc.execCommand('delete', false)
+          : doc.execCommand('insertText', false, diffReplacement);
+        const step2 = measureDomResult();
+        liveBlock = step2.postBlock;
+        const claimedByHost =
+          beforeInputPrevented ||
+          (beforeInputFired && !ok) ||
+          (inputFired && step2.domUnchanged);
+        synchronousMismatch = !step2.domUnchanged && step2.afterText !== expectedText;
+        const deferredAsyncClaim = claimedByHost && step2.domUnchanged;
+        if (beforeInputPrevented || inputFired || deferredAsyncClaim) {
+          frameworkPendingMicrotask = true;
+        }
+        // Never run raw DOM fallback when the edit already landed cleanly or the host framework
+        // claimed `beforeinput` / `input` for a deferred async commit, and never claim `applied`
+        // when the editor synchronously mutated the DOM to a mismatched string.
+        if (step2.afterText === expectedText || deferredAsyncClaim) {
+          applied = true;
+          asyncFrameworkPending = deferredAsyncClaim;
+        }
+      }
+    } catch {
+      applied = false;
+    } finally {
+      host.removeEventListener('beforeinput', onBeforeInputCapture, true);
+      host.removeEventListener('beforeinput', onBeforeInputBubble, false);
+      bubbleTarget.removeEventListener('beforeinput', onBeforeInputBubble, false);
+      host.removeEventListener('input', onInputCapture, true);
+      host.removeEventListener('input', onInputBubble, false);
+      bubbleTarget.removeEventListener('input', onInputBubble, false);
+    }
+
+    const restoreCaretOnBlock = (targetEl: HTMLElement, forceWhenNotApplied = true): void => {
+      if (!sel) return;
+      const { localAnchor: targetLocalAnchor, localOffset: targetLocalOffset } =
+        resolveTargetBlockAnchor(host, sel, targetEl);
+      const inTarget = targetLocalAnchor !== null;
+      const curCollected = collectContentUnitsWithCaret(
+        targetEl,
+        targetLocalAnchor,
+        targetLocalOffset,
+        false,
+        host
+      );
+      let updatedUnits = curCollected.units;
+      if (expectedText.length > sumUnitLengths(updatedUnits)) {
+        const withTrailing = collectContentUnitsWithCaret(targetEl, null, 0, true, host);
+        if (sumUnitLengths(withTrailing.units) >= targetCaret) {
+          updatedUnits = withTrailing.units;
+        }
+      }
+      const actualCaret = inTarget ? curCollected.caretOffset : -1;
+      if ((forceWhenNotApplied && !applied) || !sel.isCollapsed || actualCaret !== targetCaret) {
+        const caretPos = resolveOffsetPosition(
+          updatedUnits,
+          targetEl,
+          targetCaret,
+          false
+        );
+        const caretRange = doc.createRange();
+        caretRange.setStart(caretPos.node, caretPos.offset);
+        caretRange.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(caretRange);
+        doc.dispatchEvent(new Event('selectionchange'));
+      }
+    };
+
+    let outsideRestored = false;
+    const restoreSavedOutside = (): void => {
+      outsideRestored = true;
+      if (!sel) return;
+      if (
+        savedOutsideRange &&
+        savedOutsideRange.startContainer.isConnected &&
+        (savedOutsideRange.startContainer === host ||
+          host.contains(savedOutsideRange.startContainer))
+      ) {
+        sel.removeAllRanges();
+        sel.addRange(savedOutsideRange);
+        doc.dispatchEvent(new Event('selectionchange'));
+        return;
+      }
+      if (savedOutsideBlockIndex >= 0 && savedOutsideBlockIndex < host.children.length) {
+        const candidateBlock = host.children[savedOutsideBlockIndex];
+        if (isBlockElement(candidateBlock)) {
+          const collected = collectContentUnitsWithCaret(candidateBlock, null, 0, false, host);
+          const pos = resolveOffsetPosition(
+            collected.units,
+            candidateBlock,
+            savedOutsideCaretOffset,
+            false
+          );
+          const r = doc.createRange();
+          r.setStart(pos.node, pos.offset);
+          r.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r);
+          doc.dispatchEvent(new Event('selectionchange'));
+        }
+      }
+    };
+
+    if (!applied && synchronousMismatch) {
+      if (savedOutsideRange && sel) {
+        restoreSavedOutside();
+      } else if (sel && selInsideTargetBlock) {
+        restoreCaretOnBlock(liveBlock);
+      }
+      return false;
     }
 
     if (!applied) {
@@ -656,83 +1470,296 @@ export class EditorAdapter {
           endPos.offset - startPos.offset,
           diffReplacement
         );
+      } else if (
+        startPos.node === endPos.node &&
+        startPos.node.nodeType === 1 &&
+        diffStart === diffEnd
+      ) {
+        if (diffReplacement.length > 0) {
+          const textNode = doc.createTextNode(diffReplacement);
+          const refNode = startPos.node.childNodes[startPos.offset] ?? null;
+          startPos.node.insertBefore(textNode, refNode);
+        }
       } else {
         range.deleteContents();
         if (diffReplacement.length > 0) {
           range.insertNode(doc.createTextNode(diffReplacement));
         }
       }
-      dispatchSafeInputEvent(host, diffReplacement);
+      dispatchSafeInputEvent(
+        host,
+        diffReplacement,
+        isPureDelete ? 'deleteContentBackward' : 'insertText'
+      );
       liveBlock = block.isConnected ? block : host;
     }
 
-    const restoreCaretOnBlock = (targetBlock: HTMLElement): void => {
-      if (!sel) return;
-      const updatedNodes = collectTextNodes(targetBlock);
-      const actualCaret =
-        sel.rangeCount > 0 &&
-        (sel.getRangeAt(0).startContainer === targetBlock ||
-          targetBlock.contains(sel.getRangeAt(0).startContainer))
-          ? getFlatOffset(
-              targetBlock,
-              sel.getRangeAt(0).startContainer,
-              sel.getRangeAt(0).startOffset
-            )
-          : -1;
-      if (!applied || !sel.isCollapsed || actualCaret !== targetCaret) {
-        const caretPos = resolveOffsetPosition(
-          updatedNodes,
-          targetBlock,
-          targetCaret,
-          false
-        );
-        const caretRange = doc.createRange();
-        caretRange.setStart(caretPos.node, caretPos.offset);
-        caretRange.collapse(true);
-        sel.removeAllRanges();
-        sel.addRange(caretRange);
+    if (asyncFrameworkPending) {
+      hostAsyncFlushPending.set(host, scheduledGen);
+      hostExpectedAsyncText.set(host, {
+        block: liveBlock,
+        beforeText,
+        expectedText,
+      });
+    }
+
+    let microtaskToken: number | undefined;
+    if (frameworkPendingMicrotask && typeof queueMicrotask === 'function') {
+      microtaskToken = ++nextFrameworkMicrotaskToken;
+      hostFrameworkMicrotaskPending.set(host, microtaskToken);
+    }
+    const clearFrameworkMicrotaskToken = (): void => {
+      if (
+        microtaskToken !== undefined &&
+        hostFrameworkMicrotaskPending.get(host) === microtaskToken
+      ) {
+        hostFrameworkMicrotaskPending.delete(host);
       }
     };
 
-    // Verify actual caret position inside liveBlock so caret never jumps back to a previous word,
-    // EXCEPT synchronously when an async editor framework (Lexical/Slate) intercepted beforeinput
-    // and has not flushed its DOM update yet (touching Selection against stale DOM pulls caret back).
-    if (sel && !asyncFrameworkPending) {
+    if (savedOutsideRange && sel && !asyncFrameworkPending) {
+      restoreSavedOutside();
+    } else if (sel && !asyncFrameworkPending) {
+      // Verify actual caret position inside liveBlock so caret never jumps back to a previous word,
+      // EXCEPT synchronously when an async editor framework (Lexical/Slate) intercepted beforeinput
+      // and has not flushed its DOM update yet (touching Selection against stale DOM pulls caret back).
       restoreCaretOnBlock(liveBlock);
     }
 
-    // Out-of-band edit guard: when we patched an EARLIER word before the caret (e.g. Layer 2 async
-    // rescore or retroactive flip), rich editors (Lexical/ProseMirror/Slate/React) often reconcile
-    // Selection asynchronously to the end of `insertText` (the earlier patched word!). Verify on
-    // microtask that once DOM matches `expectedText`, the caret is still at `targetCaret`.
+    // Out-of-band / async edit guard: verify on microtask that once DOM matches `expectedText`,
+    // the caret is at `targetCaret` (or restore selection in an external block after commit).
     const isOutOfBandEdit = targetCaret !== diffStart + diffReplacement.length;
-    if (sel && isOutOfBandEdit && typeof queueMicrotask === 'function') {
+    if (
+      sel &&
+      (savedOutsideRange
+        ? asyncFrameworkPending
+        : selInsideTargetBlock && (isOutOfBandEdit || asyncFrameworkPending)) &&
+      typeof queueMicrotask === 'function'
+    ) {
+      let interactionAttached = false;
+      const cleanupInteraction = (): void => {
+        if (hostAsyncFlushPending.get(host) === scheduledGen) {
+          hostAsyncFlushPending.delete(host);
+          hostExpectedAsyncText.delete(host);
+        }
+        if (hostPendingOutsideRestore.get(host) === onKeyDown) {
+          hostPendingOutsideRestore.delete(host);
+        }
+        if (!interactionAttached) return;
+        interactionAttached = false;
+        doc.removeEventListener('pointerdown', onPointerDown, true);
+        doc.removeEventListener('keydown', onKeyDown, true);
+      };
+      const onPointerDown = (): void => {
+        if (hostEditGen.get(host) === scheduledGen) {
+          bumpHostEditGen(host);
+        }
+        cleanupInteraction();
+      };
+      const onKeyDown = (): void => {
+        if (hostEditGen.get(host) === scheduledGen) {
+          if (
+            savedOutsideRange &&
+            !outsideRestored &&
+            (doc.activeElement === host || host.contains(doc.activeElement))
+          ) {
+            restoreSavedOutside();
+          }
+          bumpHostEditGen(host);
+        }
+        cleanupInteraction();
+      };
+      interactionAttached = true;
+      if (savedOutsideRange) {
+        hostPendingOutsideRestore.set(host, onKeyDown);
+      }
+      doc.addEventListener('pointerdown', onPointerDown, true);
+      doc.addEventListener('keydown', onKeyDown, true);
+
+      const findLiveTargetBlock = (candidate: HTMLElement): HTMLElement | null | undefined => {
+        if (candidate.isConnected) return candidate;
+        if (targetBlock && targetBlock.isConnected) return targetBlock;
+        if (
+          hasExplicitDifferentTargetBlock &&
+          targetBlockIndex >= 0 &&
+          targetBlockIndex < host.children.length
+        ) {
+          const child = host.children[targetBlockIndex];
+          if (isBlockElement(child) && child !== savedOutsideBlock) {
+            return child;
+          }
+        }
+        return undefined;
+      };
+
       const verifyCaretAfterFlush = (): boolean => {
+        if (hostEditGen.get(host) !== scheduledGen) return true;
         if (doc.activeElement !== host && !host.contains(doc.activeElement)) return true;
-        const postSelAnchor =
-          sel.rangeCount > 0 &&
-          (sel.getRangeAt(0).startContainer === host || host.contains(sel.getRangeAt(0).startContainer))
-            ? sel.getRangeAt(0).startContainer
-            : null;
-        const microBlock = liveBlock.isConnected
-          ? liveBlock
-          : getActiveBlockContainer(host, postSelAnchor);
-        const microText = normalizeNbsp(
-          collectTextNodes(microBlock)
-            .map((n) => n.data)
-            .join('')
-        );
+        let microBlock = liveBlock;
+        let microLocalAnchor: Node | null;
+        let microLocalOffset = 0;
+        if (liveBlock.isConnected) {
+          ({ localAnchor: microLocalAnchor, localOffset: microLocalOffset } =
+            resolveTargetBlockAnchor(host, sel, liveBlock));
+        } else {
+          const fallbackBlock =
+            hasExplicitDifferentTargetBlock &&
+            targetBlockIndex >= 0 &&
+            targetBlockIndex < host.children.length &&
+            isBlockElement(host.children[targetBlockIndex]) &&
+            host.children[targetBlockIndex] !== savedOutsideBlock
+              ? (host.children[targetBlockIndex] as HTMLElement)
+              : null;
+          if (fallbackBlock) {
+            microBlock = fallbackBlock;
+            ({ localAnchor: microLocalAnchor, localOffset: microLocalOffset } =
+              resolveTargetBlockAnchor(host, sel, fallbackBlock));
+          } else {
+            const microResolved = resolveBlockContext(host, sel);
+            microBlock = microResolved.block;
+            microLocalAnchor = microResolved.localAnchor;
+            microLocalOffset = microResolved.localOffset;
+          }
+        }
+        const microCollected = collectContentUnitsWithCaret(
+          microBlock,
+          microLocalAnchor,
+          microLocalOffset,
+          false,
+          host
+        ).text;
+        const microText =
+          microCollected === expectedText ||
+          (expectedText.length > microCollected.length &&
+            collectContentUnitsWithCaret(microBlock, null, 0, true, host).text === expectedText)
+            ? expectedText
+            : microCollected;
         if (microText === expectedText) {
-          restoreCaretOnBlock(microBlock);
+          if (hostAsyncFlushPending.get(host) === scheduledGen) {
+            hostAsyncFlushPending.delete(host);
+            hostExpectedAsyncText.delete(host);
+          }
+          if (savedOutsideRange) {
+            restoreSavedOutside();
+          } else {
+            restoreCaretOnBlock(microBlock, false);
+          }
+          if (asyncFrameworkPending) {
+            onAsyncFlushSettled?.();
+          }
           return true;
+        }
+        if (
+          allowMisplacedRecovery &&
+          asyncFrameworkPending &&
+          isOutOfBandEdit &&
+          microText !== beforeText
+        ) {
+          const misplacedIdx = findMisplacedInsertionOffset(
+            beforeText,
+            diffReplacement,
+            diffStart,
+            diffEnd,
+            microText,
+            beforeCollected.caretOffset
+          );
+          if (misplacedIdx >= 0) {
+            if (hostAsyncFlushPending.get(host) === scheduledGen) {
+              hostAsyncFlushPending.delete(host);
+              hostExpectedAsyncText.delete(host);
+            }
+            if (savedOutsideRange) {
+              restoreSavedOutside();
+            }
+            const applyCorrectReplace = (): void => {
+              EditorAdapter.replaceRangeInternal(
+                el,
+                safeStart,
+                safeEnd,
+                normReplacement,
+                targetCaret,
+                findLiveTargetBlock(microBlock),
+                onAsyncFlushSettled,
+                false
+              );
+            };
+            let chained = false;
+            const deleted = EditorAdapter.replaceRangeInternal(
+              el,
+              misplacedIdx,
+              misplacedIdx + diffReplacement.length,
+              '',
+              beforeCollected.caretOffset,
+              findLiveTargetBlock(microBlock),
+              () => {
+                chained = true;
+                applyCorrectReplace();
+              },
+              false
+            );
+            if (deleted && !EditorAdapter.isAsyncFlushPending(host) && !chained) {
+              queueMicrotask(applyCorrectReplace);
+            }
+            return true;
+          }
         }
         return false;
       };
       queueMicrotask(() => {
-        if (!verifyCaretAfterFlush() && typeof requestAnimationFrame === 'function') {
-          requestAnimationFrame(() => {
-            verifyCaretAfterFlush();
-          });
+        let rafScheduled = false;
+        let verified = false;
+        try {
+          clearFrameworkMicrotaskToken();
+          if (hostEditGen.get(host) !== scheduledGen) {
+            verified = true;
+            return;
+          }
+          verified = verifyCaretAfterFlush();
+          if (verified) {
+            return;
+          }
+          const raf =
+            doc.defaultView?.requestAnimationFrame?.bind(doc.defaultView) ??
+            (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : null);
+          if (raf) {
+            raf(() => {
+              let rafVerified = false;
+              try {
+                if (hostEditGen.get(host) === scheduledGen) {
+                  rafVerified = verifyCaretAfterFlush();
+                  if (!rafVerified && savedOutsideRange) {
+                    restoreSavedOutside();
+                  }
+                }
+              } finally {
+                cleanupInteraction();
+              }
+            });
+            rafScheduled = true;
+          }
+        } finally {
+          if (!rafScheduled) {
+            if (!verified && savedOutsideRange && hostEditGen.get(host) === scheduledGen) {
+              restoreSavedOutside();
+            }
+            cleanupInteraction();
+          }
+        }
+      });
+    } else if ((asyncFrameworkPending || frameworkPendingMicrotask) && typeof queueMicrotask === 'function') {
+      queueMicrotask(() => {
+        clearFrameworkMicrotaskToken();
+        if (hostAsyncFlushPending.get(host) === scheduledGen) {
+          hostAsyncFlushPending.delete(host);
+          hostExpectedAsyncText.delete(host);
+        }
+        if (hostEditGen.get(host) === scheduledGen) {
+          if (savedOutsideRange && asyncFrameworkPending) {
+            restoreSavedOutside();
+          }
+          if (asyncFrameworkPending) {
+            onAsyncFlushSettled?.();
+          }
         }
       });
     }
@@ -740,7 +1767,11 @@ export class EditorAdapter {
     return true;
   }
 
-  static updateUncertainHighlights(el: HTMLElement, ranges: TextRange[]): void {
+  static updateUncertainHighlights(
+    el: HTMLElement,
+    ranges: TextRange[],
+    targetBlock?: HTMLElement | null
+  ): void {
     const cssAny = (typeof CSS !== 'undefined' ? CSS : undefined) as
       | { highlights?: HighlightRegistryLike }
       | undefined;
@@ -773,13 +1804,16 @@ export class EditorAdapter {
 
     const host = getContentEditableHost(el) ?? el;
     const sel = doc.getSelection?.() ?? doc.defaultView?.getSelection?.() ?? null;
-    const anchor =
-      sel && sel.rangeCount > 0 && (sel.getRangeAt(0).startContainer === host || host.contains(sel.getRangeAt(0).startContainer))
-        ? sel.getRangeAt(0).startContainer
-        : null;
-    const block = getActiveBlockContainer(host, anchor);
-    const textNodes = collectTextNodes(block);
-    const totalLen = textNodes.reduce((sum, n) => sum + n.length, 0);
+    const { block, localAnchor, localOffset } = resolveBlockContext(host, sel, targetBlock);
+
+    const { units } = collectContentUnitsWithCaret(
+      block,
+      localAnchor,
+      localOffset,
+      false,
+      host
+    );
+    const totalLen = sumUnitLengths(units);
 
     const domRanges: Range[] = [];
     for (const r of ranges) {
@@ -788,8 +1822,8 @@ export class EditorAdapter {
       if (end <= start) {
         continue;
       }
-      const startPos = resolveOffsetPosition(textNodes, block, start, true);
-      const endPos = resolveOffsetPosition(textNodes, block, end, false);
+      const startPos = resolveOffsetPosition(units, block, start, true);
+      const endPos = resolveOffsetPosition(units, block, end, false);
       const domRange = doc.createRange();
       domRange.setStart(startPos.node, startPos.offset);
       domRange.setEnd(endPos.node, endPos.offset);
@@ -804,6 +1838,18 @@ export class EditorAdapter {
     cssAny.highlights.set(UNCERTAIN_HIGHLIGHT_NAME, new HighlightCtor(...domRanges));
   }
 
+  getHostElement(el: HTMLElement): HTMLElement {
+    return EditorAdapter.getHostElement(el);
+  }
+
+  getActiveBlock(el: HTMLElement): HTMLElement | null {
+    return EditorAdapter.getActiveBlock(el);
+  }
+
+  getBlockText(el: HTMLElement, targetBlock?: HTMLElement | null): string | null {
+    return EditorAdapter.getBlockText(el, targetBlock);
+  }
+
   isEditableElement(el: EventTarget | null): el is HTMLElement {
     return EditorAdapter.isEditableElement(el);
   }
@@ -816,23 +1862,43 @@ export class EditorAdapter {
     return EditorAdapter.getTextAndCaret(el);
   }
 
+  isAsyncFlushPending(el: HTMLElement): boolean {
+    return EditorAdapter.isAsyncFlushPending(el);
+  }
+
+  isFrameworkMicrotaskPending(el: HTMLElement): boolean {
+    return EditorAdapter.isFrameworkMicrotaskPending(el);
+  }
+
+  restorePendingOutsideSelection(el: HTMLElement): void {
+    EditorAdapter.restorePendingOutsideSelection(el);
+  }
+
   replaceRange(
     el: HTMLElement,
     start: number,
     end: number,
     replacement: string,
-    newCaretOffset?: number
+    newCaretOffset?: number,
+    targetBlock?: HTMLElement | null,
+    onAsyncFlushSettled?: () => void
   ): boolean {
     return EditorAdapter.replaceRange(
       el,
       start,
       end,
       replacement,
-      newCaretOffset
+      newCaretOffset,
+      targetBlock,
+      onAsyncFlushSettled
     );
   }
 
-  updateUncertainHighlights(el: HTMLElement, ranges: TextRange[]): void {
-    EditorAdapter.updateUncertainHighlights(el, ranges);
+  updateUncertainHighlights(
+    el: HTMLElement,
+    ranges: TextRange[],
+    targetBlock?: HTMLElement | null
+  ): void {
+    EditorAdapter.updateUncertainHighlights(el, ranges, targetBlock);
   }
 }

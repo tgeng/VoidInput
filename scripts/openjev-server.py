@@ -403,6 +403,7 @@ class OpenJevEngine(BaseOpenJevEngine):
             logits_all=True,
             verbose=False,
         )
+        self._cached_tokens: List[int] = []
         self._init_readout_token_ids()
 
     def _tokenize(self, text: str, add_bos: bool = True) -> List[int]:
@@ -412,8 +413,10 @@ class OpenJevEngine(BaseOpenJevEngine):
         max_tokens = max(128, self.n_ctx - 8)
         if len(tokens) > max_tokens:
             tokens = tokens[-max_tokens:]
+        self._cached_tokens = []
         self.llm.reset()
         self.llm.eval(tokens)
+        self._cached_tokens = list(tokens)
         last_logits = self.llm.scores[len(tokens) - 1]
         return [float(last_logits[tid]) for tid in token_ids]
 
@@ -436,7 +439,7 @@ class OpenJevEngine(BaseOpenJevEngine):
         q: QuestionSpec,
         temperature: float,
     ) -> Dict[str, Any]:
-        options = q.options[: len(LETTERS)]
+        options = list(q.options)
         if len(options) == 1:
             return {
                 "type": "choice",
@@ -453,19 +456,35 @@ class OpenJevEngine(BaseOpenJevEngine):
                 if len(toks) <= 1:
                     raw_scores.append(0.0)
                     continue
+                self._cached_tokens = []
                 self.llm.reset()
                 self.llm.eval(toks)
+                self._cached_tokens = list(toks)
                 raw_scores.append(self._sum_logprobs_vectorized(self.llm.scores, toks, 1))
             return self._format_choice_result(options, raw_scores, temperature)
 
-        # Evaluate shared prefix ONCE and reuse its KV cache for every candidate!
+        # Reuse longest matching KV prefix from previous question/request when available,
+        # stopping at <= lcp - 1 so prefix_last_logit at index lcp - 1 is freshly computed.
         shared_prefix = tokenized_opts[0][:lcp]
-        self.llm.reset()
-        self.llm.eval(shared_prefix)
+        prev_cached = self._cached_tokens
+        self._cached_tokens = []
+        keep = 0
+        max_keep = min(len(prev_cached), lcp - 1)
+        while keep < max_keep and prev_cached[keep] == shared_prefix[keep]:
+            keep += 1
+        if keep > 0:
+            if keep < len(prev_cached):
+                self.llm._ctx.kv_cache_seq_rm(0, keep, -1)
+            self.llm.n_tokens = keep
+            self.llm.eval(shared_prefix[keep:])
+        else:
+            self.llm.reset()
+            self.llm.eval(shared_prefix)
         # Save logit row at lcp-1 so we can score the first diverging token at index lcp
         prefix_last_logit = self.llm.scores[lcp - 1].copy()
 
         raw_scores = []
+        kv_tokens = shared_prefix
         for toks in tokenized_opts:
             tail = toks[lcp:]
             if not tail:
@@ -475,6 +494,7 @@ class OpenJevEngine(BaseOpenJevEngine):
             self.llm._ctx.kv_cache_seq_rm(0, lcp, -1)
             self.llm.n_tokens = lcp
             self.llm.eval(tail)
+            kv_tokens = toks
 
             # First diverging token scored against saved prefix_last_logit
             lp = log_softmax_at_index(prefix_last_logit, tail[0])
@@ -483,6 +503,7 @@ class OpenJevEngine(BaseOpenJevEngine):
                 lp += self._sum_logprobs_vectorized(self.llm.scores, toks, lcp + 1)
             raw_scores.append(lp)
 
+        self._cached_tokens = list(kv_tokens)
         return self._format_choice_result(options, raw_scores, temperature)
 
 
@@ -549,7 +570,7 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
         q: QuestionSpec,
         temperature: float,
     ) -> Dict[str, Any]:
-        options = q.options[: len(LETTERS)]
+        options = list(q.options)
         if len(options) == 1:
             return {
                 "type": "choice",
@@ -729,8 +750,25 @@ def resolve_mlx_model(args: argparse.Namespace) -> tuple[str, str]:
     return mlx_repo, f"{args.preset} ({mlx_repo})"
 
 
-def create_app(engine: BaseOpenJevEngine) -> Any:
-    from fastapi import FastAPI
+def format_system_one_log_line(result: Dict[str, Any], question_count: int) -> str:
+    ts = time.strftime("%H:%M:%S")
+    latency_ms = result.get("latency_ms", 0.0)
+    answers = result.get("answers") or {}
+    parts: List[str] = []
+    for qid, ans_obj in answers.items():
+        if isinstance(ans_obj, dict):
+            ans = str(ans_obj.get("answer", ""))
+            conf = ans_obj.get("confidence")
+            conf_str = f"{float(conf):.2f}" if isinstance(conf, (int, float)) else "?"
+            parts.append(f"{qid}={ans}({conf_str})")
+    summary = " ".join(parts[:6])
+    if len(parts) > 6:
+        summary += f" (+{len(parts) - 6})"
+    return f"[{ts}] [OpenJev] /v1/systemone q={question_count} latency_ms={latency_ms} {summary}".rstrip()
+
+
+def create_app(engine: BaseOpenJevEngine, quiet: bool = False) -> Any:
+    from fastapi import FastAPI, Request
     from fastapi.middleware.cors import CORSMiddleware
     from pydantic import BaseModel as PydanticBaseModel
 
@@ -744,6 +782,17 @@ def create_app(engine: BaseOpenJevEngine) -> Any:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def add_private_network_header(request: Request, call_next: Any) -> Any:
+        response = await call_next(request)
+        if (
+            "access-control-request-private-network" in request.headers
+            or request.method == "OPTIONS"
+            or "origin" in request.headers
+        ):
+            response.headers["Access-Control-Allow-Private-Network"] = "true"
+        return response
 
     @app.get("/health")
     def health() -> Dict[str, Any]:
@@ -766,7 +815,10 @@ def create_app(engine: BaseOpenJevEngine) -> Any:
     @app.post("/v1/systemone")
     @app.post("/v1/decisions")
     def system_one(req: SystemOneRequest) -> Dict[str, Any]:
-        return engine.evaluate(req)
+        result = engine.evaluate(req)
+        if not quiet:
+            print(format_system_one_log_line(result, len(req.questions)), flush=True)
+        return result
 
     return app
 
@@ -810,6 +862,11 @@ def main() -> None:
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Disable compact per-request /v1/systemone logging",
+    )
     args = parser.parse_args()
 
     backend = select_backend(args)
@@ -852,7 +909,7 @@ def main() -> None:
         )
 
     print(f"[OpenJev] Ready on http://{args.host}:{args.port} (/v1/systemone, /health)", flush=True)
-    app = create_app(engine)
+    app = create_app(engine, quiet=args.quiet)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 

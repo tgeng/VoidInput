@@ -1,3 +1,4 @@
+import { isCasingOnlyEnSegment } from '../shared/constants';
 import type { RescorePatch, RescoreRequest, RescoreSegmentInput } from '../shared/types';
 
 const MAX_PROMPT_SUMMARY_LEN = 220;
@@ -17,10 +18,18 @@ function uniqueAlternatives(seg: RescoreSegmentInput): string[] {
   return out;
 }
 
-/** Return unlocked uncertain segments that have >1 legal alternative. */
-export function getAmbiguousSegments(req: RescoreRequest): RescoreSegmentInput[] {
+/** Return unlocked uncertain segments that have >1 legal alternative (excluding casing-only EN unless requested). */
+export function getAmbiguousSegments(
+  req: RescoreRequest,
+  opts?: { includeCasingOnlyEn?: boolean }
+): RescoreSegmentInput[] {
+  const includeCasingOnlyEn = opts?.includeCasingOnlyEn ?? false;
   return req.segments.filter(
-    (seg) => !seg.userLocked && seg.uncertain && uniqueAlternatives(seg).length > 1
+    (seg) =>
+      !seg.userLocked &&
+      seg.uncertain &&
+      uniqueAlternatives(seg).length > 1 &&
+      (includeCasingOnlyEn || !isCasingOnlyEnSegment(seg))
   );
 }
 
@@ -32,7 +41,7 @@ function formatSentenceWithSlots(segments: RescoreSegmentInput[]): string {
   const parts: string[] = [];
   for (const seg of segments) {
     const alts = uniqueAlternatives(seg);
-    if (!seg.userLocked && seg.uncertain && alts.length > 1) {
+    if (!seg.userLocked && seg.uncertain && alts.length > 1 && !isCasingOnlyEnSegment(seg)) {
       const shown = alts.slice(0, MAX_PROMPT_ALTS);
       // Ensure the segment's current text is visible if it exists in legal alternatives
       if (seg.text && alts.includes(seg.text) && !shown.includes(seg.text)) {

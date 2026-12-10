@@ -82,8 +82,14 @@ export interface LexiconData {
 export interface HotwordBundle {
   /** Xiaohe code -> boosted Chinese terms extracted from current page */
   zhMap: Record<string, string[]>;
+  /** Explicit user-configured Chinese hotwords (Xiaohe code -> terms) from Extension Options */
+  customZhMap?: Record<string, string[]>;
+  /** Auto-scraped webpage Chinese terms (Xiaohe code -> terms), lower priority than custom/lexicon */
+  scrapedZhMap?: Record<string, string[]>;
   /** lowercase English word -> canonical casing extracted from current page */
   enMap: Record<string, string>;
+  /** Explicit user-configured English hotwords (lowercase -> canonical casing) from Extension Options */
+  customEnMap?: Record<string, string>;
   /** Compact webpage summary for Layer 2 SLM context */
   pageSummary: string;
   /** Most recent surrounding conversation/document text directly above the active input */
@@ -95,6 +101,36 @@ export interface HotwordBundle {
 }
 
 export type SegmentLang = 'zh' | 'en' | 'punct' | 'raw';
+
+export interface AiSpanPrior {
+  /** Token-stream start offset */
+  start: number;
+  /** Token-stream end offset */
+  end: number;
+  raw: string;
+  text: string;
+  lang: 'zh' | 'en';
+  confidence?: number;
+  pass2Verified?: boolean;
+  hadRightContext?: boolean;
+  rightContextLen?: number;
+  uncertain?: boolean;
+  userLocked?: boolean;
+}
+
+export interface AiSpanOverride {
+  rawStart: number;
+  rawEnd: number;
+  raw: string;
+  text: string;
+  lang: 'zh' | 'en';
+  confidence?: number;
+  pass2Verified: boolean;
+  hadRightContext: boolean;
+  rightContextLen?: number;
+  uncertain?: boolean;
+  sourceRevision: number;
+}
 
 export interface DecodedSegment {
   id: string;
@@ -116,6 +152,20 @@ export interface DecodedSegment {
   spaceBefore: boolean;
   /** Transient visual flag after Layer 2 silent patch */
   patched?: boolean;
+  /** True when Layer 2 AI resolved or confirmed this segment */
+  aiResolved?: boolean;
+  /** Latest calibrated Layer 2 confidence (0..1) */
+  aiConfidence?: number;
+  /** True when Layer 2 evaluated this segment with non-empty right-hand context */
+  aiHadRightContext?: boolean;
+  /** Number of non-punct characters to the right of this segment when Pass 2 evaluated it */
+  aiRightContextLen?: number;
+  /** True once Pass-2 per-slot Layer 2 evaluation verified or patched this segment */
+  aiPass2Verified?: boolean;
+  /** True when `text` is a verified multi-char phrase in lexicon/userLexicon/custom hotwords */
+  isDictPhrase?: boolean;
+  /** Known verified multi-char phrase alternatives for this segment's raw code */
+  dictPhrases?: string[];
 }
 
 export interface RescoreSegmentInput {
@@ -126,6 +176,21 @@ export interface RescoreSegmentInput {
   uncertain: boolean;
   userLocked: boolean;
   lang: SegmentLang;
+  aiResolved?: boolean;
+  aiConfidence?: number;
+  aiHadRightContext?: boolean;
+  aiRightContextLen?: number;
+  aiPass2Verified?: boolean;
+  isDictPhrase?: boolean;
+  dictPhrases?: string[];
+}
+
+export interface SpanSegmentBreakdownItem {
+  raw: string;
+  text: string;
+  alternatives?: string[];
+  isDictPhrase?: boolean;
+  dictPhrases?: string[];
 }
 
 export interface RescoreSpanCandidate {
@@ -140,11 +205,13 @@ export interface RescoreSpanCandidate {
   /** Valid Xiaohe-decoded diverse N-best paths (option 0 is always currentText) */
   alternatives: string[];
   /** Exact word-boundary segment breakdown for each alternative text */
-  alternativeSegments?: Record<string, Array<{ raw: string; text: string }>>;
+  alternativeSegments?: Record<string, SpanSegmentBreakdownItem[]>;
 }
 
 export interface RescoreRequest {
   requestId: string;
+  /** Unique clause identifier used to coalesce superseded in-flight requests */
+  clauseId?: string;
   pageSummary: string;
   domainKind: DomainKind;
   leftContext: string;
@@ -174,9 +241,15 @@ export interface RescoreSpanPatch {
   startSegIndex: number;
   endSegIndex: number;
   newText: string;
-  newSegments?: Array<{ raw: string; text: string }>;
+  newSegments?: SpanSegmentBreakdownItem[];
   reason?: string;
   confidence?: number;
+}
+
+export interface RescoreConfirmation {
+  segmentId: string;
+  text: string;
+  confidence: number;
 }
 
 export interface RescoreResponse {
@@ -185,6 +258,11 @@ export interface RescoreResponse {
   latencyMs: number;
   patches: RescorePatch[];
   spanPatches?: RescoreSpanPatch[];
+  confirmations?: RescoreConfirmation[];
+  /** True when Pass 2 per-slot rescoring was chained in-flight after Pass 1 span patches */
+  pass2Chained?: boolean;
+  /** True when this request was aborted because a newer request superseded it */
+  aborted?: boolean;
 }
 
 export interface BackendHealthStatus {

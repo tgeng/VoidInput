@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { cleanOptionsForSlot } from '../src/ai/openjev';
 import lexiconJson from '../src/data/lexicon.generated.json';
 import {
   JointDecoder,
@@ -18,8 +19,8 @@ import {
   pinyinListToXiaohe,
   pinyinSyllableToXiaohe,
 } from '../src/core/xiaohe';
-import { BILINGUAL_HOMOGRAPHS } from '../src/shared/constants';
-import type { DecodedSegment, HotwordBundle, LexiconData } from '../src/shared/types';
+import { BILINGUAL_HOMOGRAPHS, isCasingOnlyEnSegment } from '../src/shared/constants';
+import type { AiSpanPrior, DecodedSegment, HotwordBundle, LexiconData } from '../src/shared/types';
 
 function tokenize(input: string): ClauseToken[] {
   const tokens: ClauseToken[] = [];
@@ -277,7 +278,7 @@ describe('EnglishSpellChecker, JointDecoder & renderSegmentsWithSpans', () => {
 
   it('applies dynamic HotwordBundle boosts for Chinese and English entities', () => {
     const localDecoder = new JointDecoder(lexicon);
-    const bundle: HotwordBundle = {
+    const scrapedBundle: HotwordBundle = {
       zhMap: {
         whqr: ['忘筌'],
         uijp: ['诗界'],
@@ -290,17 +291,38 @@ describe('EnglishSpellChecker, JointDecoder & renderSegmentsWithSpans', () => {
       domainKind: 'github',
       extractedAt: Date.now(),
     };
-    localDecoder.setHotwords(bundle);
+    localDecoder.setHotwords(scrapedBundle);
 
-    const segs = localDecoder.decodeClause(tokenize('whqrheuijpys antigravty'));
-    expect(renderSegmentsWithSpans(segs, true).text).toBe(
+    // Scraped plain TitleCase words colliding with base dictionary entries (antigravity 4.05, node 10.4)
+    // keep lowercase in Layer 1 while offering the scraped TitleCase alternative for OpenJev Pass 2.
+    const scrapedSegs = localDecoder.decodeClause(tokenize('whqrheuijpys antigravty'));
+    expect(renderSegmentsWithSpans(scrapedSegs, true).text).toBe(
+      '忘筌和诗界用 antigravity'
+    );
+    expect(scrapedSegs.find((s) => s.raw === 'antigravty')?.alternatives).toContain('Antigravity');
+
+    const scrapedNodeSegs = localDecoder.decodeClause(tokenize('ys node'));
+    const scrapedNodeSeg = scrapedNodeSegs.find((s) => s.raw === 'node')!;
+    expect(scrapedNodeSeg.text).toBe('node');
+    expect(scrapedNodeSeg.alternatives).toContain('Node');
+    expect(scrapedNodeSeg.uncertain).toBe(true);
+
+    // Explicit customEnMap boosts enforce canonical casing directly in Layer 1
+    localDecoder.setHotwords({
+      ...scrapedBundle,
+      customEnMap: {
+        antigravity: 'Antigravity',
+        node: 'Node',
+      },
+    });
+    const customSegs = localDecoder.decodeClause(tokenize('whqrheuijpys antigravty'));
+    expect(renderSegmentsWithSpans(customSegs, true).text).toBe(
       '忘筌和诗界用 Antigravity'
     );
-
-    const nodeSegs = localDecoder.decodeClause(tokenize('ys node'));
-    const nodeSeg = nodeSegs.find((s) => s.raw === 'node')!;
-    expect(nodeSeg.text).toBe('Node');
-    expect(nodeSeg.uncertain).toBe(true);
+    const customNodeSegs = localDecoder.decodeClause(tokenize('ys node'));
+    const customNodeSeg = customNodeSegs.find((s) => s.raw === 'node')!;
+    expect(customNodeSeg.text).toBe('Node');
+    expect(customNodeSeg.uncertain).toBe(true);
 
     // Replacing hotwords clears previous page hotwords cleanly
     localDecoder.setHotwords({
@@ -608,5 +630,1311 @@ describe('EnglishSpellChecker, JointDecoder & renderSegmentsWithSpans', () => {
     const pcSegs = decoder.decodeClause(tokenize('pcbupcbu'));
     expect(pcSegs[0].text).toBe('跑不跑步');
     expect(pcSegs[0].alternatives).toContain('跑步跑步');
+  });
+});
+
+describe('Batch 2 Decoder Fixes: Hotword Isolation, Growth Bypass, Coupled Spans, fgeng/UserLexicon EN', () => {
+  const lexicon = lexiconJson as unknown as LexiconData;
+  const decoder = new JointDecoder(lexicon);
+
+  it('prevents scrapedZhMap from overriding dictionary phrases or creating 1-option uncertain=false OOV segments', () => {
+    const localDecoder = new JointDecoder(lexicon);
+    localDecoder.setHotwords({
+      zhMap: {
+        lkwd: ['令外'],
+        hzxrci: ['候选此'],
+        diyi: ['地一'],
+        ziuhpk: ['资上屏'],
+      },
+      customZhMap: {
+        whqr: ['忘筌'],
+      },
+      scrapedZhMap: {
+        lkwd: ['令外'],
+        hzxrci: ['候选此'],
+        diyi: ['地一'],
+        ziuhpk: ['资上屏'],
+      },
+      enMap: {},
+      pageSummary: '',
+      domainKind: 'generic',
+      extractedAt: Date.now(),
+    });
+
+    // Exact multi-syllable dictionary phrases always win over scraped typos
+    expect(localDecoder.decodeClause(tokenize('lkwd'))[0].text).toBe('另外');
+    expect(localDecoder.decodeClause(tokenize('hzxrci'))[0].text).toBe('候选词');
+    expect(localDecoder.decodeClause(tokenize('diyi'))[0].text).toBe('第一');
+    // Explicit custom hotword remains top-ranked
+    expect(localDecoder.decodeClause(tokenize('whqr'))[0].text).toBe('忘筌');
+
+    // Even if an OOV scraped term surfaces, it MUST stay uncertain with >=2 real Chinese options for OpenJev Pass 2
+    const oovSegs = localDecoder.decodeClause(tokenize('ziuhpk'));
+    expect(oovSegs.length).toBeGreaterThanOrEqual(1);
+    if (oovSegs.length === 1 && oovSegs[0].text === '资上屏') {
+      expect(oovSegs[0].uncertain).toBe(true);
+      const slotOpts = cleanOptionsForSlot({
+        id: 'seg-0',
+        raw: oovSegs[0].raw,
+        text: oovSegs[0].text,
+        alternatives: oovSegs[0].alternatives,
+        uncertain: oovSegs[0].uncertain,
+        userLocked: false,
+        lang: 'zh',
+      });
+      expect(slotOpts.length).toBeGreaterThanOrEqual(2);
+      expect(slotOpts.some((o) => o === '字上屏' || o === '自上屏')).toBe(true);
+    }
+  });
+
+  it('prevents scraped short English hotwords like "eng" from splitting "fgeng" while keeping React/Chrome/UI and spaced "eng"', () => {
+    const localDecoder = new JointDecoder(lexicon);
+    localDecoder.setHotwords({
+      zhMap: {},
+      enMap: {
+        eng: 'eng',
+        react: 'React',
+        chrome: 'Chrome',
+        ui: 'UI',
+      },
+      pageSummary: '',
+      domainKind: 'generic',
+      extractedAt: Date.now(),
+    });
+
+    // Unspaced "fgeng" MUST NOT split into "风 eng"
+    const fgengSegs = localDecoder.decodeClause(tokenize('fgeng'));
+    expect(fgengSegs.map((s) => s.text)).toEqual(['风', '嗯', 'g']);
+
+    // Preserved mixed cases & spaced "这个 eng"
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('woysReact')), true).text).toBe(
+      '我用 React'
+    );
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('zdChrome')), true).text).toBe(
+      '在 Chrome'
+    );
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('vegeUI')), true).text).toBe(
+      '这个 UI'
+    );
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('womfysreact')), true).text).toBe(
+      '我们用 React'
+    );
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('vege eng')), true).text).toBe(
+      '这个 eng'
+    );
+  });
+
+  it('bypasses non-userLocked short Chinese priors when multi-syllable dictionary phrase grows, while respecting userLocked priors', () => {
+    const lkPrior: AiSpanPrior[] = [
+      { start: 0, end: 2, raw: 'lk', text: '令', lang: 'zh', confidence: 0.9, pass2Verified: true },
+    ];
+    expect(renderSegmentsWithSpans(decoder.decodeClause(tokenize('lkwd'), { spanPriors: lkPrior })).text).toBe(
+      '另外'
+    );
+
+    const diPrior: AiSpanPrior[] = [
+      { start: 0, end: 2, raw: 'di', text: '地', lang: 'zh', confidence: 0.9, pass2Verified: true },
+    ];
+    expect(renderSegmentsWithSpans(decoder.decodeClause(tokenize('diyi'), { spanPriors: diPrior })).text).toBe(
+      '第一'
+    );
+
+    const hzxrPrior: AiSpanPrior[] = [
+      { start: 10, end: 14, raw: 'hzxr', text: '候选', lang: 'zh', confidence: 0.9, pass2Verified: true },
+    ];
+    expect(
+      renderSegmentsWithSpans(decoder.decodeClause(tokenize('womfuhmmyzhzxrci'), { spanPriors: hzxrPrior }))
+        .text
+    ).toContain('候选词');
+
+    // Guardrail: userLocked priors are NEVER bypassed
+    const lockedPrior: AiSpanPrior[] = [
+      {
+        start: 0,
+        end: 2,
+        raw: 'lk',
+        text: '令',
+        lang: 'zh',
+        confidence: 1,
+        pass2Verified: true,
+        userLocked: true,
+      },
+    ];
+    expect(
+      renderSegmentsWithSpans(decoder.decodeClause(tokenize('lkwd'), { spanPriors: lockedPrior })).text
+    ).toBe('令外');
+  });
+
+  it('includes all 4 Batch-2 target phrases in Pass-1 N-Best Top-8 and keeps coupled settled/confident stems with trailing uncertain segments', () => {
+    expect(decoder.generateDiverseNBestChinese('yibjrfhvxlvi', '一般人回想之', 8).alternatives).toContain(
+      '一般人会想只'
+    );
+    expect(decoder.generateDiverseNBestChinese('hvxlviujiu', '回想之删除', 8).alternatives).toContain(
+      '会想只删除'
+    );
+    expect(decoder.generateDiverseNBestChinese('uiiuzdnaline', '是处在那里呢', 8).alternatives).toContain(
+      '是出在哪里呢'
+    );
+    expect(decoder.generateDiverseNBestChinese('diyigezide', '地一个资的', 8).alternatives).toContain(
+      '第一个字的'
+    );
+    expect(decoder.generateDiverseNBestChinese('zidehzxrci', '资的候选词', 8).alternatives).toContain(
+      '字的候选词'
+    );
+
+    // Coupled settled stem immediately left of newly typed uncertain cluster must not be split off & dropped
+    const makeSeg = (
+      idx: number,
+      raw: string,
+      text: string,
+      extra: Partial<DecodedSegment> = {}
+    ): DecodedSegment => ({
+      id: `seg-${idx}`,
+      raw,
+      text,
+      lang: 'zh',
+      alternatives: [text],
+      selectedIndex: 0,
+      confidence: 0.9,
+      uncertain: false,
+      userLocked: false,
+      spaceBefore: false,
+      ...extra,
+    });
+
+    const recallCouple = [
+      makeSeg(0, 'yibjrf', '一般人', { aiPass2Verified: true, aiConfidence: 0.95, aiHadRightContext: true }),
+      makeSeg(1, 'hvxl', '回想', { aiPass2Verified: true, aiConfidence: 0.92, aiHadRightContext: true }),
+      makeSeg(2, 'vi', '之', { uncertain: true }),
+      makeSeg(3, 'ujiu', '删除', { uncertain: false }),
+    ];
+    const recallSpans = decoder.buildChineseSpanCandidates(recallCouple);
+    expect(recallSpans.some((sp) => sp.alternatives.includes('会想只删除'))).toBe(true);
+
+    const firstCharCouple = [
+      makeSeg(0, 'di', '地', { aiPass2Verified: true, aiConfidence: 0.92, aiHadRightContext: true }),
+      makeSeg(1, 'yige', '一个', { aiPass2Verified: true, aiConfidence: 0.93, aiHadRightContext: true }),
+      makeSeg(2, 'zi', '资', { uncertain: true }),
+      makeSeg(3, 'de', '的', { uncertain: false }),
+      makeSeg(4, 'hzxrci', '候选词', { uncertain: false }),
+    ];
+    const firstCharSpans = decoder.buildChineseSpanCandidates(firstCharCouple);
+    expect(firstCharSpans.some((sp) => sp.alternatives.includes('第一个字的'))).toBe(true);
+  });
+
+  it('offers whole-token ASCII recovery in ReselectBar (even on trailing raw "g") and reads learned EN words from UserLexicon with strongEn=true', () => {
+    const ulex = new UserLexicon();
+    const localDecoder = new JointDecoder(lexicon, ulex);
+    const fgengSegs = localDecoder.decodeClause(tokenize('fgeng'));
+    expect(fgengSegs.length).toBe(3);
+
+    const slot = localDecoder.getSlotMachineCandidatesForClause(fgengSegs, 2, 1, {
+      startSegIndex: 0,
+      endSegIndex: 2,
+      raw: 'fgeng',
+    });
+    expect(slot.options.length).toBeGreaterThan(1);
+    const wholeOpt = slot.options.find((o) => o.text === 'fgeng');
+    expect(wholeOpt).toMatchObject({
+      kind: 'en',
+      startSegIndex: 0,
+      endSegIndex: 2,
+      raw: 'fgeng',
+      replacementText: 'fgeng',
+    });
+
+    // Once recorded into UserLexicon, custom ASCII words decode verbatim at sentence start and mid-sentence
+    for (const term of ['fgeng', 'mycli', 'bazel', 'devctl']) {
+      ulex.recordSelection(term, term);
+      expect(localDecoder.isExactEnglishWord(term)).toBe(true);
+      const decoded = localDecoder.decodeClause(tokenize(term));
+      expect(decoded.length).toBe(1);
+      expect(decoded[0]).toMatchObject({ lang: 'en', text: term });
+    }
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('womf mycli')), true).text).toBe(
+      '我们 mycli'
+    );
+  });
+});
+
+describe('Decoder Whole-Token ASCII Recovery, UserLexicon Reclaim & Prior Bypass', () => {
+  const lexicon = lexiconJson as unknown as LexiconData;
+  const decoder = new JointDecoder(lexicon);
+
+  it('Finding #1: gates whole-token ASCII recovery by length/split and keeps seg.raw closer than tokenSpan.raw on pure-zh tokens', () => {
+    // 1. Long pure-zh token (> 10 chars) must NOT offer whole-token ASCII recovery
+    const longRaw = 'womfjbtmqvbjjkkdhv'; // 我们今天去北京开会 (18 chars)
+    const longSegs = decoder.decodeClause(tokenize(longRaw));
+    expect(longSegs.length).toBeGreaterThan(1);
+    expect(longSegs.every((s) => s.lang === 'zh')).toBe(true);
+    const longSlot = decoder.getSlotMachineCandidatesForClause(
+      longSegs,
+      longSegs.length - 1,
+      [...longSegs[longSegs.length - 1].text].length,
+      { startSegIndex: 0, endSegIndex: longSegs.length - 1, raw: longRaw }
+    );
+    expect(longSlot.options.some((o) => o.text === longRaw)).toBe(false);
+
+    // > 24 chars also never offers whole-token ASCII even with mixed/illegal chars
+    const veryLongRaw = 'womfjbtmqvbjjkkdhvwomfhhxkuh';
+    const veryLongSegs = decoder.decodeClause(tokenize(veryLongRaw));
+    const veryLongSlot = decoder.getSlotMachineCandidatesForClause(
+      veryLongSegs,
+      veryLongSegs.length - 1,
+      1,
+      { startSegIndex: 0, endSegIndex: veryLongSegs.length - 1, raw: veryLongRaw }
+    );
+    expect(veryLongSlot.options.some((o) => o.text === veryLongRaw)).toBe(false);
+
+    // 2. Short pure-zh multi-segment token (<= 10 chars): 1 ArrowUp (centerIndex - 1) MUST be seg.raw, NOT tokenSpan.raw!
+    const shortZhRaw = 'womfqvbj'; // 我们去北京 (8 chars, pure zh)
+    const shortZhSegs = decoder.decodeClause(tokenize(shortZhRaw));
+    expect(shortZhSegs.length).toBeGreaterThan(1);
+    expect(shortZhSegs.every((s) => s.lang === 'zh')).toBe(true);
+    const lastSeg = shortZhSegs[shortZhSegs.length - 1];
+    const shortSlot = decoder.getSlotMachineCandidatesForClause(
+      shortZhSegs,
+      shortZhSegs.length - 1,
+      [...lastSeg.text].length,
+      { startSegIndex: 0, endSegIndex: shortZhSegs.length - 1, raw: shortZhRaw }
+    );
+    const segRawIdx = shortSlot.options.findIndex((o) => o.text === lastSeg.raw);
+    const wholeIdx = shortSlot.options.findIndex((o) => o.text === shortZhRaw);
+    expect(segRawIdx).toBeGreaterThanOrEqual(0);
+    expect(wholeIdx).toBeGreaterThanOrEqual(0);
+    expect(shortSlot.centerIndex - segRawIdx).toBeLessThan(shortSlot.centerIndex - wholeIdx);
+
+    // 3. Broken en/raw split ("风+嗯+g") still places whole-token "fgeng" ahead of seg.raw ("fg")
+    const fgengSegs = decoder.decodeClause(tokenize('fgeng'));
+    const fgSlot = decoder.getSlotMachineCandidatesForClause(fgengSegs, 0, 1, {
+      startSegIndex: 0,
+      endSegIndex: 2,
+      raw: 'fgeng',
+    });
+    expect(fgSlot.options[fgSlot.centerIndex - 1]?.text).toBe('fgeng');
+  });
+
+  it('Finding #4: prevents single-occurrence 2-letter legal Xiaohe hijack and lets Chinese corrections reclaim UserLexicon codes', () => {
+    const ulex = new UserLexicon();
+    const localDecoder = new JointDecoder(lexicon, ulex);
+
+    // Single learned occurrence on 2-letter legal Xiaohe syllables must NOT apply 15.5 floor or strongEn: true
+    ulex.recordSelection('wo', 'wo');
+    expect(localDecoder.isExactEnglishWord('wo')).toBe(false);
+    expect(localDecoder.decodeClause(tokenize('wo'))[0]).toMatchObject({
+      lang: 'zh',
+      text: '我',
+    });
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('wo ni')), true).text).toBe(
+      '我 你'
+    );
+
+    // Low-freq 2-letter dict entry like 'UI' (freq 9) also stays Chinese '是' after 1 learned occurrence without EN context
+    ulex.recordSelection('ui', 'UI');
+    expect(localDecoder.decodeClause(tokenize('ui'))[0]).toMatchObject({
+      lang: 'zh',
+      text: '是',
+    });
+    // Explicit EN context (uppercase or after-Chinese space) still allows 'UI'
+    expect(localDecoder.decodeClause(tokenize('UI'))[0]).toMatchObject({
+      lang: 'en',
+      text: 'UI',
+    });
+
+    // Chinese correction with weight >= ASCII reclaims non-dictionary 3+ letter codes cleanly
+    ulex.recordSelection('fgeng', 'fgeng');
+    expect(localDecoder.isExactEnglishWord('fgeng')).toBe(true);
+    expect(localDecoder.decodeClause(tokenize('fgeng'))[0].text).toBe('fgeng');
+
+    ulex.recordSelection('fgeng', '风嗯');
+    expect(localDecoder.isExactEnglishWord('fgeng')).toBe(false);
+    expect(localDecoder.decodeClause(tokenize('fgeng')).map((s) => s.text)).toEqual([
+      '风',
+      '嗯',
+      'g',
+    ]);
+  });
+
+  it('Finding #5 (Decoder): keeps hadRightContext=true Chinese priors and avoids bypassing on non-selected overlapping phrases', () => {
+    // 1. Chinese prior with hadRightContext: true is NEVER bypassed by phrase growth
+    const verifiedDiPrior: AiSpanPrior[] = [
+      {
+        start: 0,
+        end: 2,
+        raw: 'di',
+        text: '地',
+        lang: 'zh',
+        confidence: 0.92,
+        pass2Verified: true,
+        hadRightContext: true,
+      },
+    ];
+    expect(
+      renderSegmentsWithSpans(
+        decoder.decodeClause(tokenize('diyi'), { spanPriors: verifiedDiPrior })
+      ).text
+    ).toBe('地一');
+
+    // 2. When !hadRightContext, an overlapping dictionary phrase that unconstrained decode does NOT pick must NOT bypass p!
+    const miniLex: LexiconData = {
+      chars: {
+        vi: [
+          ['指', 13.0],
+          ['只', 12.2],
+        ],
+        yi: [['一', 12.0]],
+        hz: [['后', 12.0]],
+      },
+      phrases: {
+        viyi: [['之一', 6.5]],
+        yihz: [['以后', 14.5]],
+      },
+      english: {},
+    };
+    const miniDecoder = new JointDecoder(miniLex);
+    const viPrior: AiSpanPrior[] = [
+      {
+        start: 0,
+        end: 2,
+        raw: 'vi',
+        text: '只',
+        lang: 'zh',
+        confidence: 0.9,
+        pass2Verified: true,
+        hadRightContext: false,
+      },
+    ];
+    // Unconstrained decode of 'viyihz' chooses 指 + 以后 (NOT 之一 + 后), so '只' prior must stay!
+    expect(
+      renderSegmentsWithSpans(
+        miniDecoder.decodeClause(tokenize('viyihz'), { spanPriors: viPrior })
+      ).text
+    ).toBe('只以后');
+
+    // Whereas on 'viyi' alone where unconstrained decode DOES select '之一' covering [0, 2), prior is bypassed
+    expect(
+      renderSegmentsWithSpans(
+        miniDecoder.decodeClause(tokenize('viyi'), { spanPriors: viPrior })
+      ).text
+    ).toBe('之一');
+  });
+});
+
+describe('EnglishSpellChecker & JointDecoder scraped-hotword casing protection', () => {
+  const fullLexicon = lexiconJson as unknown as LexiconData;
+
+  it('tracks baseWord and isCustomHotword on SpellCandidate and keeps customEnMap canonical casing', () => {
+    const checker = new EnglishSpellChecker(fullLexicon.english);
+    checker.setHotwords({ am: 'AM', build: 'Build' }, { build: 'BUILD' });
+
+    const amCand = checker.lookupExact('am');
+    expect(amCand).toMatchObject({
+      word: 'AM',
+      lower: 'am',
+      baseWord: 'am',
+      isHotword: true,
+      isCustomHotword: false,
+    });
+
+    const buildCand = checker.lookupExact('build');
+    expect(buildCand).toMatchObject({
+      word: 'BUILD',
+      lower: 'build',
+      baseWord: 'build',
+      isHotword: true,
+      isCustomHotword: true,
+    });
+
+    // Later scraped hotwords must NOT overwrite custom hotword canonical casing
+    checker.addHotwords({ build: 'build', customonly: 'CustomOnly' }, false);
+    expect(checker.lookupExact('build')?.word).toBe('BUILD');
+    expect(checker.lookupExact('build')?.isCustomHotword).toBe(true);
+    expect(checker.lookupExact('customonly')?.isCustomHotword).toBe(false);
+  });
+
+  it('Case A: protects lowercase English words from scraped ALL-CAPS hotwords in Layer 1 and marks uncertain: true for OpenJev gatekeeping', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+    localDecoder.setHotwords({
+      zhMap: {},
+      enMap: { am: 'AM', build: 'BUILD', test: 'TEST', next: 'NEXT' },
+      pageSummary: 'BUILD TEST NEXT AM',
+      domainKind: 'generic',
+      topHotwords: ['BUILD', 'TEST', 'NEXT'],
+      extractedAt: Date.now(),
+    });
+
+    const amSegs = localDecoder.decodeClause(tokenize('I am trying to do'));
+    expect(renderSegmentsWithSpans(amSegs).text).toBe('I am trying to do');
+    const amSeg = amSegs.find((s) => s.raw === 'am')!;
+    expect(amSeg.text).toBe('am');
+    expect(amSeg.uncertain).toBe(true);
+    expect(amSeg.alternatives).toEqual(['am', 'AM']);
+
+    const buildSegs = localDecoder.decodeClause(tokenize('we should build it now'));
+    expect(renderSegmentsWithSpans(buildSegs).text).toBe('we should build it now');
+    const buildSeg = buildSegs.find((s) => s.raw === 'build')!;
+    expect(buildSeg.text).toBe('build');
+    expect(buildSeg.uncertain).toBe(true);
+    expect(buildSeg.alternatives).toEqual(['build', 'BUILD']);
+
+    const mixedBuildSegs = localDecoder.decodeClause(tokenize('womfbuild'));
+    expect(renderSegmentsWithSpans(mixedBuildSegs).text).toBe('我们 build');
+    const mixedBuildSeg = mixedBuildSegs.find((s) => s.raw === 'build')!;
+    expect(mixedBuildSeg.text).toBe('build');
+    expect(mixedBuildSeg.uncertain).toBe(true);
+    expect(mixedBuildSeg.alternatives).toContain('BUILD');
+  });
+
+  it('Case B: keeps mixed-case brand hotwords (React/Rust/Chrome) in Layer 1 while adding lowercase fallback for OpenJev Pass 2', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+    localDecoder.setHotwords({
+      zhMap: {},
+      enMap: { react: 'React', rust: 'Rust', chrome: 'Chrome' },
+      pageSummary: 'React Rust Chrome',
+      domainKind: 'docs',
+      topHotwords: ['React', 'Rust', 'Chrome'],
+      extractedAt: Date.now(),
+    });
+
+    const howReact = localDecoder.decodeClause(tokenize('how did he react'));
+    expect(renderSegmentsWithSpans(howReact).text).toBe('how did he React');
+    const reactSeg = howReact.find((s) => s.raw === 'react')!;
+    expect(reactSeg.uncertain).toBe(true);
+    expect(reactSeg.alternatives).toEqual(['React', 'react']);
+
+    const mixedReact = localDecoder.decodeClause(tokenize('womfysreact'));
+    expect(renderSegmentsWithSpans(mixedReact).text).toBe('我们用 React');
+    const mixedReactSeg = mixedReact.find((s) => s.raw === 'react')!;
+    expect(mixedReactSeg.uncertain).toBe(true);
+    expect(mixedReactSeg.alternatives).toEqual(['React', 'react']);
+  });
+
+  it('applies customEnMap hotwords directly with uncertain: false and preserves OpenJev Pass 2 casing spanPriors', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+    localDecoder.setHotwords({
+      zhMap: {},
+      enMap: { am: 'AM', build: 'BUILD', react: 'React' },
+      customEnMap: { am: 'AM', build: 'BUILD' },
+      pageSummary: '',
+      domainKind: 'generic',
+      topHotwords: ['AM', 'BUILD'],
+      extractedAt: Date.now(),
+    });
+
+    const customAm = localDecoder.decodeClause(tokenize('I am ready'));
+    expect(renderSegmentsWithSpans(customAm).text).toBe('I AM ready');
+    expect(customAm.find((s) => s.raw === 'am')?.uncertain).toBe(false);
+
+    const customBuild = localDecoder.decodeClause(tokenize('we build it'));
+    expect(renderSegmentsWithSpans(customBuild).text).toBe('we BUILD it');
+    expect(customBuild.find((s) => s.raw === 'build')?.uncertain).toBe(false);
+
+    // Non-custom scraped react ('React') reverted by OpenJev prior to 'react' stays 'react'
+    const reactRevertPrior: AiSpanPrior[] = [
+      {
+        start: 11,
+        end: 16,
+        raw: 'react',
+        text: 'react',
+        lang: 'en',
+        confidence: 0.94,
+        pass2Verified: true,
+        hadRightContext: false,
+      },
+    ];
+    const reverted = localDecoder.decodeClause(tokenize('how did he react today'), {
+      spanPriors: reactRevertPrior,
+    });
+    expect(renderSegmentsWithSpans(reverted).text).toBe('how did he react today');
+    expect(reverted.find((s) => s.raw === 'react')?.uncertain).toBe(false);
+  });
+});
+
+describe('Shift Casing Preservation, Plain TitleCase Protection & Slot-Machine Word-Scoped Recovery', () => {
+  const fullLexicon = lexiconJson as unknown as LexiconData;
+
+  it('Finding #1: preserves Shift-typed capitalization ("React", "REACT", "Ollama", "PR", "OK") even when scraped hotwords use ALL-CAPS or lowercase', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+    localDecoder.setHotwords({
+      zhMap: {},
+      enMap: { react: 'REACT', ollama: 'OLLAMA', build: 'BUILD', chrome: 'chrome' },
+      pageSummary: 'REACT OLLAMA BUILD chrome',
+      domainKind: 'docs',
+      extractedAt: Date.now(),
+    });
+
+    // Standalone Shift-typed TitleCase on page with scraped ALL-CAPS "REACT" / "OLLAMA"
+    const reactSegs = localDecoder.decodeClause(tokenize('use React and Ollama'));
+    expect(renderSegmentsWithSpans(reactSegs).text).toBe('use React and Ollama');
+    const reactSeg = reactSegs.find((s) => s.raw === 'React')!;
+    expect(reactSeg.uncertain).toBe(false);
+    expect(reactSeg.alternatives).toEqual(['React', 'REACT']);
+
+    // Unspaced mixed stream Shift-typed "React" on page with "REACT"
+    const mixedSegs = localDecoder.decodeClause(tokenize('womfysReact'));
+    expect(renderSegmentsWithSpans(mixedSegs).text).toBe('我们用 React');
+    expect(mixedSegs.find((s) => s.raw === 'React')?.uncertain).toBe(false);
+
+    // Shift-typed "Chrome" when <code>chrome</code> was scraped in lowercase
+    const chromeSegs = localDecoder.decodeClause(tokenize('open Chrome'));
+    expect(renderSegmentsWithSpans(chromeSegs).text).toBe('open Chrome');
+
+    // Intentional ALL-CAPS ("REACT", "PR", "OK") without hotwords is preserved
+    const plainDecoder = new JointDecoder(fullLexicon);
+    expect(renderSegmentsWithSpans(plainDecoder.decodeClause(tokenize('REACT PR OK'))).text).toBe(
+      'REACT PR OK'
+    );
+    expect(
+      renderSegmentsWithSpans(plainDecoder.decodeClause(tokenize('TypeScript JSON API'))).text
+    ).toBe('TypeScript JSON API');
+  });
+
+  it('Finding #2: protects ordinary lowercase English words & typos from scraped plain TitleCase headings while preserving CamelCase and keeping Gemini/Ollama TitleCase on ALL-CAPS', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+    localDecoder.setHotwords({
+      zhMap: {},
+      enMap: {
+        build: 'Build',
+        settings: 'Settings',
+        today: 'Today',
+        changes: 'Changes',
+        search: 'Search',
+        issues: 'Issues',
+        test: 'Test',
+        commit: 'Commit',
+        server: 'Server',
+        client: 'Client',
+        prosemirror: 'ProseMirror',
+        openjev: 'OpenJev',
+        gemini: 'GEMINI',
+        ollama: 'OLLAMA',
+        slack: 'SLACK',
+        nano: 'NANO',
+        react: 'REACT',
+        chrome: 'CHROME',
+      },
+      pageSummary: 'Build Settings Today GEMINI OLLAMA ProseMirror OpenJev',
+      domainKind: 'docs',
+      extractedAt: Date.now(),
+    });
+
+    // Plain TitleCase scraped headings must NOT auto-capitalize lowercase English words in Layer 1
+    const sentence = localDecoder.decodeClause(tokenize('we should build settings today'));
+    expect(renderSegmentsWithSpans(sentence).text).toBe('we should build settings today');
+    for (const [raw, title] of [
+      ['build', 'Build'],
+      ['settings', 'Settings'],
+      ['today', 'Today'],
+    ] as const) {
+      const seg = sentence.find((s) => s.raw === raw)!;
+      expect(seg.text).toBe(raw);
+      expect(seg.uncertain).toBe(true);
+      expect(seg.alternatives).toEqual([raw, title]);
+    }
+
+    const extraHeadings = localDecoder.decodeClause(
+      tokenize('check changes search issues test commit server client')
+    );
+    expect(renderSegmentsWithSpans(extraHeadings).text).toBe(
+      'check changes search issues test commit server client'
+    );
+
+    // Typo auto-correct also respects scraped plain TitleCase headings (we biuld it -> we build it, settigns -> settings, womfsettigns -> 我们 settings)
+    const typoBuild = localDecoder.decodeClause(tokenize('we biuld it'));
+    const buildTypoSeg = typoBuild.find((s) => s.raw === 'biuld')!;
+    expect(buildTypoSeg.text).toBe('build');
+    expect(buildTypoSeg.alternatives).toContain('Build');
+    expect(buildTypoSeg.uncertain).toBe(true);
+
+    const typoSettings = localDecoder.decodeClause(tokenize('settigns'));
+    expect(typoSettings[0].text).toBe('settings');
+    expect(typoSettings[0].alternatives).toContain('Settings');
+
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('womfsettigns'))).text).toBe(
+      '我们 settings'
+    );
+
+    // True internal CamelCase still auto-capitalizes cleanly
+    expect(
+      renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('prosemirror openjev'))).text
+    ).toBe('ProseMirror OpenJev');
+
+    // ALL-CAPS GEMINI / OLLAMA / SLACK / NANO / REACT / CHROME never degrade curated TitleCase base words to lowercase
+    const models = localDecoder.decodeClause(tokenize('gemini ollama slack nano react chrome'));
+    expect(renderSegmentsWithSpans(models).text).toBe('Gemini Ollama Slack Nano React Chrome');
+    const geminiSeg = models.find((s) => s.raw === 'gemini')!;
+    expect(geminiSeg.uncertain).toBe(true);
+    expect(geminiSeg.alternatives.slice(0, 2)).toEqual(['Gemini', 'gemini']);
+    expect(geminiSeg.alternatives).toContain('GEMINI');
+    const ollamaSeg = models.find((s) => s.raw === 'ollama')!;
+    expect(ollamaSeg.uncertain).toBe(true);
+    expect(ollamaSeg.alternatives).toEqual(['Ollama', 'ollama', 'OLLAMA']);
+
+    // Typo on ALL-CAPS GEMINI also resolves to Gemini rather than GEMINI or lowercase
+    expect(localDecoder.decodeClause(tokenize('gemnii'))[0].text).toBe('Gemini');
+  });
+
+  it('Finding #4: prevents 1 ArrowUp from wiping unspaced mixed Chinese+English sentences (我们用 React -> womfysreact)', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+    const segs = localDecoder.decodeClause(tokenize('womfysreact'));
+    expect(renderSegmentsWithSpans(segs).text).toBe('我们用 React');
+    expect(segs.map((s) => s.text)).toEqual(['我们', '用', 'React']);
+
+    const tokenSpan = { startSegIndex: 0, endSegIndex: 2, raw: 'womfysreact' };
+
+    // On 'React' (Mode B): 1 ArrowUp toggles 'React' -> 'react', NOT wiping to 'womfysreact'
+    const reactSlot = localDecoder.getSlotMachineCandidatesForClause(segs, 2, 5, tokenSpan);
+    expect(reactSlot.options[reactSlot.centerIndex - 1]?.text).toBe('react');
+    expect(reactSlot.options.some((o) => o.text === 'womfysreact')).toBe(false);
+
+    // On '我们' (Mode A): 1 ArrowUp offers 'womf', NOT wiping to 'womfysreact'
+    const zhSlot = localDecoder.getSlotMachineCandidatesForClause(segs, 0, 2, tokenSpan);
+    expect(zhSlot.options[zhSlot.centerIndex - 1]?.text).toBe('womf');
+    expect(zhSlot.options.some((o) => o.text === 'womfysreact')).toBe(false);
+
+    // Short 2-zh-char mixed token ('woysreact' -> '我用 React'): 1 ArrowUp on 'React' STILL toggles 'react' first
+    const shortMixed = localDecoder.decodeClause(tokenize('woysreact'));
+    expect(shortMixed.map((s) => s.text)).toEqual(['我', '用', 'React']);
+    const shortReactSlot = localDecoder.getSlotMachineCandidatesForClause(shortMixed, 2, 5, {
+      startSegIndex: 0,
+      endSegIndex: 2,
+      raw: 'woysreact',
+    });
+    expect(shortReactSlot.options[shortReactSlot.centerIndex - 1]?.text).toBe('react');
+
+    // Unspaced 5-zh-char + EN ('这个 React 怎么修' -> 'vegeReactzfmexq'): never offers whole-token raw wipe
+    const bugSentence = localDecoder.decodeClause(tokenize('vegeReactzfmexq'));
+    expect(renderSegmentsWithSpans(bugSentence).text).toBe('这个 React 怎么修');
+    const bugTokenSpan = {
+      startSegIndex: 0,
+      endSegIndex: bugSentence.length - 1,
+      raw: 'vegeReactzfmexq',
+    };
+    const enIdx = bugSentence.findIndex((s) => s.raw === 'React');
+    const enSlot = localDecoder.getSlotMachineCandidatesForClause(bugSentence, enIdx, 5, bugTokenSpan);
+    expect(enSlot.options.some((o) => o.text === 'vegeReactzfmexq')).toBe(false);
+    const zenmeIdx = bugSentence.findIndex((s) => s.raw === 'zfme');
+    if (zenmeIdx >= 0) {
+      const zenmeSlot = localDecoder.getSlotMachineCandidatesForClause(
+        bugSentence,
+        zenmeIdx,
+        1,
+        bugTokenSpan
+      );
+      expect(zenmeSlot.options.some((o) => o.text === 'vegeReactzfmexq')).toBe(false);
+    }
+  });
+
+  it('blocks losing CJK crossAlts on strong non-homograph EN segments so isCasingOnlyEnSegment stays true', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+    localDecoder.setHotwords({
+      zhMap: {},
+      enMap: {
+        manage: 'Manage',
+        core: 'Core',
+        docs: 'Docs',
+        gemini: 'GEMINI',
+        nano: 'NANO',
+      },
+      pageSummary: 'Manage Core Docs GEMINI NANO',
+      domainKind: 'docs',
+      extractedAt: Date.now(),
+    });
+
+    const docsSegs = localDecoder.decodeClause(tokenize('we manage core docs'));
+    expect(renderSegmentsWithSpans(docsSegs).text).toBe('we manage core docs');
+    for (const word of ['manage', 'core', 'docs']) {
+      const seg = docsSegs.find((s) => s.raw === word)!;
+      expect(seg.alternatives.some((a) => /[\u4e00-\u9fff]/.test(a))).toBe(false);
+      expect(isCasingOnlyEnSegment(seg)).toBe(true);
+    }
+
+    const geminiNanoSegs = localDecoder.decodeClause(tokenize('gemini nano'));
+    expect(renderSegmentsWithSpans(geminiNanoSegs).text).toBe('Gemini Nano');
+    for (const word of ['gemini', 'nano']) {
+      const seg = geminiNanoSegs.find((s) => s.raw === word)!;
+      expect(seg.alternatives.some((a) => /[\u4e00-\u9fff]/.test(a))).toBe(false);
+      expect(isCasingOnlyEnSegment(seg)).toBe(true);
+    }
+
+    // Manual Shift on 'gemini' / 'manage' STILL provides Xiaohe lower-wing candidates via decodeClause/slot machine
+    const geminiSlot = localDecoder.getSlotMachineCandidatesForClause(geminiNanoSegs, 0, 6);
+    expect(geminiSlot.zhCount).toBeGreaterThan(0);
+  });
+
+  it('protects 1-2zh unspaced mixed sentences (woysbuild, woysReact) from 1-ArrowUp wipe while preserving fgeng recovery', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+    localDecoder.setHotwords({
+      zhMap: {},
+      enMap: { build: 'Build' },
+      pageSummary: 'Build',
+      domainKind: 'docs',
+      extractedAt: Date.now(),
+    });
+
+    // woysbuild -> 我用 build (with Build hotword): 1 ArrowUp on 'build' toggles 'Build', NOT 'woysbuild'
+    const buildMixed = localDecoder.decodeClause(tokenize('woysbuild'));
+    expect(renderSegmentsWithSpans(buildMixed).text).toBe('我用 build');
+    const buildTokenSpan = {
+      startSegIndex: 0,
+      endSegIndex: buildMixed.length - 1,
+      raw: 'woysbuild',
+    };
+    const buildIdx = buildMixed.findIndex((s) => s.raw === 'build');
+    const buildSlot = localDecoder.getSlotMachineCandidatesForClause(
+      buildMixed,
+      buildIdx,
+      5,
+      buildTokenSpan
+    );
+    expect(buildSlot.options[buildSlot.centerIndex - 1]?.text).toBe('Build');
+    expect(buildSlot.options[buildSlot.centerIndex - 1]?.text).not.toBe('woysbuild');
+
+    // 1 ArrowUp on '我' or '用' offers 'wo'/'ys', NOT 'woysbuild'
+    const woSlot = localDecoder.getSlotMachineCandidatesForClause(buildMixed, 0, 1, buildTokenSpan);
+    expect(woSlot.options[woSlot.centerIndex - 1]?.text).toBe('wo');
+    const yongSlot = localDecoder.getSlotMachineCandidatesForClause(buildMixed, 1, 1, buildTokenSpan);
+    expect(yongSlot.options[yongSlot.centerIndex - 1]?.text).toBe('ys');
+
+    // woysReact (Shift-typed) -> 我用 React: 1 ArrowUp on 'React' toggles 'react', NOT 'woysReact'
+    const shiftReactMixed = localDecoder.decodeClause(tokenize('woysReact'));
+    expect(renderSegmentsWithSpans(shiftReactMixed).text).toBe('我用 React');
+    const shiftReactSpan = {
+      startSegIndex: 0,
+      endSegIndex: shiftReactMixed.length - 1,
+      raw: 'woysReact',
+    };
+    const shiftReactIdx = shiftReactMixed.findIndex((s) => s.raw === 'React');
+    const shiftReactSlot = localDecoder.getSlotMachineCandidatesForClause(
+      shiftReactMixed,
+      shiftReactIdx,
+      5,
+      shiftReactSpan
+    );
+    expect(shiftReactSlot.options[shiftReactSlot.centerIndex - 1]?.text).toBe('react');
+    expect(shiftReactSlot.options[shiftReactSlot.centerIndex - 1]?.text).not.toBe('woysReact');
+
+    // fgeng -> 风嗯g / 风eng STILL offers 'fgeng' as 1st ArrowUp option
+    const fgengSegs = localDecoder.decodeClause(tokenize('fgeng'));
+    const fgengSpan = {
+      startSegIndex: 0,
+      endSegIndex: fgengSegs.length - 1,
+      raw: 'fgeng',
+    };
+    const fgengSlot = localDecoder.getSlotMachineCandidatesForClause(fgengSegs, 0, 1, fgengSpan);
+    expect(fgengSlot.options[fgengSlot.centerIndex - 1]?.text).toBe('fgeng');
+  });
+
+  it('unsettled wholePrior en preserves CJK crossAlts on weak/Xiaohe-valid words while Pass-2 strongEn (java) still omits junk CJK crossAlts', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+
+    // Unsettled wholePrior?.lang === 'en' on Xiaohe-valid word 'an' (安/按/案 vs English 'an')
+    const anSegs = localDecoder.decodeClause(tokenize('an'), {
+      spanPriors: [
+        {
+          start: 0,
+          end: 2,
+          raw: 'an',
+          text: 'an',
+          lang: 'en',
+          confidence: 0.72,
+          uncertain: true,
+          pass2Verified: false,
+        },
+      ],
+    });
+    expect(anSegs.length).toBe(1);
+    expect(anSegs[0].text).toBe('an');
+    expect(anSegs[0].alternatives.some((a) => /[\u4e00-\u9fff]/.test(a))).toBe(true);
+
+    // Truly strong English word 'java' with Pass 2 wholePrior?.lang === 'en' still omits junk CJK crossAlts
+    const javaSegs = localDecoder.decodeClause(tokenize('java'), {
+      spanPriors: [
+        {
+          start: 0,
+          end: 4,
+          raw: 'java',
+          text: 'Java',
+          lang: 'en',
+          confidence: 0.99,
+          uncertain: false,
+          pass2Verified: true,
+        },
+      ],
+    });
+    expect(javaSegs.length).toBe(1);
+    expect(javaSegs[0].text).toBe('Java');
+    expect(javaSegs[0].alternatives.some((a) => /[\u4e00-\u9fff]/.test(a))).toBe(false);
+  });
+
+  it('compound woysreact places whole-token woysreact right after direct react/React variants and before edit-1 suggest entries', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+    const segs = localDecoder.decodeClause(tokenize('woysreact'));
+    const reactIdx = segs.findIndex((s) => s.raw.toLowerCase() === 'react');
+    expect(reactIdx).toBeGreaterThanOrEqual(0);
+    const tokenSpan = {
+      startSegIndex: 0,
+      endSegIndex: segs.length - 1,
+      raw: 'woysreact',
+    };
+    const slot = localDecoder.getSlotMachineCandidatesForClause(segs, reactIdx, 12, tokenSpan);
+    const upperTexts = slot.options.slice(0, slot.centerIndex).map((o) => o.text);
+    const woysreactPos = upperTexts.indexOf('woysreact');
+    expect(woysreactPos).toBeGreaterThanOrEqual(0);
+    // Direct React/react variants must be closer to center than woysreact, and edit-1 suggest entries must be further away
+    const directReactIdx = upperTexts.lastIndexOf('react');
+    expect(directReactIdx).toBeGreaterThan(woysreactPos);
+    const suggestNeighbors = ['reach', 'reads', 'ready', 'enact'].filter((w) =>
+      upperTexts.includes(w)
+    );
+    expect(suggestNeighbors.length).toBeGreaterThan(0);
+    for (const neighbor of suggestNeighbors) {
+      expect(upperTexts.indexOf(neighbor)).toBeLessThan(woysreactPos);
+    }
+  });
+
+  it('protects explicit-uppercase short English words (woysGit, woysAPI, woysUI, woysPR) from 1-ArrowUp wipe', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+    for (const [input, enWord] of [
+      ['woysGit', 'Git'],
+      ['woysAPI', 'API'],
+      ['woysUI', 'UI'],
+      ['woysPR', 'PR'],
+    ] as const) {
+      const segs = localDecoder.decodeClause(tokenize(input));
+      expect(renderSegmentsWithSpans(segs).text).toBe(`我用 ${enWord}`);
+      const tokenSpan = {
+        startSegIndex: 0,
+        endSegIndex: segs.length - 1,
+        raw: input,
+      };
+      const enIdx = segs.findIndex((s) => s.raw === enWord);
+      expect(enIdx).toBeGreaterThanOrEqual(0);
+      const enSlot = localDecoder.getSlotMachineCandidatesForClause(segs, enIdx, 5, tokenSpan);
+      expect(enSlot.options[enSlot.centerIndex - 1]?.text).not.toBe(input);
+
+      const woSlot = localDecoder.getSlotMachineCandidatesForClause(segs, 0, 1, tokenSpan);
+      expect(woSlot.options[woSlot.centerIndex - 1]?.text).toBe('wo');
+      expect(woSlot.options[woSlot.centerIndex - 1]?.text).not.toBe(input);
+
+      const ysSlot = localDecoder.getSlotMachineCandidatesForClause(segs, 1, 1, tokenSpan);
+      expect(ysSlot.options[ysSlot.centerIndex - 1]?.text).toBe('ys');
+      expect(ysSlot.options[ysSlot.centerIndex - 1]?.text).not.toBe(input);
+    }
+  });
+
+  it('prePriorCrossMargin includes neighbor transitionScore deltas on unsettled wholePrior en (womf is dhui / womf call dhui)', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+
+    const isSegs = localDecoder.decodeClause(tokenize('womf is dhui'), {
+      spanPriors: [
+        {
+          start: 5,
+          end: 7,
+          raw: 'is',
+          text: 'is',
+          lang: 'en',
+          confidence: 0.72,
+          uncertain: true,
+          pass2Verified: false,
+        },
+      ],
+    });
+    const isSeg = isSegs.find((s) => s.raw === 'is');
+    expect(isSeg).toBeDefined();
+    expect(isSeg?.text).toBe('is');
+    expect(isSeg?.uncertain).toBe(true);
+    expect(isSeg?.alternatives.some((a) => /[\u4e00-\u9fff]/.test(a))).toBe(true);
+
+    const callSegs = localDecoder.decodeClause(tokenize('womf call dhui'), {
+      spanPriors: [
+        {
+          start: 5,
+          end: 9,
+          raw: 'call',
+          text: 'call',
+          lang: 'en',
+          confidence: 0.72,
+          uncertain: true,
+          pass2Verified: false,
+        },
+      ],
+    });
+    const callSeg = callSegs.find((s) => s.raw === 'call');
+    expect(callSeg).toBeDefined();
+    expect(callSeg?.text).toBe('call');
+    expect(callSeg?.uncertain).toBe(true);
+    expect(callSeg?.alternatives.some((a) => /[\u4e00-\u9fff]/.test(a))).toBe(true);
+  });
+
+  it('womf core dhui (no priors) keeps competing CJK alt on uncertain core', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+    const segs = localDecoder.decodeClause(tokenize('womf core dhui'));
+    const coreSeg = segs.find((s) => s.raw === 'core');
+    if (coreSeg && coreSeg.lang === 'en') {
+      expect(coreSeg.uncertain).toBe(true);
+      expect(coreSeg.alternatives.some((a) => /[\u4e00-\u9fff]/.test(a))).toBe(true);
+    } else {
+      // If core decoded as zh, it also clearly preserves CJK output
+      expect(segs.some((s) => /[\u4e00-\u9fff]/.test(s.text))).toBe(true);
+    }
+  });
+
+  it('pure English sentences omit junk CJK cross-alts on "an" and "make"', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+
+    const anSegs = localDecoder.decodeClause(tokenize('i have an apple'));
+    const anSeg = anSegs.find((s) => s.raw === 'an');
+    expect(anSeg).toBeDefined();
+    expect(anSeg?.text).toBe('an');
+    expect(anSeg?.alternatives.some((a) => /[\u4e00-\u9fff]/.test(a))).toBe(false);
+
+    const makeSegs = localDecoder.decodeClause(tokenize('we can make a game'));
+    const makeSeg = makeSegs.find((s) => s.raw === 'make');
+    expect(makeSeg).toBeDefined();
+    expect(makeSeg?.text).toBe('make');
+    expect(makeSeg?.alternatives.some((a) => /[\u4e00-\u9fff]/.test(a))).toBe(false);
+  });
+
+  it('wholePrior en on non-strong EN hypothesis (strongEn === undefined) preserves prePriorStrongEn=false and CJK/mixed alts', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+    const segs = localDecoder.decodeClause(tokenize('nithe '), {
+      spanPriors: [
+        {
+          start: 0,
+          end: 5,
+          raw: 'nithe',
+          text: 'nithe',
+          lang: 'en',
+          confidence: 0.72,
+          uncertain: true,
+          pass2Verified: false,
+        },
+      ],
+    });
+    const seg = segs.find((s) => s.raw === 'nithe');
+    expect(seg).toBeDefined();
+    expect(seg?.text).toBe('nithe');
+    expect(seg?.alternatives.some((a) => /[\u4e00-\u9fff]/.test(a))).toBe(true);
+  });
+});
+
+describe('Batch 3 (v0.3.4): 2-Letter Scraped Hotword Protection & Stateless DOM Reverse Lookup', () => {
+  const fullLexicon = lexiconJson as unknown as LexiconData;
+
+  it('prevents 2-letter ALL-CAPS scraped hotwords (GC/UI/AI/JS) from overriding legal 2-key Xiaohe syllables while keeping Shift, EN context, custom hotwords, and 3+ letter hotwords', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+    localDecoder.setHotwords({
+      zhMap: {},
+      enMap: {
+        gc: 'GC',
+        ui: 'UI',
+        ai: 'AI',
+        js: 'JS',
+        voidinput: 'VoidInput',
+        lexical: 'Lexical',
+      },
+      pageSummary: 'STW-GC UI JS VoidInput Lexical',
+      domainKind: 'code',
+      extractedAt: Date.now(),
+    });
+
+    // 1. Lowercase 2-key legal Xiaohe syllables decode to Chinese even when ALL-CAPS acronyms are scraped
+    const gcSegs = localDecoder.decodeClause(tokenize('gc'));
+    expect(gcSegs[0]).toMatchObject({ lang: 'zh', text: '高' });
+    expect(gcSegs[0].alternatives).toContain('GC');
+
+    const uiSegs = localDecoder.decodeClause(tokenize('ui'));
+    expect(uiSegs[0]).toMatchObject({ lang: 'zh', text: '是' });
+    expect(uiSegs[0].alternatives).toContain('UI');
+
+    const aiSegs = localDecoder.decodeClause(tokenize('ai'));
+    expect(aiSegs[0]).toMatchObject({ lang: 'zh', text: '爱' });
+
+    const jsSegs = localDecoder.decodeClause(tokenize('js'));
+    expect(jsSegs[0].lang).toBe('zh');
+    expect(jsSegs[0].text).not.toBe('JS');
+
+    // Unspaced lowercase mixed phrase stays Chinese (while explicit Shift 'vegeUI' still outputs '这个 UI')
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('vegeui')), true).text).toBe(
+      '这个是'
+    );
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('vegeUI')), true).text).toBe(
+      '这个 UI'
+    );
+
+    // 2. Shift-typed uppercase GC / UI decodes to English acronyms
+    expect(localDecoder.decodeClause(tokenize('GC'))[0]).toMatchObject({ lang: 'en', text: 'GC' });
+    expect(localDecoder.decodeClause(tokenize('UI'))[0]).toMatchObject({ lang: 'en', text: 'UI' });
+
+    // 3. Explicit English sentence context ("I use gc", "I use ui", "这个 gc") keeps English
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('I use gc')), true).text).toBe(
+      'I use GC'
+    );
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('I use ui')), true).text).toBe(
+      'I use UI'
+    );
+    expect(
+      localDecoder.decodeClause(tokenize('gc'), { preferEnglishAfterSpace: true })[0]
+    ).toMatchObject({ lang: 'en', text: 'GC' });
+
+    // 4. Mode A ReselectBar on 高 (gc) offers 'GC' in upperWing
+    const gcSlot = localDecoder.getSlotMachineCandidatesForClause(gcSegs, 0, 1);
+    expect(gcSlot.options.slice(0, gcSlot.centerIndex).some((o) => o.text === 'GC')).toBe(true);
+
+    // 5. 3+ letter scraped hotwords continue working normally
+    expect(localDecoder.decodeClause(tokenize('voidinput'))[0]).toMatchObject({
+      lang: 'en',
+      text: 'VoidInput',
+    });
+    expect(localDecoder.decodeClause(tokenize('lexical'))[0]).toMatchObject({
+      lang: 'en',
+      text: 'Lexical',
+    });
+
+    // 6. Explicit user custom hotword (customEnMap) still boosts even 2-letter lowercase
+    localDecoder.setHotwords({
+      zhMap: {},
+      enMap: { gc: 'GC' },
+      customEnMap: { gc: 'GC' },
+      pageSummary: '',
+      domainKind: 'generic',
+      extractedAt: Date.now(),
+    });
+    expect(localDecoder.decodeClause(tokenize('gc'))[0]).toMatchObject({ lang: 'en', text: 'GC' });
+  });
+
+  it('stateless DOM reverse-lookup synthesizes CJK (with polyphone disambiguation + rare OOV) and ASCII clauses with secondary polyphone Mode A options', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+
+    // 1. Common pasted CJK sentence -> bounded window & segmented words
+    const synth1 = localDecoder.synthesizeClauseFromDom('我在测试', 4);
+    expect(synth1).not.toBeNull();
+    expect(synth1!.renderedText).toBe('我在测试');
+    expect(synth1!.anchorOffset).toBe(0);
+    expect(synth1!.relCaret).toBe(4);
+    expect(synth1!.segments.map((s) => s.text).join('')).toBe('我在测试');
+    expect(synth1!.segments.some((s) => s.text === '测试' && s.raw === 'ceui')).toBe(true);
+
+    // 2. Polyphone phrase disambiguation
+    const bank = localDecoder.synthesizeClauseFromDom('我去银行', 4);
+    expect(bank).not.toBeNull();
+    const bankSeg = bank!.segments.find((s) => s.text.includes('银行'));
+    expect(bankSeg?.raw).toBe('ybhh');
+
+    const refactor = localDecoder.synthesizeClauseFromDom('代码重构', 4);
+    expect(refactor).not.toBeNull();
+    expect(refactor!.segments.find((s) => s.text === '重构')?.raw).toBe('isgz');
+
+    const buxing = localDecoder.synthesizeClauseFromDom('这样不行', 4);
+    expect(buxing).not.toBeNull();
+    expect(buxing!.segments.find((s) => s.text === '不行')?.raw).toBe('buxk');
+
+    const jiaodui = localDecoder.synthesizeClauseFromDom('需要校对', 4);
+    expect(jiaodui).not.toBeNull();
+    expect(jiaodui!.segments.find((s) => s.text === '校对')?.raw).toBe('jndv');
+
+    // 3. Secondary polyphonic readings appear AFTER primary reading candidates in Mode A
+    const bankHangSegIdx = bank!.segments.findIndex((s) => s.text.includes('银行'));
+    const bankSlot = localDecoder.getSlotMachineCandidatesForClause(
+      bank!.segments,
+      bankHangSegIdx,
+      2
+    );
+    const bankLower = bankSlot.options.slice(bankSlot.centerIndex + 1).map((o) => o.text);
+    // Primary reading 'hh' candidates (e.g. '航') appear before secondary reading 'xk' candidates (e.g. '形'/'星')
+    const hangIdx = bankLower.indexOf('航');
+    const xingIdx = bankLower.indexOf('星');
+    expect(hangIdx).toBeGreaterThanOrEqual(0);
+    expect(xingIdx).toBeGreaterThan(hangIdx);
+
+    // 4. Rare OOV CJK char ('筌' -> qr) falls back to pinyin-pro and offers 'qr' homophones
+    const oov = localDecoder.synthesizeClauseFromDom('忘筌', 2);
+    expect(oov).not.toBeNull();
+    expect(oov!.tokens[0].raw).toMatch(/qr$/);
+    const oovLastIdx = oov!.segments.length - 1;
+    const oovSlot = localDecoder.getSlotMachineCandidatesForClause(
+      oov!.segments,
+      oovLastIdx,
+      [...oov!.segments[oovLastIdx].text].length
+    );
+    const oovCands = oovSlot.options.slice(oovSlot.centerIndex + 1).map((o) => o.text);
+    expect(oovCands).toContain('全');
+
+    // 5. ASCII / English word target around caret (ignores trailing period)
+    const enSynth = localDecoder.synthesizeClauseFromDom('Hello, world.', 12);
+    expect(enSynth).not.toBeNull();
+    expect(enSynth!.anchorOffset).toBe(7);
+    expect(enSynth!.renderedText).toBe('world');
+    expect(enSynth!.segments[0].alternatives).toContain('World');
+
+    // Bilingual ASCII word ('code') includes both casing and Chinese alternatives
+    const codeSynth = localDecoder.synthesizeClauseFromDom('test code', 9);
+    expect(codeSynth).not.toBeNull();
+    expect(codeSynth!.renderedText).toBe('code');
+    expect(codeSynth!.segments[0].alternatives).toContain('错的');
+
+    // 6. Non-word positions return null
+    expect(localDecoder.synthesizeClauseFromDom('   ', 2)).toBeNull();
+    expect(localDecoder.synthesizeClauseFromDom('你好，', 3)).toBeNull();
+  });
+
+  it('preserves Pass 1 & Pass 2 candidate coverage on multi-syllable/compositional Chinese phrases and computes realistic 2-char margins', () => {
+    const lexDecoder = new JointDecoder(lexiconJson as unknown as LexiconData);
+
+    const targetCases: Array<{ raw: string; expected: string }> = [
+      { raw: 'tkyjvsde', expected: '挺严重的' },
+      { raw: 'yigehjzi', expected: '一个汉字' },
+      { raw: 'diyigezi', expected: '第一个字' },
+      { raw: 'vgjudezvhzmm', expected: '整句的最后面' },
+      { raw: 'dawjykwf', expected: '打完英文' },
+      { raw: 'juuzqnle', expected: '句首敲了' },
+      { raw: 'woanujiu', expected: '我按删除' },
+      { raw: 'yigeziuhpk', expected: '一个字上屏' },
+      { raw: 'antvge', expected: '按退格' },
+    ];
+
+    for (const tc of targetCases) {
+      const segs = lexDecoder.decodeClause(tokenize(tc.raw), {});
+      const spans = lexDecoder.buildChineseSpanCandidates(segs);
+      const inSpans = spans.some((sp) => sp.alternatives.includes(tc.expected));
+      const inFullNBest = lexDecoder
+        .generateDiverseNBestChinese(tc.raw, segs.map((s) => s.text).join(''), 16)
+        .alternatives.includes(tc.expected);
+      expect(inSpans, `${tc.raw} missing ${tc.expected} in Pass 1 spans`).toBe(true);
+      expect(inFullNBest, `${tc.raw} missing ${tc.expected} in N-best`).toBe(true);
+      for (const sp of spans) {
+        expect(sp.alternatives.length).toBeLessThanOrEqual(16);
+        expect(new Set(sp.alternatives).size).toBe(sp.alternatives.length);
+      }
+      for (const seg of segs) {
+        expect(seg.alternatives.length).toBeLessThanOrEqual(18);
+        if (seg.lang === 'zh') {
+          expect(
+            cleanOptionsForSlot({
+              id: seg.id,
+              raw: seg.raw,
+              text: seg.text,
+              alternatives: seg.alternatives,
+              uncertain: seg.uncertain,
+              userLocked: false,
+              lang: seg.lang,
+            }).length
+          ).toBeLessThanOrEqual(16);
+        }
+      }
+    }
+
+    // Pass 2 cleanOptionsForSlot retains key homophones under widened 12-option cap
+    const yigeziuhpkSegs = lexDecoder.decodeClause(tokenize('yigeziuhpk'), {});
+    const ziSeg = yigeziuhpkSegs.find((s) => s.raw === 'zi')!;
+    expect(
+      cleanOptionsForSlot({
+        id: ziSeg.id,
+        raw: ziSeg.raw,
+        text: ziSeg.text,
+        alternatives: ziSeg.alternatives,
+        uncertain: ziSeg.uncertain,
+        userLocked: false,
+        lang: ziSeg.lang,
+      })
+    ).toContain('字');
+
+    // Realistic secondEdgeScore against 1+1 lowers rare 2-char margins vs 0.99 saturation
+    // while keeping high-frequency words confident (`uncertain: false`).
+    const dawjSeg = lexDecoder.decodeClause(tokenize('dawjykwf'), {})[0];
+    expect(dawjSeg.text).toBe('大腕');
+    expect(dawjSeg.confidence).toBeLessThan(0.85);
+
+    for (const freqCode of ['lkwd', 'hcde', 'womf', 'wfti', 'yjvs', 'uhpk', 'ujiu']) {
+      const segs = lexDecoder.decodeClause(tokenize(freqCode), {});
+      for (const seg of segs) {
+        expect(seg.uncertain, `${freqCode} (${seg.text}) should stay confident`).toBe(false);
+      }
+    }
+  });
+
+  it('Fixes A-D: avoids non-dict 4-key pseudo-phrases, widens 1-char bigram promotion, protects Shift acronyms/punct-glued lowercase/Xiaohe hotwords, and keeps Space+OOV English', () => {
+    const d = new JointDecoder(lexiconJson as unknown as LexiconData);
+
+    // Fix A.1: Non-dictionary 1+1 spans keep 1-char segments in alternativeSegments (never fused into 4-key pseudo-phrases),
+    // ensuring 16x16 per-slot Pass 2 coverage without combinatorial explosion.
+    for (const [raw4, c1Expected, c2Expected] of [
+      ['ihju', '长', '句'],
+      ['cddn', '裁', '掉'],
+      ['judn', '拒', '掉'],
+      ['hjge', '含', '格'],
+    ] as const) {
+      const nb = d.generateDiverseNBestChinese(raw4, '', 16);
+      const firstSegs = nb.alternativeSegments[nb.alternatives[0]];
+      expect(firstSegs).toHaveLength(2);
+      expect(firstSegs[0].alternatives).toContain(c1Expected);
+      expect(firstSegs[1].alternatives).toContain(c2Expected);
+      for (const segList of Object.values(nb.alternativeSegments)) {
+        for (const item of segList) {
+          if (item.raw.length === 4 && !d.isVerifiedChinesePhrase(item.raw, item.text)) {
+            throw new Error(`Expected non-dict 4-key ${item.raw}:${item.text} to stay split into 1+1`);
+          }
+        }
+      }
+    }
+    // Cross-boundary dictionary phrase hcui (耗时/好事) is not broken by cross-boundary pseudo-phrases
+    const hcNb = d.generateDiverseNBestChinese('zshcuiic', '总好事超', 16);
+    expect(hcNb.alternatives).toContain('总耗时超');
+
+    // Fix A.1: Verified dictionary 4-key phrases emit 1+1 splits in alternativeSegments
+    const vgNb = d.generateDiverseNBestChinese('vgju', '证据', 16);
+    expect(vgNb.alternatives).toContain('整句');
+    expect(vgNb.alternativeSegments['整句'].map((s) => `${s.raw}:${s.text}`)).toEqual(['vg:整', 'ju:句']);
+
+    // Fix A.2: Neighbor-promoted rare characters (#24 剪 in jm, #23 枝 in vi, #15 截 in jp, #11 拒 in ju)
+    const jmsiSegs = d.decodeClause(tokenize('jmsile'), {});
+    expect(jmsiSegs[0].alternatives).toContain('剪');
+    const jpdrNb = d.generateDiverseNBestChinese('jmvi', '简直', 16);
+    expect(jpdrNb.alternatives).toContain('剪枝');
+    const judnSegs = d.decodeClause(tokenize('judnle'), {});
+    expect(judnSegs[0].alternatives).toContain('拒');
+
+    // Fix B: Shift-typed explicit uppercase acronyms stay definite English without bilingual homographs
+    const uiSegs = d.decodeClause(tokenize('UI'));
+    expect(uiSegs[0]).toMatchObject({ lang: 'en', text: 'UI', uncertain: false });
+    expect(uiSegs[0].alternatives).toEqual(['UI']);
+    const dpSegs = d.decodeClause(tokenize('DP'));
+    expect(dpSegs[0]).toMatchObject({ lang: 'en', text: 'DP', uncertain: false });
+    expect(dpSegs[0].alternatives).toEqual(['DP']);
+    // Lowercase ui / dp keep Chinese behavior untouched
+    const lowerUi = d.decodeClause(tokenize('ui'));
+    expect(lowerUi[0].lang).toBe('zh');
+    expect(lowerUi[0].uncertain).toBe(true);
+    expect(lowerUi[0].alternatives).toContain('UI');
+    expect(d.decodeClause(tokenize('dp'))[0].lang).toBe('zh');
+
+    // Fix C: Lowercase non-dict legal-Xiaohe scraped token (antvge) cannot hijack Chinese; punct-glued openjev-server stays lowercase
+    d.setHotwords({
+      zhMap: {},
+      enMap: { antvge: 'antvge', openjev: 'OpenJev' },
+      pageSummary: '',
+      domainKind: 'code',
+      extractedAt: Date.now(),
+    });
+    expect(renderSegmentsWithSpans(d.decodeClause(tokenize('antvge'))).text).not.toBe('antvge');
+    expect(
+      renderSegmentsWithSpans(d.decodeClause(tokenize('openjev-server'))).text
+    ).toBe('openjev-server');
+    expect(
+      renderSegmentsWithSpans(d.decodeClause(tokenize('openjev.ts'))).text
+    ).toBe('openjev.ts');
+
+    // Fix D: Space after Chinese keeps OOV legal-Xiaohe ASCII ('isis') confident in English while preserving 'nihc' -> '你好'
+    const isisSeg = d.decodeClause(tokenize('isis'), { preferEnglishAfterSpace: true })[0];
+    expect(isisSeg).toMatchObject({ lang: 'en', text: 'isis', uncertain: false });
+    expect(isisSeg.alternatives).toContain('重重');
+    expect(
+      renderSegmentsWithSpans(d.decodeClause(tokenize('nihc'), { preferEnglishAfterSpace: true })).text
+    ).toBe('你好');
+    expect(d.generateDiverseNBestChinese('dawjykwf', '大腕英文', 16).alternatives).toContain('打完英文');
+    expect(d.generateDiverseNBestChinese('antvgemwyzvi', '安推个没有之', 16).alternatives).toContain(
+      '按退格没有只'
+    );
   });
 });

@@ -121,6 +121,9 @@ export class ReselectBar {
     candidateIndex: number,
     candidateText: string
   ) => void;
+  private wheelAccumY = 0;
+  private lastWheelAt = 0;
+  private lastWheelStepAt = 0;
 
   constructor(options: ReselectBarOptions = {}) {
     this.reelRadius = Math.max(1, Math.min(4, options.reelRadius ?? 2));
@@ -373,8 +376,31 @@ export class ReselectBar {
         if (!this.visible || this.currentOptions.length <= 1) return;
         e.preventDefault();
         e.stopPropagation();
-        const delta = e.deltaY > 0 ? 1 : -1;
-        this.stepBy(delta);
+
+        const dy =
+          e.deltaMode === 1
+            ? e.deltaY * 24
+            : e.deltaMode === 2
+              ? e.deltaY * 240
+              : e.deltaY;
+        if (Math.abs(dy) < 0.5) return;
+
+        const now = Date.now();
+        if (
+          now - this.lastWheelAt > 220 ||
+          (this.wheelAccumY !== 0 && Math.sign(dy) !== Math.sign(this.wheelAccumY))
+        ) {
+          this.wheelAccumY = 0;
+        }
+        this.lastWheelAt = now;
+        this.wheelAccumY += dy;
+
+        if (Math.abs(this.wheelAccumY) >= 40 && now - this.lastWheelStepAt >= 45) {
+          const delta = this.wheelAccumY > 0 ? 1 : -1;
+          this.wheelAccumY = 0;
+          this.lastWheelStepAt = now;
+          this.stepBy(delta);
+        }
       },
       { passive: false }
     );
@@ -566,7 +592,6 @@ export class ReselectBar {
     }
     const win = doc.defaultView;
     const vw = win?.innerWidth || 1024;
-    const vh = win?.innerHeight || 768;
 
     const targetW = Math.max(20, Math.min(168, Math.round(rect.width || 16)));
     const targetH = Math.max(20, Math.min(40, Math.round((rect.height || 20) + 2)));
@@ -574,18 +599,25 @@ export class ReselectBar {
     this.barEl.style.setProperty('--vi-center-h', `${targetH}px`);
 
     const barWidth = this.barEl.offsetWidth || Math.max(30, targetW);
-    const barHeight = this.barEl.offsetHeight || this.reelRadius * 2 * 24 + targetH + 30;
 
-    // Exact vertical offset of the transparent center window from the top of `.vi-bar`:
-    // topArrow (12px + 2px gap) + reelRadius slots above (each 22px + 2px gap)
-    const centerSlotOffsetTop = 14 + this.reelRadius * 24;
+    // Exact vertical offset of the transparent center window's midpoint from the top of `.vi-bar`:
+    // Prefer measured DOM layout when rendered; fall back to CSS geometry
+    // (topArrow 12px + 2px gap + reelRadius slots * 24px + targetH / 2) in jsdom.
+    const activeEl = this.listEl?.querySelector<HTMLElement>(
+      '.vi-cand[data-active="true"]'
+    );
+    const centerSlotCenterOffsetTop =
+      activeEl && activeEl.offsetHeight > 0
+        ? activeEl.offsetTop + activeEl.offsetHeight / 2
+        : 14 + this.reelRadius * 24 + targetH / 2;
     const targetCenterY = rect.top + (rect.height || targetH) / 2;
-    const rawTop = targetCenterY - centerSlotOffsetTop - targetH / 2;
+    const rawTop = targetCenterY - centerSlotCenterOffsetTop;
 
     const targetCenterX = rect.left + (rect.width || 0) / 2;
     const rawLeft = targetCenterX - barWidth / 2;
 
-    const top = Math.max(4, Math.min(rawTop, Math.max(4, vh - barHeight - 4)));
+    // Never vertically clamp: clamping pushes upper/lower candidate chips onto the edited text.
+    const top = rawTop;
     const left = Math.max(4, Math.min(rawLeft, Math.max(4, vw - barWidth - 4)));
 
     this.barEl.style.top = `${Math.round(top)}px`;
@@ -629,6 +661,7 @@ export class ReselectBar {
       options.zhCount ?? Math.max(0, resolvedOptions.length - 1 - this.currentEnCount);
     this.currentTargetMode = options.targetMode ?? 'word';
     this.currentOnSelect = options.onSelect ?? this.defaultOnSelect;
+    this.wheelAccumY = 0;
     this.visible = true;
 
     this.syncTypographyAndTheme(element);
@@ -673,6 +706,9 @@ export class ReselectBar {
 
   hide(): void {
     this.visible = false;
+    this.wheelAccumY = 0;
+    this.lastWheelAt = 0;
+    this.lastWheelStepAt = 0;
     this.currentRaw = '';
     this.currentOptions = [];
     this.currentSelectedIndex = -1;

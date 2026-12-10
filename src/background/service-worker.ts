@@ -4,6 +4,14 @@ import type { RuntimeMessage, RuntimeResponseMap } from '../shared/messages';
 import { loadSettings } from '../shared/storage';
 
 export const rescorer = new SemanticRescorer();
+const inFlightByClauseKey = new Map<string, AbortController>();
+
+export function clearInFlightRescores(): void {
+  for (const controller of inFlightByClauseKey.values()) {
+    controller.abort();
+  }
+  inFlightByClauseKey.clear();
+}
 
 const HANDLED_MESSAGE_TYPES = new Set<RuntimeMessage['type']>([
   'RESCORE_CLAUSE',
@@ -32,7 +40,8 @@ async function broadcastToTabs(message: RuntimeMessage): Promise<void> {
 
 /** Handle background-targeted runtime messages from content scripts and UI pages. */
 export async function handleRuntimeMessage(
-  message: RuntimeMessage
+  message: RuntimeMessage,
+  sender?: chrome.runtime.MessageSender
 ): Promise<
   | RuntimeResponseMap['RESCORE_CLAUSE']
   | RuntimeResponseMap['GET_BACKEND_STATUS']
@@ -41,15 +50,41 @@ export async function handleRuntimeMessage(
 > {
   switch (message.type) {
     case 'RESCORE_CLAUSE': {
+      const clauseId = message.payload.clauseId;
+      const clauseKey = clauseId
+        ? `${typeof sender?.tab?.id === 'number' ? sender.tab.id : 'default'}:${typeof sender?.frameId === 'number' ? sender.frameId : 0}:${clauseId}`
+        : null;
+      let controller: AbortController | undefined;
+      if (clauseKey) {
+        const prev = inFlightByClauseKey.get(clauseKey);
+        if (prev) {
+          prev.abort();
+        }
+        controller = new AbortController();
+        inFlightByClauseKey.set(clauseKey, controller);
+      }
       try {
-        return await rescorer.rescore(message.payload);
+        return await rescorer.rescore(message.payload, controller?.signal);
       } catch {
+        if (controller?.signal.aborted) {
+          return {
+            requestId: message.payload.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 0,
+            patches: [],
+            aborted: true,
+          };
+        }
         return {
           requestId: message.payload.requestId,
           backendUsed: 'heuristic',
           latencyMs: 0,
           patches: rescoreHeuristically(message.payload),
         };
+      } finally {
+        if (clauseKey && controller && inFlightByClauseKey.get(clauseKey) === controller) {
+          inFlightByClauseKey.delete(clauseKey);
+        }
       }
     }
 
@@ -87,7 +122,22 @@ export async function handleCommand(command: string): Promise<void> {
   const activeTab = tabs[0];
   if (typeof activeTab?.id !== 'number') return;
 
-  const msg: RuntimeMessage = { type: 'TOGGLE_TAB_IME_STATE' };
+  let nextActive: boolean | undefined;
+  try {
+    const state = (await chrome.tabs.sendMessage(activeTab.id, {
+      type: 'GET_TAB_IME_STATE',
+    })) as { active?: unknown } | undefined;
+    if (typeof state?.active === 'boolean') {
+      nextActive = !state.active;
+    }
+  } catch {
+    // Fall back to implicit toggle if querying active frame fails
+  }
+
+  const msg: RuntimeMessage =
+    nextActive !== undefined
+      ? { type: 'TOGGLE_TAB_IME_STATE', payload: { active: nextActive } }
+      : { type: 'TOGGLE_TAB_IME_STATE' };
   await Promise.resolve(chrome.tabs.sendMessage(activeTab.id, msg)).catch(() => undefined);
 }
 
@@ -95,11 +145,11 @@ export async function handleCommand(command: string): Promise<void> {
 export function registerServiceWorkerListeners(): void {
   if (typeof chrome === 'undefined') return;
 
-  chrome.runtime?.onMessage?.addListener((message, _sender, sendResponse) => {
+  chrome.runtime?.onMessage?.addListener((message, sender, sendResponse) => {
     if (!isHandledRuntimeMessage(message)) {
       return false;
     }
-    void handleRuntimeMessage(message).then((response) => {
+    void handleRuntimeMessage(message, sender).then((response) => {
       sendResponse(response);
     });
     return true;

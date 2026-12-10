@@ -1,4 +1,4 @@
-import type { VoidInputSettings } from './types';
+import type { SegmentLang, VoidInputSettings } from './types';
 
 export const STORAGE_KEY_SETTINGS = 'voidinput:settings:v1';
 export const STORAGE_KEY_SITE_STATES = 'voidinput:siteStates:v1';
@@ -67,3 +67,99 @@ export const BILINGUAL_HOMOGRAPHS: Record<string, { en: string; zh: string[] }> 
   so: { en: 'so', zh: ['所', '锁'] },
   to: { en: 'to', zh: ['拖', '托'] },
 };
+
+export const AI_SETTLED_CONFIDENCE_THRESHOLD = 0.85;
+export const AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD = 0.75;
+export const AI_HYSTERESIS_MIN_CONFIDENCE = 0.65;
+export const AI_HYSTERESIS_MARGIN = 0.12;
+
+export interface AiSettledCheckableSegment {
+  userLocked: boolean;
+  aiPass2Verified?: boolean;
+  aiConfidence?: number;
+  aiHadRightContext?: boolean;
+  aiRightContextLen?: number;
+}
+
+/**
+ * Count non-punctuation, non-raw characters strictly to the right of `segIndex`.
+ */
+export function countRightNonPunctChars(
+  segments: ReadonlyArray<{ lang: SegmentLang; text: string }>,
+  segIndex: number
+): number {
+  let count = 0;
+  for (let i = segIndex + 1; i < segments.length; i++) {
+    const s = segments[i];
+    if (s.lang === 'punct' || s.lang === 'raw') continue;
+    const trimmed = s.text.trim();
+    if (!trimmed) continue;
+    count += [...trimmed].length;
+  }
+  return count;
+}
+
+/**
+ * A segment is settled once Pass-2 OpenJev evaluated it at >= 0.85 confidence with
+ * at least 2 non-punct right-hand characters and the right-hand context has not grown
+ * since that evaluation.
+ */
+export function isSettledAiSegment(
+  seg: AiSettledCheckableSegment,
+  segIndex: number,
+  totalSegments: number,
+  segments?: ReadonlyArray<{ lang: SegmentLang; text: string }>
+): boolean {
+  if (seg.userLocked) return false;
+  if (seg.aiPass2Verified !== true) return false;
+  if ((seg.aiConfidence ?? 0) < AI_SETTLED_CONFIDENCE_THRESHOLD) return false;
+  if (seg.aiHadRightContext !== true) return false;
+  if (segIndex >= totalSegments - 1) return false;
+
+  const prevRightLen = seg.aiRightContextLen;
+  if (prevRightLen === undefined) {
+    if (segments) {
+      return countRightNonPunctChars(segments, segIndex) >= 2;
+    }
+    return true;
+  }
+  if (prevRightLen < 2) return false;
+  if (segments) {
+    const currentRightChars = countRightNonPunctChars(segments, segIndex);
+    if (currentRightChars < 2 || currentRightChars > prevRightLen) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export interface CasingCheckableSegment {
+  lang: SegmentLang;
+  raw: string;
+  alternatives: string[];
+}
+
+/**
+ * Returns true when `raw` should participate in bidirectional bilingual-homograph
+ * disambiguation. Tokens with explicit Shift uppercase (`UI`, `AI`, `DP`, `Go`, `Code`)
+ * are intentional English/acronyms and never invoke Chinese homograph alternatives.
+ */
+export function isBilingualHomographRaw(raw: string): boolean {
+  if (!raw || (raw.length >= 2 && /[A-Z]/.test(raw))) return false;
+  return Boolean(BILINGUAL_HOMOGRAPHS[raw.toLowerCase()]);
+}
+
+/**
+ * True when an English segment's only alternatives are case variants of `raw`
+ * (and not a known bilingual homograph). Casing-only ambiguity stays silent to
+ * dotted underlines, auto-popups, and generative SLMs, while remaining open to
+ * OpenJev Pass 2 and explicit Shift reselection.
+ */
+export function isCasingOnlyEnSegment(seg: CasingCheckableSegment): boolean {
+  return (
+    seg.lang === 'en' &&
+    !isBilingualHomographRaw(seg.raw) &&
+    seg.alternatives.length >= 2 &&
+    seg.alternatives.every((a) => a.toLowerCase() === seg.raw.toLowerCase())
+  );
+}

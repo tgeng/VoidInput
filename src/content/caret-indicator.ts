@@ -1,5 +1,8 @@
 import type { ActivationMode, CaretIndicatorStyle } from '../shared/types';
-import { isContentEditableElement } from './editor-adapter';
+import {
+  isContentEditableElement,
+  resolveContentEditableDomRange,
+} from './editor-adapter';
 
 export type CaretIndicatorPhase = 'hidden' | 'pulse' | 'dot' | 'caret-tinted';
 
@@ -232,10 +235,15 @@ export function getCaretClientRect(el: Element): DOMRect | null {
         collapsed.collapse(false);
       }
 
-      const clientRects = collapsed.getClientRects?.();
-      if (clientRects && clientRects.length > 0 && clientRects[0].height > 0) {
-        const r = clientRects[0];
-        return makeDOMRect(r.left, r.top, r.width, r.height);
+      const clientRects = Array.from(collapsed.getClientRects?.() ?? []);
+      const validCollapsedRect = clientRects.find((r) => r.height > 0);
+      if (validCollapsedRect) {
+        return makeDOMRect(
+          validCollapsedRect.left,
+          validCollapsedRect.top,
+          validCollapsedRect.width,
+          validCollapsedRect.height
+        );
       }
 
       const rangeRect = collapsed.getBoundingClientRect?.();
@@ -248,13 +256,61 @@ export function getCaretClientRect(el: Element): DOMRect | null {
         );
       }
 
-      // Empty-paragraph fallback using startContainer bounding rect + padding
-      const containerEl =
-        collapsed.startContainer.nodeType === 1
-          ? (collapsed.startContainer as Element)
-          : collapsed.startContainer.parentElement;
+      // Empty-paragraph / <br>-adjacent fallback (read-only, zero DOM mutation)
+      if (collapsed.startContainer.nodeType === 1) {
+        const container = collapsed.startContainer as Element;
+        const padded = getElementPaddedRect(container);
+        const offset = collapsed.startOffset;
+        const childAt = container.childNodes[offset] ?? null;
+        if (
+          childAt &&
+          childAt.nodeType === 1 &&
+          (childAt as Element).tagName.toUpperCase() === 'BR'
+        ) {
+          const brRect = (childAt as Element).getBoundingClientRect?.();
+          if (brRect && brRect.height > 0) {
+            return makeDOMRect(brRect.left, brRect.top, 0, brRect.height);
+          }
+        }
+        const prevChild = offset > 0 ? container.childNodes[offset - 1] ?? null : null;
+        if (
+          prevChild &&
+          prevChild.nodeType === 1 &&
+          (prevChild as Element).tagName.toUpperCase() === 'BR'
+        ) {
+          const prevBrRect = (prevChild as Element).getBoundingClientRect?.();
+          if (prevBrRect && prevBrRect.height > 0) {
+            return makeDOMRect(
+              padded.left,
+              prevBrRect.bottom,
+              0,
+              prevBrRect.height || padded.height
+            );
+          }
+        }
+        return padded;
+      }
+
+      const containerEl = collapsed.startContainer.parentElement;
       if (containerEl) {
-        return getElementPaddedRect(containerEl);
+        const padded = getElementPaddedRect(containerEl);
+        const prevSib = collapsed.startContainer.previousSibling;
+        if (
+          prevSib &&
+          prevSib.nodeType === 1 &&
+          (prevSib as Element).tagName.toUpperCase() === 'BR'
+        ) {
+          const prevBrRect = (prevSib as Element).getBoundingClientRect?.();
+          if (prevBrRect && prevBrRect.height > 0) {
+            return makeDOMRect(
+              padded.left,
+              prevBrRect.bottom,
+              0,
+              prevBrRect.height || padded.height
+            );
+          }
+        }
+        return padded;
       }
     }
   }
@@ -270,7 +326,8 @@ export function getCaretClientRect(el: Element): DOMRect | null {
 export function getRangeClientRect(
   el: Element | null,
   startOffset: number,
-  endOffset: number
+  endOffset: number,
+  targetBlock?: HTMLElement | null
 ): DOMRect | null {
   if (!el || !el.ownerDocument) {
     return null;
@@ -353,83 +410,30 @@ export function getRangeClientRect(
     }
   }
 
-  // Path 2: contenteditable active block Range measurement
+  // Path 2: contenteditable active block Range measurement (shares <br>-aware offset mapping)
   const htmlEl = el as HTMLElement;
   if (!isContentEditableElement(htmlEl)) {
     return getCaretClientRect(el);
   }
 
-  const sel = doc.getSelection?.() ?? win?.getSelection?.() ?? null;
-  let block: HTMLElement = htmlEl;
-  if (sel && sel.rangeCount > 0) {
-    const anchor = sel.getRangeAt(0).startContainer;
-    if (anchor === htmlEl || htmlEl.contains(anchor)) {
-      let cur: HTMLElement | null =
-        anchor.nodeType === 1 ? (anchor as HTMLElement) : anchor.parentElement;
-      const BLOCKS = new Set(['P', 'DIV', 'LI', 'BLOCKQUOTE', 'PRE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'TD', 'TH']);
-      while (cur && cur !== htmlEl) {
-        if (BLOCKS.has(cur.tagName.toUpperCase())) {
-          block = cur;
-          break;
-        }
-        cur = cur.parentElement;
+  const range = resolveContentEditableDomRange(
+    htmlEl,
+    startOffset,
+    endOffset,
+    targetBlock
+  );
+  if (range) {
+    try {
+      const rects = Array.from(range.getClientRects?.() ?? []);
+      const r =
+        rects.find((item) => item.width > 0 && item.height > 0) ??
+        rects.find((item) => item.height > 0) ??
+        range.getBoundingClientRect?.();
+      if (r && r.height > 0) {
+        return makeDOMRect(r.left, r.top, r.width, r.height);
       }
-    }
-  }
-
-  const textNodes: Text[] = [];
-  const walk = (node: Node): void => {
-    if (node.nodeType === 3) {
-      textNodes.push(node as Text);
-      return;
-    }
-    if (node.nodeType === 1 && (node as Element).hasAttribute?.('data-voidinput-ui')) {
-      return;
-    }
-    const children = node.childNodes;
-    for (let i = 0; i < children.length; i++) {
-      walk(children[i]);
-    }
-  };
-  walk(block);
-
-  if (textNodes.length > 0 && endOffset > startOffset) {
-    let acc = 0;
-    let startNode: Text | null = null;
-    let startPos = 0;
-    let endNode: Text | null = null;
-    let endPos = 0;
-
-    for (const tn of textNodes) {
-      const len = tn.length;
-      if (!startNode && startOffset <= acc + len) {
-        startNode = tn;
-        startPos = Math.max(0, startOffset - acc);
-      }
-      if (!endNode && endOffset <= acc + len) {
-        endNode = tn;
-        endPos = Math.max(0, endOffset - acc);
-        break;
-      }
-      acc += len;
-    }
-
-    if (startNode && endNode) {
-      try {
-        const range = doc.createRange();
-        range.setStart(startNode, startPos);
-        range.setEnd(endNode, endPos);
-        const rects = range.getClientRects?.();
-        const r =
-          rects && rects.length > 0 && rects[0].height > 0
-            ? rects[0]
-            : range.getBoundingClientRect?.();
-        if (r && r.height > 0) {
-          return makeDOMRect(r.left, r.top, r.width, r.height);
-        }
-      } catch {
-        // Fall through to caret rect
-      }
+    } catch {
+      // Fall through to caret rect
     }
   }
 
@@ -621,7 +625,7 @@ export class CaretIndicator {
         transition: opacity 60ms ease;
       }
       .vi-ghost[data-visible="true"] {
-        opacity: 0.42;
+        opacity: 0.62;
       }
     `;
 

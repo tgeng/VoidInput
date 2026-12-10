@@ -1,0 +1,3057 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import lexiconJson from '../src/data/lexicon.generated.json';
+import {
+  buildOpenJevRequest,
+  getOpenJevTargetSlots,
+  isSettledAiSegment,
+  parseOpenJevResponse,
+  parseOpenJevResponseWithConfirmations,
+} from '../src/ai/openjev';
+import { SemanticRescorer, clearOpenJevHealthCache } from '../src/ai/rescorer';
+import { handleRuntimeMessage } from '../src/background/service-worker';
+import { VoidInputController } from '../src/content/controller';
+import { JointDecoder, renderSegmentsWithSpans, type ClauseToken } from '../src/core/decoder';
+import { DEFAULT_SETTINGS } from '../src/shared/constants';
+import type {
+  AiSpanPrior,
+  DecodedSegment,
+  LexiconData,
+  RescoreRequest,
+  RescoreResponse,
+} from '../src/shared/types';
+
+const lexicon = lexiconJson as unknown as LexiconData;
+
+function tokenize(input: string): ClauseToken[] {
+  const tokens: ClauseToken[] = [];
+  let i = 0;
+  while (i < input.length) {
+    const ch = input[i];
+    if (/\s/.test(ch)) {
+      let j = i + 1;
+      while (j < input.length && /\s/.test(input[j])) j++;
+      tokens.push({ kind: 'space', raw: input.slice(i, j) });
+      i = j;
+    } else if (/[a-zA-Z0-9]/.test(ch)) {
+      let j = i + 1;
+      while (j < input.length && /[a-zA-Z0-9]/.test(input[j])) j++;
+      tokens.push({ kind: 'word', raw: input.slice(i, j) });
+      i = j;
+    } else {
+      tokens.push({ kind: 'punct', raw: ch });
+      i++;
+    }
+  }
+  return tokens;
+}
+
+function fireKey(target: HTMLElement, key: string, opts: Partial<KeyboardEventInit> = {}): KeyboardEvent {
+  const ev = new KeyboardEvent('keydown', {
+    key,
+    bubbles: true,
+    cancelable: true,
+    ...opts,
+  });
+  target.dispatchEvent(ev);
+  target.dispatchEvent(
+    new KeyboardEvent('keyup', {
+      key,
+      bubbles: true,
+      cancelable: true,
+      ...opts,
+    })
+  );
+  return ev;
+}
+
+function typeString(target: HTMLElement, keys: string): void {
+  for (const ch of keys) {
+    fireKey(target, ch, { shiftKey: ch >= 'A' && ch <= 'Z' });
+  }
+}
+
+async function waitFor(predicate: () => boolean, maxAttempts = 40, stepMs = 15): Promise<void> {
+  for (let i = 0; i < maxAttempts; i++) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, stepMs));
+  }
+}
+
+function makeReq(
+  segments: RescoreRequest['segments'],
+  overrides: Partial<RescoreRequest> = {}
+): RescoreRequest {
+  return {
+    requestId: 'req-test',
+    pageSummary: '',
+    domainKind: 'generic',
+    leftContext: '',
+    segments,
+    settings: {
+      aiBackend: 'openjev',
+      openjevUrl: 'http://127.0.0.1:8765',
+      openjevModel: 'openjev-local',
+      openjevMinConfidence: 0.55,
+      ollamaUrl: DEFAULT_SETTINGS.ollamaUrl,
+      ollamaModel: DEFAULT_SETTINGS.ollamaModel,
+    },
+    ...overrides,
+  };
+}
+
+describe('OpenJev confirmations, settled-slot skipping, and oscillation hysteresis', () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    clearOpenJevHealthCache();
+    vi.restoreAllMocks();
+  });
+
+  it('emits RescoreConfirmation when chosen === seg.text and propagates through SemanticRescorer & service-worker', async () => {
+    const req = makeReq([
+      {
+        id: 'seg-0',
+        raw: 'womf',
+        text: '我们',
+        alternatives: ['我们', '沃们'],
+        uncertain: false,
+        userLocked: false,
+        lang: 'zh',
+      },
+      {
+        id: 'seg-1',
+        raw: 'code',
+        text: '错的',
+        alternatives: ['错的', 'code', '措辞'],
+        uncertain: true,
+        userLocked: false,
+        lang: 'zh',
+      },
+      {
+        id: 'seg-2',
+        raw: 'ui',
+        text: '是',
+        alternatives: ['是', 'UI'],
+        uncertain: true,
+        userLocked: true, // locked -> must NOT confirm or patch
+        lang: 'zh',
+      },
+    ]);
+
+    const detailed = parseOpenJevResponseWithConfirmations(
+      {
+        answers: {
+          'seg-0': { type: 'choice', answer: '我们', confidence: 0.94, probabilities: { 我们: 0.94, 沃们: 0.06 } },
+          'seg-1': { type: 'choice', answer: 'code', confidence: 0.89, probabilities: { 错的: 0.09, code: 0.89 } },
+          'seg-2': { type: 'choice', answer: '是', confidence: 0.99 },
+        },
+      },
+      req,
+      0.55
+    );
+    expect(detailed).not.toBeNull();
+    expect(detailed!.patches).toEqual([
+      { segmentId: 'seg-1', newText: 'code', reason: 'openjev-direct-readout', confidence: 0.89 },
+    ]);
+    expect(detailed!.confirmations).toEqual([
+      { segmentId: 'seg-0', text: '我们', confidence: 0.94 },
+    ]);
+
+    // Propagates through SemanticRescorer and service-worker RESCORE_CLAUSE
+    globalThis.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        answers: {
+          'seg-0': { type: 'choice', answer: '我们', confidence: 0.94 },
+          'seg-1': { type: 'choice', answer: 'code', confidence: 0.89 },
+        },
+      }),
+    })) as unknown as typeof fetch;
+
+    const rescorer = new SemanticRescorer();
+    const res = await rescorer.rescore(req);
+    expect(res.confirmations).toEqual([{ segmentId: 'seg-0', text: '我们', confidence: 0.94 }]);
+
+    const swRes = await handleRuntimeMessage({ type: 'RESCORE_CLAUSE', payload: req });
+    expect(swRes).toMatchObject({
+      backendUsed: 'openjev',
+      patches: [{ segmentId: 'seg-1', newText: 'code' }],
+      confirmations: [{ segmentId: 'seg-0', text: '我们', confidence: 0.94 }],
+    });
+  });
+
+  it('skips settled AI segments in getOpenJevTargetSlots while keeping revisable AI segments eligible', () => {
+    const req = makeReq([
+      {
+        id: 'seg-0',
+        raw: 'womf',
+        text: '我们',
+        alternatives: ['我们', '沃们'],
+        uncertain: false,
+        userLocked: false,
+        lang: 'zh',
+        aiResolved: true,
+        aiPass2Verified: true,
+        aiConfidence: 0.95,
+        aiHadRightContext: true, // settled!
+      },
+      {
+        id: 'seg-1',
+        raw: 'code',
+        text: '错的',
+        alternatives: ['错的', 'code'],
+        uncertain: false,
+        userLocked: false,
+        lang: 'zh',
+        aiResolved: true,
+        aiPass2Verified: true,
+        aiConfidence: 0.72, // < 0.85 -> revisable!
+        aiHadRightContext: true,
+      },
+      {
+        id: 'seg-2',
+        raw: 'ys',
+        text: '用',
+        alternatives: ['用', '永'],
+        uncertain: false,
+        userLocked: false,
+        lang: 'zh',
+        aiResolved: true,
+        aiPass2Verified: true,
+        aiConfidence: 0.91,
+        aiHadRightContext: false, // lacked right context previously -> revisable!
+      },
+      {
+        id: 'seg-3',
+        raw: 'bug',
+        text: 'bug',
+        alternatives: ['bug'],
+        uncertain: false,
+        userLocked: false,
+        lang: 'en',
+      },
+    ]);
+
+    expect(isSettledAiSegment(req.segments[0], 0, req.segments.length)).toBe(true);
+    expect(isSettledAiSegment(req.segments[1], 1, req.segments.length)).toBe(false);
+    expect(isSettledAiSegment(req.segments[2], 2, req.segments.length)).toBe(false);
+    // Tail segment at index === length - 1 is never settled even if metadata claimed hadRightContext
+    expect(
+      isSettledAiSegment({ ...req.segments[0] }, req.segments.length - 1, req.segments.length)
+    ).toBe(false);
+
+    const slots = getOpenJevTargetSlots(req, true);
+    expect(slots.map((s) => s.seg.id)).toEqual(['seg-1', 'seg-2']);
+    const payload = buildOpenJevRequest(req, 'openjev-local', true);
+    expect(Object.keys(payload!.questions)).toEqual(['seg-1', 'seg-2']);
+  });
+
+  it('enforces oscillation hysteresis on Pass-2-verified segments while allowing clean flips on new right context', () => {
+    // Case A: Already verified WITH right context (conf=0.72) -> reject borderline rival (0.62 or 0.79)
+    const reqWithRight = makeReq([
+      {
+        id: 'seg-0',
+        raw: 'code',
+        text: '错的',
+        alternatives: ['错的', 'code'],
+        uncertain: true,
+        userLocked: false,
+        lang: 'zh',
+        aiResolved: true,
+        aiPass2Verified: true,
+        aiConfidence: 0.72,
+        aiHadRightContext: true,
+      },
+      { id: 'seg-1', raw: 'yz', text: '有', alternatives: ['有'], uncertain: false, userLocked: false, lang: 'zh' },
+    ]);
+
+    // Below 0.65 floor even with strong relative win -> rejected
+    expect(
+      parseOpenJevResponse(
+        { answers: { 'seg-0': { answer: 'code', confidence: 0.62, probabilities: { 错的: 0.10, code: 0.62 } } } },
+        reqWithRight,
+        0.55
+      )
+    ).toEqual([]);
+
+    // Below aiConfidence + 0.12 (0.72 + 0.12 = 0.84) -> rejected (prevents ping-pong)
+    expect(
+      parseOpenJevResponse(
+        { answers: { 'seg-0': { answer: 'code', confidence: 0.80, probabilities: { 错的: 0.20, code: 0.80 } } } },
+        reqWithRight,
+        0.55
+      )
+    ).toEqual([]);
+
+    // Strong margin >= 0.84 -> allowed
+    expect(
+      parseOpenJevResponse(
+        { answers: { 'seg-0': { answer: 'code', confidence: 0.88, probabilities: { 错的: 0.12, code: 0.88 } } } },
+        reqWithRight,
+        0.55
+      )
+    ).toEqual([
+      { segmentId: 'seg-0', newText: 'code', reason: 'openjev-direct-readout', confidence: 0.88 },
+    ]);
+
+    // Case B: Previously verified WITHOUT right context (conf=0.80, hadRightContext=false) ->
+    // new right context arrives -> clean flip allowed at >= max(minConf, 0.65) without needing +0.12!
+    const reqNewRight = makeReq([
+      {
+        id: 'seg-0',
+        raw: 'code',
+        text: '错的',
+        alternatives: ['错的', 'code'],
+        uncertain: false,
+        userLocked: false,
+        lang: 'zh',
+        aiResolved: true,
+        aiPass2Verified: true,
+        aiConfidence: 0.80,
+        aiHadRightContext: false,
+      },
+      { id: 'seg-1', raw: 'bug', text: 'bug', alternatives: ['bug'], uncertain: false, userLocked: false, lang: 'en' },
+    ]);
+    expect(
+      parseOpenJevResponse(
+        { answers: { 'seg-0': { answer: 'code', confidence: 0.84, probabilities: { 错的: 0.16, code: 0.84 } } } },
+        reqNewRight,
+        0.55
+      )
+    ).toEqual([
+      { segmentId: 'seg-0', newText: 'code', reason: 'openjev-direct-readout', confidence: 0.84 },
+    ]);
+
+    // Medium #9: overwhelming 0.95 flip is allowed on revisable slots with aiConfidence=0.84 (threshold capped at 0.90)
+    const reqNearSettled = makeReq([
+      {
+        id: 'seg-0',
+        raw: 'code',
+        text: '错的',
+        alternatives: ['错的', 'code'],
+        uncertain: true,
+        userLocked: false,
+        lang: 'zh',
+        aiResolved: true,
+        aiPass2Verified: true,
+        aiConfidence: 0.84,
+        aiHadRightContext: true,
+      },
+      { id: 'seg-1', raw: 'bug', text: 'bug', alternatives: ['bug'], uncertain: false, userLocked: false, lang: 'en' },
+    ]);
+    expect(
+      parseOpenJevResponse(
+        { answers: { 'seg-0': { answer: 'code', confidence: 0.88, probabilities: { 错的: 0.12, code: 0.88 } } } },
+        reqNearSettled,
+        0.55
+      )
+    ).toEqual([]);
+    expect(
+      parseOpenJevResponse(
+        { answers: { 'seg-0': { answer: 'code', confidence: 0.95, probabilities: { 错的: 0.05, code: 0.95 } } } },
+        reqNearSettled,
+        0.55
+      )
+    ).toEqual([
+      { segmentId: 'seg-0', newText: 'code', reason: 'openjev-direct-readout', confidence: 0.95 },
+    ]);
+  });
+});
+
+describe('Constrained Layer-1 decoding, English word-growth escape hatch, and tail-flexible spans', () => {
+  const decoder = new JointDecoder(lexicon);
+
+  it('enforces whole-word and intra-word DP priors while preserving alternatives and stamping AI metadata', () => {
+    const priors: AiSpanPrior[] = [
+      {
+        start: 0,
+        end: 4,
+        raw: 'vege',
+        text: '这个',
+        lang: 'zh',
+        confidence: 0.96,
+        pass2Verified: true,
+        hadRightContext: true,
+      },
+      {
+        start: 4,
+        end: 8,
+        raw: 'code',
+        text: 'code',
+        lang: 'en',
+        confidence: 0.92,
+        pass2Verified: true,
+        hadRightContext: true,
+      },
+    ];
+
+    const segs = decoder.decodeClause(tokenize('vegecodeyzhfdo'), { spanPriors: priors });
+    expect(renderSegmentsWithSpans(segs, true).text).toBe('这个 code 有很多');
+    expect(segs[0]).toMatchObject({
+      raw: 'vege',
+      text: '这个',
+      lang: 'zh',
+      userLocked: false,
+      patched: true,
+      aiResolved: true,
+      aiConfidence: 0.96,
+      aiPass2Verified: true,
+      aiHadRightContext: true,
+      uncertain: false,
+    });
+    expect(segs[1]).toMatchObject({
+      raw: 'code',
+      text: 'code',
+      lang: 'en',
+      userLocked: false,
+      patched: true,
+      aiResolved: true,
+      aiConfidence: 0.92,
+      aiPass2Verified: true,
+      aiHadRightContext: true,
+      uncertain: false,
+    });
+    expect(segs[1].alternatives).toContain('错的');
+
+    // Also validates mixed stream with uppercase English boundary (vegecodeReact)
+    const mixedEnSegs = decoder.decodeClause(tokenize('vegecodeReact'), { spanPriors: priors });
+    expect(renderSegmentsWithSpans(mixedEnSegs, true).text).toBe('这个 codeReact');
+    expect(mixedEnSegs[1]).toMatchObject({ raw: 'code', text: 'code', lang: 'en', aiResolved: true });
+
+    // High #3: mid-stream confirmed Chinese prior stays intact before capitalized English word (vegeuiReact)
+    const uiZhPriors: AiSpanPrior[] = [
+      { start: 0, end: 4, raw: 'vege', text: '这个', lang: 'zh', confidence: 0.95, pass2Verified: true },
+      { start: 4, end: 6, raw: 'ui', text: '是', lang: 'zh', confidence: 0.95, pass2Verified: true },
+    ];
+    const uiReactSegs = decoder.decodeClause(tokenize('vegeuiReact'), { spanPriors: uiZhPriors });
+    expect(renderSegmentsWithSpans(uiReactSegs, true).text).toBe('这个是 React');
+    expect(uiReactSegs[1]).toMatchObject({ raw: 'ui', text: '是', lang: 'zh', aiResolved: true });
+
+    // High #4: 2-letter English prior stays pinned on 1st following Chinese keystroke (len === 3)
+    const uiEnPrior: AiSpanPrior[] = [
+      { start: 0, end: 2, raw: 'ui', text: 'UI', lang: 'en', confidence: 0.93, pass2Verified: true },
+    ];
+    const uiwSegs = decoder.decodeClause(tokenize('uiw'), { spanPriors: uiEnPrior });
+    expect(uiwSegs.map((s) => ({ text: s.text, lang: s.lang }))).toEqual([
+      { text: 'UI', lang: 'en' },
+      { text: 'w', lang: 'raw' },
+    ]);
+    const uiwoSegs = decoder.decodeClause(tokenize('uiwo'), { spanPriors: uiEnPrior });
+    expect(renderSegmentsWithSpans(uiwoSegs, true).text).toBe('UI 我');
+
+    // High #6: pinned English non-homograph preserves Chinese alternatives & pinned 4-key zh keeps compositional pairs
+    const vegeHomePriors: AiSpanPrior[] = [
+      { start: 0, end: 4, raw: 'vege', text: '这个', lang: 'zh', confidence: 0.95, pass2Verified: true },
+      { start: 4, end: 8, raw: 'home', text: 'home', lang: 'en', confidence: 0.92, pass2Verified: true },
+    ];
+    const vegeHomeSegs = decoder.decodeClause(tokenize('vegehome'), { spanPriors: vegeHomePriors });
+    expect(renderSegmentsWithSpans(vegeHomeSegs, true).text).toBe('这个 home');
+    expect(vegeHomeSegs[1].alternatives.some((a) => /[\u4e00-\u9fff]/.test(a))).toBe(true);
+
+    const vegeCasePriors: AiSpanPrior[] = [
+      { start: 0, end: 4, raw: 'vege', text: '这个', lang: 'zh', confidence: 0.95, pass2Verified: true },
+      { start: 4, end: 8, raw: 'case', text: 'case', lang: 'en', confidence: 0.92, pass2Verified: true },
+    ];
+    const vegeCaseSegs = decoder.decodeClause(tokenize('vegecase'), { spanPriors: vegeCasePriors });
+    expect(renderSegmentsWithSpans(vegeCaseSegs, true).text).toBe('这个 case');
+    expect(vegeCaseSegs[1].alternatives.some((a) => /[\u4e00-\u9fff]/.test(a))).toBe(true);
+
+    const viiuReactPriors: AiSpanPrior[] = [
+      { start: 0, end: 4, raw: 'viiu', text: '指出', lang: 'zh', confidence: 0.8, pass2Verified: true },
+    ];
+    const viiuReactSegs = decoder.decodeClause(tokenize('viiuReact'), { spanPriors: viiuReactPriors });
+    expect(viiuReactSegs[0].alternatives).toContain('直出');
+
+    // Also validates Pass-1 unverified prior keeps uncertain: true and pins non-dictionary split
+    const pass1Priors: AiSpanPrior[] = [
+      { start: 4, end: 6, raw: 'dm', text: '点', lang: 'zh', confidence: 0.9, pass2Verified: false, hadRightContext: true },
+      { start: 6, end: 10, raw: 'fuvi', text: '复制', lang: 'zh', confidence: 0.9, pass2Verified: false, hadRightContext: true },
+      { start: 10, end: 14, raw: 'tnui', text: '调试', lang: 'zh', confidence: 0.9, pass2Verified: false, hadRightContext: false },
+    ];
+    const pass1Segs = decoder.decodeClause(tokenize('vijpdmfuvitnui'), { spanPriors: pass1Priors });
+    expect(pass1Segs.map((s) => s.text)).toEqual(['直接', '点', '复制', '调试']);
+    expect(pass1Segs[1].aiPass2Verified).toBe(false);
+    expect(pass1Segs[1].uncertain).toBe(true);
+
+    // Mismatched raw priors are safely ignored
+    const badPriors: AiSpanPrior[] = [
+      { start: 0, end: 4, raw: 'xxxx', text: '错的', lang: 'zh', confidence: 0.99, pass2Verified: true },
+    ];
+    const normal = decoder.decodeClause(tokenize('womf'), { spanPriors: badPriors });
+    expect(normal.map((s) => s.text).join('')).toBe('我们');
+  });
+
+  it('bypasses tail priors on English word growth (go -> good, code -> codes, name -> named) while keeping codewomf intact', () => {
+    const goPrior: AiSpanPrior[] = [
+      { start: 0, end: 2, raw: 'go', text: '过', lang: 'zh', confidence: 0.85, pass2Verified: true },
+    ];
+    expect(renderSegmentsWithSpans(decoder.decodeClause(tokenize('good'), { spanPriors: goPrior })).text).toBe(
+      'good'
+    );
+
+    const namePrior: AiSpanPrior[] = [
+      { start: 0, end: 4, raw: 'name', text: '那么', lang: 'zh', confidence: 0.88, pass2Verified: true },
+    ];
+    expect(renderSegmentsWithSpans(decoder.decodeClause(tokenize('named'), { spanPriors: namePrior })).text).toBe(
+      'named'
+    );
+
+    const codeEnPrior: AiSpanPrior[] = [
+      { start: 0, end: 4, raw: 'code', text: 'code', lang: 'en', confidence: 0.9, pass2Verified: true },
+    ];
+    expect(renderSegmentsWithSpans(decoder.decodeClause(tokenize('codes'), { spanPriors: codeEnPrior })).text).toBe(
+      'codes'
+    );
+    expect(renderSegmentsWithSpans(decoder.decodeClause(tokenize('codewomf'), { spanPriors: codeEnPrior })).text).toBe(
+      'code 我们'
+    );
+
+    const codeZhPrior: AiSpanPrior[] = [
+      { start: 0, end: 4, raw: 'code', text: '错的', lang: 'zh', confidence: 0.88, pass2Verified: true },
+    ];
+    expect(renderSegmentsWithSpans(decoder.decodeClause(tokenize('codewomf'), { spanPriors: codeZhPrior })).text).toBe(
+      '错的我们'
+    );
+
+    expect(renderSegmentsWithSpans(decoder.decodeClause(tokenize('goHome'), { spanPriors: goPrior })).text).toBe(
+      'goHome'
+    );
+  });
+
+  it('skips settled prefix segments in buildChineseSpanCandidates while keeping adjacent tail-boundary segments eligible', () => {
+    const makeSeg = (
+      idx: number,
+      raw: string,
+      text: string,
+      extra: Partial<DecodedSegment> = {}
+    ): DecodedSegment => ({
+      id: `seg-${idx}`,
+      raw,
+      text,
+      lang: 'zh',
+      alternatives: [text],
+      selectedIndex: 0,
+      confidence: 0.9,
+      uncertain: false,
+      userLocked: false,
+      spaceBefore: false,
+      ...extra,
+    });
+
+    const segments: DecodedSegment[] = [
+      makeSeg(0, 'jbtm', '今天', { aiPass2Verified: true, aiConfidence: 0.96, aiHadRightContext: true }),
+      makeSeg(1, 'womf', '我们', { aiPass2Verified: true, aiConfidence: 0.95, aiHadRightContext: true }),
+      makeSeg(2, 'vijp', '直接', { aiPass2Verified: true, aiConfidence: 0.94, aiHadRightContext: true }),
+      makeSeg(3, 'dmfu', '颠覆', { uncertain: true }),
+      makeSeg(4, 'vitn', '纸条', { uncertain: true }),
+      makeSeg(5, 'ui', '是', { uncertain: false }),
+    ];
+
+    const spans = decoder.buildChineseSpanCandidates(segments);
+    expect(spans.length).toBeGreaterThan(0);
+    // Settled prefix seg-0 ('今天') strictly left of active tail MUST NOT appear in any span
+    expect(spans.every((sp) => sp.startSegIndex >= 1)).toBe(true);
+    // And no span may consist solely of settled segments
+    for (const sp of spans) {
+      let hasNonSettled = false;
+      for (let k = sp.startSegIndex; k <= sp.endSegIndex; k++) {
+        if (!isSettledAiSegment(segments[k], k, segments.length)) {
+          hasNonSettled = true;
+        }
+      }
+      expect(hasNonSettled).toBe(true);
+    }
+
+    // All-settled + userLocked clause produces 0 span candidates
+    const allDone: DecodedSegment[] = [
+      makeSeg(0, 'jbtm', '今天', { aiPass2Verified: true, aiConfidence: 0.95, aiHadRightContext: true }),
+      makeSeg(1, 'womf', '我们', { userLocked: true }),
+    ];
+    expect(decoder.buildChineseSpanCandidates(allDone)).toEqual([]);
+
+    // Medium #7: 1-alt English word at index 0 must NOT defeat settled-prefix skipping,
+    // and verified tail without new right context emits 0 spans on commit.
+    const withLeadingEn: DecodedSegment[] = [
+      makeSeg(0, 'React', 'React', { lang: 'en', alternatives: ['React'] }),
+      makeSeg(1, 'jbtm', '今天', { aiPass2Verified: true, aiConfidence: 0.96, aiHadRightContext: true }),
+      makeSeg(2, 'womf', '我们', { aiPass2Verified: true, aiConfidence: 0.95, aiHadRightContext: true }),
+      makeSeg(3, 'vijp', '直接', { aiPass2Verified: true, aiConfidence: 0.94, aiHadRightContext: true }),
+      makeSeg(4, 'dmfu', '颠覆', { uncertain: true }),
+      makeSeg(5, 'vitn', '纸条', { uncertain: true }),
+    ];
+    const spansAfterEn = decoder.buildChineseSpanCandidates(withLeadingEn);
+    expect(spansAfterEn.length).toBeGreaterThan(0);
+    expect(spansAfterEn.every((sp) => sp.startSegIndex >= 2)).toBe(true);
+
+    const verifiedPairTail: DecodedSegment[] = [
+      makeSeg(0, 'jbtm', '今天', { aiPass2Verified: true, aiConfidence: 0.96, aiHadRightContext: true }),
+      makeSeg(1, 'womf', '我们', { aiPass2Verified: true, aiConfidence: 0.96, aiHadRightContext: false }),
+    ];
+    expect(decoder.buildChineseSpanCandidates(verifiedPairTail)).toEqual([]);
+  });
+});
+
+describe('VoidInputController persistent multi-round OpenJev feedback integration', () => {
+  let controller: VoidInputController;
+
+  beforeEach(() => {
+    document.body.innerHTML = `
+      <input id="single-input" type="text" />
+      <div id="rich-ed" contenteditable="true"></div>
+    `;
+  });
+
+  afterEach(() => {
+    controller?.destroy();
+    document.body.innerHTML = '';
+    vi.restoreAllMocks();
+  });
+
+  it('Scenario 1 & 6: persists Pass-2 patch across subsequent keystrokes without DOM revert and never learns into UserLexicon', async () => {
+    const reqs: RescoreRequest[] = [];
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        reqs.push(req);
+        const codeSeg = req.segments.find((s) => s.raw === 'code');
+        if (codeSeg && codeSeg.text !== 'code') {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [{ segmentId: codeSeg.id, newText: 'code', confidence: 0.93 }],
+          };
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // Type "vegecode" -> Layer 1 initially produces "这个错的"
+    typeString(input, 'vegecode');
+    expect(input.value).toBe('这个错的');
+
+    await waitFor(() => input.value === '这个 code');
+    expect(input.value).toBe('这个 code');
+
+    // Subsequent keystrokes MUST NOT revert "code" back to "错的" on ANY single keystroke!
+    const observedDomValues: string[] = [];
+    for (const ch of 'womf') {
+      fireKey(input, ch);
+      observedDomValues.push(input.value);
+    }
+    for (const val of observedDomValues) {
+      expect(val.startsWith('这个 code')).toBe(true);
+      expect(val).not.toContain('错的');
+    }
+    expect(input.value).toBe('这个 code 我们');
+
+    // Guardrail: UserLexicon MUST NEVER learn from AI overrides
+    controller.flushPendingLearnings(true);
+    expect(Object.keys(controller.getDecoder().getUserLexicon().exportData().unigrams)).toEqual([]);
+  });
+
+  it('Scenario 2: persists Pass-1 span patch across subsequent keystrokes and still allows Pass-2 homophone polish', async () => {
+    const reqs: RescoreRequest[] = [];
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        reqs.push(req);
+        if (!req.skipSpanResegment && req.spanCandidates?.length) {
+          const sp = req.spanCandidates.find((s) => s.alternatives.includes('点复制调试'));
+          if (sp) {
+            return {
+              requestId: req.requestId,
+              backendUsed: 'openjev',
+              latencyMs: 5,
+              patches: [],
+              spanPatches: [
+                {
+                  spanId: sp.spanId,
+                  startSegIndex: sp.startSegIndex,
+                  endSegIndex: sp.endSegIndex,
+                  newText: '点复制调试',
+                  newSegments: sp.alternativeSegments?.['点复制调试'],
+                  confidence: 0.91,
+                },
+              ],
+            };
+          }
+        }
+        // Pass 2 polishes '点' -> '电' (demonstrating Pass 1 remains Pass-2 revisable!)
+        const dmSeg = req.segments.find((s) => s.raw === 'dm' && s.text === '点');
+        if (dmSeg && dmSeg.alternatives.includes('电')) {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [{ segmentId: dmSeg.id, newText: '电', confidence: 0.89 }],
+          };
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input, 'vijpdmfuvitnui');
+    expect(input.value).toBe('直接颠覆纸条是');
+
+    // Wait for Pass 1 then Pass 2
+    await waitFor(() => input.value === '直接电复制调试');
+    expect(input.value).toBe('直接电复制调试');
+
+    // Continue typing without space -> Pass-1 boundaries & Pass-2 polish stay intact!
+    typeString(input, 'womf');
+    expect(input.value).toBe('直接电复制调试我们');
+  });
+
+  it('Scenario 3: Round-2 OpenJev sees Round-1 corrected text, triggers 1 bounded follow-up on neighbor patch, un-freezes settled slots when right context grows, and skips stagnant slots on commit', async () => {
+    const mockMap = new Map<string, unknown>();
+    class MockHighlight {
+      ranges: AbstractRange[];
+      constructor(...ranges: AbstractRange[]) {
+        this.ranges = ranges;
+      }
+    }
+    const origCSS = (globalThis as unknown as { CSS?: unknown }).CSS;
+    const origHighlight = (globalThis as unknown as { Highlight?: unknown }).Highlight;
+    (globalThis as unknown as { CSS: unknown }).CSS = { highlights: mockMap };
+    (globalThis as unknown as { Highlight: unknown }).Highlight = MockHighlight;
+
+    try {
+      const payloads: Array<{ req: RescoreRequest; oj: ReturnType<typeof buildOpenJevRequest> }> = [];
+      let round = 0;
+
+      controller = new VoidInputController({
+        doc: document,
+        lexicon,
+        idlePatchWindowMs: 5,
+        settings: {
+          defaultActive: true,
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          rescoreDelayMs: 10,
+        },
+        rescoreTransport: async (req) => {
+          round++;
+          const ojReq = buildOpenJevRequest(req, 'openjev-local', true);
+          payloads.push({ req, oj: ojReq });
+          if (round === 1) {
+            // Round 1: confirm '我们' (seg-0) with high confidence, patch '错的' -> 'code' (seg-1)
+            return {
+              requestId: req.requestId,
+              backendUsed: 'openjev',
+              latencyMs: 5,
+              patches: [{ segmentId: 'seg-1', newText: 'code', confidence: 0.93 }],
+              confirmations: [{ segmentId: 'seg-0', text: '我们', confidence: 0.96 }],
+            };
+          }
+          // Subsequent rounds: confirm everything evaluated (DOM text must NOT be rewritten!)
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [],
+            confirmations: Object.keys(ojReq?.questions ?? {}).map((id) => {
+              const s = req.segments.find((seg) => seg.id === id)!;
+              return { segmentId: id, text: s.text, confidence: 0.94 };
+            }),
+          };
+        },
+      });
+      await controller.init();
+
+      const ce = document.getElementById('rich-ed') as HTMLDivElement;
+      ce.focus();
+      ce.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      // Round 1: "womfcode" -> Layer 1 "我们错的", 'code' is uncertain -> highlight present
+      typeString(ce, 'womfcode');
+      expect(ce.textContent).toBe('我们错的');
+      expect(mockMap.has('voidinput-uncertain')).toBe(true);
+
+      // Because Round 1 patched seg-1 ('错的' -> 'code'), controller also runs 1 bounded Pass-2
+      // neighbor follow-up (skipSpanResegment: true) so seg-0 sees 'code' instead of '错的'.
+      await waitFor(
+        () =>
+          ce.textContent === '我们 code' &&
+          round >= 2 &&
+          Boolean(controller.getActiveClause()?.segments[0]?.aiPass2Verified)
+      );
+      expect(ce.textContent).toBe('我们 code');
+      expect(payloads[1]!.req.skipSpanResegment).toBe(true);
+      expect(payloads[1]!.oj!.questions['seg-1']?.current).toBe('code');
+      expect(payloads[1]!.oj!.questions['seg-0']?.suffix).toBe(' code');
+      // High-confidence Pass 2 patch clears uncertain CSS.highlights without adding any <span>!
+      expect(mockMap.has('voidinput-uncertain')).toBe(false);
+      expect(ce.querySelectorAll('span').length).toBe(0);
+      expect(controller.getActiveClause()!.segments[0].aiRightContextLen).toBe(4);
+
+      // Wait briefly to confirm follow-up is strictly bounded to 1 round (does NOT loop)
+      await new Promise((r) => setTimeout(r, 35));
+      expect(round).toBe(2);
+
+      // Round 3: type "yzhfdo" -> right context of seg-0 grows 4 -> 7, and seg-1 grows 0 -> 3!
+      // isSettledAiSegment un-freezes seg-0 so OpenJev re-evaluates it alongside seg-1 ('code') & new tail.
+      typeString(ce, 'yzhfdo');
+      await waitFor(() => round >= 3 && Boolean(controller.getActiveClause()?.segments[4]?.aiPass2Verified));
+      expect(ce.textContent).toBe('我们 code 有很多');
+
+      const r3Payload = payloads[2]!.oj!;
+      expect(r3Payload.questions['seg-0']).toBeDefined();
+      expect(r3Payload.questions['seg-1']?.current).toBe('code');
+      expect(r3Payload.questions['seg-2']?.prefix).toContain('我们 code');
+      const segsAfterR3 = controller.getActiveClause()!.segments;
+      expect(segsAfterR3[0].aiRightContextLen).toBe(7);
+      expect(segsAfterR3[1].aiPass2Verified).toBe(true);
+      expect(segsAfterR3[1].aiHadRightContext).toBe(true);
+      expect(segsAfterR3[1].aiRightContextLen).toBe(3);
+
+      // With NO new right context typed, seg-0..4 are all settled -> Enter commit skips redundant OpenJev calls!
+      const callsBefore = payloads.length;
+      fireKey(ce, 'Enter');
+      await new Promise((r) => setTimeout(r, 40));
+      expect(payloads.length).toBe(callsBefore);
+    } finally {
+      (globalThis as unknown as { CSS?: unknown }).CSS = origCSS;
+      (globalThis as unknown as { Highlight?: unknown }).Highlight = origHighlight;
+    }
+  });
+
+  it('Scenario 4: keeps Round-1 low-confidence/no-right-context choice stable during typing, then flips bidirectionally on strong new right context', async () => {
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        const codeSeg = req.segments.find((s) => s.raw === 'code');
+        if (!codeSeg) {
+          return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+        }
+        const hasReactRight = req.segments.some((s) => s.raw === 'React');
+        if (!hasReactRight) {
+          // Round 1: confirm '错的' with moderate confidence (0.72) and no right context
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [],
+            confirmations: [{ segmentId: codeSeg.id, text: '错的', confidence: 0.72 }],
+          };
+        }
+        // Round 2: new right context 'React' arrives -> flip '错的' -> 'code' with 0.95 confidence!
+        if (codeSeg.text !== 'code') {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [{ segmentId: codeSeg.id, newText: 'code', confidence: 0.95 }],
+          };
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input, 'vegecode');
+    expect(input.value).toBe('这个错的');
+    await waitFor(() => controller.getActiveClause()?.segments[1]?.aiPass2Verified === true);
+
+    // While typing "Reac", Round-1 choice "错的" stays stable
+    typeString(input, 'Reac');
+    expect(input.value).toBe('这个错的 Reac');
+
+    // Complete "React" -> Layer 1 MUST keep "错的" stable before Round 2 OpenJev evaluates it with "React"
+    typeString(input, 't');
+    expect(input.value).toBe('这个错的 React');
+    await waitFor(() => input.value === '这个 codeReact');
+    expect(input.value).toBe('这个 codeReact');
+
+    // Continuous unspaced Chinese right context ("vegecode" -> "ce" -> "ui") also flips bidirectionally
+    // while keeping Round-1 "错的" stable mid-stream and honoring manual userLocked!
+    fireKey(input, 'Enter');
+    input.value = '';
+    input.setSelectionRange(0, 0);
+
+    let mode: 'zh' | 'en' = 'zh';
+    controller.destroy();
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        const codeSeg = req.segments.find((s) => s.raw === 'code');
+        if (!codeSeg) return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+        if (mode === 'zh' && !req.segments.some((s) => s.raw === 'ceui')) {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [],
+            confirmations: [{ segmentId: codeSeg.id, text: '错的', confidence: 0.7 }],
+          };
+        }
+        mode = 'en';
+        if (codeSeg.text !== 'code') {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [{ segmentId: codeSeg.id, newText: 'code', confidence: 0.94 }],
+          };
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+      },
+    });
+    await controller.init();
+    const input2 = document.getElementById('single-input') as HTMLInputElement;
+    input2.focus();
+    input2.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input2, 'vegecode');
+    await waitFor(() => controller.getActiveClause()?.segments[1]?.aiPass2Verified === true);
+    typeString(input2, 'ce');
+    expect(input2.value).toBe('这个错的策');
+    typeString(input2, 'ui');
+    await waitFor(() => input2.value === '这个 code 测试');
+    expect(input2.value).toBe('这个 code 测试');
+  });
+
+  it('Scenario 5: Backspace into a patched segment invalidates only that override while preserving earlier overrides', async () => {
+    let allowPatch = true;
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        if (!allowPatch) {
+          return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+        }
+        const patches = [];
+        const confirmations = [];
+        for (const s of req.segments) {
+          if (s.raw === 'name') {
+            if (s.text !== '那么') {
+              patches.push({ segmentId: s.id, newText: '那么', confidence: 0.95 });
+            } else {
+              confirmations.push({ segmentId: s.id, text: '那么', confidence: 0.95 });
+            }
+          } else if (s.raw === 'code' && s.text !== 'code') {
+            patches.push({ segmentId: s.id, newText: 'code', confidence: 0.94 });
+          }
+        }
+        return {
+          requestId: req.requestId,
+          backendUsed: 'openjev',
+          latencyMs: 5,
+          patches,
+          confirmations,
+        };
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input, 'namecode');
+    await waitFor(() => input.value === '那么 code');
+    expect(input.value).toBe('那么 code');
+
+    // Disable further AI patches so only persistent aiOverrides guard "那么"
+    allowPatch = false;
+
+    // Backspace into "code" (deletes 'e') -> "那么cod" -> invalidates 'code' override, keeps '那么'!
+    fireKey(input, 'Backspace');
+    expect(controller.getActiveClause()!.aiOverrides.map((o) => o.raw)).toEqual(['name']);
+    expect(input.value.startsWith('那么')).toBe(true);
+    expect(controller.getActiveClause()!.aiOverrides[0].hadRightContext).toBe(true);
+
+    // Delete rest of "co" -> 2nd Backspace deletes 'd' -> '那么错', 3rd deletes 2-char syllable 'co' -> '那么'!
+    // Since 'name' right context disappeared, hadRightContext clears while override remains intact!
+    fireKey(input, 'Backspace');
+    fireKey(input, 'Backspace');
+    expect(input.value).toBe('那么');
+    expect(controller.getActiveClause()!.aiOverrides.map((o) => o.raw)).toEqual(['name']);
+    expect(controller.getActiveClause()!.aiOverrides[0].hadRightContext).toBe(false);
+
+    // 4th Backspace cuts into 'name' -> invalidates 'name' override too!
+    fireKey(input, 'Backspace');
+    expect(input.value).toBe('那');
+    expect(controller.getActiveClause()!.aiOverrides).toEqual([]);
+  });
+
+  it('Scenario 6 (controller): English word growth (go -> good, code -> codes) evicts stale tail override naturally', async () => {
+    let allowPatch = true;
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        if (!allowPatch) {
+          return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+        }
+        const patches = [];
+        for (const s of req.segments) {
+          if (s.raw === 'go' && s.text !== '过') {
+            patches.push({ segmentId: s.id, newText: '过', confidence: 0.9 });
+          } else if (s.raw === 'code' && s.text !== 'code') {
+            patches.push({ segmentId: s.id, newText: 'code', confidence: 0.92 });
+          }
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches };
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // 1. "go" patched to "过", then user keeps typing "od" -> "good" (evicts stale "go" override!)
+    typeString(input, 'go');
+    await waitFor(() => input.value === '过');
+    expect(controller.getActiveClause()!.aiOverrides.length).toBe(1);
+
+    allowPatch = false;
+    typeString(input, 'od');
+    expect(input.value).toBe('good');
+    expect(controller.getActiveClause()!.aiOverrides).toEqual([]);
+
+    // Commit and test "code" -> "codes"
+    fireKey(input, 'Enter');
+    input.value = '';
+    input.setSelectionRange(0, 0);
+    allowPatch = true;
+
+    typeString(input, 'code');
+    await waitFor(() => controller.getActiveClause()?.segments[0]?.aiPass2Verified === true);
+    expect(input.value).toBe('code');
+    expect(controller.getActiveClause()!.aiOverrides.length).toBe(1);
+
+    allowPatch = false;
+    fireKey(input, 's');
+    expect(input.value).toBe('codes');
+    expect(controller.getActiveClause()!.aiOverrides).toEqual([]);
+  });
+
+  it('Scenario 7: retains safe non-tail overrides on in-flight revision advance and discards backspaced ranges', async () => {
+    let resolveInFlight!: (res: RescoreResponse) => void;
+    let reqCount = 0;
+
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: (req) => {
+        reqCount++;
+        if (reqCount === 1) {
+          return new Promise<RescoreResponse>((resolve) => {
+            resolveInFlight = resolve;
+          });
+        }
+        return Promise.resolve({
+          requestId: req.requestId,
+          backendUsed: 'openjev',
+          latencyMs: 5,
+          patches: [],
+        });
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // Part A: Forward typing while OpenJev request #1 ("codewomf") is in flight
+    typeString(input, 'codewomf');
+    expect(input.value).toBe('错的我们');
+    await waitFor(() => reqCount === 1);
+
+    // User keeps typing "kdui" while request #1 is still in flight (revision advances!)
+    typeString(input, 'kdui');
+    expect(input.value).toBe('错的我们开始');
+
+    // Now request #1 resolves with patch for non-tail "code" -> "code" (and tail "womf" conf)
+    resolveInFlight({
+      requestId: 'inflight-1',
+      backendUsed: 'openjev',
+      latencyMs: 30,
+      patches: [{ segmentId: 'seg-0', newText: 'code', confidence: 0.94 }],
+      confirmations: [{ segmentId: 'seg-1', text: '我们', confidence: 0.96 }],
+    });
+
+    // Wait for idle retained refresh to render retained non-tail override cleanly
+    await waitFor(() => input.value === 'code 我们开始');
+    expect(input.value).toBe('code 我们开始');
+    // Tail 'womf' ended right at the growing stream boundary so only non-tail 'code' was retained
+    expect(controller.getActiveClause()!.aiOverrides.map((o) => o.raw)).toEqual(['code']);
+
+    // Part B: Backspace while in flight discards stale backspaced range!
+    fireKey(input, 'Enter');
+    input.value = '';
+    input.setSelectionRange(0, 0);
+    reqCount = 0;
+
+    let resolveBackspacedFlight!: (res: RescoreResponse) => void;
+    controller.destroy();
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: (req) => {
+        reqCount++;
+        if (reqCount === 1) {
+          return new Promise<RescoreResponse>((resolve) => {
+            resolveBackspacedFlight = resolve;
+          });
+        }
+        return Promise.resolve({
+          requestId: req.requestId,
+          backendUsed: 'openjev',
+          latencyMs: 5,
+          patches: [],
+        });
+      },
+    });
+    await controller.init();
+
+    const input2 = document.getElementById('single-input') as HTMLInputElement;
+    input2.focus();
+    input2.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input2, 'vegecode');
+    await waitFor(() => reqCount === 1);
+
+    // User backspaces "code" completely while in flight -> Option A splits 'de' -> ghost 'd',
+    // 2nd Backspace clears ghost 'd', 3rd deletes 'co' whole -> only "vege" ("这个") remains
+    fireKey(input2, 'Backspace');
+    expect(input2.value).toBe('这个错');
+    expect(controller.getActiveClause()!.ghostKey).toBe('d');
+    fireKey(input2, 'Backspace');
+    expect(controller.getActiveClause()!.ghostKey).toBe('');
+    fireKey(input2, 'Backspace');
+    expect(input2.value).toBe('这个');
+
+    resolveBackspacedFlight({
+      requestId: 'inflight-bs',
+      backendUsed: 'openjev',
+      latencyMs: 30,
+      patches: [{ segmentId: 'seg-1', newText: 'code', confidence: 0.95 }],
+      confirmations: [{ segmentId: 'seg-0', text: '这个', confidence: 0.96 }],
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    expect(input2.value).toBe('这个');
+    expect(controller.getActiveClause()!.aiOverrides).toEqual([]);
+  });
+
+  it('Critical #1: rejects stale out-of-order OpenJev responses that overlap newer AI overrides', async () => {
+    const resolvers: Array<(res: RescoreResponse) => void> = [];
+    const seenReqs: RescoreRequest[] = [];
+
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: (req) => {
+        seenReqs.push(req);
+        return new Promise<RescoreResponse>((resolve) => {
+          resolvers.push(resolve);
+        });
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // Step 1: type "name is" (standalone bilingual homograph 'name' stays in-clause across Space) -> req #0
+    typeString(input, 'name is');
+    await waitFor(() => resolvers.length === 1);
+
+    // Step 2: keep typing " ok" -> advances revision -> req #1
+    typeString(input, ' ok');
+    await waitFor(() => resolvers.length === 2);
+
+    // Step 3: keep typing " too" -> advances revision -> req #2
+    typeString(input, ' too');
+    await waitFor(() => resolvers.length === 3);
+
+    // Resolve newer req #1 FIRST (retaining name -> '那么' at sourceRevision of req #1)
+    const seg0Req1 = seenReqs[1].segments[0];
+    resolvers[1]({
+      requestId: seenReqs[1].requestId,
+      backendUsed: 'openjev',
+      latencyMs: 5,
+      patches: seg0Req1.text === '那么' ? [] : [{ segmentId: seg0Req1.id, newText: '那么', confidence: 0.95 }],
+      confirmations: seg0Req1.text === '那么' ? [{ segmentId: seg0Req1.id, text: '那么', confidence: 0.95 }] : [],
+    });
+    await waitFor(() => input.value.startsWith('那么'));
+    const ovRev = controller.getActiveClause()!.aiOverrides.find((o) => o.raw === 'name')!;
+    expect(ovRev.text).toBe('那么');
+
+    // Now resolve stale older req #0 trying to flip 'name' back to 'name' -> MUST be rejected!
+    const seg0Req0 = seenReqs[0].segments[0];
+    resolvers[0]({
+      requestId: seenReqs[0].requestId,
+      backendUsed: 'openjev',
+      latencyMs: 5,
+      patches: seg0Req0.text === 'name' ? [] : [{ segmentId: seg0Req0.id, newText: 'name', confidence: 0.99 }],
+      confirmations: seg0Req0.text === 'name' ? [{ segmentId: seg0Req0.id, text: 'name', confidence: 0.99 }] : [],
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(input.value.startsWith('那么')).toBe(true);
+    expect(controller.getActiveClause()!.aiOverrides.find((o) => o.raw === 'name')?.text).toBe('那么');
+    expect(controller.getActiveClause()!.aiOverrides.find((o) => o.raw === 'name')?.sourceRevision).toBe(
+      ovRev.sourceRevision
+    );
+  });
+
+  it('Critical #2: in-flight retention preserves hadRightContext=false from request snapshot so Round 2 flips on new right context', async () => {
+    let resolveReq1!: (res: RescoreResponse) => void;
+    let reqCount = 0;
+
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: (req) => {
+        reqCount++;
+        if (reqCount === 1) {
+          return new Promise<RescoreResponse>((resolve) => {
+            resolveReq1 = resolve;
+          });
+        }
+        const nameSeg = req.segments.find((s) => s.raw === 'name');
+        const hasIs = req.segments.some((s) => s.raw === 'is');
+        if (nameSeg && hasIs && nameSeg.text !== 'name') {
+          return Promise.resolve({
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [{ segmentId: nameSeg.id, newText: 'name', confidence: 0.95 }],
+          });
+        }
+        return Promise.resolve({
+          requestId: req.requestId,
+          backendUsed: 'openjev',
+          latencyMs: 5,
+          patches: [],
+        });
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // Type 'name' -> Layer 1 '那么', req #1 sees ONLY [seg-0('name')] (no right context!)
+    typeString(input, 'name');
+    expect(input.value).toBe('那么');
+    await waitFor(() => reqCount === 1);
+
+    // While req #1 is in flight, type ' is' (standalone homograph stays in-clause across Space)
+    typeString(input, ' is');
+
+    // Req #1 resolves confirming '那么' at 0.90 (evaluated WITHOUT right context!)
+    resolveReq1({
+      requestId: 'inflight-name-1',
+      backendUsed: 'openjev',
+      latencyMs: 20,
+      patches: [],
+      confirmations: [{ segmentId: 'seg-0', text: '那么', confidence: 0.9 }],
+    });
+
+    // Critical #2: hadRightContext must stay false (from reqSegments), so Round 2 re-evaluates '那么' with 'is' and flips to 'name is'!
+    await waitFor(() => input.value === 'name is');
+    expect(input.value).toBe('name is');
+  });
+
+  it('High #5: confident segment confirmed at 0.65 does NOT sprout uncertain underline on next keystroke', async () => {
+    const mockMap = new Map<string, unknown>();
+    class MockHighlight {
+      ranges: AbstractRange[];
+      constructor(...ranges: AbstractRange[]) {
+        this.ranges = ranges;
+      }
+    }
+    const origCSS = (globalThis as unknown as { CSS?: unknown }).CSS;
+    const origHighlight = (globalThis as unknown as { Highlight?: unknown }).Highlight;
+    (globalThis as unknown as { CSS: unknown }).CSS = { highlights: mockMap };
+    (globalThis as unknown as { Highlight: unknown }).Highlight = MockHighlight;
+
+    try {
+      let confirmed = false;
+      controller = new VoidInputController({
+        doc: document,
+        lexicon,
+        idlePatchWindowMs: 5,
+        settings: {
+          defaultActive: true,
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          rescoreDelayMs: 10,
+        },
+        rescoreTransport: async (req) => {
+          const wm = req.segments.find((s) => s.raw === 'womf');
+          if (!confirmed && wm) {
+            confirmed = true;
+            return {
+              requestId: req.requestId,
+              backendUsed: 'openjev',
+              latencyMs: 5,
+              patches: [],
+              confirmations: [{ segmentId: wm.id, text: '我们', confidence: 0.65 }],
+            };
+          }
+          return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+        },
+      });
+      await controller.init();
+
+      const ce = document.getElementById('rich-ed') as HTMLDivElement;
+      ce.focus();
+      ce.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      typeString(ce, 'womf');
+      expect(ce.textContent).toBe('我们');
+      expect(controller.getActiveClause()!.segments[0].uncertain).toBe(false);
+
+      await waitFor(() => Boolean(controller?.getActiveClause()?.segments[0]?.aiPass2Verified));
+      expect(controller.getActiveClause()!.segments[0].uncertain).toBe(false);
+      expect(mockMap.has('voidinput-uncertain')).toBe(false);
+
+      // Next keystroke re-decodes with spanPrior -> MUST remain uncertain: false!
+      typeString(ce, 'yz');
+      expect(ce.textContent).toBe('我们有');
+      expect(controller.getActiveClause()!.segments[0].uncertain).toBe(false);
+      expect(mockMap.has('voidinput-uncertain')).toBe(false);
+    } finally {
+      (globalThis as unknown as { CSS?: unknown }).CSS = origCSS;
+      (globalThis as unknown as { Highlight?: unknown }).Highlight = origHighlight;
+    }
+  });
+
+  it('Medium #7: commit of verified 今天我们 and confirmed 错的 React triggers 0 redundant OpenJev calls', async () => {
+    let callCount = 0;
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        callCount++;
+        const confirmations = req.segments
+          .filter((s) => !s.userLocked && s.lang === 'zh')
+          .map((s) => ({ segmentId: s.id, text: s.text, confidence: 0.96 }));
+        return {
+          requestId: req.requestId,
+          backendUsed: 'openjev',
+          latencyMs: 5,
+          patches: [],
+          confirmations,
+        };
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input, 'jbtmwomf');
+    expect(input.value).toBe('今天我们');
+    await waitFor(() => Boolean(controller.getActiveClause()?.segments[1]?.aiPass2Verified));
+
+    const callsBeforeCommit = callCount;
+    fireKey(input, 'Enter');
+    await new Promise((r) => setTimeout(r, 40));
+    expect(callCount).toBe(callsBeforeCommit);
+
+    // Also verify 1-alt English neighbor ("错的 React" confirmed at 0.72) does NOT trigger redundant commit call
+    input.value = '';
+    input.setSelectionRange(0, 0);
+    controller.destroy();
+    callCount = 0;
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        callCount++;
+        const codeSeg = req.segments.find((s) => s.raw === 'code');
+        return {
+          requestId: req.requestId,
+          backendUsed: 'openjev',
+          latencyMs: 5,
+          patches: [],
+          confirmations: codeSeg ? [{ segmentId: codeSeg.id, text: codeSeg.text, confidence: 0.72 }] : [],
+        };
+      },
+    });
+    await controller.init();
+
+    const input2 = document.getElementById('single-input') as HTMLInputElement;
+    input2.focus();
+    input2.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    typeString(input2, 'codeReact');
+    await waitFor(() => Boolean(controller?.getActiveClause()?.segments[0]?.aiPass2Verified));
+    const callsBeforeCommit2 = callCount;
+    fireKey(input2, 'Enter');
+    await new Promise((r) => setTimeout(r, 40));
+    expect(callCount).toBe(callsBeforeCommit2);
+  });
+
+  it('Medium #8: skips in-flight span retention when any reqSegment in span is userLocked', async () => {
+    let resolveInFlight!: (res: RescoreResponse) => void;
+    let reqCount = 0;
+
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 25,
+      },
+      rescoreTransport: (req) => {
+        reqCount++;
+        if (reqCount === 1) {
+          return new Promise<RescoreResponse>((resolve) => {
+            resolveInFlight = resolve;
+          });
+        }
+        return Promise.resolve({ requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] });
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input, 'vijpdmfuvitnui');
+    expect(input.value).toBe('直接颠覆纸条是');
+    controller.getActiveClause()!.segments[1].userLocked = true;
+
+    await waitFor(() => reqCount === 1);
+    typeString(input, 'womf');
+    expect(input.value).toBe('直接颠覆纸条是我们');
+
+    resolveInFlight({
+      requestId: 'inflight-locked-span',
+      backendUsed: 'openjev',
+      latencyMs: 10,
+      patches: [],
+      spanPatches: [
+        {
+          spanId: 'span:1..3',
+          startSegIndex: 1,
+          endSegIndex: 3,
+          newText: '点复制调试',
+          newSegments: [
+            { raw: 'dm', text: '点' },
+            { raw: 'fuvi', text: '复制' },
+            { raw: 'tnui', text: '调试' },
+          ],
+          confidence: 0.95,
+        },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(input.value).toBe('直接颠覆纸条是我们');
+    expect(controller.getActiveClause()!.aiOverrides).toEqual([]);
+  });
+
+  it('Low #12: rolls back staged aiOverrides when writeClauseToDom fails', async () => {
+    let resolveInFlight!: (res: RescoreResponse) => void;
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: () =>
+        new Promise<RescoreResponse>((resolve) => {
+          resolveInFlight = resolve;
+        }),
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input, 'vegecode');
+    await waitFor(() => Boolean(resolveInFlight));
+
+    // Simulate editor becoming readOnly right before patch write
+    input.readOnly = true;
+    resolveInFlight({
+      requestId: 'req-readonly',
+      backendUsed: 'openjev',
+      latencyMs: 5,
+      patches: [{ segmentId: 'seg-1', newText: 'code', confidence: 0.94 }],
+      confirmations: [{ segmentId: 'seg-0', text: '这个', confidence: 0.96 }],
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    expect(input.value).toBe('这个错的');
+    expect(controller.getActiveClause()!.aiOverrides).toEqual([]);
+    expect(controller.getActiveClause()!.segments[1].text).toBe('错的');
+  });
+
+  it('R2 High #1: retains queued pendingPatches across immediate typing and Backspace under default 450ms idlePatchWindowMs', async () => {
+    let round = 0;
+    let allowR2 = false;
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      // Explicitly omit idlePatchWindowMs to exercise default 450ms window!
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        round++;
+        if (round === 1) {
+          const codeSeg = req.segments.find((s) => s.raw === 'code');
+          const wmSeg = req.segments.find((s) => s.raw === 'womf');
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: codeSeg ? [{ segmentId: codeSeg.id, newText: 'code', confidence: 0.94 }] : [],
+            confirmations: wmSeg ? [{ segmentId: wmSeg.id, text: '我们', confidence: 0.96 }] : [],
+          };
+        }
+        if (!allowR2) {
+          return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // Part A: Type 'codewomf' -> OpenJev responds within ~15ms (< 450ms idlePatchWindowMs), queuing in pendingPatches
+    typeString(input, 'codewomf');
+    expect(input.value).toBe('错的我们');
+    await waitFor(() => round >= 1);
+    await new Promise((r) => setTimeout(r, 15));
+    // Still inside 450ms idle window: DOM has NOT been idle-flushed yet
+    expect(input.value).toBe('错的我们');
+
+    // User immediately keeps typing 'kdui' before 450ms elapses -> Round 1 safe override ('code') MUST retain & render!
+    typeString(input, 'kdui');
+    expect(input.value).toBe('code 我们开始');
+    expect(controller.getActiveClause()!.aiOverrides.map((o) => o.raw)).toEqual(['code']);
+
+    // Part B: Queued pendingPatches followed immediately by Backspace cleanly invalidates only the deleted tail
+    fireKey(input, 'Enter');
+    input.value = '';
+    input.setSelectionRange(0, 0);
+    round = 0;
+
+    controller.destroy();
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        round++;
+        if (round === 1) {
+          const vegeSeg = req.segments.find((s) => s.raw === 'vege');
+          const codeSeg = req.segments.find((s) => s.raw === 'code');
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: codeSeg ? [{ segmentId: codeSeg.id, newText: 'code', confidence: 0.94 }] : [],
+            confirmations: vegeSeg ? [{ segmentId: vegeSeg.id, text: '这个', confidence: 0.96 }] : [],
+          };
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+      },
+    });
+    await controller.init();
+    const input2 = document.getElementById('single-input') as HTMLInputElement;
+    input2.focus();
+    input2.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input2, 'vegecode');
+    await waitFor(() => round >= 1);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(input2.value).toBe('这个错的');
+
+    // Backspace >= 1000ms after landing deletes trailing 'de' of 'code' whole while Round 1 patch was queued ->
+    // 'vege' ('这个') retains safely while 'code' touching deleted chars is invalidated!
+    const nowSpy1693 = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1100);
+    try {
+      fireKey(input2, 'Backspace');
+    } finally {
+      nowSpy1693.mockRestore();
+    }
+    expect(input2.value).toBe('这个错');
+    expect(controller.getActiveClause()!.ghostKey).toBe('');
+    expect(controller.getActiveClause()!.aiOverrides.map((o) => o.raw)).toEqual(['vege']);
+  });
+
+  it('R2 High #2: persists 1-option 3-4 char Chinese phrases across re-decode and skips settled prefix in buildChineseSpanCandidates', async () => {
+    const decoder = new JointDecoder(lexicon);
+
+    // 1. Verify decoder handles 6-key and 8-key zh AiSpanPriors cleanly without splitting or degrading alternatives
+    const sixKeyPrior: AiSpanPrior[] = [
+      {
+        start: 0,
+        end: 6,
+        raw: 'wwufme',
+        text: '为什么',
+        lang: 'zh',
+        confidence: 1,
+        pass2Verified: true,
+        hadRightContext: true,
+        uncertain: false,
+      },
+    ];
+    const segs6 = decoder.decodeClause(tokenize('wwufmejbtmwomf'), { spanPriors: sixKeyPrior });
+    expect(segs6.map((s) => s.text)).toEqual(['为什么', '今天', '我们']);
+    expect(segs6[0]).toMatchObject({
+      raw: 'wwufme',
+      text: '为什么',
+      aiPass2Verified: true,
+      aiHadRightContext: true,
+      uncertain: false,
+    });
+
+    const eightKeyPrior: AiSpanPrior[] = [
+      {
+        start: 0,
+        end: 8,
+        raw: 'buhcyisi',
+        text: '不好意思',
+        lang: 'zh',
+        confidence: 1,
+        pass2Verified: true,
+        hadRightContext: true,
+        uncertain: false,
+      },
+    ];
+    const segs8 = decoder.decodeClause(tokenize('buhcyisiwomf'), { spanPriors: eightKeyPrior });
+    expect(segs8.map((s) => s.text)).toEqual(['不好意思', '我们']);
+    expect(segs8[0]).toMatchObject({
+      raw: 'buhcyisi',
+      text: '不好意思',
+      aiPass2Verified: true,
+      aiHadRightContext: true,
+      uncertain: false,
+    });
+
+    // 2. End-to-end controller flow: tail 为什么 -> right context arrives -> upgrades & settles -> skips prefix
+    let round = 0;
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        round++;
+        if (req.segments.length === 1) {
+          // Tail '为什么' only -> 1 clean option, returns empty response
+          return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+        }
+        // Once '今天我们' arrives, confirm '今天' and '我们' (no span patches)
+        const confirmations = req.segments
+          .filter((s) => !s.userLocked && s.raw !== 'wwufme' && s.lang === 'zh')
+          .map((s) => ({ segmentId: s.id, text: s.text, confidence: 0.96 }));
+        return {
+          requestId: req.requestId,
+          backendUsed: 'openjev',
+          latencyMs: 5,
+          patches: [],
+          confirmations,
+        };
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // Step 1: type 'wwufme' -> '为什么' at clause tail
+    typeString(input, 'wwufme');
+    expect(input.value).toBe('为什么');
+    await waitFor(() => round >= 1 && Boolean(controller.getActiveClause()?.aiOverrides.length));
+    expect(controller.getActiveClause()!.segments[0]).toMatchObject({
+      raw: 'wwufme',
+      text: '为什么',
+      aiPass2Verified: true,
+      aiHadRightContext: false,
+    });
+    expect(controller.getActiveClause()!.aiOverrides[0]).toMatchObject({
+      raw: 'wwufme',
+      text: '为什么',
+      pass2Verified: true,
+      hadRightContext: false,
+    });
+
+    // Step 2: type 'jbtmwomf' -> '为什么今天我们' -> Round 2 evaluates and upgrades 为什么 to hadRightContext: true
+    typeString(input, 'jbtmwomf');
+    expect(input.value).toBe('为什么今天我们');
+    await waitFor(
+      () =>
+        round >= 2 &&
+        controller.getActiveClause()?.aiOverrides.find((o) => o.raw === 'wwufme')?.hadRightContext ===
+          true
+    );
+    expect(controller.getActiveClause()!.segments[0]).toMatchObject({
+      raw: 'wwufme',
+      text: '为什么',
+      aiPass2Verified: true,
+      aiHadRightContext: true,
+    });
+
+    // Step 3: type 'dmfu' -> '为什么今天我们颠覆' -> 为什么 retains aiPass2Verified + aiHadRightContext across re-decode
+    // AND buildChineseSpanCandidates skips settled prefix (no window contains 为什么 at seg-0)!
+    typeString(input, 'dmfu');
+    expect(input.value).toBe('为什么今天我们颠覆');
+    const segsBeforeR3 = controller.getActiveClause()!.segments;
+    expect(segsBeforeR3[0]).toMatchObject({
+      raw: 'wwufme',
+      text: '为什么',
+      aiPass2Verified: true,
+      aiHadRightContext: true,
+    });
+    const spans = controller.getDecoder().buildChineseSpanCandidates(segsBeforeR3);
+    expect(spans.length).toBeGreaterThan(0);
+    expect(spans.every((sp) => sp.startSegIndex >= 1)).toBe(true);
+
+    // Step 4: Backspace (>= 1000ms after last syllable landed) invalidates 为什么 override only when cutting into 为什么 itself
+    // '为什么今天我们颠覆' -> 4 Backspaces delete 覆, 颠, 们, 我 -> '为什么今天'
+    const nowSpyStep4 = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1100);
+    try {
+      fireKey(input, 'Backspace');
+      fireKey(input, 'Backspace');
+      fireKey(input, 'Backspace');
+      fireKey(input, 'Backspace');
+      expect(input.value).toBe('为什么今天');
+      expect(controller.getActiveClause()!.aiOverrides.some((o) => o.raw === 'wwufme')).toBe(true);
+      // 2 Backspaces delete 天, 今 -> '为什么' (right context gone -> hadRightContext: false)
+      fireKey(input, 'Backspace');
+      fireKey(input, 'Backspace');
+      expect(input.value).toBe('为什么');
+      expect(controller.getActiveClause()!.aiOverrides.find((o) => o.raw === 'wwufme')?.hadRightContext).toBe(
+        false
+      );
+      // 1 Backspace cuts into '为什么' -> invalidates override cleanly
+      fireKey(input, 'Backspace');
+      expect(input.value).toBe('为什');
+      expect(controller.getActiveClause()!.aiOverrides.some((o) => o.raw === 'wwufme')).toBe(false);
+    } finally {
+      nowSpyStep4.mockRestore();
+    }
+  });
+
+  it('R2 Medium #3: revisable low-confidence segment re-triggers OpenJev when a newly typed 1-option English word arrives', async () => {
+    let callCount = 0;
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        callCount++;
+        const codeSeg = req.segments.find((s) => s.raw === 'code');
+        const hasReact = req.segments.some((s) => s.raw === 'React');
+        if (!codeSeg) {
+          return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+        }
+        if (!hasReact) {
+          // Round 1: choose/confirm '错的' at 0.72 (< 0.85 settled threshold) with right context 'is'
+          if (codeSeg.text !== '错的') {
+            return {
+              requestId: req.requestId,
+              backendUsed: 'openjev',
+              latencyMs: 5,
+              patches: [{ segmentId: codeSeg.id, newText: '错的', confidence: 0.72 }],
+            };
+          }
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [],
+            confirmations: [{ segmentId: codeSeg.id, text: '错的', confidence: 0.72 }],
+          };
+        }
+        // Round 2: 'React' arrived -> flip '错的' -> 'code'
+        if (codeSeg.text !== 'code') {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [{ segmentId: codeSeg.id, newText: 'code', confidence: 0.95 }],
+          };
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input, 'code is');
+    await waitFor(
+      () =>
+        controller.getActiveClause()?.segments[0]?.text === '错的' &&
+        controller.getActiveClause()?.segments[0]?.aiPass2Verified === true
+    );
+    expect(input.value).toBe('错的 is');
+    expect(controller.getActiveClause()!.segments[0]).toMatchObject({
+      text: '错的',
+      aiConfidence: 0.72,
+      aiHadRightContext: true,
+      aiPass2Verified: true,
+    });
+
+    const callsBeforeReact = callCount;
+    // User types ' React' (1-option English word) -> MUST trigger OpenJev and flip '错的' -> 'code'!
+    typeString(input, ' React');
+    await waitFor(() => callCount > callsBeforeReact && input.value === 'code is React');
+    expect(input.value).toBe('code is React');
+  });
+
+  it('R2 Medium #4: preserves seg.uncertain across re-decode for confidence-less patches and openjevMinConfidence > 0.75', async () => {
+    // Part A: Confidence-less heuristic patch keeps seg.uncertain = true across subsequent keystroke re-decode
+    let callsA = 0;
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'heuristic',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        callsA++;
+        const codeSeg = req.segments.find((s) => s.raw === 'code');
+        if (callsA === 1 && codeSeg && codeSeg.text !== 'code') {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'heuristic',
+            latencyMs: 3,
+            patches: [{ segmentId: codeSeg.id, newText: 'code', reason: 'heuristic-context' }],
+          };
+        }
+        return { requestId: req.requestId, backendUsed: 'heuristic', latencyMs: 3, patches: [] };
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input, 'vegecode');
+    await waitFor(() => input.value === '这个 code');
+    expect(controller.getActiveClause()!.segments[1].uncertain).toBe(true);
+
+    typeString(input, 'womf');
+    expect(input.value).toBe('这个 code 我们');
+    expect(controller.getActiveClause()!.segments[1].uncertain).toBe(true);
+
+    // Part B: openjevMinConfidence = 0.80 with patch.confidence = 0.78 keeps seg.uncertain = true across re-decode
+    // (tested both on direct apply and via queued/in-flight retention!)
+    fireKey(input, 'Enter');
+    input.value = '';
+    input.setSelectionRange(0, 0);
+    controller.destroy();
+
+    let callsB = 0;
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 450,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        openjevMinConfidence: 0.8,
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        callsB++;
+        const codeSeg = req.segments.find((s) => s.raw === 'code');
+        if (callsB === 1 && codeSeg && codeSeg.text !== 'code') {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [{ segmentId: codeSeg.id, newText: 'code', confidence: 0.78 }],
+          };
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+      },
+    });
+    await controller.init();
+    const input2 = document.getElementById('single-input') as HTMLInputElement;
+    input2.focus();
+    input2.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // Queued in pendingPatches during burst typing -> retained via retainSafeOverridesFromResponse on 'kdui'
+    typeString(input2, 'codewomf');
+    await waitFor(() => callsB >= 1);
+    await new Promise((r) => setTimeout(r, 15));
+    typeString(input2, 'kdui');
+    expect(input2.value).toBe('code 我们开始');
+    expect(controller.getActiveClause()!.segments[0].uncertain).toBe(true);
+    expect(controller.getActiveClause()!.aiOverrides[0].uncertain).toBe(true);
+
+    // Part C: openjevMinConfidence = 0.80 with patch.confidence = 0.78 via direct applyPatchesToClause
+    fireKey(input2, 'Enter');
+    input2.value = '';
+    input2.setSelectionRange(0, 0);
+    controller.destroy();
+
+    let callsC = 0;
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        openjevMinConfidence: 0.8,
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        callsC++;
+        const codeSeg = req.segments.find((s) => s.raw === 'code');
+        if (callsC === 1 && codeSeg && codeSeg.text !== 'code') {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [{ segmentId: codeSeg.id, newText: 'code', confidence: 0.78 }],
+          };
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+      },
+    });
+    await controller.init();
+    const input3 = document.getElementById('single-input') as HTMLInputElement;
+    input3.focus();
+    input3.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input3, 'vegecode');
+    await waitFor(() => input3.value === '这个 code');
+    expect(controller.getActiveClause()!.segments[1].uncertain).toBe(true);
+    typeString(input3, 'womf');
+    expect(input3.value).toBe('这个 code 我们');
+    expect(controller.getActiveClause()!.segments[1].uncertain).toBe(true);
+  });
+
+  it('R2 Low #5: evicts stale override on camelCase English growth (go -> goHome) and never resurrects on unspaced Chinese', async () => {
+    let allowPatch = true;
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        if (!allowPatch) {
+          return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+        }
+        const goSeg = req.segments.find((s) => s.raw === 'go');
+        if (goSeg && goSeg.text !== '过') {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [{ segmentId: goSeg.id, newText: '过', confidence: 0.9 }],
+          };
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input, 'go');
+    await waitFor(() => input.value === '过');
+    expect(controller.getActiveClause()!.aiOverrides.map((o) => o.raw)).toEqual(['go']);
+
+    allowPatch = false;
+    typeString(input, 'Home');
+    expect(input.value).toBe('goHome');
+    expect(controller.getActiveClause()!.aiOverrides).toEqual([]);
+
+    typeString(input, 'womf');
+    expect(input.value).not.toContain('过');
+    expect(input.value).not.toBe('过 Home 我们');
+  });
+
+  it('R2 Low #6: prevents same-revision or late non-OpenJev fallback responses from overwriting OpenJev pass2Verified overrides', async () => {
+    const resolvers: Array<(res: RescoreResponse) => void> = [];
+    const seenReqs: RescoreRequest[] = [];
+
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: (req) => {
+        seenReqs.push(req);
+        return new Promise<RescoreResponse>((resolve) => {
+          resolvers.push(resolve);
+        });
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // Type 'vegecode' -> req #0 in flight at revision R
+    typeString(input, 'vegecode');
+    expect(input.value).toBe('这个错的');
+    await waitFor(() => resolvers.length === 1);
+
+    // Press Enter while req #0 is in flight -> commitActiveClause schedules req #1 at the SAME revision R!
+    fireKey(input, 'Enter');
+    await waitFor(() => resolvers.length === 2);
+
+    const clauses = controller.getTrackedClauses(input);
+    expect(clauses.length).toBe(1);
+    const committed = clauses[0];
+
+    // OpenJev req #0 resolves FIRST -> patches '错的' -> 'code' with pass2Verified: true
+    resolvers[0]({
+      requestId: seenReqs[0].requestId,
+      backendUsed: 'openjev',
+      latencyMs: 5,
+      patches: [{ segmentId: 'seg-1', newText: 'code', confidence: 0.94 }],
+      confirmations: [{ segmentId: 'seg-0', text: '这个', confidence: 0.96 }],
+    });
+    await waitFor(() => input.value === '这个 code');
+    expect(input.value).toBe('这个 code');
+    expect(committed.aiOverrides.find((o) => o.raw === 'code')?.pass2Verified).toBe(true);
+
+    // Concurrent fallback response req #1 at the SAME revision resolves AFTER OpenJev -> MUST NOT overwrite 'code'!
+    resolvers[1]({
+      requestId: seenReqs[1].requestId,
+      backendUsed: 'heuristic',
+      latencyMs: 2,
+      patches: [{ segmentId: 'seg-1', newText: '错的', reason: 'heuristic-fallback' }],
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(input.value).toBe('这个 code');
+    expect(committed.segments[1].text).toBe('code');
+    expect(committed.aiOverrides.find((o) => o.raw === 'code')?.text).toBe('code');
+
+    // Part B: Late fallback response arriving while active clause advanced in revision
+    // (retainSafeOverridesFromResponse path) must also NOT overwrite OpenJev pass2Verified override!
+    input.value = '';
+    input.setSelectionRange(0, 0);
+    resolvers.length = 0;
+    seenReqs.length = 0;
+
+    typeString(input, 'codewomf');
+    await waitFor(() => resolvers.length === 1);
+    // Advance revision and get OpenJev confirmation/patch on 'code'
+    typeString(input, 'kdui');
+    await waitFor(() => resolvers.length === 2);
+
+    resolvers[1]({
+      requestId: seenReqs[1].requestId,
+      backendUsed: 'openjev',
+      latencyMs: 5,
+      patches: [{ segmentId: seenReqs[1].segments[0].id, newText: 'code', confidence: 0.95 }],
+    });
+    await waitFor(() => input.value === 'code 我们开始');
+    expect(controller.getActiveClause()!.aiOverrides.find((o) => o.raw === 'code')?.pass2Verified).toBe(
+      true
+    );
+
+    // Now late req #0 resolves as heuristic trying to flip 'code' -> '错的'
+    resolvers[0]({
+      requestId: seenReqs[0].requestId,
+      backendUsed: 'heuristic',
+      latencyMs: 2,
+      patches: [{ segmentId: seenReqs[0].segments[0].id, newText: '错的', reason: 'heuristic-fallback' }],
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(input.value).toBe('code 我们开始');
+    expect(controller.getActiveClause()!.aiOverrides.find((o) => o.raw === 'code')?.text).toBe('code');
+  });
+
+  it('Fix 5: handles pass2Chained single-round OpenJev responses (including in-flight retention) and flushes committed Clause 1 without idle starvation from Clause 2', async () => {
+    const reqs: RescoreRequest[] = [];
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 250,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        reqs.push(req);
+        if (!req.skipSpanResegment && req.spanCandidates?.length) {
+          const sp = req.spanCandidates.find((s) => s.alternatives.includes('点复制调试'));
+          if (sp) {
+            return {
+              requestId: req.requestId,
+              backendUsed: 'openjev',
+              latencyMs: 5,
+              pass2Chained: true,
+              spanPatches: [
+                {
+                  spanId: sp.spanId,
+                  startSegIndex: sp.startSegIndex,
+                  endSegIndex: sp.endSegIndex,
+                  newText: '点复制调试',
+                  newSegments: sp.alternativeSegments?.['点复制调试'],
+                  confidence: 0.92,
+                },
+              ],
+              patches: [{ segmentId: 'seg-1', newText: '电', confidence: 0.90 }],
+              confirmations: [{ segmentId: 'seg-2', text: '复制', confidence: 0.95 }],
+            };
+          }
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input, 'vijpdmfuvitnui');
+    expect(input.value).toBe('直接颠覆纸条是');
+
+    // pass2Chained applies BOTH Pass 1 span rewrite AND Pass 2 patch in 1 round (no second skipSpanResegment request!)
+    await waitFor(() => input.value === '直接电复制调试', 60, 15);
+    expect(input.value).toBe('直接电复制调试');
+    expect(reqs.some((r) => r.skipSpanResegment === true)).toBe(false);
+    expect(controller.getActiveClause()!.segments[1]).toMatchObject({
+      text: '电',
+      aiPass2Verified: true,
+    });
+    expect(controller.getActiveClause()!.segments[2]).toMatchObject({
+      text: '复制',
+      aiPass2Verified: true,
+    });
+
+    // Part B: Committed Clause 1 flushes immediately even while user continuously resets active Clause 2's idle timer!
+    controller.destroy();
+    const slowReqs: RescoreRequest[] = [];
+    const slowResolvers: Array<(r: RescoreResponse) => void> = [];
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 400,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: (req) => {
+        slowReqs.push(req);
+        return new Promise<RescoreResponse>((resolve) => {
+          slowResolvers.push(resolve);
+        });
+      },
+    });
+    await controller.init();
+    input.value = '';
+    input.setSelectionRange(0, 0);
+
+    typeString(input, 'vegecode');
+    await waitFor(() => slowResolvers.length === 1);
+
+    // Commit Clause 1 via Chinese comma and immediately start typing Clause 2 right before Clause 1 finishes rescoring
+    fireKey(input, ',');
+    typeString(input, 'ni');
+    expect(input.value).toBe('这个错的，你');
+
+    await waitFor(() => slowResolvers.length >= 2);
+    // Reset Clause 2's lastKeystrokeAt continuously right before resolving committed Clause 1!
+    typeString(input, 'hc');
+    expect(input.value).toBe('这个错的，你好');
+
+    slowResolvers[1]({
+      requestId: slowReqs[1].requestId,
+      backendUsed: 'openjev',
+      latencyMs: 5,
+      patches: [{ segmentId: 'seg-1', newText: 'code', confidence: 0.94 }],
+    });
+    // Must flush immediately onto committed Clause 1 (well under 400ms!) despite fresh keystrokes on Clause 2
+    await new Promise((r) => setTimeout(r, 25));
+    expect(input.value).toBe('这个 code，你好');
+  });
+
+  it('Finding #5 (Controller): never evicts hadRightContext=true Chinese override on phrase growth during re-decode', async () => {
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        // Confirm '地' with right context '一个'
+        const diSeg = req.segments.find((s) => s.raw === 'di');
+        const ygSeg = req.segments.find((s) => s.raw === 'yige');
+        if (diSeg && ygSeg) {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [],
+            confirmations: [
+              { segmentId: diSeg.id, text: diSeg.text, confidence: 0.94 },
+              { segmentId: ygSeg.id, text: ygSeg.text, confidence: 0.95 },
+            ],
+          };
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input, 'diyige');
+    expect(input.value).toBe('地一个');
+    await waitFor(
+      () => controller.getActiveClause()?.aiOverrides.find((o) => o.raw === 'di')?.hadRightContext === true
+    );
+
+    // Even if subsequent typing triggers re-decode, verified hadRightContext=true '地' is NOT evicted!
+    typeString(input, 'zd');
+    expect(input.value).toBe('地一个在');
+    expect(controller.getActiveClause()!.aiOverrides.find((o) => o.raw === 'di')).toMatchObject({
+      text: '地',
+      hadRightContext: true,
+    });
+  });
+
+  it('Finding #9: filters skipped overlapping spans in rescorer and falls back to standalone Pass 2 when pass2Chained spans misalign', async () => {
+    // Part A: SemanticRescorer filters skipped overlapping span from res.spanPatches
+    clearOpenJevHealthCache();
+    const fetchMock = vi
+      .fn()
+      // Pass 1 response returns two overlapping span patches (span:1..3 and span:0..2)
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          answers: {
+            'span:1..3': { answer: '点复制调试', confidence: 0.92 },
+            'span:0..2': { answer: '直接点复', confidence: 0.91 },
+          },
+        }),
+      })
+      // Pass 2 chained response
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          answers: {
+            'seg-1': { answer: '电', confidence: 0.91 },
+          },
+        }),
+      });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const rescorer = new SemanticRescorer();
+      const req = makeReq(
+        [
+          { id: 'seg-0', raw: 'vijp', text: '直接', alternatives: ['直接'], uncertain: false, userLocked: false, lang: 'zh' },
+          { id: 'seg-1', raw: 'dmfu', text: '颠覆', alternatives: ['颠覆'], uncertain: true, userLocked: false, lang: 'zh' },
+          { id: 'seg-2', raw: 'vitn', text: '纸条', alternatives: ['纸条'], uncertain: true, userLocked: false, lang: 'zh' },
+          { id: 'seg-3', raw: 'ui', text: '是', alternatives: ['是'], uncertain: true, userLocked: false, lang: 'zh' },
+        ],
+        {
+          spanCandidates: [
+            {
+              spanId: 'span:1..3',
+              startSegIndex: 1,
+              endSegIndex: 3,
+              raw: 'dmfuvitnui',
+              currentText: '颠覆纸条是',
+              alternatives: ['颠覆纸条是', '点复制调试'],
+              alternativeSegments: {
+                点复制调试: [
+                  { raw: 'dm', text: '点', alternatives: ['点', '电'] },
+                  { raw: 'fuvi', text: '复制', alternatives: ['复制'] },
+                  { raw: 'tnui', text: '调试', alternatives: ['调试'] },
+                ],
+              },
+            },
+            {
+              spanId: 'span:0..2',
+              startSegIndex: 0,
+              endSegIndex: 2,
+              raw: 'vijpdmfuvitn',
+              currentText: '直接颠覆纸条',
+              alternatives: ['直接颠覆纸条', '直接点复'],
+            },
+          ],
+        }
+      );
+
+      const res = await rescorer.rescore(req);
+      expect(res.pass2Chained).toBe(true);
+      // Overlapping span:0..2 was skipped by applySpanPatchesToRequest, so ONLY span:1..3 is returned!
+      expect(res.spanPatches?.map((sp) => sp.spanId)).toEqual(['span:1..3']);
+      expect(res.patches.map((p) => p.segmentId)).toEqual(['seg-1']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    // Part B: Controller fallback when res.pass2Chained === true AND controller skips a span patch (e.g. pinnedChars)
+    const reqs: RescoreRequest[] = [];
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        reqs.push(req);
+        if (!req.skipSpanResegment && req.spanCandidates?.length) {
+          const sp = req.spanCandidates.find((s) => s.alternatives.includes('点复制调试'));
+          if (sp) {
+            return {
+              requestId: req.requestId,
+              backendUsed: 'openjev',
+              latencyMs: 5,
+              pass2Chained: true,
+              spanPatches: [
+                {
+                  spanId: sp.spanId,
+                  startSegIndex: sp.startSegIndex,
+                  endSegIndex: sp.endSegIndex,
+                  newText: '点复制调试',
+                  newSegments: sp.alternativeSegments?.['点复制调试'],
+                  confidence: 0.92,
+                },
+                // Second overlapping/unapplicable span patch simulating mismatch with controller state
+                {
+                  spanId: 'span:0..0-pinned',
+                  startSegIndex: 0,
+                  endSegIndex: 0,
+                  newText: '之接',
+                  confidence: 0.9,
+                },
+              ],
+              patches: [{ segmentId: 'seg-1', newText: '电', confidence: 0.9 }],
+            };
+          }
+        }
+        // Standalone Pass 2 fallback runs cleanly with skipSpanResegment: true and fixes '点' -> '电'!
+        const slot = req.segments.find((s) => s.raw === 'dm' && s.alternatives.includes('电'));
+        return {
+          requestId: req.requestId,
+          backendUsed: 'openjev',
+          latencyMs: 5,
+          patches: slot ? [{ segmentId: slot.id, newText: '电', confidence: 0.93 }] : [],
+        };
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input, 'vijpdmfuvitnui');
+    // Pin a char on seg-0 (without setting userLocked) so controller skips span:0..0-pinned
+    controller.getActiveClause()!.segments[0].pinnedChars = { 0: '直' };
+
+    await waitFor(() => reqs.some((r) => r.skipSpanResegment === true) && input.value === '直接电复制调试', 80, 15);
+    expect(reqs.some((r) => r.skipSpanResegment === true)).toBe(true);
+    expect(input.value).toBe('直接电复制调试');
+  });
+});
+
+describe('Scraped English casing protection, OpenJev Pass 2 gatekeeping & aiOverrides persistence', () => {
+  const originalFetch = globalThis.fetch;
+  let controller: VoidInputController | null = null;
+
+  afterEach(() => {
+    controller?.destroy();
+    controller = null;
+    globalThis.fetch = originalFetch;
+    clearOpenJevHealthCache();
+    document.body.innerHTML = '';
+    vi.restoreAllMocks();
+  });
+
+  it('prevents chat page "11:19 AM" timestamps from turning "I am trying to do" into "I AM trying to do"', async () => {
+    document.body.innerHTML = `
+      <div class="msg"><span class="ts">11:19 AM</span> Morning! Check the build logs.</div>
+      <div class="msg"><span class="ts">11:20 AM</span> OK sounds good, Mon PST.</div>
+      <input id="chat-input" type="text" />
+    `;
+    const rescorer = new SemanticRescorer();
+    const rescoreReqs: RescoreRequest[] = [];
+    globalThis.fetch = vi.fn(async () => {
+      throw new Error('openjev offline');
+    }) as unknown as typeof fetch;
+
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        rescoreReqs.push(req);
+        return rescorer.rescore(req);
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('chat-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input, 'I am trying to do');
+    expect(input.value).toBe('I am trying to do');
+
+    const amSeg = controller.getActiveClause()!.segments.find((s) => s.raw === 'am')!;
+    expect(amSeg.text).toBe('am');
+    expect(amSeg.alternatives).not.toContain('AM');
+
+    await new Promise((r) => setTimeout(r, 40));
+    expect(input.value).toBe('I am trying to do');
+  });
+
+  it('protects ALL-CAPS scraped hotword ("BUILD") in Layer 1, never flips offline, and lets OpenJev Pass 2 confirm or promote + persist via aiOverrides', async () => {
+    document.body.innerHTML = `
+      <h1>BUILD Runner</h1>
+      <div class="msg"><code>BUILD</code> target failed at step 3; check BUILD logs.</div>
+      <input id="build-input" type="text" />
+    `;
+
+    // Part A: Offline OpenJev -> heuristic fallback keeps 'build' lowercase without flipping to 'BUILD'
+    const offlineRescorer = new SemanticRescorer();
+    globalThis.fetch = vi.fn(async () => {
+      throw new Error('offline');
+    }) as unknown as typeof fetch;
+
+    const offlineReqs: RescoreRequest[] = [];
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        offlineReqs.push(req);
+        return offlineRescorer.rescore(req);
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('build-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input, 'we should build it');
+    expect(input.value).toBe('we should build it');
+    expect(controller.getActiveClause()!.segments.find((s) => s.raw === 'build')).toMatchObject({
+      text: 'build',
+      uncertain: true,
+      alternatives: ['build', 'BUILD'],
+    });
+
+    await waitFor(() => offlineReqs.length >= 1);
+    expect(input.value).toBe('we should build it');
+
+    controller.destroy();
+    controller = null;
+    clearOpenJevHealthCache();
+
+    // Part B: Online OpenJev Pass 2 confirms 'build' in prose AND promotes 'BUILD' when context requires it
+    const onlineRescorer = new SemanticRescorer();
+    const sentPayloads: Array<{ questions: Record<string, { current: string; options: string[] }> }> = [];
+    globalThis.fetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as {
+        state: string;
+        questions: Record<string, { current: string; options: string[] }>;
+      };
+      sentPayloads.push(body);
+      const answers: Record<string, { type: 'choice'; answer: string; confidence: number }> = {};
+      for (const [id, q] of Object.entries(body.questions)) {
+        if (q.options.includes('BUILD') && body.state.includes('run')) {
+          answers[id] = { type: 'choice', answer: 'BUILD', confidence: 0.93 };
+        } else {
+          answers[id] = { type: 'choice', answer: q.current, confidence: 0.92 };
+        }
+      }
+      return { ok: true, json: async () => ({ answers }) };
+    }) as unknown as typeof fetch;
+
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => onlineRescorer.rescore(req),
+    });
+    await controller.init();
+
+    input.value = '';
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // Case B1: prose confirms 'build'
+    typeString(input, 'we should build it');
+    expect(input.value).toBe('we should build it');
+    await waitFor(
+      () =>
+        controller?.getActiveClause()?.segments.find((s) => s.raw === 'build')?.aiPass2Verified ===
+        true
+    );
+    expect(
+      sentPayloads.some((p) =>
+        Object.values(p.questions).some(
+          (q) => q.options.length === 2 && q.options[0] === 'build' && q.options[1] === 'BUILD'
+        )
+      )
+    ).toBe(true);
+    typeString(input, ' now');
+    expect(input.value).toBe('we should build it now');
+
+    // Commit clause and start new clause: "run build" -> promotes 'BUILD' and persists across subsequent keystrokes!
+    fireKey(input, 'Enter');
+    input.value = '';
+    fireKey(input, 'Backspace'); // ensure fresh cursor state
+    input.value = '';
+
+    typeString(input, 'run build');
+    expect(input.value).toBe('run build');
+    await waitFor(() => input.value === 'run BUILD');
+    expect(input.value).toBe('run BUILD');
+
+    // Subsequent typing preserves OpenJev's 'BUILD' override cleanly across every keystroke
+    for (const ch of ' target') {
+      fireKey(input, ch);
+      expect(input.value.startsWith('run BUILD')).toBe(true);
+    }
+    expect(input.value).toBe('run BUILD target');
+  });
+
+  it('reverts mixed-case scraped brand hotword ("React" -> "react") via OpenJev Pass 2 and preserves it via aiOverrides, while confirming "use React hooks"', async () => {
+    document.body.innerHTML = `
+      <h1>React Guide</h1>
+      <p>Use React components cleanly.</p>
+      <input id="react-input" type="text" />
+    `;
+    const rescorer = new SemanticRescorer();
+    const sentPayloads: Array<{
+      state: string;
+      questions: Record<string, { current: string; options: string[]; prefix?: string }>;
+    }> = [];
+    globalThis.fetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as {
+        state: string;
+        questions: Record<string, { current: string; options: string[]; prefix?: string }>;
+      };
+      sentPayloads.push(body);
+      const answers: Record<string, { type: 'choice'; answer: string; confidence: number }> = {};
+      for (const [id, q] of Object.entries(body.questions)) {
+        if (q.options.includes('react') && q.prefix?.includes('how did he')) {
+          answers[id] = { type: 'choice', answer: 'react', confidence: 0.94 };
+        } else {
+          answers[id] = { type: 'choice', answer: q.current, confidence: 0.95 };
+        }
+      }
+      return { ok: true, json: async () => ({ answers }) };
+    }) as unknown as typeof fetch;
+
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => rescorer.rescore(req),
+    });
+    await controller.init();
+
+    const input = document.getElementById('react-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // 1. Verb sentence: Layer 1 shows "how did he React" (uncertain), OpenJev Pass 2 reverts -> "how did he react"
+    typeString(input, 'how did he react');
+    expect(input.value).toBe('how did he React');
+    expect(controller.getActiveClause()!.segments.find((s) => s.raw === 'react')).toMatchObject({
+      text: 'React',
+      uncertain: true,
+      alternatives: ['React', 'react'],
+    });
+
+    await waitFor(() => input.value === 'how did he react');
+    expect(input.value).toBe('how did he react');
+    expect(
+      sentPayloads.some((p) =>
+        Object.values(p.questions).some(
+          (q) => q.options.length === 2 && q.options[0] === 'React' && q.options[1] === 'react'
+        )
+      )
+    ).toBe(true);
+
+    // Typing more keeps 'react' lowercase via aiOverrides without reverting to 'React'
+    for (const ch of ' today') {
+      fireKey(input, ch);
+      expect(input.value.startsWith('how did he react')).toBe(true);
+    }
+    expect(input.value).toBe('how did he react today');
+
+    // 2. Framework sentence: Layer 1 keeps "use React hooks" and OpenJev confirms 'React'
+    fireKey(input, 'Enter');
+    input.value = '';
+    typeString(input, 'use react hooks');
+    expect(input.value).toBe('use React hooks');
+    await waitFor(
+      () =>
+        controller?.getActiveClause()?.segments.find((s) => s.raw === 'react')?.aiPass2Verified ===
+        true
+    );
+    expect(input.value).toBe('use React hooks');
+  });
+
+  it('applies explicit customHotwords ("BUILD") directly in Layer 1 without downgrading', async () => {
+    document.body.innerHTML = `
+      <p>Notice how build works here.</p>
+      <input id="custom-input" type="text" />
+    `;
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'heuristic',
+        customHotwords: ['BUILD'],
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('custom-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input, 'we build');
+    expect(input.value).toBe('we BUILD');
+    expect(controller.getActiveClause()!.segments.find((s) => s.raw === 'build')).toMatchObject({
+      text: 'BUILD',
+      uncertain: false,
+    });
+  });
+
+  it('un-freezes mid-sentence confirmed 证据 ("vgjude" -> "vgjudezvhzmm") when right context grows and flips to 整句', async () => {
+    // 1. Unit check: 证据 confirmed at 0.92 with only '的' (1 char < 2) OR even '的了' (2 chars)
+    const segsShort = [
+      {
+        id: 'seg-0',
+        raw: 'vgju',
+        text: '证据',
+        alternatives: ['证据', '整句', '政局'],
+        uncertain: false,
+        userLocked: false,
+        lang: 'zh' as const,
+        aiResolved: true,
+        aiPass2Verified: true,
+        aiConfidence: 0.92,
+        aiHadRightContext: true,
+        aiRightContextLen: 1,
+      },
+      { id: 'seg-1', raw: 'de', text: '的', alternatives: ['的'], uncertain: false, userLocked: false, lang: 'zh' as const },
+    ];
+    expect(isSettledAiSegment(segsShort[0], 0, 2, segsShort)).toBe(false);
+
+    // Suppose 2 right chars existed ("的里", rightLen = 2) -> settled while unchanged
+    const segs2 = [
+      { ...segsShort[0], aiRightContextLen: 2 },
+      segsShort[1],
+      { id: 'seg-2', raw: 'li', text: '里', alternatives: ['里'], uncertain: false, userLocked: false, lang: 'zh' as const },
+    ];
+    expect(isSettledAiSegment(segs2[0], 0, 3, segs2)).toBe(true);
+
+    // Now 最后面 arrives (rightLen = 4 > 2): un-frozen AND oscillation hysteresis lets 整句 win at 0.80 < 0.92 + 0.12!
+    const segsGrown = [
+      { ...segsShort[0], aiRightContextLen: 2 },
+      segsShort[1],
+      { id: 'seg-2', raw: 'zvhz', text: '最后', alternatives: ['最后'], uncertain: false, userLocked: false, lang: 'zh' as const },
+      { id: 'seg-3', raw: 'mm', text: '面', alternatives: ['面'], uncertain: false, userLocked: false, lang: 'zh' as const },
+    ];
+    expect(isSettledAiSegment(segsGrown[0], 0, 4, segsGrown)).toBe(false);
+    const grownReq = makeReq(segsGrown);
+    expect(
+      parseOpenJevResponse(
+        {
+          answers: {
+            'seg-0': { type: 'choice', answer: '整句', confidence: 0.80, probabilities: { 证据: 0.12, 整句: 0.80 } },
+          },
+        },
+        grownReq,
+        0.55
+      )
+    ).toEqual([{ segmentId: 'seg-0', newText: '整句', reason: 'openjev-direct-readout', confidence: 0.8 }]);
+
+    // 2. Controller E2E: pause at "vgjude", then finish "zvhzmm" -> un-freezes & flips to "整句的最后面"
+    document.body.innerHTML = `<input id="vg-input" type="text" />`;
+    const reqs: RescoreRequest[] = [];
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        reqs.push(req);
+        const rawJoined = req.segments.map((s) => s.raw).join('');
+        if (rawJoined === 'vgjude') {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [],
+            confirmations: [{ segmentId: 'seg-0', text: '证据', confidence: 0.92 }],
+          };
+        }
+        if (req.spanCandidates?.some((sp) => sp.alternatives.includes('整句的最后面'))) {
+          const sp = req.spanCandidates.find((s) => s.alternatives.includes('整句的最后面'))!;
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            spanPatches: [
+              {
+                spanId: sp.spanId,
+                startSegIndex: sp.startSegIndex,
+                endSegIndex: sp.endSegIndex,
+                newText: '整句的最后面',
+                newSegments: sp.alternativeSegments?.['整句的最后面'],
+                confidence: 0.89,
+              },
+            ],
+            patches: [],
+            pass2Chained: true,
+          };
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('vg-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input, 'vgjude');
+    expect(input.value).toBe('证据的');
+    await waitFor(() => Boolean(controller?.getActiveClause()?.segments[0]?.aiPass2Verified));
+    expect(controller.getActiveClause()!.segments[0].aiRightContextLen).toBe(1);
+
+    typeString(input, 'zvhzmm');
+    await waitFor(() => input.value === '整句的最后面');
+    expect(input.value).toBe('整句的最后面');
+  });
+
+  it('triggers at most 1 bounded Pass-2 neighbor follow-up after Pass-2 patch ("安推个" -> "按退格") or manual ReselectBar confirm on committed clause', async () => {
+    document.body.innerHTML = `<input id="followup-input" type="text" /><div id="ce-edit" contenteditable="true"></div>`;
+
+    // Part A: Pass 2 patches seg-0 ("安"->"按") -> schedules ONE bounded follow-up (skipSpanResegment=true)
+    // which patches seg-1 ("推"->"退"), and does NOT loop even if seg-1 returned a patch!
+    const partAReqs: RescoreRequest[] = [];
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        partAReqs.push(req);
+        if (partAReqs.length === 1) {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [{ segmentId: 'seg-0', newText: '按', confidence: 0.88 }],
+            confirmations: [{ segmentId: 'seg-1', text: '推', confidence: 0.86 }],
+          };
+        }
+        return {
+          requestId: req.requestId,
+          backendUsed: 'openjev',
+          latencyMs: 5,
+          patches: [{ segmentId: 'seg-1', newText: '退', confidence: 0.87 }],
+        };
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('followup-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    typeString(input, 'antvge');
+    expect(input.value).toBe('安推个');
+
+    await waitFor(() => input.value === '按退个');
+    await new Promise((r) => setTimeout(r, 40));
+    expect(input.value).toBe('按退个');
+    expect(partAReqs.length).toBe(2);
+    expect(partAReqs[1].skipSpanResegment).toBe(true);
+    expect(partAReqs[1].segments[0].text).toBe('按');
+
+    // Part B: confirmPreviewSession (dirty manual edit) commits activeClause & schedules 1 bounded Pass-2 follow-up
+    // while deferring if user resumes typing immediately on contenteditable.
+    controller.destroy();
+    const partBReqs: RescoreRequest[] = [];
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 35,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 120,
+      },
+      rescoreTransport: async (req) => {
+        partBReqs.push(req);
+        const geSeg = req.segments.find((s) => s.raw === 'ge');
+        if (geSeg && geSeg.text === '个') {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [{ segmentId: geSeg.id, newText: '格', confidence: 0.89 }],
+          };
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+      },
+    });
+    await controller.init();
+
+    const ce = document.getElementById('ce-edit') as HTMLDivElement;
+    ce.focus();
+    ce.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    typeString(ce, 'antvge');
+    expect(ce.textContent).toBe('安推个');
+
+    // Move caret to seg-0 ('安'), open ReselectBar & select next candidate via Alt+ArrowDown, then confirm via Enter
+    const sel = window.getSelection()!;
+    const textNode = ce.firstChild!;
+    sel.collapse(textNode, 1);
+    document.dispatchEvent(new Event('selectionchange'));
+    fireKey(ce, 'ArrowDown', { altKey: true });
+    const chosenText = ce.textContent!;
+    expect(chosenText).not.toBe('安推个');
+    fireKey(ce, 'Enter'); // confirmPreviewSession (dirty=true) commits activeClause!
+    expect(controller.getActiveClause()).toBeNull();
+
+    // Move caret after the committed clause ('案推个'), immediately type 'le' into a fresh clause -> must not hijack typing!
+    const afterConfirmNode = ce.firstChild!;
+    sel.collapse(afterConfirmNode, chosenText.length);
+    document.dispatchEvent(new Event('selectionchange'));
+    typeString(ce, 'le');
+    expect(ce.textContent).toBe(`${chosenText}了`);
+
+    // Wait for idle deferral & bounded follow-up patch to land on committed clause cleanly (without looping)
+    await waitFor(
+      () => partBReqs.some((r) => r.skipSpanResegment === true) && (ce.textContent?.includes('格') ?? false),
+      80,
+      15
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    const followUpReqs = partBReqs.filter((r) => r.skipSpanResegment === true);
+    expect(followUpReqs.length).toBe(1);
+    expect(followUpReqs[0].segments[0].userLocked).toBe(true);
+    expect(ce.textContent).toBe(`${chosenText.slice(0, 2)}格了`);
+  });
+});

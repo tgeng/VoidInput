@@ -1,5 +1,5 @@
 import { pinyin } from 'pinyin-pro';
-import { pinyinListToXiaohe } from '../core/xiaohe';
+import { isCompleteXiaoheSequence, pinyinListToXiaohe } from '../core/xiaohe';
 import type { DomainKind, HotwordBundle } from '../shared/types';
 
 const MAX_PAGE_SUMMARY_LEN = 220;
@@ -34,16 +34,16 @@ const POLYPHONIC_TERM_OVERRIDES: Record<string, string[]> = {
   缓存: ['huan', 'cun'],
 };
 
-/** High-frequency Chinese glue characters used to segment continuous runs into candidate terms. */
+/** High-frequency Chinese glue/function/prose characters used to segment continuous runs into candidate terms. */
 const ZH_BOUNDARY_CHARS = new Set(
-  '的了着过是在有和与及或并而但却也都就才又还把被让给对向从到为以因由于我你他她它们这那哪谁么吗呢吧啊呀哦哇啦很更最太真不没无非未将已正请要会能可该想需'
+  '的了着过是在有和与及或并而但却也都就才又还把被让给对向从到为以因由于我你他她它们这那哪谁么吗呢吧啊呀哦哇啦很更最太真不没无非未将已正请要会能可该想需得地之嘛呗嗯哈诶一二三四五六七八九十两百千万零几每各某此其另令个条段句次遍位件份去来做打写看听问找用拿放叫像比等走跑点按删改选跳外资案屏'
 );
 
-/** Common 2-char Chinese function/filler words that should not be boosted as hotwords. */
+/** Common Chinese function/filler/generic UI prose terms that should not be boosted as hotwords. */
 const ZH_STOP_TERMS = new Set([
   '我们', '你们', '他们', '她们', '它们', '自己', '大家', '别人',
-  '这个', '那个', '这些', '那些', '这里', '那里', '这样', '那样',
-  '什么', '怎么', '怎样', '为什么', '哪里', '哪个', '多少', '几时',
+  '这个', '那个', '这些', '那些', '这里', '那里', '哪里', '这样', '那样',
+  '什么', '怎么', '怎样', '为什么', '哪个', '多少', '几时',
   '可以', '能够', '应该', '需要', '必须', '想要', '准备', '开始',
   '已经', '正在', '将要', '曾经', '还是', '或者', '并且', '而且',
   '因为', '所以', '如果', '但是', '虽然', '不过', '然而', '因此',
@@ -51,6 +51,13 @@ const ZH_STOP_TERMS = new Set([
   '没有', '不是', '就是', '都是', '也是', '还有', '只有', '只要',
   '一下', '一些', '一点', '一种', '一个', '一般', '一直', '一起',
   '然后', '接着', '其实', '确实', '可能', '大概', '非常', '比较',
+  '另外', '第一', '第二', '第三', '候选', '上屏', '跳屏', '删除',
+  '取消', '确定', '确认', '保存', '提交', '刷新', '返回', '继续',
+  '完成', '关闭', '打开', '输入', '输出', '选择', '修改', '更新',
+  '添加', '查看', '检查', '测试', '问题', '方法', '情况', '结果',
+  '原因', '意思', '地方', '东西', '时候', '现在', '今天', '昨天',
+  '明天', '刚才', '刚刚', '之前', '之后', '下面', '上面', '里面',
+  '外面', '这么', '那么', '你好', '谢谢', '再见', '哈哈',
 ]);
 
 /** Common English words / language keywords excluded from `enMap` unless internal camelCase or custom. */
@@ -80,6 +87,10 @@ const EN_COMMON_STOPWORDS = new Set([
   'false', 'null', 'undefined', 'void', 'never', 'string', 'number', 'boolean',
   'object', 'array', 'switch', 'case', 'break', 'continue', 'throw', 'catch',
   'finally', 'else', 'elif', 'endif', 'into',
+  'am', 'pm', 'an', 'be', 'my', 'up', 'us', 'we', 'ok', 'hi', 'oh', 'ah', 'id', 're', 'cc',
+  'pst', 'pdt', 'est', 'edt', 'utc', 'gmt',
+  'mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun',
+  'jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec',
 ]);
 
 const xiaoheMemo = new Map<string, string | null>();
@@ -402,7 +413,12 @@ function collectNearbyText(activeEl: Element | null, maxChars: number): string {
   return joined.length > maxChars ? joined.slice(-maxChars).trimStart() : joined;
 }
 
-function shouldKeepEnglishToken(token: string, fromCodeOrMention: boolean): boolean {
+function shouldKeepEnglishToken(
+  token: string,
+  fromCodeOrMention: boolean,
+  englishLexicon?: Record<string, unknown>,
+  customEnMap?: Record<string, string>
+): boolean {
   if (token.length < 2 || token.length > 36) return false;
   if (/^[0-9]+$/.test(token)) return false;
   if (/^[0-9a-f]{7,}$/i.test(token)) return false;
@@ -411,10 +427,10 @@ function shouldKeepEnglishToken(token: string, fromCodeOrMention: boolean): bool
   const hasLower = /[a-z]/.test(token);
   const lower = token.toLowerCase();
 
-  // Acronyms (API, DOM, SLM, IME, JSON, UI, AI) — skip stopword ALL-CAPS like THE/AND/FOR/NOT unless tech acronym
+  // Acronyms (API, DOM, SLM, IME, JSON, UI, AI) — skip stopword ALL-CAPS like THE/AND/FOR/NOT/ERROR/UPDATE unless tech acronym
   if (hasUpper && !hasLower) {
     if (token === 'UI' || token === 'AI') return true;
-    if (EN_COMMON_STOPWORDS.has(lower) && token.length <= 4) return false;
+    if (EN_COMMON_STOPWORDS.has(lower)) return false;
     return token.length >= 2 && token.length <= 10;
   }
 
@@ -429,6 +445,18 @@ function shouldKeepEnglishToken(token: string, fromCodeOrMention: boolean): bool
     return true;
   }
 
+  // Never let scraped all-lowercase non-dictionary legal Xiaohe sequences (e.g. `antvge`, `dawj`)
+  // enter English hotwords and hijack Chinese input.
+  if (
+    !hasUpper &&
+    isCompleteXiaoheSequence(lower) &&
+    !customEnMap?.[lower] &&
+    englishLexicon &&
+    !Object.prototype.hasOwnProperty.call(englishLexicon, lower)
+  ) {
+    return false;
+  }
+
   // Pure lowercase tokens are kept only if sourced from <code>/<pre> or @mentions.
   return fromCodeOrMention && token.length >= 3;
 }
@@ -437,7 +465,9 @@ function addEnglishCandidates(
   text: string,
   fromCodeOrMention: boolean,
   enMap: Record<string, string>,
-  enCountRef: { count: number }
+  enCountRef: { count: number },
+  englishLexicon?: Record<string, unknown>,
+  customEnMap?: Record<string, string>
 ): void {
   if (!text || enCountRef.count >= MAX_EN_TERMS) return;
   const matches = text.match(/[A-Za-z][A-Za-z0-9]{1,35}/g);
@@ -445,7 +475,7 @@ function addEnglishCandidates(
 
   for (const token of matches) {
     if (enCountRef.count >= MAX_EN_TERMS) break;
-    if (!shouldKeepEnglishToken(token, fromCodeOrMention)) continue;
+    if (!shouldKeepEnglishToken(token, fromCodeOrMention, englishLexicon, customEnMap)) continue;
 
     const lower = token.toLowerCase();
     const existing = enMap[lower];
@@ -462,10 +492,18 @@ function addEnglishCandidates(
   }
 }
 
-function addChineseCandidate(
+interface ZhTermStats {
+  score: number;
+  count: number;
+  fromStrongSignal: boolean;
+}
+
+function addChineseCandidateStats(
   term: string,
-  scoreMap: Map<string, number>,
-  weight: number
+  statsMap: Map<string, ZhTermStats>,
+  weight: number,
+  fromStrongSignal: boolean,
+  incrementCount = true
 ): void {
   if (term.length < 2 || term.length > 4) return;
   if (ZH_STOP_TERMS.has(term)) return;
@@ -476,24 +514,37 @@ function addChineseCandidate(
   }
   if (nonBoundaryCount === 0) return;
 
-  scoreMap.set(term, (scoreMap.get(term) ?? 0) + weight);
+  const existing = statsMap.get(term);
+  if (existing) {
+    existing.score += weight;
+    if (incrementCount) existing.count += 1;
+    if (fromStrongSignal) existing.fromStrongSignal = true;
+  } else {
+    statsMap.set(term, {
+      score: weight,
+      count: incrementCount ? 1 : 0,
+      fromStrongSignal,
+    });
+  }
 }
 
 function extractChineseTermsFromText(
   text: string,
   weight: number,
-  scoreMap: Map<string, number>
+  statsMap: Map<string, ZhTermStats>,
+  fromStrongSignal = false
 ): void {
   if (!text) return;
 
-  // High-signal bracketed / quoted phrases and @mentions
-  const specialMatches = text.matchAll(
-    /(?:「([^」]{2,4})」|《([^》]{2,4})》|【([^】]{2,4})】|“([^”]{2,4})”|@([\u4e00-\u9fff]{2,4}))/g
-  );
-  for (const m of specialMatches) {
-    const term = m[1] || m[2] || m[3] || m[4] || m[5];
+  // @mentions are always strong proper-noun signals; bracketed/quoted tags only in strong zones (title/headings)
+  // so quoted typos in chat prose (e.g. "「令外」", "“好得”") never become hotwords.
+  const specialRegex = fromStrongSignal
+    ? /(?:「([^」]{2,4})」|《([^》]{2,4})》|【([^】]{2,4})】|“([^”]{2,4})”|@([\u4e00-\u9fff]{2,4}))/g
+    : /@([\u4e00-\u9fff]{2,4})/g;
+  for (const m of text.matchAll(specialRegex)) {
+    const term = fromStrongSignal ? m[1] || m[2] || m[3] || m[4] || m[5] : m[1];
     if (term && /^[\u4e00-\u9fff]{2,4}$/.test(term)) {
-      addChineseCandidate(term, scoreMap, weight + 3);
+      addChineseCandidateStats(term, statsMap, weight + 3, true);
     }
   }
 
@@ -517,24 +568,24 @@ function extractChineseTermsFromText(
 
     for (const chunk of subChunks) {
       if (chunk.length >= 2 && chunk.length <= 4) {
-        addChineseCandidate(chunk, scoreMap, weight);
-        if (chunk.length === 4 && weight >= 2) {
-          // Also index 2-char halves for 4-char compounds from high-signal zones (title/headings/nearby)
-          addChineseCandidate(chunk.slice(0, 2), scoreMap, weight - 0.5);
-          addChineseCandidate(chunk.slice(2, 4), scoreMap, weight - 0.5);
+        addChineseCandidateStats(chunk, statsMap, weight, fromStrongSignal);
+        if (chunk.length === 4 && fromStrongSignal) {
+          // Also index 2-char halves for 4-char compounds from high-signal zones (title/headings)
+          addChineseCandidateStats(chunk.slice(0, 2), statsMap, weight - 0.5, true, false);
+          addChineseCandidateStats(chunk.slice(2, 4), statsMap, weight - 0.5, true, false);
         }
-      } else if (chunk.length > 4) {
+      } else if (chunk.length > 4 && fromStrongSignal) {
         const capped = chunk.slice(0, 12);
         // Strip leading stop 2-char prefix if present
         const trimmed = ZH_STOP_TERMS.has(capped.slice(0, 2)) ? capped.slice(2) : capped;
         if (trimmed.length >= 2 && trimmed.length <= 4) {
-          addChineseCandidate(trimmed, scoreMap, weight);
+          addChineseCandidateStats(trimmed, statsMap, weight, true);
         } else {
           for (let i = 0; i + 2 <= trimmed.length; i++) {
-            addChineseCandidate(trimmed.slice(i, i + 2), scoreMap, Math.max(1, weight - 1));
+            addChineseCandidateStats(trimmed.slice(i, i + 2), statsMap, Math.max(1, weight - 1), true);
           }
           for (let i = 0; i + 3 <= trimmed.length; i++) {
-            addChineseCandidate(trimmed.slice(i, i + 3), scoreMap, Math.max(1, weight - 0.5));
+            addChineseCandidateStats(trimmed.slice(i, i + 3), statsMap, Math.max(1, weight - 0.5), true);
           }
         }
       }
@@ -584,7 +635,8 @@ const MAX_EXTRACT_TIME_MS = 12.0;
 export function extractWebpageContext(
   doc: Document,
   activeEl: Element | null,
-  customHotwords: string[] = []
+  customHotwords: string[] = [],
+  englishLexicon?: Record<string, unknown>
 ): HotwordBundle {
   const startTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const isOverBudget = (): boolean =>
@@ -595,33 +647,40 @@ export function extractWebpageContext(
   const domainKind = detectDomainKind(urlStr);
 
   const enMap: Record<string, string> = {};
+  const customEnMap: Record<string, string> = {};
   const enCountRef = { count: 0 };
-  const zhScoreMap = new Map<string, number>();
+  const customZhScoreMap = new Map<string, number>();
+  const scrapedZhStatsMap = new Map<string, ZhTermStats>();
 
-  // 1. Custom hotwords (highest priority)
+  // 1. Explicit user-configured custom hotwords (highest priority, separated from scraped webpage terms)
   for (const rawWord of customHotwords) {
     const word = rawWord.trim();
     if (!word) continue;
     if (/^[\u4e00-\u9fff]{2,8}$/.test(word)) {
-      zhScoreMap.set(word, (zhScoreMap.get(word) ?? 0) + 100);
+      customZhScoreMap.set(word, (customZhScoreMap.get(word) ?? 0) + 100);
     } else {
-      extractChineseTermsFromText(word, 50, zhScoreMap);
+      for (const m of word.matchAll(/[\u4e00-\u9fff]{2,8}/g)) {
+        customZhScoreMap.set(m[0], (customZhScoreMap.get(m[0]) ?? 0) + 50);
+      }
       if (/[A-Za-z]/.test(word)) {
         const lower = word.toLowerCase();
+        if (!customEnMap[lower]) {
+          customEnMap[lower] = word;
+        }
         if (!enMap[lower] && enCountRef.count < MAX_EN_TERMS) {
           enMap[lower] = word;
           enCountRef.count++;
         }
-        addEnglishCandidates(word, true, enMap, enCountRef);
+        addEnglishCandidates(word, true, enMap, enCountRef, englishLexicon, customEnMap);
       }
     }
   }
 
-  // 2. Document title
+  // 2. Document title (high-signal zone)
   const title = normalizeWhitespace(doc?.title || '');
   if (title) {
-    addEnglishCandidates(title, false, enMap, enCountRef);
-    extractChineseTermsFromText(title, 5, zhScoreMap);
+    addEnglishCandidates(title, false, enMap, enCountRef, englishLexicon, customEnMap);
+    extractChineseTermsFromText(title, 5, scrapedZhStatsMap, true);
   }
 
   // Prefer nearest main/dialog/article landmark (NEVER trap inside a tiny composer <form>!)
@@ -656,16 +715,16 @@ export function extractWebpageContext(
       headings.push(text);
       hCount++;
       hChars += text.length;
-      addEnglishCandidates(text, false, enMap, enCountRef);
-      extractChineseTermsFromText(text, 4, zhScoreMap);
+      addEnglishCandidates(text, false, enMap, enCountRef, englishLexicon, customEnMap);
+      extractChineseTermsFromText(text, 4, scrapedZhStatsMap, true);
     }
   }
 
-  // 4. Nearby siblings / recent chat messages around activeEl (up to 8 ancestor levels, tail-first!)
+  // 4. Nearby siblings / recent chat messages around activeEl (require count >= 2 for prose Chinese)
   const nearbyText = collectNearbyText(activeEl, 1600);
   if (nearbyText) {
-    addEnglishCandidates(nearbyText, false, enMap, enCountRef);
-    extractChineseTermsFromText(nearbyText, 3, zhScoreMap);
+    addEnglishCandidates(nearbyText, false, enMap, enCountRef, englishLexicon, customEnMap);
+    extractChineseTermsFromText(nearbyText, 3, scrapedZhStatsMap, false);
   }
 
   // 5. <code> / <pre> identifiers (scoped to local container first; check budget after first 5 nodes)
@@ -689,8 +748,8 @@ export function extractWebpageContext(
       if (!text) continue;
       cCount++;
       cChars += text.length;
-      addEnglishCandidates(text, true, enMap, enCountRef);
-      extractChineseTermsFromText(text, 2, zhScoreMap);
+      addEnglishCandidates(text, true, enMap, enCountRef, englishLexicon, customEnMap);
+      extractChineseTermsFromText(text, 2, scrapedZhStatsMap, false);
     }
   }
 
@@ -705,9 +764,9 @@ export function extractWebpageContext(
       if (hasHiddenAncestor(el)) continue;
       const text = collectVisibleText(el, 48).replace(/^@/, '');
       if (!text) continue;
-      addEnglishCandidates(text, true, enMap, enCountRef);
+      addEnglishCandidates(text, true, enMap, enCountRef, englishLexicon, customEnMap);
       if (/^[\u4e00-\u9fff]{2,4}$/.test(text)) {
-        addChineseCandidate(text, zhScoreMap, 5);
+        addChineseCandidateStats(text, scrapedZhStatsMap, 5, true);
       }
     }
   }
@@ -722,8 +781,8 @@ export function extractWebpageContext(
       activeEl
     );
     if (bodySample) {
-      addEnglishCandidates(bodySample, false, enMap, enCountRef);
-      extractChineseTermsFromText(bodySample, 2, zhScoreMap);
+      addEnglishCandidates(bodySample, false, enMap, enCountRef, englishLexicon, customEnMap);
+      extractChineseTermsFromText(bodySample, 2, scrapedZhStatsMap, false);
     }
   }
 
@@ -733,25 +792,55 @@ export function extractWebpageContext(
   for (const m of atMatches) {
     const handle = m[1];
     if (/^[\u4e00-\u9fff]{2,4}$/.test(handle)) {
-      addChineseCandidate(handle, zhScoreMap, 5);
+      addChineseCandidateStats(handle, scrapedZhStatsMap, 5, true);
     } else {
-      addEnglishCandidates(handle, true, enMap, enCountRef);
+      addEnglishCandidates(handle, true, enMap, enCountRef, englishLexicon, customEnMap);
     }
   }
 
-  // Rank and convert top Chinese hotwords to Xiaohe Shuangpin codes
-  const sortedZhTerms = Array.from(zhScoreMap.entries())
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, MAX_ZH_TERMS);
-
-  const zhMap: Record<string, string[]> = {};
-  for (const [term] of sortedZhTerms) {
+  // Build explicit customZhMap and tightened scrapedZhMap (requiring repeated occurrence count >= 2 or strong signal)
+  const customZhMap: Record<string, string[]> = {};
+  const customTermSet = new Set<string>();
+  for (const [term] of Array.from(customZhScoreMap.entries()).sort((a, b) => b[1] - a[1])) {
+    customTermSet.add(term);
     const code = chineseTermToXiaohe(term);
     if (!code) continue;
+    if (!customZhMap[code]) {
+      customZhMap[code] = [term];
+    } else if (!customZhMap[code].includes(term)) {
+      customZhMap[code].push(term);
+    }
+  }
+
+  const sortedScrapedZhTerms = Array.from(scrapedZhStatsMap.entries())
+    .filter(([term, stats]) => !customTermSet.has(term) && (stats.fromStrongSignal || stats.count >= 2))
+    .sort((a, b) => b[1].score - a[1].score)
+    .slice(0, MAX_ZH_TERMS);
+
+  const scrapedZhMap: Record<string, string[]> = {};
+  for (const [term] of sortedScrapedZhTerms) {
+    const code = chineseTermToXiaohe(term);
+    if (!code) continue;
+    if (!scrapedZhMap[code]) {
+      scrapedZhMap[code] = [term];
+    } else if (!scrapedZhMap[code].includes(term)) {
+      scrapedZhMap[code].push(term);
+    }
+  }
+
+  const zhMap: Record<string, string[]> = {};
+  for (const [code, list] of Object.entries(customZhMap)) {
+    zhMap[code] = [...list];
+  }
+  for (const [code, list] of Object.entries(scrapedZhMap)) {
     if (!zhMap[code]) {
-      zhMap[code] = [term];
-    } else if (!zhMap[code].includes(term)) {
-      zhMap[code].push(term);
+      zhMap[code] = [...list];
+    } else {
+      for (const term of list) {
+        if (!zhMap[code].includes(term)) {
+          zhMap[code].push(term);
+        }
+      }
     }
   }
 
@@ -780,10 +869,10 @@ export function extractWebpageContext(
     if (topHotwords.length >= 24) break;
   }
 
-  // Priority 2: highest-scored Chinese proper nouns/terms (prefer 2..6 char non-substrings)
+  // Priority 2: highest-scored qualifying scraped Chinese proper nouns/terms (prefer 2..6 char non-substrings)
   const zhQuota = Math.min(12, 24 - topHotwords.length);
   let zhAdded = 0;
-  for (const [term] of sortedZhTerms) {
+  for (const [term] of sortedScrapedZhTerms) {
     if (zhAdded >= zhQuota) break;
     if (term.length < 2 || term.length > 6) continue;
     // Skip short 2-char substring if a longer superstring already made topHotwords
@@ -792,6 +881,11 @@ export function extractWebpageContext(
     }
     pushHw(term);
     zhAdded++;
+  }
+
+  // Preserve explicit user custom hotword casing over any scraped webpage tokens
+  for (const [lower, word] of Object.entries(customEnMap)) {
+    enMap[lower] = word;
   }
 
   // Priority 3: English proper nouns / CamelCase / acronyms (prefer those appearing in recentContext or title/headings)
@@ -811,7 +905,10 @@ export function extractWebpageContext(
 
   return {
     zhMap,
+    customZhMap,
+    scrapedZhMap,
     enMap,
+    customEnMap,
     pageSummary,
     recentContext,
     topHotwords,

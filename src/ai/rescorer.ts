@@ -2,6 +2,7 @@ import { DEFAULT_SETTINGS } from '../shared/constants';
 import type {
   AIBackendUsed,
   BackendHealthStatus,
+  RescoreConfirmation,
   RescorePatch,
   RescoreRequest,
   RescoreResponse,
@@ -9,10 +10,11 @@ import type {
 } from '../shared/types';
 import { rescoreHeuristically } from './heuristic-rescorer';
 import {
+  applySpanPatchesToRequest,
   buildOpenJevRequest,
   buildOpenJevSpanRequest,
   getOpenJevTargetSlots,
-  parseOpenJevResponse,
+  parseOpenJevResponseWithConfirmations,
   parseOpenJevSpanResponse,
 } from './openjev';
 import {
@@ -25,9 +27,9 @@ import {
 const DEFAULT_CHROME_TIMEOUT_MS = 1800;
 const DEFAULT_OPENJEV_TIMEOUT_MS = 4500;
 const DEFAULT_OLLAMA_TIMEOUT_MS = 1200;
-const DEFAULT_HEALTH_TIMEOUT_MS = 600;
+const DEFAULT_HEALTH_TIMEOUT_MS = 2000;
 const DEFAULT_OLLAMA_COOLDOWN_MS = 30_000;
-const DEFAULT_OPENJEV_COOLDOWN_MS = 30_000;
+const DEFAULT_OPENJEV_COOLDOWN_MS = 5_000;
 
 interface ChromeLanguageModelSession {
   prompt: (input: string, options?: { signal?: AbortSignal }) => Promise<string>;
@@ -206,7 +208,7 @@ function doesModelMatch(installedName: string, targetModel: string): boolean {
 
 /**
  * Probe Chrome Built-in Gemini Nano (`LanguageModel`), local OpenJev System One server,
- * and local Ollama server health. Populates negative caches when servers are unreachable.
+ * and local Ollama server health. The read-only OpenJev probe never blacklists live `rescore()`.
  */
 export async function checkBackendHealth(
   ollamaUrl: string = DEFAULT_SETTINGS.ollamaUrl,
@@ -233,7 +235,6 @@ export async function checkBackendHealth(
           controller
         );
         if (!res.ok) {
-          markOpenJevOffline(baseOpenJevUrl, DEFAULT_OPENJEV_COOLDOWN_MS);
           return { reachable: false, detail: `HTTP ${res.status}` };
         }
         const data = (await res.json()) as {
@@ -255,7 +256,6 @@ export async function checkBackendHealth(
         const modeLabel = data.mode ? ` · ${data.mode}` : '';
         return { reachable: true, detail: `OpenJev ready (${modelLabel}${modeLabel})` };
       } catch (err) {
-        markOpenJevOffline(baseOpenJevUrl, DEFAULT_OPENJEV_COOLDOWN_MS);
         return {
           reachable: false,
           detail: err instanceof Error ? err.message : 'Unreachable',
@@ -309,10 +309,10 @@ export async function checkBackendHealth(
   ]);
 
   let activePreferred: AIBackendUsed = 'heuristic';
-  if (chromeProbe.available) {
-    activePreferred = 'chrome-builtin';
-  } else if (openjevProbe.reachable) {
+  if (openjevProbe.reachable) {
     activePreferred = 'openjev';
+  } else if (chromeProbe.available) {
+    activePreferred = 'chrome-builtin';
   } else if (ollamaProbe.reachable) {
     activePreferred = 'ollama';
   }
@@ -371,13 +371,17 @@ export class SemanticRescorer {
 
   private async runChromeBuiltin(
     prompt: string,
-    req: RescoreRequest
+    req: RescoreRequest,
+    externalSignal?: AbortSignal
   ): Promise<RescorePatch[] | null> {
+    if (externalSignal?.aborted) return null;
     const probe = await probeChromeBuiltin();
     const lm = getChromeLanguageModel();
-    if (!probe.available || !lm) return null;
+    if (!probe.available || !lm || externalSignal?.aborted) return null;
 
     const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    externalSignal?.addEventListener('abort', onAbort, { once: true });
     let clonedTurnSession: ChromeLanguageModelSession | null = null;
     try {
       if (!this.chromeSession || this.chromeSessionApi !== lm) {
@@ -407,15 +411,18 @@ export class SemanticRescorer {
         controller
       );
 
-      if (!isValidModelJson(rawOutput)) {
+      if (externalSignal?.aborted || !isValidModelJson(rawOutput)) {
         return null;
       }
       return parseAndValidatePatches(rawOutput, req);
     } catch {
-      // Reset base session on failure/timeout so next invocation creates a fresh session.
-      this.dispose();
+      if (!externalSignal?.aborted) {
+        // Reset base session on failure/timeout so next invocation creates a fresh session.
+        this.dispose();
+      }
       return null;
     } finally {
+      externalSignal?.removeEventListener('abort', onAbort);
       if (clonedTurnSession) {
         try {
           clonedTurnSession.destroy?.();
@@ -429,9 +436,10 @@ export class SemanticRescorer {
   private async runOllama(
     prompt: string,
     req: RescoreRequest,
-    bypassCooldown: boolean
+    bypassCooldown: boolean,
+    externalSignal?: AbortSignal
   ): Promise<RescorePatch[] | null> {
-    if (typeof fetch !== 'function') return null;
+    if (typeof fetch !== 'function' || externalSignal?.aborted) return null;
 
     const baseUrl = normalizeBaseUrl(req.settings?.ollamaUrl);
     const model = req.settings?.ollamaModel || DEFAULT_SETTINGS.ollamaModel;
@@ -441,6 +449,8 @@ export class SemanticRescorer {
     }
 
     const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    externalSignal?.addEventListener('abort', onAbort, { once: true });
     try {
       const response = await withTimeout(
         fetch(`${baseUrl}/api/generate`, {
@@ -462,6 +472,9 @@ export class SemanticRescorer {
         controller
       );
 
+      if (externalSignal?.aborted) {
+        return null;
+      }
       if (!response.ok) {
         markOllamaOffline(baseUrl, this.ollamaCooldownMs);
         return null;
@@ -470,22 +483,35 @@ export class SemanticRescorer {
       const data = (await response.json()) as { response?: string };
       markOllamaOnline(baseUrl);
 
+      if (externalSignal?.aborted) {
+        return null;
+      }
       const rawOutput = typeof data?.response === 'string' ? data.response : '';
       if (!isValidModelJson(rawOutput)) {
         return null;
       }
       return parseAndValidatePatches(rawOutput, req);
     } catch {
-      markOllamaOffline(baseUrl, this.ollamaCooldownMs);
+      if (!externalSignal?.aborted) {
+        markOllamaOffline(baseUrl, this.ollamaCooldownMs);
+      }
       return null;
+    } finally {
+      externalSignal?.removeEventListener('abort', onAbort);
     }
   }
 
   private async postOpenJev(
     baseUrl: string,
-    payload: unknown
-  ): Promise<unknown | null> {
+    payload: unknown,
+    externalSignal?: AbortSignal
+  ): Promise<{ aborted?: false; data: unknown } | { aborted: true } | null> {
+    if (externalSignal?.aborted) {
+      return { aborted: true };
+    }
     const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    externalSignal?.addEventListener('abort', onAbort, { once: true });
     try {
       const response = await withTimeout(
         fetch(`${baseUrl}/v1/systemone`, {
@@ -498,6 +524,9 @@ export class SemanticRescorer {
         controller
       );
 
+      if (externalSignal?.aborted) {
+        return { aborted: true };
+      }
       if (!response.ok) {
         markOpenJevOffline(baseUrl, this.openjevCooldownMs);
         return null;
@@ -505,18 +534,38 @@ export class SemanticRescorer {
 
       const data = (await response.json()) as unknown;
       markOpenJevOnline(baseUrl);
-      return data;
+      if (externalSignal?.aborted) {
+        return { aborted: true };
+      }
+      return { data };
     } catch {
+      if (externalSignal?.aborted) {
+        return { aborted: true };
+      }
       markOpenJevOffline(baseUrl, this.openjevCooldownMs);
       return null;
+    } finally {
+      externalSignal?.removeEventListener('abort', onAbort);
     }
   }
 
   private async runOpenJev(
     req: RescoreRequest,
     bypassCooldown: boolean,
-    broadenToMultiAlt: boolean
-  ): Promise<{ patches: RescorePatch[]; spanPatches: RescoreSpanPatch[] } | null> {
+    broadenToMultiAlt: boolean,
+    externalSignal?: AbortSignal
+  ): Promise<
+    | {
+        aborted?: false;
+        patches: RescorePatch[];
+        spanPatches: RescoreSpanPatch[];
+        confirmations: RescoreConfirmation[];
+        pass2Chained?: boolean;
+      }
+    | { aborted: true }
+    | null
+  > {
+    if (externalSignal?.aborted) return { aborted: true };
     if (typeof fetch !== 'function') return null;
 
     const baseUrl = normalizeBaseUrl(req.settings?.openjevUrl, DEFAULT_SETTINGS.openjevUrl);
@@ -534,29 +583,88 @@ export class SemanticRescorer {
     if (!req.skipSpanResegment && req.spanCandidates && req.spanCandidates.length > 0) {
       const spanPayload = buildOpenJevSpanRequest(req, model);
       if (spanPayload) {
-        const spanData = await this.postOpenJev(baseUrl, spanPayload);
-        if (spanData === null) return null;
-        const spanPatches = parseOpenJevSpanResponse(spanData, req, minConfidence);
+        const spanPost = await this.postOpenJev(baseUrl, spanPayload, externalSignal);
+        if (spanPost === null) return null;
+        if ('aborted' in spanPost && spanPost.aborted) return { aborted: true };
+        const spanPatches = parseOpenJevSpanResponse(spanPost.data, req, minConfidence);
         if (spanPatches === null) return null;
         if (spanPatches.length > 0) {
-          return { patches: [], spanPatches };
+          // Chain Pass 2 immediately in-flight over rewritten segments when all replacements
+          // carry pre-attached alternatives; otherwise let controller hydrate single-char options first.
+          const applied = applySpanPatchesToRequest(req, spanPatches);
+          if (applied) {
+            if (!applied.hasUnenrichedReplacement) {
+              const pass2Payload = buildOpenJevRequest(applied.nextReq, model, broadenToMultiAlt);
+              if (pass2Payload) {
+                const pass2Post = await this.postOpenJev(baseUrl, pass2Payload, externalSignal);
+                if (pass2Post !== null) {
+                  if ('aborted' in pass2Post && pass2Post.aborted) {
+                    return { aborted: true };
+                  }
+                  const parsedPass2 = parseOpenJevResponseWithConfirmations(
+                    pass2Post.data,
+                    applied.nextReq,
+                    minConfidence
+                  );
+                  if (parsedPass2) {
+                    return {
+                      patches: parsedPass2.patches,
+                      spanPatches: applied.appliedSpans,
+                      confirmations: parsedPass2.confirmations,
+                      pass2Chained: true,
+                    };
+                  }
+                }
+                return {
+                  patches: [],
+                  spanPatches: applied.appliedSpans,
+                  confirmations: [],
+                  pass2Chained: false,
+                };
+              }
+              if (applied.hasRichAlternatives) {
+                return {
+                  patches: [],
+                  spanPatches: applied.appliedSpans,
+                  confirmations: [],
+                  pass2Chained: true,
+                };
+              }
+            }
+            return {
+              patches: [],
+              spanPatches: applied.appliedSpans,
+              confirmations: [],
+              pass2Chained: false,
+            };
+          }
         }
       }
     }
 
-    // Pass 2 (or standalone when boundaries are already optimal): per-slot 8-option homophone polish
+    // Pass 2 (or standalone when boundaries are already optimal): per-slot multi-option homophone polish
     const payload = buildOpenJevRequest(req, model, broadenToMultiAlt);
-    if (!payload) return { patches: [], spanPatches: [] };
+    if (!payload) return { patches: [], spanPatches: [], confirmations: [] };
 
-    const data = await this.postOpenJev(baseUrl, payload);
-    if (data === null) return null;
-    const patches = parseOpenJevResponse(data, req, minConfidence);
-    if (patches === null) return null;
-    return { patches, spanPatches: [] };
+    const pass2Post = await this.postOpenJev(baseUrl, payload, externalSignal);
+    if (pass2Post === null) return null;
+    if ('aborted' in pass2Post && pass2Post.aborted) return { aborted: true };
+    const parsed = parseOpenJevResponseWithConfirmations(pass2Post.data, req, minConfidence);
+    if (!parsed) return null;
+    return { patches: parsed.patches, spanPatches: [], confirmations: parsed.confirmations };
   }
 
-  async rescore(req: RescoreRequest): Promise<RescoreResponse> {
+  async rescore(req: RescoreRequest, signal?: AbortSignal): Promise<RescoreResponse> {
     const start = performance.now();
+    if (signal?.aborted) {
+      return {
+        requestId: req.requestId,
+        backendUsed: 'heuristic',
+        latencyMs: 0,
+        patches: [],
+        aborted: true,
+      };
+    }
     const preference = req.settings?.aiBackend ?? 'auto';
     const hasSpans = !req.skipSpanResegment && Boolean(req.spanCandidates?.length);
 
@@ -569,21 +677,34 @@ export class SemanticRescorer {
           patches: [],
         };
       }
-      const openjevRes = await this.runOpenJev(req, true, true);
+      const openjevRes = await this.runOpenJev(req, true, true, signal);
       if (openjevRes !== null) {
+        if ('aborted' in openjevRes && openjevRes.aborted) {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: Math.max(0, Math.round(performance.now() - start)),
+            patches: [],
+            aborted: true,
+          };
+        }
         return {
           requestId: req.requestId,
           backendUsed: 'openjev',
           latencyMs: Math.max(0, Math.round(performance.now() - start)),
           patches: openjevRes.patches,
           ...(openjevRes.spanPatches.length > 0 ? { spanPatches: openjevRes.spanPatches } : {}),
+          ...(openjevRes.confirmations.length > 0
+            ? { confirmations: openjevRes.confirmations }
+            : {}),
+          ...(openjevRes.pass2Chained !== undefined ? { pass2Chained: openjevRes.pass2Chained } : {}),
         };
       }
       return {
         requestId: req.requestId,
         backendUsed: 'heuristic',
         latencyMs: Math.max(0, Math.round(performance.now() - start)),
-        patches: rescoreHeuristically(req),
+        patches: hasAmbiguousSegments(req) ? rescoreHeuristically(req) : [],
       };
     }
 
@@ -595,21 +716,44 @@ export class SemanticRescorer {
       preference === 'auto' && openjevConfigured && !isOpenJevInCooldown(openjevBaseUrl);
 
     if (autoCanTryOpenJev && (hasSpans || getOpenJevTargetSlots(req, true).length > 0)) {
-      const openjevRes = await this.runOpenJev(req, false, true);
+      const openjevRes = await this.runOpenJev(req, false, true, signal);
       if (openjevRes !== null) {
+        if ('aborted' in openjevRes && openjevRes.aborted) {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: Math.max(0, Math.round(performance.now() - start)),
+            patches: [],
+            aborted: true,
+          };
+        }
         return {
           requestId: req.requestId,
           backendUsed: 'openjev',
           latencyMs: Math.max(0, Math.round(performance.now() - start)),
           patches: openjevRes.patches,
           ...(openjevRes.spanPatches.length > 0 ? { spanPatches: openjevRes.spanPatches } : {}),
+          ...(openjevRes.confirmations.length > 0
+            ? { confirmations: openjevRes.confirmations }
+            : {}),
+          ...(openjevRes.pass2Chained !== undefined ? { pass2Chained: openjevRes.pass2Chained } : {}),
         };
       }
     }
 
+    if (signal?.aborted) {
+      return {
+        requestId: req.requestId,
+        backendUsed: 'heuristic',
+        latencyMs: Math.max(0, Math.round(performance.now() - start)),
+        patches: [],
+        aborted: true,
+      };
+    }
+
     // Fast path: if no unlocked uncertain slots exist, avoid SLM latency completely.
     if (!hasAmbiguousSegments(req) || preference === 'heuristic') {
-      const patches = rescoreHeuristically(req);
+      const patches = hasAmbiguousSegments(req) ? rescoreHeuristically(req) : [];
       return {
         requestId: req.requestId,
         backendUsed: 'heuristic',
@@ -621,7 +765,16 @@ export class SemanticRescorer {
     const prompt = buildRescorePrompt(req);
 
     if (preference === 'chrome-builtin') {
-      const patches = await this.runChromeBuiltin(prompt, req);
+      const patches = await this.runChromeBuiltin(prompt, req, signal);
+      if (signal?.aborted) {
+        return {
+          requestId: req.requestId,
+          backendUsed: 'chrome-builtin',
+          latencyMs: Math.max(0, Math.round(performance.now() - start)),
+          patches: [],
+          aborted: true,
+        };
+      }
       if (patches !== null) {
         return {
           requestId: req.requestId,
@@ -639,7 +792,16 @@ export class SemanticRescorer {
     }
 
     if (preference === 'ollama') {
-      const patches = await this.runOllama(prompt, req, true);
+      const patches = await this.runOllama(prompt, req, true, signal);
+      if (signal?.aborted) {
+        return {
+          requestId: req.requestId,
+          backendUsed: 'ollama',
+          latencyMs: Math.max(0, Math.round(performance.now() - start)),
+          patches: [],
+          aborted: true,
+        };
+      }
       if (patches !== null) {
         return {
           requestId: req.requestId,
@@ -657,7 +819,16 @@ export class SemanticRescorer {
     }
 
     // 'auto' fallback chain (after OpenJev): chrome-builtin -> ollama -> heuristic
-    const chromePatches = await this.runChromeBuiltin(prompt, req);
+    const chromePatches = await this.runChromeBuiltin(prompt, req, signal);
+    if (signal?.aborted) {
+      return {
+        requestId: req.requestId,
+        backendUsed: 'chrome-builtin',
+        latencyMs: Math.max(0, Math.round(performance.now() - start)),
+        patches: [],
+        aborted: true,
+      };
+    }
     if (chromePatches !== null) {
       return {
         requestId: req.requestId,
@@ -667,7 +838,16 @@ export class SemanticRescorer {
       };
     }
 
-    const ollamaPatches = await this.runOllama(prompt, req, false);
+    const ollamaPatches = await this.runOllama(prompt, req, false, signal);
+    if (signal?.aborted) {
+      return {
+        requestId: req.requestId,
+        backendUsed: 'ollama',
+        latencyMs: Math.max(0, Math.round(performance.now() - start)),
+        patches: [],
+        aborted: true,
+      };
+    }
     if (ollamaPatches !== null) {
       return {
         requestId: req.requestId,
