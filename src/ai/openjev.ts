@@ -74,6 +74,7 @@ export interface OpenJevSystemOneRequest {
   model: string;
   state: string;
   questions: Record<string, OpenJevChoiceQuestion>;
+  clause_id?: string;
 }
 
 export interface OpenJevChoiceAnswer {
@@ -278,6 +279,7 @@ export function buildOpenJevRequest(
     model,
     state,
     questions,
+    ...(req.clauseId ? { clause_id: req.clauseId } : {}),
   };
 }
 
@@ -511,6 +513,7 @@ export function buildOpenJevSpanRequest(
     model,
     state,
     questions,
+    ...(req.clauseId ? { clause_id: req.clauseId } : {}),
   };
 }
 

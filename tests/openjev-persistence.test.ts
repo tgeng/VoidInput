@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import lexiconJson from '../src/data/lexicon.generated.json';
 import {
   buildOpenJevRequest,
+  buildOpenJevSpanRequest,
   getOpenJevTargetSlots,
   isSettledAiSegment,
   parseOpenJevResponse,
@@ -3123,5 +3124,117 @@ describe('Scraped English casing protection, OpenJev Pass 2 gatekeeping & aiOver
     expect(followUpReqs.length).toBe(1);
     expect(followUpReqs[0].segments[0].userLocked).toBe(true);
     expect(ce.textContent).toBe(`${chosenText.slice(0, 2)}格了`);
+  });
+
+  it('prunes well-anchored right-growth re-evals (rightLen >= 5), bounds Pass 3 to radius <= 2, and attaches optional clause_id', async () => {
+    // 1. isSettledAiSegment right-growth hysteresis: >= 5 right chars at >= 0.90 & !uncertain stays settled
+    const baseSeg = {
+      id: 'seg-0',
+      raw: 'vgju',
+      text: '证据',
+      alternatives: ['证据', '整句'],
+      uncertain: false,
+      userLocked: false,
+      lang: 'zh' as const,
+      aiResolved: true,
+      aiPass2Verified: true,
+      aiConfidence: 0.94,
+      aiHadRightContext: true,
+      aiRightContextLen: 5,
+    };
+    const grownSegs = [
+      baseSeg,
+      { id: 'seg-1', raw: 'yijb', text: '已经', alternatives: ['已经'], uncertain: false, userLocked: false, lang: 'zh' as const },
+      { id: 'seg-2', raw: 'fauv', text: '发生', alternatives: ['发生'], uncertain: false, userLocked: false, lang: 'zh' as const },
+      { id: 'seg-3', raw: 'bmhx', text: '变化', alternatives: ['变化'], uncertain: false, userLocked: false, lang: 'zh' as const },
+      { id: 'seg-4', raw: 'le', text: '了', alternatives: ['了'], uncertain: false, userLocked: false, lang: 'zh' as const },
+    ];
+    expect(isSettledAiSegment(baseSeg, 0, grownSegs.length, grownSegs)).toBe(true);
+    // Uncertain or < 0.90 confidence still un-freezes on right growth
+    expect(isSettledAiSegment({ ...baseSeg, uncertain: true }, 0, grownSegs.length, grownSegs)).toBe(false);
+    expect(isSettledAiSegment({ ...baseSeg, aiConfidence: 0.88 }, 0, grownSegs.length, grownSegs)).toBe(false);
+    // < 5 previous right chars still un-freezes
+    expect(isSettledAiSegment({ ...baseSeg, aiRightContextLen: 4 }, 0, grownSegs.length, grownSegs)).toBe(false);
+    // Backspacing below 2 right chars un-freezes even if previously well-anchored
+    expect(isSettledAiSegment(baseSeg, 0, 2, [baseSeg, grownSegs[4]])).toBe(false);
+
+    // 2. Optional clause_id: omitted when absent, attached when clauseId present
+    const unverifiedSeg1 = { ...grownSegs[1], alternatives: ['已经', '以经'] };
+    const reqNoClause = makeReq([baseSeg, unverifiedSeg1]);
+    expect(buildOpenJevRequest(reqNoClause, 'openjev-local', true)?.clause_id).toBeUndefined();
+    const reqWithClause = makeReq([baseSeg, unverifiedSeg1], {
+      clauseId: 'clause_abc_1',
+      spanCandidates: [
+        {
+          spanId: 'span:0..1',
+          startSegIndex: 0,
+          endSegIndex: 1,
+          raw: 'vgjuyijb',
+          currentText: '证据已经',
+          alternatives: ['证据已经', '整句已经'],
+        },
+      ],
+    });
+    expect(buildOpenJevRequest(reqWithClause, 'openjev-local', true)?.clause_id).toBe('clause_abc_1');
+    expect(buildOpenJevSpanRequest(reqWithClause, 'openjev-local')?.clause_id).toBe('clause_abc_1');
+
+    // 3. Pass 3 radius <= 2: patching seg-4 leaves settled seg-0 (dist 4) & seg-1 (dist 3) settled,
+    //    while resetting settled seg-2 (dist 2) and seg-3 (dist 1) for Pass 3!
+    document.body.innerHTML = `<input id="p3-input" type="text" />`;
+    const passReqs: Array<{ skipSpan?: boolean; qKeys: string[] }> = [];
+    let callCount = 0;
+    let patchedIdx = -1;
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        callCount++;
+        const oj = buildOpenJevRequest(req, 'openjev-local', true);
+        const qKeys = Object.keys(oj?.questions ?? {});
+        passReqs.push({ skipSpan: req.skipSpanResegment, qKeys });
+        if (callCount === 1) {
+          patchedIdx = req.segments.findIndex((s) => s.raw === 'code');
+          expect(patchedIdx).toBeGreaterThanOrEqual(4);
+          // Confirm seg-0..seg-(patchedIdx-1) at >= 0.90 (settled!) and patch target seg -> triggers Pass 3!
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [{ segmentId: req.segments[patchedIdx].id, newText: 'code', confidence: 0.92 }],
+            confirmations: req.segments.slice(0, patchedIdx).map((s) => ({
+              segmentId: s.id,
+              text: s.text,
+              confidence: 0.95,
+            })),
+          };
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('p3-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    typeString(input, 'jbtmwomfvijptclncodewomf');
+    await waitFor(() => passReqs.length >= 2);
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(passReqs.length).toBe(2);
+    expect(passReqs[1].skipSpan).toBe(true);
+    // Settled segments at distance > 2 from patchedIdx were NOT reset/re-queried;
+    // settled multi-option neighbors within radius <= 2 WERE reset and re-evaluated!
+    for (let i = 0; i < patchedIdx - 2; i++) {
+      expect(passReqs[1].qKeys).not.toContain(`seg-${i}`);
+    }
+    expect(passReqs[1].qKeys).toContain(`seg-${patchedIdx - 2}`);
+    expect(passReqs[1].qKeys).toContain(`seg-${patchedIdx - 1}`);
   });
 });

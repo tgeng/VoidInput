@@ -2059,4 +2059,20 @@ describe('Batch 3 (v0.3.4): 2-Letter Scraped Hotword Protection & Stateless DOM 
     const wuSpans = d.buildChineseSpanCandidates(wuSegs);
     expect(wuSpans.some((sp) => sp.alternatives.includes('无标点长句'))).toBe(true);
   });
+
+  it('includes curated rare char 筌 in chars["qr"] ranked below 全 and 荃 plus 得鱼忘筌 phrase', () => {
+    const lex = lexiconJson as unknown as LexiconData;
+    const qrChars = lex.chars.qr.map(([ch]) => ch);
+    expect(qrChars).toContain('筌');
+    expect(qrChars.indexOf('全')).toBeLessThan(qrChars.indexOf('荃'));
+    expect(qrChars.indexOf('荃')).toBeLessThan(qrChars.indexOf('筌'));
+    expect(lex.phrases.whqr?.map(([p]) => p)).toContain('忘筌');
+    expect(lex.phrases.deyuwhqr?.map(([p]) => p)).toContain('得鱼忘筌');
+
+    const d = new JointDecoder(lex);
+    const single = d.decodeClause(tokenize('qr'));
+    expect(single[0].alternatives).toContain('筌');
+    const idiom = d.decodeClause(tokenize('deyuwhqr'));
+    expect(idiom.map((s) => s.text).join('')).toBe('得鱼忘筌');
+  });
 });

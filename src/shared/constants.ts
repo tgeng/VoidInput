@@ -75,6 +75,7 @@ export const AI_HYSTERESIS_MARGIN = 0.12;
 
 export interface AiSettledCheckableSegment {
   userLocked: boolean;
+  uncertain?: boolean;
   aiPass2Verified?: boolean;
   aiConfidence?: number;
   aiHadRightContext?: boolean;
@@ -126,7 +127,12 @@ export function isSettledAiSegment(
   if (prevRightLen < 2) return false;
   if (segments) {
     const currentRightChars = countRightNonPunctChars(segments, segIndex);
-    if (currentRightChars < 2 || currentRightChars > prevRightLen) {
+    if (currentRightChars < 2) return false;
+    const wellAnchored =
+      !seg.uncertain &&
+      (seg.aiConfidence ?? 0) >= 0.90 &&
+      prevRightLen >= 5;
+    if (!wellAnchored && currentRightChars > prevRightLen) {
       return false;
     }
   }

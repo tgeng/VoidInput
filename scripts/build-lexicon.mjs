@@ -57,7 +57,14 @@ function normalizePinyinSyllable(rawPy) {
   return norm;
 }
 
-function buildCharTable(simpChars, bookCharFreq, movieCharFreq, pinyinFreq) {
+function buildCharTable(
+  simpChars,
+  bookCharFreq,
+  movieCharFreq,
+  pinyinFreq,
+  dictEntries = [],
+  curatedPhrases = []
+) {
   // Map single char -> Map<xiaoheCode, empiricalReadingWeight>
   const pfMap = new Map();
   for (const [key, rawCount] of Object.entries(pinyinFreq)) {
@@ -164,6 +171,56 @@ function buildCharTable(simpChars, bookCharFreq, movieCharFreq, pinyinFreq) {
     }
   }
 
+  // Ensure every unique CJK character appearing in CURATED_ZH_PHRASES is also
+  // represented in `chars` (even if ranked outside top MAX_CHARS, e.g. '筌' from '忘筌'),
+  // using a low fallback score strictly below existing top-4000 entries for that code.
+  const includedChars = new Set(topChars.map(([ch]) => ch));
+  const missingCuratedChars = new Set();
+  for (const [phrase] of curatedPhrases) {
+    for (const ch of phrase) {
+      if (/^[\u4e00-\u9fff]$/.test(ch) && simpChars.has(ch) && !includedChars.has(ch)) {
+        missingCuratedChars.add(ch);
+      }
+    }
+  }
+  if (missingCuratedChars.size > 0) {
+    const dictReadings = new Map();
+    for (const entry of dictEntries) {
+      if (!entry.simp || !missingCuratedChars.has(entry.simp)) continue;
+      const rawPy = entry.searchablePinyin || entry.pinyin;
+      if (!rawPy) continue;
+      const code = pinyinSyllableToXiaohe(normalizePinyinSyllable(rawPy));
+      if (!code) continue;
+      let codes = dictReadings.get(entry.simp);
+      if (!codes) {
+        codes = new Set();
+        dictReadings.set(entry.simp, codes);
+      }
+      codes.add(code);
+    }
+    for (const ch of missingCuratedChars) {
+      const codes = new Set(dictReadings.get(ch) || []);
+      const emp = pfMap.get(ch);
+      if (codes.size === 0 && emp && emp.size > 0) {
+        for (const c of emp.keys()) codes.add(c);
+      }
+      if (codes.size === 0) {
+        const primary = pinyin(ch, { toneType: 'none', type: 'array', v: true })[0];
+        const primaryCode = primary ? pinyinSyllableToXiaohe(normalizePinyinSyllable(primary)) : null;
+        if (primaryCode) codes.add(primaryCode);
+      }
+      for (const code of codes) {
+        const existingList = chars[code];
+        const lowestExistingScore =
+          existingList && existingList.length > 0
+            ? Math.min(...existingList.map(([, s]) => s))
+            : 5.0;
+        const fallbackScore = round2(Math.max(0.1, Math.min(lowestExistingScore - 0.5, 4.5)));
+        addEntry(code, ch, fallbackScore);
+      }
+    }
+  }
+
   // Ensure every valid Xiaohe syllable has deterministic descending sort
   for (const code of Object.keys(chars)) {
     chars[code].sort((a, b) => b[1] - a[1]);
@@ -210,6 +267,7 @@ const CURATED_ZH_PHRASES = [
   ['双拼', 1.5e-5],
   ['混输', 1.5e-5],
   ['忘筌', 1.2e-5],
+  ['得鱼忘筌', 2e-6],
   ['开源', 1.8e-5],
   ['后端', 1.8e-5],
   ['前端', 1.8e-5],
@@ -1293,7 +1351,14 @@ function main() {
   const subtlexEntries = require('subtlex-word-frequencies/index.json');
 
   const simpChars = buildSimplifiedCharSet(dictEntries);
-  const chars = buildCharTable(simpChars, bookCharFreq, movieCharFreq, pinyinFreq);
+  const chars = buildCharTable(
+    simpChars,
+    bookCharFreq,
+    movieCharFreq,
+    pinyinFreq,
+    dictEntries,
+    CURATED_ZH_PHRASES
+  );
   const phrases = buildPhraseTable(simpChars, bookWordFrequencies, movieWordFrequencies);
   const english = buildEnglishTable(subtlexEntries, phrases);
 

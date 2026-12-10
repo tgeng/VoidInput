@@ -30,6 +30,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import asyncio
+import contextlib
 from dataclasses import dataclass, field as dc_field
 import importlib.util
 import math
@@ -51,6 +53,13 @@ try:
 except ImportError:
     BaseModel = None  # type: ignore[assignment,misc]
     Field = None  # type: ignore[assignment]
+
+try:
+    from fastapi import Request as FastAPIRequest
+except ImportError:
+    FastAPIRequest = Any  # type: ignore[assignment,misc]
+
+Request = FastAPIRequest
 
 MODEL_PRESETS: Dict[str, Dict[str, str]] = {
     "qwen2.5-0.5b": {
@@ -101,6 +110,7 @@ if BaseModel is not None and Field is not None:
         questions: Dict[str, QuestionSpec] = Field(default_factory=dict)
         mode: Optional[str] = None
         temperature: Optional[float] = None
+        clause_id: Optional[str] = None
 
 else:
 
@@ -120,6 +130,11 @@ else:
         questions: Dict[str, QuestionSpec] = dc_field(default_factory=dict)
         mode: Optional[str] = None
         temperature: Optional[float] = None
+        clause_id: Optional[str] = None
+
+
+class RequestCancelledError(Exception):
+    """Raised when an in-flight /v1/systemone evaluation is aborted or superseded."""
 
 
 def softmax_scores(values: List[float], temperature: float = 1.0) -> List[float]:
@@ -274,8 +289,35 @@ class BaseOpenJevEngine:
             else:
                 tokenized_opts = [t[-max_tokens:] for t in tokenized_opts]
 
-        lcp = self._longest_common_prefix(tokenized_opts)
+        if not tokenized_opts:
+            return tokenized_opts, 0
+        min_len = min(len(t) for t in tokenized_opts)
+        lcp = min(self._longest_common_prefix(tokenized_opts), max(0, min_len - 1))
         return tokenized_opts, lcp
+
+    @staticmethod
+    def _check_cancelled(cancel_event: Optional[threading.Event]) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCancelledError("OpenJev request cancelled")
+
+    @contextlib.contextmanager
+    def _acquire_engine_lock(self, cancel_event: Optional[threading.Event]) -> Any:
+        if cancel_event is None:
+            self.lock.acquire()
+            try:
+                yield
+            finally:
+                self.lock.release()
+            return
+        while True:
+            self._check_cancelled(cancel_event)
+            if self.lock.acquire(timeout=0.02):
+                break
+        try:
+            self._check_cancelled(cancel_event)
+            yield
+        finally:
+            self.lock.release()
 
     @staticmethod
     def _format_choice_result(
@@ -297,6 +339,8 @@ class BaseOpenJevEngine:
         state: str,
         q: QuestionSpec,
         temperature: float,
+        cancel_event: Optional[threading.Event] = None,
+        prepared: Optional[tuple[List[List[int]], int]] = None,
     ) -> Dict[str, Any]:
         raise NotImplementedError
 
@@ -345,22 +389,72 @@ class BaseOpenJevEngine:
             "probabilities": {"Yes": round(float(probs[0]), 4), "No": round(float(probs[1]), 4)},
         }
 
-    def evaluate(self, req: SystemOneRequest) -> Dict[str, Any]:
+    def evaluate(
+        self,
+        req: SystemOneRequest,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         mode = req.mode or self.default_mode
         temp = req.temperature if req.temperature is not None else self.temperature
-        answers: Dict[str, Any] = {}
+        results_by_qid: Dict[str, Any] = {}
 
-        with self.lock:
-            for qid, q in req.questions.items():
+        with self._acquire_engine_lock(cancel_event):
+            items = list(req.questions.items())
+            logprob_batch: List[tuple[tuple[int, ...], int, str, QuestionSpec, Optional[tuple[List[List[int]], int]]]] = []
+            other_items: List[tuple[str, QuestionSpec]] = []
+
+            if mode == "logprob":
+                choice_count = sum(
+                    1
+                    for _, q in items
+                    if q.type == "choice"
+                    and len(q.options) > 1
+                    and not (q.prefix is None and q.suffix is None)
+                )
+                for orig_idx, (qid, q) in enumerate(items):
+                    self._check_cancelled(cancel_event)
+                    if (
+                        q.type == "choice"
+                        and len(q.options) > 1
+                        and not (q.prefix is None and q.suffix is None)
+                    ):
+                        if choice_count >= 2:
+                            toks, lcp = self._prepare_logprob_candidates(req.state, list(q.options), q)
+                            prefix_key = tuple(toks[0][:lcp]) if lcp > 0 and toks else ()
+                            logprob_batch.append((prefix_key, orig_idx, qid, q, (toks, lcp)))
+                        else:
+                            logprob_batch.append(((), orig_idx, qid, q, None))
+                    else:
+                        other_items.append((qid, q))
+                if len(logprob_batch) >= 2:
+                    logprob_batch.sort(key=lambda item: (item[0], item[1]))
+            else:
+                other_items = items
+
+            for _, _, qid, q, prep in logprob_batch:
+                self._check_cancelled(cancel_event)
+                results_by_qid[qid] = self.score_choice_logprob(
+                    req.state,
+                    q,
+                    temp,
+                    cancel_event=cancel_event,
+                    prepared=prep,
+                )
+
+            for qid, q in other_items:
+                self._check_cancelled(cancel_event)
                 if q.type == "noul":
-                    answers[qid] = self.score_noul(req.state, q, temp)
+                    results_by_qid[qid] = self.score_noul(req.state, q, temp)
                 elif q.type == "choice" and q.options:
                     if mode == "direct_letter" or (q.prefix is None and q.suffix is None):
-                        answers[qid] = self.score_choice_direct_letter(req.state, qid, q, temp)
+                        results_by_qid[qid] = self.score_choice_direct_letter(req.state, qid, q, temp)
                     else:
-                        answers[qid] = self.score_choice_logprob(req.state, q, temp)
+                        results_by_qid[qid] = self.score_choice_logprob(
+                            req.state, q, temp, cancel_event=cancel_event
+                        )
 
+        answers = {qid: results_by_qid[qid] for qid, _ in items if qid in results_by_qid}
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         return {
             "model": self.model_name,
@@ -460,6 +554,8 @@ class OpenJevEngine(BaseOpenJevEngine):
         state: str,
         q: QuestionSpec,
         temperature: float,
+        cancel_event: Optional[threading.Event] = None,
+        prepared: Optional[tuple[List[List[int]], int]] = None,
     ) -> Dict[str, Any]:
         options = list(q.options)
         if len(options) == 1:
@@ -470,12 +566,15 @@ class OpenJevEngine(BaseOpenJevEngine):
                 "probabilities": {options[0]: 1.0},
             }
 
-        tokenized_opts, lcp = self._prepare_logprob_candidates(state, options, q)
+        tokenized_opts, lcp = (
+            prepared if prepared is not None else self._prepare_logprob_candidates(state, options, q)
+        )
 
         if lcp == 0:
             raw_scores: List[float] = []
             kv_tokens: List[int] = []
             for toks in tokenized_opts:
+                self._check_cancelled(cancel_event)
                 if len(toks) <= 1:
                     raw_scores.append(0.0)
                     continue
@@ -507,6 +606,8 @@ class OpenJevEngine(BaseOpenJevEngine):
             self._eval_llama_tokens(shared_prefix)
         # Save logit row at lcp-1 so we can score the first diverging token at index lcp
         prefix_last_logit = self.llm.scores[lcp - 1].copy()
+        self._cached_tokens = list(shared_prefix)
+        self._check_cancelled(cancel_event)
 
         raw_scores = []
         kv_tokens = shared_prefix
@@ -520,6 +621,8 @@ class OpenJevEngine(BaseOpenJevEngine):
             lp = log_softmax_at_index(prefix_last_logit, tail[0])
             # Remaining tail tokens scored against self.llm.scores[lcp .. len-2]
             if len(tail) > 1:
+                self._check_cancelled(cancel_event)
+                self._cached_tokens = []
                 # Truncate KV cache back to lcp (instant, zero recomputation of shared prefix!)
                 inp = toks[:-1]
                 if self.llm._ctx.kv_cache_seq_rm(0, lcp, -1) is not False:
@@ -527,7 +630,6 @@ class OpenJevEngine(BaseOpenJevEngine):
                     self._eval_llama_tokens(tail[:-1])
                 else:
                     self.llm.reset()
-                    self._cached_tokens = []
                     self._eval_llama_tokens(inp)
                 kv_tokens = inp
                 lp += self._sum_logprobs_vectorized(self.llm.scores, toks, lcp + 1)
@@ -558,6 +660,11 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
             trim_prompt_cache,
         )
 
+        try:
+            from mlx_lm.models.cache import KVCache
+        except ImportError:
+            KVCache = None  # type: ignore[assignment,misc]
+
         super().__init__(
             model_name=model_name,
             default_mode=default_mode,
@@ -568,9 +675,143 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
         self._make_prompt_cache = make_prompt_cache
         self._can_trim_prompt_cache = can_trim_prompt_cache
         self._trim_prompt_cache = trim_prompt_cache
+        self._kv_cache_cls = KVCache
+        self._cached_tokens: List[int] = []
+        self._cached_cache: Any = None
+        self._cached_last_logit: Any = None
         self.model_source = model_source
         self.model, self.tokenizer = mlx_load(model_source)
+        raw_pad = getattr(self.tokenizer, "pad_token_id", None)
+        self._pad_token_id = (
+            raw_pad if isinstance(raw_pad, int) and not isinstance(raw_pad, bool) and raw_pad >= 0 else 0
+        )
         self._init_readout_token_ids()
+
+    def _reset_kv_cache(self) -> None:
+        self._cached_tokens = []
+        self._cached_cache = None
+        self._cached_last_logit = None
+
+    _SLICE_SAFE_MODEL_TYPES = frozenset(
+        {"qwen2", "qwen3", "qwen3_moe", "llama", "mistral", "phi3"}
+    )
+
+    def _can_slice_last_logit(self) -> bool:
+        inner = getattr(self.model, "model", None)
+        args = getattr(self.model, "args", None)
+        tie = getattr(args, "tie_word_embeddings", getattr(self.model, "tie_word_embeddings", None))
+        return (
+            callable(inner)
+            and not hasattr(inner, "language_model")
+            and getattr(args, "model_type", None) in self._SLICE_SAFE_MODEL_TYPES
+            and getattr(inner, "pipeline_size", 1) == 1
+            and getattr(self.model, "sharding_group", None) is None
+            and getattr(self.model, "final_logit_softcapping", None) is None
+            and getattr(args, "final_logit_softcapping", None) is None
+            and getattr(self.model, "logit_scale", None) is None
+            and getattr(args, "logit_scale", None) is None
+            and getattr(self.model, "logits_scaling", None) is None
+            and getattr(args, "logits_scaling", None) is None
+            and isinstance(tie, bool)
+            and (
+                callable(getattr(getattr(inner, "embed_tokens", None), "as_linear", None))
+                if tie
+                else callable(getattr(self.model, "lm_head", None))
+            )
+        )
+
+    def _project_hidden(self, hidden: Any) -> Any:
+        inner = getattr(self.model, "model", None)
+        args = getattr(self.model, "args", None)
+        tie = getattr(args, "tie_word_embeddings", getattr(self.model, "tie_word_embeddings", None))
+        if tie:
+            return inner.embed_tokens.as_linear(hidden)
+        return self.model.lm_head(hidden)
+
+    def _forward_last_logit(self, arr: Any, cache: Any = None) -> Any:
+        mx = self._mx
+        if self._can_slice_last_logit():
+            hidden = self.model.model(arr, cache=cache)[:, -1:, :]
+            return self._project_hidden(hidden)[0, 0, :].astype(mx.float32)
+        return self.model(arr, cache=cache)[0, -1, :].astype(mx.float32)
+
+    def _forward_all_logits(self, arr: Any, cache: Any = None) -> Any:
+        return self.model(arr, cache=cache)
+
+    def _collect_mx_arrays(self, obj: Any, out: List[Any]) -> None:
+        arr_type = getattr(self._mx, "array", None)
+        if obj is None:
+            return
+        if isinstance(arr_type, type) and isinstance(obj, arr_type):
+            out.append(obj)
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                self._collect_mx_arrays(item, out)
+
+    def _eval_cache_and_logit(self, last_logit: Any, cache: Any) -> None:
+        mx = self._mx
+        eval_items: List[Any] = [last_logit]
+        if cache:
+            for c in cache:
+                if hasattr(c, "state"):
+                    self._collect_mx_arrays(c.state, eval_items)
+                else:
+                    self._collect_mx_arrays(
+                        (getattr(c, "keys", None), getattr(c, "values", None)),
+                        eval_items,
+                    )
+        mx.eval(*eval_items)
+
+    def _ensure_prefix_cache(self, shared_prefix: List[int]) -> tuple[Any, Any]:
+        mx = self._mx
+        L = len(shared_prefix)
+        keep = 0
+        if (
+            self._cached_cache is not None
+            and self._cached_last_logit is not None
+            and self._cached_tokens
+        ):
+            max_match = min(len(self._cached_tokens), L)
+            while keep < max_match and self._cached_tokens[keep] == shared_prefix[keep]:
+                keep += 1
+
+        if keep == L and len(self._cached_tokens) == L and self._cached_last_logit is not None:
+            return self._cached_cache, self._cached_last_logit
+
+        keep = min(keep, L - 1)
+        if (
+            keep > 0
+            and self._cached_cache is not None
+            and self._can_trim_prompt_cache(self._cached_cache)
+        ):
+            drop = len(self._cached_tokens) - keep
+            candidate_cache = self._cached_cache
+            # Reset persistent references before mutating cache so any error leaves cache clean.
+            self._reset_kv_cache()
+            trimmed = self._trim_prompt_cache(candidate_cache, drop) if drop > 0 else 0
+            if drop == 0 or trimmed == drop:
+                delta = shared_prefix[keep:]
+                last_logit = self._forward_last_logit(
+                    mx.array([delta], dtype=mx.int32),
+                    cache=candidate_cache,
+                )
+                self._eval_cache_and_logit(last_logit, candidate_cache)
+                self._cached_tokens = list(shared_prefix)
+                self._cached_cache = candidate_cache
+                self._cached_last_logit = last_logit
+                return candidate_cache, last_logit
+
+        self._reset_kv_cache()
+        cache = self._make_prompt_cache(self.model)
+        last_logit = self._forward_last_logit(
+            mx.array([shared_prefix], dtype=mx.int32),
+            cache=cache,
+        )
+        self._eval_cache_and_logit(last_logit, cache)
+        self._cached_tokens = list(shared_prefix)
+        self._cached_cache = cache
+        self._cached_last_logit = last_logit
+        return cache, last_logit
 
     def _tokenize(self, text: str, add_bos: bool = True) -> List[int]:
         return list(self.tokenizer.encode(text, add_special_tokens=add_bos))
@@ -578,12 +819,12 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
     def _eval_next_token_logits(self, tokens: List[int], token_ids: List[int]) -> List[float]:
         if not tokens:
             return [0.0] * len(token_ids)
+        self._reset_kv_cache()
         mx = self._mx
         max_tokens = max(128, self.n_ctx - 8)
         if len(tokens) > max_tokens:
             tokens = tokens[-max_tokens:]
-        logits = self.model(mx.array([tokens]))
-        last_logits = logits[0, -1, :]
+        last_logits = self._forward_last_logit(mx.array([tokens], dtype=mx.int32))
         selected = last_logits[mx.array(token_ids, dtype=mx.int32)].astype(mx.float32)
         mx.eval(selected)
         return [float(x) for x in selected.tolist()]
@@ -601,6 +842,8 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
         state: str,
         q: QuestionSpec,
         temperature: float,
+        cancel_event: Optional[threading.Event] = None,
+        prepared: Optional[tuple[List[List[int]], int]] = None,
     ) -> Dict[str, Any]:
         options = list(q.options)
         if len(options) == 1:
@@ -612,65 +855,162 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
             }
 
         mx = self._mx
-        tokenized_opts, lcp = self._prepare_logprob_candidates(state, options, q)
+        tokenized_opts, lcp = (
+            prepared if prepared is not None else self._prepare_logprob_candidates(state, options, q)
+        )
 
         if lcp == 0:
             raw_scores: List[float] = []
             for toks in tokenized_opts:
+                self._check_cancelled(cancel_event)
                 if len(toks) <= 1:
                     raw_scores.append(0.0)
                     continue
-                logits = self.model(mx.array([toks[:-1]]))
+                logits = self._forward_all_logits(mx.array([toks[:-1]], dtype=mx.int32))
                 rows = logits[0].astype(mx.float32)
                 lp_arr = self._sum_sequence_logprobs(rows, toks[1:])
                 mx.eval(lp_arr)
                 raw_scores.append(float(lp_arr.item()))
             return self._format_choice_result(options, raw_scores, temperature)
 
-        # Evaluate shared prefix ONCE and reuse its KV cache across candidates.
+        # Reuse persistent cross-question / cross-request prefix KV cache cleanly.
         shared_prefix = tokenized_opts[0][:lcp]
-        cache = self._make_prompt_cache(self.model)
-        prefix_logits = self.model(mx.array([shared_prefix]), cache=cache)
-        prefix_last_logit = prefix_logits[0, -1, :].astype(mx.float32)
-        prefix_lse = mx.logsumexp(prefix_last_logit, axis=-1)
-        mx.eval(prefix_last_logit, prefix_lse)
+        L = len(shared_prefix)
+        prefix_cache, prefix_last_logit = self._ensure_prefix_cache(shared_prefix)
+        self._check_cancelled(cancel_event)
 
-        trimmable = self._can_trim_prompt_cache(cache)
-        raw_scores = []
-        for toks in tokenized_opts:
-            tail = toks[lcp:]
-            if not tail:
-                raw_scores.append(0.0)
-                continue
+        prefix_log_probs = prefix_last_logit - mx.logsumexp(prefix_last_logit, axis=-1)
+        first_tokens = [toks[lcp] for toks in tokenized_opts]
+        first_lps_arr = prefix_log_probs[mx.array(first_tokens, dtype=mx.int32)]
 
-            first_lp = float((prefix_last_logit[tail[0]] - prefix_lse).item())
-            if len(tail) == 1:
-                raw_scores.append(first_lp)
-                continue
+        multi_indices = [i for i, toks in enumerate(tokenized_opts) if len(toks) - lcp > 1]
+        if not multi_indices:
+            mx.eval(first_lps_arr)
+            raw_scores = [float(x) for x in first_lps_arr.tolist()]
+            return self._format_choice_result(options, raw_scores, temperature)
 
-            n_feed = len(tail) - 1
+        kv_cls = self._kv_cache_cls
+        can_batch_kv = (
+            kv_cls is not None
+            and bool(prefix_cache)
+            and L > 0
+            and all(
+                type(c) is kv_cls
+                and getattr(c, "keys", None) is not None
+                and getattr(c, "values", None) is not None
+                and getattr(c, "offset", None) == L
+                and getattr(c.keys, "ndim", 0) == 4
+                and c.keys.shape[0] == 1
+                and c.keys.shape[2] >= L
+                and getattr(c.values, "ndim", 0) == 4
+                and c.values.shape[0] == 1
+                and c.values.shape[2] >= L
+                for c in prefix_cache
+            )
+        )
+
+        if can_batch_kv:
+            K = len(multi_indices)
+            max_feed = max(len(tokenized_opts[i]) - lcp - 1 for i in multi_indices)
+            batch_inputs: List[List[int]] = []
+            targets: List[List[int]] = []
+            mask: List[List[float]] = []
+            for idx in multi_indices:
+                tail = tokenized_opts[idx][lcp:]
+                feed = tail[:-1]
+                tgt = tail[1:]
+                pad_len = max_feed - len(feed)
+                batch_inputs.append(feed + [self._pad_token_id] * pad_len)
+                targets.append(tgt + [0] * pad_len)
+                mask.append([1.0] * len(tgt) + [0.0] * pad_len)
+
+            batch_cache = []
+            for c in prefix_cache:
+                bc = kv_cls()
+                bc.keys = mx.repeat(c.keys[:, :, :L, :], K, axis=0)
+                bc.values = mx.repeat(c.values[:, :, :L, :], K, axis=0)
+                bc.offset = L
+                batch_cache.append(bc)
+
+            tail_logits = self._forward_all_logits(
+                mx.array(batch_inputs, dtype=mx.int32),
+                cache=batch_cache,
+            )
+            tail_logits_f32 = tail_logits.astype(mx.float32)
+            lse = mx.logsumexp(tail_logits_f32, axis=-1)
+            chosen = mx.take_along_axis(
+                tail_logits_f32,
+                mx.array(targets, dtype=mx.int32)[..., None],
+                axis=-1,
+            )[..., 0]
+            tail_sums = mx.sum(
+                (chosen - lse) * mx.array(mask, dtype=mx.float32),
+                axis=-1,
+            )
+            mx.eval(first_lps_arr, tail_sums)
+
+            raw_scores = [float(x) for x in first_lps_arr.tolist()]
+            tail_sum_vals = [float(x) for x in tail_sums.tolist()]
+            for pos_in_multi, opt_idx in enumerate(multi_indices):
+                raw_scores[opt_idx] += tail_sum_vals[pos_in_multi]
+            del batch_cache, tail_logits, tail_logits_f32, lse, chosen, tail_sums
+            return self._format_choice_result(options, raw_scores, temperature)
+
+        # Safe fallback for non-trimmable or non-KVCache models (RotatingKVCache / ArraysCache).
+        mx.eval(first_lps_arr)
+        raw_scores = [float(x) for x in first_lps_arr.tolist()]
+        trimmable = bool(prefix_cache) and self._can_trim_prompt_cache(prefix_cache)
+        if trimmable:
+            work_cache = prefix_cache
+            self._reset_kv_cache()
+            for opt_idx in multi_indices:
+                self._check_cancelled(cancel_event)
+                toks = tokenized_opts[opt_idx]
+                tail = toks[lcp:]
+                n_feed = len(tail) - 1
+                if trimmable:
+                    tail_logits = self._forward_all_logits(
+                        mx.array([tail[:-1]], dtype=mx.int32),
+                        cache=work_cache,
+                    )
+                    rows = tail_logits[0].astype(mx.float32)
+                    tail_lp = self._sum_sequence_logprobs(rows, tail[1:])
+                    mx.eval(tail_lp)
+                    raw_scores[opt_idx] += float(tail_lp.item())
+                    trimmed = (
+                        self._trim_prompt_cache(work_cache, n_feed)
+                        if self._can_trim_prompt_cache(work_cache)
+                        else 0
+                    )
+                    if trimmed != n_feed:
+                        work_cache = self._make_prompt_cache(self.model)
+                        rebuild_logit = self._forward_last_logit(
+                            mx.array([shared_prefix], dtype=mx.int32),
+                            cache=work_cache,
+                        )
+                        self._eval_cache_and_logit(rebuild_logit, work_cache)
+                        trimmable = self._can_trim_prompt_cache(work_cache)
+                else:
+                    cand_logits = self._forward_all_logits(mx.array([toks[:-1]], dtype=mx.int32))
+                    rows = cand_logits[0, lcp:, :].astype(mx.float32)
+                    tail_lp = self._sum_sequence_logprobs(rows, tail[1:])
+                    mx.eval(tail_lp)
+                    raw_scores[opt_idx] += float(tail_lp.item())
             if trimmable:
-                tail_logits = self.model(mx.array([tail[:-1]]), cache=cache)
-                rows = tail_logits[0].astype(mx.float32)
-                tail_lp = self._sum_sequence_logprobs(rows, tail[1:])
-                mx.eval(tail_lp)
-                lp = first_lp + float(tail_lp.item())
-                trimmed = self._trim_prompt_cache(cache, n_feed)
-                if trimmed != n_feed:
-                    cache = self._make_prompt_cache(self.model)
-                    rebuild_logits = self.model(mx.array([shared_prefix]), cache=cache)
-                    mx.eval(rebuild_logits)
-                    trimmable = self._can_trim_prompt_cache(cache)
-            else:
-                # Non-trimmable cache fallback: score without mutating shared cache.
-                cand_logits = self.model(mx.array([toks[:-1]]))
+                self._cached_tokens = list(shared_prefix)
+                self._cached_cache = work_cache
+                self._cached_last_logit = prefix_last_logit
+        else:
+            for opt_idx in multi_indices:
+                self._check_cancelled(cancel_event)
+                toks = tokenized_opts[opt_idx]
+                tail = toks[lcp:]
+                cand_logits = self._forward_all_logits(mx.array([toks[:-1]], dtype=mx.int32))
                 rows = cand_logits[0, lcp:, :].astype(mx.float32)
                 tail_lp = self._sum_sequence_logprobs(rows, tail[1:])
                 mx.eval(tail_lp)
-                lp = first_lp + float(tail_lp.item())
-            raw_scores.append(lp)
+                raw_scores[opt_idx] += float(tail_lp.item())
 
-        del cache
         return self._format_choice_result(options, raw_scores, temperature)
 
 
@@ -800,14 +1140,17 @@ def format_system_one_log_line(result: Dict[str, Any], question_count: int) -> s
 
 
 def create_app(engine: BaseOpenJevEngine, quiet: bool = False) -> Any:
+    import anyio
     from fastapi import FastAPI, Request
     from fastapi.middleware.cors import CORSMiddleware
+    from fastapi.responses import JSONResponse
     from pydantic import BaseModel as PydanticBaseModel
 
     if not issubclass(SystemOneRequest, PydanticBaseModel):
         raise RuntimeError("pydantic is required to run the FastAPI server.")
 
     app = FastAPI(title="VoidInput Local OpenJev Server", version="0.1.0")
+    in_flight_by_clause: Dict[str, threading.Event] = {}
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -815,16 +1158,35 @@ def create_app(engine: BaseOpenJevEngine, quiet: bool = False) -> Any:
         allow_headers=["*"],
     )
 
-    @app.middleware("http")
-    async def add_private_network_header(request: Request, call_next: Any) -> Any:
-        response = await call_next(request)
-        if (
-            "access-control-request-private-network" in request.headers
-            or request.method == "OPTIONS"
-            or "origin" in request.headers
-        ):
-            response.headers["Access-Control-Allow-Private-Network"] = "true"
-        return response
+    class PrivateNetworkMiddleware:
+        def __init__(self, asgi_app: Any) -> None:
+            self.asgi_app = asgi_app
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            if scope.get("type") != "http":
+                await self.asgi_app(scope, receive, send)
+                return
+
+            raw_headers = scope.get("headers") or ()
+            has_pna_or_origin = scope.get("method") == "OPTIONS" or any(
+                k.lower() in (b"access-control-request-private-network", b"origin")
+                for k, _ in raw_headers
+            )
+            if not has_pna_or_origin:
+                await self.asgi_app(scope, receive, send)
+                return
+
+            async def send_with_pna(message: Any) -> None:
+                if message.get("type") == "http.response.start":
+                    headers = list(message.get("headers") or [])
+                    if not any(k.lower() == b"access-control-allow-private-network" for k, _ in headers):
+                        headers.append((b"access-control-allow-private-network", b"true"))
+                    message = {**message, "headers": headers}
+                await send(message)
+
+            await self.asgi_app(scope, receive, send_with_pna)
+
+    app.add_middleware(PrivateNetworkMiddleware)
 
     @app.get("/health")
     def health() -> Dict[str, Any]:
@@ -846,8 +1208,49 @@ def create_app(engine: BaseOpenJevEngine, quiet: bool = False) -> Any:
 
     @app.post("/v1/systemone")
     @app.post("/v1/decisions")
-    def system_one(req: SystemOneRequest) -> Dict[str, Any]:
-        result = engine.evaluate(req)
+    async def system_one(req: SystemOneRequest, request: Request) -> Any:
+        cancel_event = threading.Event()
+        clause_key = req.clause_id.strip() if req.clause_id else ""
+        if clause_key:
+            prev_event = in_flight_by_clause.get(clause_key)
+            if prev_event is not None:
+                prev_event.set()
+            in_flight_by_clause[clause_key] = cancel_event
+
+        async def watch_disconnect() -> None:
+            try:
+                while not cancel_event.is_set():
+                    if await request.is_disconnected():
+                        cancel_event.set()
+                        return
+                    await asyncio.sleep(0.02)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                cancel_event.set()
+                return
+
+        watcher = asyncio.create_task(watch_disconnect())
+        try:
+            result = await anyio.to_thread.run_sync(
+                lambda: engine.evaluate(req, cancel_event=cancel_event)
+            )
+        except RequestCancelledError:
+            if not quiet:
+                ts = time.strftime("%H:%M:%S")
+                print(
+                    f"[{ts}] [OpenJev] /v1/systemone cancelled clause_id={clause_key or '-'}",
+                    flush=True,
+                )
+            return JSONResponse({"cancelled": True}, status_code=499)
+        finally:
+            cancel_event.set()
+            watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watcher
+            if clause_key and in_flight_by_clause.get(clause_key) is cancel_event:
+                in_flight_by_clause.pop(clause_key, None)
+
         if not quiet:
             print(format_system_one_log_line(result, len(req.questions)), flush=True)
         return result

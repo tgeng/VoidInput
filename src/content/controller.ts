@@ -29,6 +29,7 @@ import {
   countRightNonPunctChars,
   isBilingualHomographRaw,
   isCasingOnlyEnSegment,
+  isSettledAiSegment,
 } from '../shared/constants';
 import type { DebugLogSnapshot, RuntimeMessage, TabImeStateSnapshot } from '../shared/messages';
 import { loadSettings, loadUserLexicon, saveUserLexicon } from '../shared/storage';
@@ -646,6 +647,7 @@ export class VoidInputController {
   private retainedRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private learningFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly followUpTimers = new Set<ReturnType<typeof setTimeout>>();
+  private readonly instanceId = Math.random().toString(36).slice(2, 8);
   private nextClauseSeq = 0;
   private readonly pendingPatches = new Map<
     ActiveClause,
@@ -2176,7 +2178,7 @@ export class VoidInputController {
     this.pendingEnglishSwitch = null;
 
     const clause: ActiveClause = {
-      id: `clause_${++this.nextClauseSeq}`,
+      id: `clause_${this.instanceId}_${++this.nextClauseSeq}`,
       element: host,
       blockElement: activeBlock,
       anchorOffset: pos.caretOffset,
@@ -4823,19 +4825,37 @@ export class VoidInputController {
       this.lastBackendUsed === 'openjev' ||
       (this.settings.aiBackend === 'auto' && Boolean(this.settings.openjevUrl));
 
-    const neighborTargets = clause.segments.filter((seg) => {
+    const changedIndices: number[] = [];
+    for (let i = 0; i < clause.segments.length; i++) {
+      if (changedSegIds.has(clause.segments[i].id)) {
+        changedIndices.push(i);
+      }
+    }
+
+    const neighborTargets = clause.segments.filter((seg, idx) => {
       if (changedSegIds.has(seg.id)) return false;
       if (seg.userLocked || seg.lang === 'punct' || seg.lang === 'raw') return false;
+      let eligible: boolean;
       if (openjevLikelyActive) {
         const opts = cleanOptionsForSlot(seg);
-        return (
+        eligible =
           opts.length >= 2 &&
           (seg.lang === 'zh' ||
             seg.uncertain ||
-            isBilingualHomographRaw(seg.raw))
-        );
+            isBilingualHomographRaw(seg.raw));
+      } else {
+        eligible = seg.alternatives.length > 1 && seg.uncertain && !isCasingOnlyEnSegment(seg);
       }
-      return seg.alternatives.length > 1 && seg.uncertain && !isCasingOnlyEnSegment(seg);
+      if (!eligible) return false;
+
+      if (isSettledAiSegment(seg, idx, clause.segments.length, clause.segments)) {
+        const minDist =
+          changedIndices.length > 0
+            ? Math.min(...changedIndices.map((ci) => Math.abs(idx - ci)))
+            : Infinity;
+        if (minDist > 2) return false;
+      }
+      return true;
     });
     if (neighborTargets.length === 0) return false;
 
@@ -5095,7 +5115,7 @@ export class VoidInputController {
         });
         if (synth) {
           const synthClause: ActiveClause = {
-            id: `clause_${++this.nextClauseSeq}`,
+            id: `clause_${this.instanceId}_${++this.nextClauseSeq}`,
             element: host,
             blockElement: activeBlock,
             anchorOffset: synth.anchorOffset,

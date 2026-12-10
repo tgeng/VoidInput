@@ -546,6 +546,9 @@ export class SemanticRescorer {
       if (externalSignal?.aborted) {
         return { aborted: true };
       }
+      if (response.status === 499) {
+        return { aborted: true };
+      }
       if (!response.ok) {
         markOpenJevOffline(baseUrl, this.openjevCooldownMs);
         return null;

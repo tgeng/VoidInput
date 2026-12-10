@@ -2357,4 +2357,69 @@ describe('>=5-char ALL-CAPS stopword exclusion & silent casing-only EN ambiguity
       )
     ).toHaveLength(1);
   });
+
+  it('treats server-side HTTP 499 as { aborted: true } without blacklisting OpenJev', async () => {
+    clearOpenJevHealthCache();
+    let calls = 0;
+    globalThis.fetch = vi.fn(async () => {
+      calls++;
+      if (calls === 1) {
+        return {
+          ok: false,
+          status: 499,
+          json: async () => ({ cancelled: true }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          answers: {
+            s0: { type: 'choice', answer: '直出', confidence: 0.91, probabilities: { 指出: 0.09, 直出: 0.91 } },
+          },
+        }),
+      };
+    }) as unknown as typeof fetch;
+
+    const ctrl = new AbortController();
+    const req = makeRequest(
+      [
+        {
+          id: 's0',
+          raw: 'viiu',
+          text: '指出',
+          alternatives: ['指出', '直出'],
+          uncertain: true,
+          userLocked: false,
+          lang: 'zh',
+        },
+      ],
+      {
+        settings: {
+          aiBackend: 'auto',
+          openjevUrl: 'http://127.0.0.1:8765',
+          openjevModel: 'openjev-local',
+          openjevMinConfidence: 0.55,
+          ollamaUrl: DEFAULT_SETTINGS.ollamaUrl,
+          ollamaModel: DEFAULT_SETTINGS.ollamaModel,
+        },
+      }
+    );
+
+    const rescorer = new SemanticRescorer();
+    const first = await rescorer.rescore(req, ctrl.signal);
+    expect(ctrl.signal.aborted).toBe(false);
+    expect(first.backendUsed).toBe('openjev');
+    expect(first.aborted).toBe(true);
+    expect(first.patches).toEqual([]);
+
+    // Immediate follow-up in 'auto' mode still hits OpenJev (not blacklisted) and succeeds
+    const second = await rescorer.rescore(req);
+    expect(calls).toBe(2);
+    expect(second.backendUsed).toBe('openjev');
+    expect(second.aborted).toBeUndefined();
+    expect(second.patches).toEqual([
+      { segmentId: 's0', newText: '直出', reason: 'openjev-direct-readout', confidence: 0.91 },
+    ]);
+  });
 });
