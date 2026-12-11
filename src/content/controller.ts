@@ -406,6 +406,10 @@ interface ReselectPreviewSession {
   clause: ActiveClause;
   targetSegIndex: number;
   targetCharOffset: number;
+  /** True when Look-Right-First targeted the char/word to the right of the caret (keep caret at hlStart) */
+  preferRight: boolean;
+  /** Caret offset relative to `clause.anchorOffset` when preview opened */
+  initialRelCaret: number;
   baseSegments: DecodedSegment[];
   baseSpans: RenderedSpan[];
   baseRenderedText: string;
@@ -5218,12 +5222,13 @@ export class VoidInputController {
           )
         : 0;
 
-    // If already open on the exact same clause, segment, AND resolved character offset, just reposition
+    // If already open on the exact same clause, segment, direction, AND resolved character offset, just reposition
     if (
       this.previewSession &&
       this.previewSession.clause === clause &&
       this.previewSession.targetSegIndex === matchedSpan.index &&
       this.previewSession.targetCharOffset === resolvedCharOffset &&
+      this.previewSession.preferRight === preferRight &&
       this.reselectBar.isVisible()
     ) {
       this.repositionReselectDrum(el);
@@ -5245,6 +5250,8 @@ export class VoidInputController {
       clause,
       targetSegIndex: matchedSpan.index,
       targetCharOffset: resolvedCharOffset,
+      preferRight,
+      initialRelCaret: relCaret,
       baseSegments: cloneSegments(clause.segments),
       baseSpans: cloneSpans(clause.spans),
       baseRenderedText: clause.renderedText,
@@ -5460,13 +5467,22 @@ export class VoidInputController {
     const rendered = renderSegmentsWithSpans(nextSegments, this.settings.autoSpaceCjkLatin);
     const finalText = session.baseTrailingSpace ? `${rendered.text} ` : rendered.text;
     const updatedSpan = rendered.spans[opt.startSegIndex];
+    const hlStart =
+      (updatedSpan?.start ?? 0) + (opt.highlightRangeInReplacement?.start ?? 0);
+    const hlEnd =
+      (updatedSpan?.start ?? 0) +
+      (opt.highlightRangeInReplacement?.end ?? opt.replacementText.length);
     const relCaretOffset =
       opt.caretOffsetInReplacement !== undefined
         ? Math.max(0, Math.min(opt.caretOffsetInReplacement, opt.replacementText.length))
         : opt.replacementText.length;
-    const nextCaret = updatedSpan
-      ? session.clause.anchorOffset + updatedSpan.start + relCaretOffset
-      : session.clause.anchorOffset + finalText.length;
+    const nextCaret = isInitialCenter
+      ? session.clause.anchorOffset +
+        Math.max(0, Math.min(session.initialRelCaret, finalText.length))
+      : updatedSpan
+        ? session.clause.anchorOffset +
+          (session.preferRight ? hlStart : updatedSpan.start + relCaretOffset)
+        : session.clause.anchorOffset + (session.preferRight ? 0 : finalText.length);
 
     // Suppress Chrome's async selectionchange echo right after programmatic preview replacement
     this.suppressPreviewCloseUntil = Date.now() + 120;
@@ -5483,11 +5499,6 @@ export class VoidInputController {
       session.dirty = !isInitialCenter;
       session.previewRelStart = updatedSpan?.start ?? 0;
       session.previewRelEnd = updatedSpan?.end ?? finalText.length;
-      const hlStart =
-        (updatedSpan?.start ?? 0) + (opt.highlightRangeInReplacement?.start ?? 0);
-      const hlEnd =
-        (updatedSpan?.start ?? 0) +
-        (opt.highlightRangeInReplacement?.end ?? opt.replacementText.length);
       session.highlightRelStart = hlStart;
       session.highlightRelEnd = hlEnd;
 
@@ -5780,28 +5791,37 @@ export class VoidInputController {
     return covered === rawEnd && out === expectedText;
   }
 
-  /** Cancel preview on Esc: revert editor back to original segments before preview and hide menu. */
+  /** Cancel preview on Esc: revert editor back to original segments & caret before preview and hide menu. */
   private cancelPreviewSession(): void {
     const session = this.previewSession;
     this.previewSession = null;
     this.reselectBar.hide();
 
-    if (!session || !session.dirty) return;
+    if (!session) return;
+
+    const targetInitialCaret =
+      session.clause.anchorOffset +
+      Math.max(0, Math.min(session.initialRelCaret, session.baseRenderedText.length));
+    if (!session.dirty) {
+      if (this.editorAdapter.isAsyncFlushPending(session.clause.element)) {
+        return;
+      }
+      const curPos = this.editorAdapter.getTextAndCaret(session.clause.element);
+      if (!curPos || curPos.caretOffset === targetInitialCaret) {
+        return;
+      }
+    }
 
     const restoredSegs = cloneSegments(session.baseSegments);
     const restoredSpans = cloneSpans(session.baseSpans);
-    const targetSpan = restoredSpans[session.targetSegIndex];
-    const nextCaret = targetSpan
-      ? session.clause.anchorOffset + targetSpan.end
-      : session.clause.anchorOffset + session.baseRenderedText.length;
 
-    this.logDebug('previewCancel', `restoreCaret=${nextCaret}`);
+    this.logDebug('previewCancel', `restoreCaret=${targetInitialCaret}`);
     this.writeClauseToDom(
       session.clause,
       restoredSegs,
       restoredSpans,
       session.baseRenderedText,
-      nextCaret
+      targetInitialCaret
     );
   }
 }

@@ -422,29 +422,53 @@ describe('Google Docs Canvas Native Support (v0.3.7)', () => {
     expect(harness.iframeDoc.body.contains(barHost)).toBe(false);
 
     // ArrowDown previews next Chinese homophone live on Kix Canvas (may dynamically re-link context)
+    // and keeps Kix caret on the LEFT of the targeted char (offset 1, NOT jumping right to 2)!
     const downEv = harness.fireUserKey('ArrowDown');
     expect(downEv.defaultPrevented).toBe(true);
     const previewedText = harness.kix.text;
     expect(previewedText).not.toBe('你好');
     expect(previewedText.length).toBe(2);
     expect(previewedText).toBe(googleDocsAdapter.getTextAndCaret(harness.target)?.text);
-    expect(harness.kix.caret).toBe(googleDocsAdapter.getTextAndCaret(harness.target)?.caretOffset);
+    expect(harness.kix.caret).toBe(1);
+    expect(googleDocsAdapter.getTextAndCaret(harness.target)?.caretOffset).toBe(1);
 
-    // Escape cancels preview and restores original "你好"
+    // Escape cancels preview and restores original "你好" with caret still at offset 1
     const escEv = harness.fireUserKey('Escape');
     expect(escEv.defaultPrevented).toBe(true);
     expect(harness.kix.text).toBe('你好');
-    expect(harness.kix.caret).toBe(googleDocsAdapter.getTextAndCaret(harness.target)?.caretOffset);
+    expect(harness.kix.caret).toBe(1);
+    expect(googleDocsAdapter.getTextAndCaret(harness.target)?.caretOffset).toBe(1);
     expect(controller.getReselectBar().isVisible()).toBe(false);
 
-    // Re-open, step down once, and confirm with native ArrowRight
+    // Re-open from LEFT, step down once, confirm with Enter -> caret stays at 1 so re-pressing Alt+Space edits same char!
     harness.fireUserKey(' ', { altKey: true });
     harness.fireUserKey('ArrowDown');
     const chosenText = harness.kix.text;
-    const rightEv = harness.fireUserKey('ArrowRight');
-    expect(rightEv.defaultPrevented).toBe(false);
+    expect(harness.kix.caret).toBe(1);
+    harness.fireUserKey('Enter');
     expect(controller.getReselectBar().isVisible()).toBe(false);
     expect(harness.kix.text).toBe(chosenText);
+    expect(harness.kix.caret).toBe(1);
+
+    harness.fireUserKey(' ', { altKey: true });
+    expect(controller.getReselectBar().isVisible()).toBe(true);
+    expect(controller.getReselectBar().getState().candidates[controller.getReselectBar().getState().selectedIndex]).toBe(
+      chosenText[1]
+    );
+    harness.fireUserKey('Escape');
+
+    // Move to end of clause (你好| -> offset 2), step down (caret stays at 2), and confirm with native ArrowRight (never preventDefault)
+    const rightMoveEv = harness.fireUserKey('ArrowRight');
+    expect(rightMoveEv.defaultPrevented).toBe(false);
+    expect(harness.kix.caret).toBe(2);
+    harness.fireUserKey(' ', { altKey: true });
+    harness.fireUserKey('ArrowDown');
+    expect(harness.kix.caret).toBe(2);
+    const endChosen = harness.kix.text;
+    const rightConfirmEv = harness.fireUserKey('ArrowRight');
+    expect(rightConfirmEv.defaultPrevented).toBe(false);
+    expect(controller.getReselectBar().isVisible()).toBe(false);
+    expect(harness.kix.text).toBe(endChosen);
   });
 
   it('applies Out-of-Band Layer 2 silent patch on an earlier segment and restores Kix Canvas caret accurately', async () => {

@@ -462,11 +462,12 @@ describe('VoidInputController end-to-end integration', () => {
     fireKey(input, 'ArrowDown');
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('太');
     expect(input.value).toBe('太大');
-    expect(input.selectionStart).toBe(1); // Caret stays right after 太 (太|大)!
+    expect(input.selectionStart).toBe(0); // Look-Right-First keeps caret at LEFT of 太 (|太大)!
 
-    // Esc cleanly reverts back to 泰达
+    // Esc cleanly reverts back to 泰达 with caret at 0
     fireKey(input, 'Escape');
     expect(input.value).toBe('泰达');
+    expect(input.selectionStart).toBe(0);
 
     // Case 2: Caret at 泰|达 (offset 1, Look-Right-First) -> Shift opens single-char drum for 达; ↓ picks 大 -> dynamically turns 泰达 into 太大!
     input.setSelectionRange(1, 1);
@@ -477,9 +478,10 @@ describe('VoidInputController end-to-end integration', () => {
     fireKey(input, 'ArrowDown');
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('大');
     expect(input.value).toBe('太大');
-    expect(input.selectionStart).toBe(2);
+    expect(input.selectionStart).toBe(1); // Caret stays at LEFT of 大 (太|大)!
     fireKey(input, 'Escape');
     expect(input.value).toBe('泰达');
+    expect(input.selectionStart).toBe(1);
 
     // Case 3: Caret at 泰达| (offset 2, end-of-text left fallback) -> Shift opens single-char drum for 达; ↓ picks 大 -> dynamically turns 泰达 into 太大!
     input.setSelectionRange(2, 2);
@@ -4161,6 +4163,15 @@ describe('VoidInputController end-to-end integration', () => {
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('时');
     fireKey(input, 'ArrowDown');
+    expect(input.selectionStart).toBe(1);
+    fireKey(input, 'Escape');
+    expect(input.value).toBe('这时旧的文字');
+    expect(input.selectionStart).toBe(1);
+    moveArrow(input, 'ArrowRight', 2); // 这时|旧的文字
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('旧');
+    fireKey(input, 'ArrowDown');
     expect(input.selectionStart).toBe(2);
     fireKey(input, 'Escape');
     expect(input.value).toBe('这时旧的文字');
@@ -5793,5 +5804,637 @@ describe('VoidInputController end-to-end integration', () => {
     expect(cands).toContain('aj');
     expect(cands).toContain('按');
     expect(cands).toContain('安');
+  });
+
+  it('keeps caret on the LEFT during Look-Right candidate stepping, confirm, cancel, and re-Shift across input, contenteditable, and async Lexical, while keeping end-of-clause caret on the RIGHT', async () => {
+    const bar = controller.getReselectBar();
+
+    // === Part 1: Standard <input> — Look-Right-First keeps caret on LEFT ===
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    const moveInputLeft = (el: HTMLInputElement, nextOffset: number) => {
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+      el.setSelectionRange(nextOffset, nextOffset);
+      document.dispatchEvent(new Event('selectionchange'));
+      el.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+    };
+
+    // 1a. Same-length Chinese char: 今天|我 -> ArrowDown -> 今天|握 (caret stays at 2), Enter confirms at 2, re-Shift edits 握!
+    typeString(input, 'jbtmwo');
+    expect(input.value).toBe('今天我');
+    moveInputLeft(input, 2); // 今天|我
+
+    if (!bar.isVisible()) {
+      fireKey(input, 'Shift');
+    }
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('我');
+
+    fireKey(input, 'ArrowDown');
+    const pickedAfterDown = input.value[2];
+    expect(pickedAfterDown).not.toBe('我');
+    expect(input.value).toBe(`今天${pickedAfterDown}`);
+    expect(input.selectionStart).toBe(2);
+
+    // Step another candidate and confirm with Enter -> caret remains at 2
+    fireKey(input, 'ArrowDown');
+    const pickedSecond = input.value[2];
+    expect(input.selectionStart).toBe(2);
+    fireKey(input, 'Enter');
+    expect(bar.isVisible()).toBe(false);
+    expect(input.value).toBe(`今天${pickedSecond}`);
+    expect(input.selectionStart).toBe(2);
+
+    // Re-pressing Shift right after confirm opens ReselectBar on the SAME edited character!
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe(pickedSecond);
+    fireKey(input, 'Escape');
+    expect(input.selectionStart).toBe(2);
+
+    // 1b. Length-changing Chinese -> Upper-wing raw/EN: 今天|测试 -> ArrowUp -> 今天 |ceui (caret at 3 = LEFT of ceui) -> ArrowDown back -> 今天|测试 (caret at 2)
+    fireKey(input, 'Enter');
+    input.value = '';
+    input.setSelectionRange(0, 0);
+    typeString(input, 'jbtmceui');
+    expect(input.value).toBe('今天测试');
+    moveInputLeft(input, 2); // 今天|测试
+
+    if (!bar.isVisible()) {
+      fireKey(input, 'Shift');
+    }
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('测');
+
+    let foundCeui = false;
+    for (let step = 0; step < 6; step++) {
+      fireKey(input, 'ArrowUp');
+      if (input.value.includes('ceui')) {
+        foundCeui = true;
+        break;
+      }
+    }
+    expect(foundCeui).toBe(true);
+    const ceuiStart = input.value.indexOf('ceui');
+    expect(input.selectionStart).toBe(ceuiStart);
+
+    // Escape reverts back to 今天测试 and restores exact pre-preview caret at 2
+    fireKey(input, 'Escape');
+    expect(input.value).toBe('今天测试');
+    expect(input.selectionStart).toBe(2);
+
+    // Re-open, pick ceui, and confirm with Space -> caret stays at LEFT of ceui, re-Shift targets ceui
+    fireKey(input, 'Shift');
+    for (let step = 0; step < 6; step++) {
+      fireKey(input, 'ArrowUp');
+      if (input.value.includes('ceui')) break;
+    }
+    expect(input.selectionStart).toBe(input.value.indexOf('ceui'));
+    fireKey(input, ' ');
+    expect(bar.isVisible()).toBe(false);
+    expect(input.selectionStart).toBe(input.value.indexOf('ceui'));
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('ceui');
+    fireKey(input, 'Escape');
+
+    // 1c. English -> Chinese length change from left: 今天 |de -> ArrowDown -> 今天 |的 (caret stays at 3)
+    fireKey(input, 'Enter');
+    input.value = '';
+    input.setSelectionRange(0, 0);
+    typeString(input, 'jbtm');
+    fireKey(input, ' ');
+    typeString(input, 'de');
+    expect(input.value).toBe('今天 de');
+    moveInputLeft(input, 3); // 今天 |de
+    if (!bar.isVisible()) {
+      fireKey(input, 'Shift');
+    }
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('de');
+    fireKey(input, 'ArrowDown');
+    expect(input.value).toBe('今天 的');
+    expect(input.selectionStart).toBe(3);
+    fireKey(input, 'Enter');
+    expect(input.selectionStart).toBe(3);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('的');
+    fireKey(input, 'Escape');
+
+    // 1d. Broken OOV whole-word recovery from mid-token left caret:
+    //     - `这个|的寻z` -> ArrowUp -> `这个 |dexyz`, Escape restores caret to 2!
+    //     - `<textarea>` `deqlloc` (caret mid-token at 1) -> ArrowUp -> `|deqlloc` (caret at 0), Escape restores 1!
+    fireKey(input, 'Enter');
+    input.value = '';
+    input.setSelectionRange(0, 0);
+    typeString(input, 'vegedexyz');
+    expect(input.value.startsWith('这个')).toBe(true);
+    moveInputLeft(input, 2); // 这个|的寻z
+    if (!bar.isVisible()) {
+      fireKey(input, 'Shift');
+    }
+    expect(bar.isVisible()).toBe(true);
+    fireKey(input, 'ArrowUp');
+    expect(input.value).toBe('这个 dexyz');
+    expect(input.selectionStart).toBe(3); // `这个 |dexyz`
+    fireKey(input, 'Escape');
+    expect(input.selectionStart).toBe(2);
+
+    const area = document.getElementById('multi-area') as HTMLTextAreaElement;
+    area.focus();
+    area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    typeString(area, 'deqlloc');
+    expect(area.value).not.toBe('deqlloc');
+    area.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+    area.setSelectionRange(1, 1);
+    document.dispatchEvent(new Event('selectionchange'));
+    area.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+    if (!bar.isVisible()) {
+      fireKey(area, 'Shift');
+    }
+    expect(bar.isVisible()).toBe(true);
+    fireKey(area, 'ArrowUp');
+    expect(area.value).toBe('deqlloc');
+    expect(area.selectionStart).toBe(0);
+    fireKey(area, 'Escape');
+    expect(area.value).not.toBe('deqlloc');
+    expect(area.selectionStart).toBe(1);
+
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // 1e. End-of-clause fallback (`今天我|`): caret MUST stay at RIGHT (offset 3) so user can keep typing immediately!
+    fireKey(input, 'Enter');
+    input.value = '';
+    input.setSelectionRange(0, 0);
+    typeString(input, 'jbtmwo');
+    expect(input.value).toBe('今天我');
+    expect(input.selectionStart).toBe(3);
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('我');
+    fireKey(input, 'ArrowDown');
+    expect(input.selectionStart).toBe(3);
+    const endChosen = input.value;
+    fireKey(input, 'Enter');
+    expect(input.selectionStart).toBe(3);
+    typeString(input, 'ma');
+    expect(input.value).toBe(`${endChosen}吗`);
+    expect(input.selectionStart).toBe(4);
+
+    // === Part 2: Synchronous contenteditable + mouse click candidate selection ===
+    let capturedBarShadow: ShadowRoot | null = null;
+    const origAttach = Element.prototype.attachShadow;
+    const attachSpy = vi.spyOn(Element.prototype, 'attachShadow').mockImplementation(function (
+      this: Element,
+      init: ShadowRootInit
+    ) {
+      const sr = origAttach.call(this, init);
+      if (this.getAttribute('data-voidinput-ui') === 'reselect-bar') {
+        capturedBarShadow = sr;
+      }
+      return sr;
+    });
+
+    try {
+      controller.destroy();
+      controller = new VoidInputController({
+        doc: document,
+        lexicon,
+        idlePatchWindowMs: 10,
+        settings: { defaultActive: true, rescoreDelayMs: 120 },
+      });
+      await controller.init();
+      const ceBar = controller.getReselectBar();
+
+      const richEd = document.getElementById('rich-ed') as HTMLDivElement;
+      richEd.innerHTML = '<p></p>';
+      const pEl = richEd.firstElementChild as HTMLElement;
+      const sel = window.getSelection()!;
+      const setRichCaret = (off: number) => {
+        const tn = pEl.firstChild as Text | null;
+        const r = document.createRange();
+        if (tn && tn.nodeType === 3) {
+          r.setStart(tn, Math.max(0, Math.min(off, tn.data.length)));
+        } else {
+          r.setStart(pEl, 0);
+        }
+        r.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(r);
+      };
+
+      richEd.focus();
+      setRichCaret(0);
+      richEd.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      typeString(richEd, 'jbtmwo');
+      expect(pEl.textContent).toBe('今天我');
+
+      // Move caret to LEFT of '我' (今天|我, offset 2)
+      richEd.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+      setRichCaret(2);
+      document.dispatchEvent(new Event('selectionchange'));
+      richEd.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+
+      if (!ceBar.isVisible()) {
+        fireKey(richEd, 'Shift');
+      }
+      expect(ceBar.isVisible()).toBe(true);
+      expect(ceBar.getState().candidates[ceBar.getState().selectedIndex]).toBe('我');
+
+      fireKey(richEd, 'ArrowDown');
+      expect(EditorAdapter.getTextAndCaret(richEd)?.caretOffset).toBe(2);
+
+      // Click a candidate directly in ReselectBar Shadow DOM -> confirms AND keeps caret at 2!
+      const clickCand = Array.from(capturedBarShadow!.querySelectorAll('.vi-cand')).find(
+        (el) => el.getAttribute('data-active') !== 'true' && Number(el.getAttribute('data-index')) > ceBar.getState().selectedIndex
+      ) as HTMLElement;
+      expect(clickCand).toBeTruthy();
+      const clickedChar = clickCand.querySelector('.vi-text')?.textContent ?? '';
+      clickCand.dispatchEvent(
+        new MouseEvent('mousedown', { bubbles: true, cancelable: true, composed: true })
+      );
+      expect(ceBar.isVisible()).toBe(false);
+      expect(pEl.textContent).toBe(`今天${clickedChar}`);
+      expect(EditorAdapter.getTextAndCaret(richEd)?.caretOffset).toBe(2);
+
+      // Re-pressing Shift targets the clicked character cleanly
+      fireKey(richEd, 'Shift');
+      expect(ceBar.isVisible()).toBe(true);
+      expect(ceBar.getState().candidates[ceBar.getState().selectedIndex]).toBe(clickedChar);
+      fireKey(richEd, 'Escape');
+      expect(EditorAdapter.getTextAndCaret(richEd)?.caretOffset).toBe(2);
+    } finally {
+      attachSpy.mockRestore();
+    }
+
+    // === Part 3: Lexical-style async contenteditable (recreates <p><span> on microtask and pushes caret to end of inserted char) ===
+    const combo = document.createElement('div');
+    combo.setAttribute('contenteditable', 'true');
+    combo.setAttribute('role', 'combobox');
+    document.body.appendChild(combo);
+
+    let lexModel = '';
+    let lexPendingModel: string | null = null;
+    let lexPendingCaret = 0;
+    let lexScheduled = false;
+    const lexSel = window.getSelection()!;
+
+    const lexRender = (text: string, caret: number) => {
+      combo.innerHTML = '';
+      const p = document.createElement('p');
+      if (text) {
+        const span = document.createElement('span');
+        span.setAttribute('data-lexical-text', 'true');
+        const tn = document.createTextNode(text);
+        span.appendChild(tn);
+        p.appendChild(span);
+        combo.appendChild(p);
+        const r = document.createRange();
+        r.setStart(tn, Math.max(0, Math.min(caret, tn.data.length)));
+        r.collapse(true);
+        lexSel.removeAllRanges();
+        lexSel.addRange(r);
+      } else {
+        p.appendChild(document.createElement('br'));
+        combo.appendChild(p);
+        const r = document.createRange();
+        r.setStart(p, 0);
+        r.collapse(true);
+        lexSel.removeAllRanges();
+        lexSel.addRange(r);
+      }
+    };
+
+    const onLexBeforeInput = (ev: Event) => {
+      const ie = ev as InputEvent;
+      if (ie.inputType !== 'insertText' && ie.inputType !== 'deleteContentBackward') return;
+      ev.preventDefault();
+      const data = ie.inputType === 'deleteContentBackward' ? '' : (ie.data ?? '');
+      const curText = lexPendingModel ?? lexModel;
+      const curPos = EditorAdapter.getTextAndCaret(combo);
+      const r = lexSel.rangeCount > 0 ? lexSel.getRangeAt(0) : null;
+      let start = curPos ? curPos.caretOffset : curText.length;
+      let end = start;
+      if (r && !r.collapsed) {
+        if (r.startContainer.nodeType === 3 && r.endContainer.nodeType === 3) {
+          start = r.startOffset;
+          end = r.endOffset;
+        } else {
+          start = 0;
+          end = curText.length;
+        }
+      }
+      start = Math.max(0, Math.min(start, curText.length));
+      end = Math.max(start, Math.min(end, curText.length));
+      lexPendingModel = curText.slice(0, start) + data + curText.slice(end);
+      // Lexical natively moves caret to end of inserted replacement (`start + data.length`)!
+      lexPendingCaret = Math.min(start + data.length, lexPendingModel.length);
+      if (!lexScheduled) {
+        lexScheduled = true;
+        queueMicrotask(() => {
+          lexScheduled = false;
+          if (lexPendingModel !== null) {
+            lexModel = lexPendingModel;
+            lexPendingModel = null;
+            lexRender(lexModel, lexPendingCaret);
+          }
+        });
+      }
+    };
+
+    const flushLexMicrotasks = async () => {
+      for (let i = 0; i < 6; i++) {
+        await Promise.resolve();
+      }
+    };
+
+    combo.addEventListener('beforeinput', onLexBeforeInput);
+    try {
+      lexRender('', 0);
+      combo.focus();
+      combo.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      for (const ch of 'jbtmwo') {
+        fireKey(combo, ch);
+        await flushLexMicrotasks();
+      }
+      expect(combo.textContent).toBe('今天我');
+      expect(EditorAdapter.getTextAndCaret(combo)?.caretOffset).toBe(3);
+
+      // Move caret to LEFT of '我' (今天|我, offset 2)
+      combo.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+      lexRender('今天我', 2);
+      document.dispatchEvent(new Event('selectionchange'));
+      combo.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+
+      const lexBar = controller.getReselectBar();
+      if (!lexBar.isVisible()) {
+        fireKey(combo, 'Shift');
+      }
+      expect(lexBar.isVisible()).toBe(true);
+      expect(lexBar.getState().candidates[lexBar.getState().selectedIndex]).toBe('我');
+
+      // ArrowDown in Lexical async -> EditorAdapter restores caret from 3 back to 2 (LEFT of replaced char)!
+      fireKey(combo, 'ArrowDown');
+      await flushLexMicrotasks();
+      const afterLexDown = EditorAdapter.getTextAndCaret(combo);
+      expect(afterLexDown?.text).not.toBe('今天我');
+      expect(afterLexDown?.caretOffset).toBe(2);
+      expect(lexBar.isVisible()).toBe(true);
+      const lexPreviewedChar = afterLexDown!.text[2];
+
+      // Escape in Lexical async reverts to 今天我 AND restores caret to 2
+      fireKey(combo, 'Escape');
+      await flushLexMicrotasks();
+      expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '今天我', caretOffset: 2 });
+      expect(lexBar.isVisible()).toBe(false);
+
+      // Re-open, step with ArrowDown, confirm with Enter -> caret remains at 2, re-Shift edits same char!
+      fireKey(combo, 'Shift');
+      expect(lexBar.isVisible()).toBe(true);
+      fireKey(combo, 'ArrowDown');
+      await flushLexMicrotasks();
+      expect(EditorAdapter.getTextAndCaret(combo)).toEqual({
+        text: `今天${lexPreviewedChar}`,
+        caretOffset: 2,
+      });
+
+      fireKey(combo, 'Enter');
+      expect(lexBar.isVisible()).toBe(false);
+      expect(EditorAdapter.getTextAndCaret(combo)?.caretOffset).toBe(2);
+
+      fireKey(combo, 'Shift');
+      expect(lexBar.isVisible()).toBe(true);
+      expect(lexBar.getState().candidates[lexBar.getState().selectedIndex]).toBe(lexPreviewedChar);
+      fireKey(combo, 'Escape');
+
+      // End-of-clause fallback in Lexical async (caret at 3) keeps caret at 3 after async flush
+      combo.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+      lexRender(`今天${lexPreviewedChar}`, 3);
+      document.dispatchEvent(new Event('selectionchange'));
+      combo.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+      if (!lexBar.isVisible()) {
+        fireKey(combo, 'Shift');
+      }
+      expect(lexBar.isVisible()).toBe(true);
+      fireKey(combo, 'ArrowDown');
+      await flushLexMicrotasks();
+      expect(EditorAdapter.getTextAndCaret(combo)?.caretOffset).toBe(3);
+      fireKey(combo, 'Enter');
+      expect(EditorAdapter.getTextAndCaret(combo)?.caretOffset).toBe(3);
+    } finally {
+      combo.removeEventListener('beforeinput', onLexBeforeInput);
+      combo.remove();
+    }
+  });
+
+  it('restores mid-word caretOffset (de|bug -> |Debug -> de|bug) when stepping back to centerIndex, for both Space and Escape', () => {
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // Pass 1: type "debug", move caret to 2 (de|bug), Shift -> ArrowUp -> ArrowDown -> Space
+    typeString(input, 'debug');
+    expect(input.value).toBe('debug');
+    input.setSelectionRange(2, 2);
+    document.dispatchEvent(new Event('selectionchange'));
+
+    const bar = controller.getReselectBar();
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+
+    fireKey(input, 'ArrowUp');
+    expect(input.value).toBe('Debug');
+    expect(input.selectionStart).toBe(0);
+
+    fireKey(input, 'ArrowDown');
+    expect(input.value).toBe('debug');
+    expect(input.selectionStart).toBe(2);
+
+    const spaceEv = fireKey(input, ' ');
+    expect(bar.isVisible()).toBe(false);
+    expect(input.selectionStart).toBe(2);
+    if (!spaceEv.defaultPrevented) {
+      const pos = input.selectionStart ?? input.value.length;
+      input.value = input.value.slice(0, pos) + ' ' + input.value.slice(pos);
+      input.setSelectionRange(pos + 1, pos + 1);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    expect(input.value).toBe('de bug');
+
+    // Pass 2: fresh input, type "debug", move caret to 2, Shift -> ArrowUp -> ArrowDown -> Escape
+    input.value = '';
+    input.setSelectionRange(0, 0);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    typeString(input, 'debug');
+    expect(input.value).toBe('debug');
+    input.setSelectionRange(2, 2);
+    document.dispatchEvent(new Event('selectionchange'));
+
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+
+    fireKey(input, 'ArrowUp');
+    expect(input.value).toBe('Debug');
+    expect(input.selectionStart).toBe(0);
+
+    fireKey(input, 'ArrowDown');
+    expect(input.value).toBe('debug');
+    expect(input.selectionStart).toBe(2);
+
+    fireKey(input, 'Escape');
+    expect(bar.isVisible()).toBe(false);
+    expect(input.value).toBe('debug');
+    expect(input.selectionStart).toBe(2);
+  });
+
+  it('does not double-paste "今天 dede" in async Lexical when stepping back to centerIndex and pressing Escape before microtask flush', async () => {
+    controller.destroy();
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      settings: {
+        defaultActive: true,
+        rescoreDelayMs: 25,
+        autoSpaceCjkLatin: true,
+      },
+      idlePatchWindowMs: 10,
+    });
+    await controller.init();
+
+    const combo = document.createElement('div');
+    combo.setAttribute('contenteditable', 'true');
+    combo.setAttribute('role', 'combobox');
+    document.body.appendChild(combo);
+
+    let lexModel = '';
+    let lexPendingModel: string | null = null;
+    let lexPendingCaret = 0;
+    let lexScheduled = false;
+    const lexSel = window.getSelection()!;
+
+    const lexRender = (text: string, caret: number) => {
+      combo.innerHTML = '';
+      const p = document.createElement('p');
+      if (text) {
+        const span = document.createElement('span');
+        span.setAttribute('data-lexical-text', 'true');
+        const tn = document.createTextNode(text);
+        span.appendChild(tn);
+        p.appendChild(span);
+        combo.appendChild(p);
+        const r = document.createRange();
+        r.setStart(tn, Math.max(0, Math.min(caret, tn.data.length)));
+        r.collapse(true);
+        lexSel.removeAllRanges();
+        lexSel.addRange(r);
+      } else {
+        p.appendChild(document.createElement('br'));
+        combo.appendChild(p);
+        const r = document.createRange();
+        r.setStart(p, 0);
+        r.collapse(true);
+        lexSel.removeAllRanges();
+        lexSel.addRange(r);
+      }
+    };
+
+    const onLexBeforeInput = (ev: Event) => {
+      const ie = ev as InputEvent;
+      if (ie.inputType !== 'insertText' && ie.inputType !== 'deleteContentBackward') return;
+      ev.preventDefault();
+      const data = ie.inputType === 'deleteContentBackward' ? '' : (ie.data ?? '');
+      const curText = lexPendingModel ?? lexModel;
+      const curPos = EditorAdapter.getTextAndCaret(combo);
+      const r = lexSel.rangeCount > 0 ? lexSel.getRangeAt(0) : null;
+      let start = curPos ? curPos.caretOffset : curText.length;
+      let end = start;
+      if (r && !r.collapsed) {
+        if (r.startContainer.nodeType === 3 && r.endContainer.nodeType === 3) {
+          start = r.startOffset;
+          end = r.endOffset;
+        } else {
+          start = 0;
+          end = curText.length;
+        }
+      }
+      start = Math.max(0, Math.min(start, curText.length));
+      end = Math.max(start, Math.min(end, curText.length));
+      lexPendingModel = curText.slice(0, start) + data + curText.slice(end);
+      lexPendingCaret = Math.min(start + data.length, lexPendingModel.length);
+      if (!lexScheduled) {
+        lexScheduled = true;
+        queueMicrotask(() => {
+          lexScheduled = false;
+          if (lexPendingModel !== null) {
+            lexModel = lexPendingModel;
+            lexPendingModel = null;
+            lexRender(lexModel, lexPendingCaret);
+          }
+        });
+      }
+    };
+
+    const flushLexMicrotasks = async () => {
+      for (let i = 0; i < 6; i++) {
+        await Promise.resolve();
+      }
+    };
+
+    combo.addEventListener('beforeinput', onLexBeforeInput);
+    try {
+      lexRender('', 0);
+      combo.focus();
+      combo.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      for (const ch of 'jbtmde') {
+        fireKey(combo, ch);
+        await flushLexMicrotasks();
+      }
+      expect(combo.textContent).toBe('今天的');
+      expect(EditorAdapter.getTextAndCaret(combo)?.caretOffset).toBe(3);
+
+      // Switch '的' -> 'de' and confirm so editor has "今天de" with caret at 2 (今天|de)
+      combo.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+      lexModel = '今天的';
+      lexRender('今天的', 2);
+      document.dispatchEvent(new Event('selectionchange'));
+      combo.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+
+      const lexBar = controller.getReselectBar();
+      if (!lexBar.isVisible()) {
+        fireKey(combo, 'Shift');
+      }
+      expect(lexBar.isVisible()).toBe(true);
+      fireKey(combo, 'ArrowUp');
+      await flushLexMicrotasks();
+      expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '今天de', caretOffset: 2 });
+      fireKey(combo, 'Enter');
+      expect(lexBar.isVisible()).toBe(false);
+      expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '今天de', caretOffset: 2 });
+
+      // Re-open on 今天|de, step down to "的" -> flush microtasks -> "今天的", caret 2
+      fireKey(combo, 'Shift');
+      expect(lexBar.isVisible()).toBe(true);
+      fireKey(combo, 'ArrowDown');
+      await flushLexMicrotasks();
+      expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '今天的', caretOffset: 2 });
+
+      // Step up back to centerIndex, then press Escape IMMEDIATELY before flushing microtasks
+      fireKey(combo, 'ArrowUp');
+      fireKey(combo, 'Escape');
+      await flushLexMicrotasks();
+
+      expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '今天de', caretOffset: 2 });
+      expect(lexBar.isVisible()).toBe(false);
+    } finally {
+      combo.removeEventListener('beforeinput', onLexBeforeInput);
+      combo.remove();
+    }
   });
 });
