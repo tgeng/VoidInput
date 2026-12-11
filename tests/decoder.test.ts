@@ -14,6 +14,8 @@ import {
 import { EnglishSpellChecker } from '../src/core/spell-correct';
 import { RECENT_APPEARANCE_WINDOW_MS, UserLexicon } from '../src/core/user-lexicon';
 import {
+  canonicalizeXiaoheCode,
+  canonicalizeXiaoheSequence,
   hasIllegalXiaohePair,
   isCompleteXiaoheSequence,
   isValidXiaoheCode,
@@ -2074,5 +2076,897 @@ describe('Batch 3 (v0.3.4): 2-Letter Scraped Hotword Protection & Stateless DOM 
     expect(single[0].alternatives).toContain('筌');
     const idiom = d.decodeClause(tokenize('deyuwhqr'));
     expect(idiom.map((s) => s.text).join('')).toBe('得鱼忘筌');
+  });
+});
+
+describe('OOV English Decoding, Whole-Word ReselectBar Recovery, and aj->an Alias', () => {
+  const fullLexicon = lexiconJson as unknown as LexiconData;
+
+  it('keeps scalar score gap under hasSubwordPriors instead of clamping competing hypotheses to the same score', () => {
+    // Mini lexicon without "deallocation" or "allocation" in base English, except "locat"->"locate" or "code":
+    // Token "deallo" with subword prior de=[的] and English subword "allo" (freq 15.0) vs zh "的|al|罗":
+    // Wait: use "decode" with prior de=[的] where "code" is exact English AND "co" is a low-freq zh char,
+    // and add a higher unmatched English candidate ("decod"->"decoded") so both matched hypotheses are below +50.
+    const miniLex: LexiconData = {
+      chars: {
+        de: [['的', 15.2]],
+        co: [['凑', 7.0]],
+      },
+      phrases: {},
+      english: {
+        code: ['code', 18.0],
+        decod: ['decoded', 17.5],
+        decodes: ['decodes', 17.5],
+      },
+    };
+    const miniDecoder = new JointDecoder(miniLex);
+    // Token "decode" (not exact in miniLex) triggers edit-1 typo ("decodes", score ~12) -> unmatched > 0;
+    // Prior de=[的] matches both zhHyp ("的|凑|的", low score ~+37) and mixedHyp ("的|code", high score ~+49.6).
+    // Uniform scalar lift preserves the score advantage of "的code" over "的凑的".
+    const segs = miniDecoder.decodeClause(tokenize('decode'), {
+      spanPriors: [
+        {
+          start: 0,
+          end: 2,
+          raw: 'de',
+          text: '的',
+          lang: 'zh',
+          confidence: 0.9,
+          pass2Verified: true,
+          hadRightContext: true,
+        },
+      ],
+    });
+    expect(renderSegmentsWithSpans(segs).text).toBe('的 code');
+  });
+
+  it('rejects multi-raw-skip non-phrase Chinese fragmentation (的al罗擦体on / 的al罗擦托r) while keeping womfqajb green', () => {
+    // Build a stripped lexicon lacking "deallocation" / "deallocator" / "allocation" / "allocator"
+    // so fault-tolerant solveChineseHypothesis cannot glue illegal pairs with single chars alone.
+    const strippedEnglish = { ...fullLexicon.english };
+    for (const k of [
+      'deallocation',
+      'deallocate',
+      'deallocator',
+      'allocation',
+      'allocate',
+      'allocator',
+      'allocating',
+      'allocated',
+      'location',
+      'locator',
+      'local',
+      'locate',
+    ]) {
+      delete strippedEnglish[k];
+    }
+    const strippedDecoder = new JointDecoder({
+      chars: fullLexicon.chars,
+      phrases: fullLexicon.phrases,
+      english: strippedEnglish,
+    });
+    const dePrior: AiSpanPrior[] = [
+      {
+        start: 0,
+        end: 2,
+        raw: 'de',
+        text: '的',
+        lang: 'zh',
+        confidence: 0.9,
+        pass2Verified: true,
+        hadRightContext: true,
+      },
+    ];
+
+    const deallocText = renderSegmentsWithSpans(
+      strippedDecoder.decodeClause(tokenize('deallocation '), { spanPriors: dePrior })
+    ).text;
+    expect(deallocText).not.toContain('罗');
+    expect(deallocText).not.toContain('擦');
+
+    const deallocatorText = renderSegmentsWithSpans(
+      strippedDecoder.decodeClause(tokenize('deallocator '), { spanPriors: dePrior })
+    ).text;
+    expect(deallocatorText).not.toContain('罗');
+    expect(deallocatorText).not.toContain('托');
+
+    // Fault-tolerant 1-skip Chinese phrase path remains intact
+    const womfSegs = new JointDecoder(fullLexicon).decodeClause(tokenize('womfqajb'));
+    expect(womfSegs.map((s) => `${s.lang}:${s.text}`)).toEqual([
+      'zh:我们',
+      'raw:qa',
+      'zh:进',
+    ]);
+  });
+
+  it('handles curated CS words and OOV English derivational morphology (even with de/mi/re priors) without hijacking Chinese', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+    const dePrior: AiSpanPrior[] = [
+      {
+        start: 0,
+        end: 2,
+        raw: 'de',
+        text: '的',
+        lang: 'zh',
+        confidence: 0.9,
+        pass2Verified: true,
+        hadRightContext: true,
+      },
+    ];
+    const miPrior: AiSpanPrior[] = [
+      {
+        start: 0,
+        end: 2,
+        raw: 'mi',
+        text: '迷',
+        lang: 'zh',
+        confidence: 0.9,
+        pass2Verified: true,
+        hadRightContext: true,
+      },
+    ];
+
+    // Curated CS terms
+    for (const term of ['deallocation', 'deallocate', 'realloc', 'calloc']) {
+      expect(localDecoder.isExactEnglishWord(term)).toBe(true);
+      expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize(term))).text).toBe(term);
+    }
+    expect(
+      renderSegmentsWithSpans(
+        localDecoder.decodeClause(tokenize('deallocation'), { spanPriors: dePrior })
+      ).text
+    ).toBe('deallocation');
+
+    // OOV morphological words NOT in CURATED_TECH_WORDS
+    for (const oovWord of ['misallocation', 'reprovision', 'overallocation']) {
+      expect(localDecoder.isExactEnglishWord(oovWord)).toBe(false);
+      expect(localDecoder.isMorphologicalEnglishWord(oovWord)).toBe(true);
+      expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize(oovWord))).text).toBe(
+        oovWord
+      );
+    }
+    expect(
+      renderSegmentsWithSpans(
+        localDecoder.decodeClause(tokenize('misallocation'), { spanPriors: miPrior })
+      ).text
+    ).toBe('misallocation');
+
+    // Live trailing morphological prefix keeps typing smooth before word completion
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('misalloca'))).text).toBe(
+      'misalloca'
+    );
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('reprovi'))).text).toBe(
+      'reprovi'
+    );
+
+    // Chinese & typo guardrails remain intact (including 5-char odd prefixes "debud" / "delik" mid-typing)
+    expect(localDecoder.decodeClause(tokenize('debud'))[0].lang).toBe('zh');
+    expect(localDecoder.decodeClause(tokenize('delik'))[0].lang).toBe('zh');
+    for (const [raw, expected] of [
+      ['deyuwhqr', '得鱼忘筌'],
+      ['diyige', '地一个'],
+      ['nidedaanuicode', '你的答案是错的'],
+      ['debudc', '的不到'],
+      ['delike', '的立刻'],
+      ['untill ', 'until'],
+    ] as const) {
+      expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize(raw))).text).toBe(expected);
+    }
+    expect(
+      renderSegmentsWithSpans(
+        localDecoder.decodeClause(tokenize('diyige'), {
+          spanPriors: [
+            {
+              start: 0,
+              end: 2,
+              raw: 'di',
+              text: '地',
+              lang: 'zh',
+              confidence: 0.92,
+              pass2Verified: true,
+              hadRightContext: true,
+            },
+          ],
+        })
+      ).text
+    ).toBe('地一个');
+  });
+
+  it('offers whole-word English candidate at 1 ArrowUp in ReselectBar for broken OOV tokens and preserves leading Chinese phrases', () => {
+    const ulex = new UserLexicon();
+    const localDecoder = new JointDecoder(fullLexicon, ulex);
+
+    // 1. Real broken OOV token "deqlloc" -> zh:de(的) | zh:ql(强) | zh:lo(罗) | raw:c
+    const brokenSegs = localDecoder.decodeClause(tokenize('deqlloc'));
+    expect(brokenSegs.length).toBeGreaterThan(1);
+    expect(brokenSegs.some((s) => s.lang === 'raw')).toBe(true);
+    const brokenSpan = {
+      startSegIndex: 0,
+      endSegIndex: brokenSegs.length - 1,
+      raw: 'deqlloc',
+    };
+    const zhIdx = brokenSegs.findIndex((s) => s.lang === 'zh');
+    const rawIdx = brokenSegs.findIndex((s) => s.lang === 'raw');
+    const slotFromZh = localDecoder.getSlotMachineCandidatesForClause(brokenSegs, zhIdx, 1, brokenSpan);
+    expect(slotFromZh.options[slotFromZh.centerIndex - 1]).toMatchObject({
+      text: 'deqlloc',
+      detail: '整词原文',
+      startSegIndex: 0,
+      endSegIndex: brokenSegs.length - 1,
+    });
+    expect(slotFromZh.options[slotFromZh.centerIndex - 2]?.text).toBe('Deqlloc');
+
+    const slotFromRaw = localDecoder.getSlotMachineCandidatesForClause(brokenSegs, rawIdx, 1, brokenSpan);
+    expect(slotFromRaw.options[slotFromRaw.centerIndex - 1]).toMatchObject({
+      text: 'deqlloc',
+      detail: '整词原文',
+      startSegIndex: 0,
+      endSegIndex: brokenSegs.length - 1,
+    });
+    expect(slotFromRaw.options[slotFromRaw.centerIndex - 2]?.text).toBe('Deqlloc');
+
+    // 2. Multi-raw-skip broken token segments ("的|al|罗|擦|体|on") also offer whole-word at 1 ArrowUp in Mode A & B
+    const multiSkipSegs: DecodedSegment[] = [
+      { id: 'seg-0', raw: 'de', text: '的', lang: 'zh', alternatives: ['的'], selectedIndex: 0, confidence: 0.5, uncertain: true, userLocked: false, spaceBefore: false },
+      { id: 'seg-1', raw: 'al', text: 'al', lang: 'raw', alternatives: ['al'], selectedIndex: 0, confidence: 0.5, uncertain: true, userLocked: false, spaceBefore: false },
+      { id: 'seg-2', raw: 'lo', text: '罗', lang: 'zh', alternatives: ['罗'], selectedIndex: 0, confidence: 0.5, uncertain: true, userLocked: false, spaceBefore: false },
+      { id: 'seg-3', raw: 'ca', text: '擦', lang: 'zh', alternatives: ['擦'], selectedIndex: 0, confidence: 0.5, uncertain: true, userLocked: false, spaceBefore: false },
+      { id: 'seg-4', raw: 'ti', text: '体', lang: 'zh', alternatives: ['体'], selectedIndex: 0, confidence: 0.5, uncertain: true, userLocked: false, spaceBefore: false },
+      { id: 'seg-5', raw: 'on', text: 'on', lang: 'raw', alternatives: ['on'], selectedIndex: 0, confidence: 0.5, uncertain: true, userLocked: false, spaceBefore: false },
+    ];
+    const multiSpan = { startSegIndex: 0, endSegIndex: 5, raw: 'deallocation' };
+    expect(
+      localDecoder.getSlotMachineCandidatesForClause(multiSkipSegs, 2, 1, multiSpan).options[
+        localDecoder.getSlotMachineCandidatesForClause(multiSkipSegs, 2, 1, multiSpan).centerIndex - 1
+      ]?.text
+    ).toBe('deallocation');
+    expect(
+      localDecoder.getSlotMachineCandidatesForClause(multiSkipSegs, 5, 2, multiSpan).options[
+        localDecoder.getSlotMachineCandidatesForClause(multiSkipSegs, 5, 2, multiSpan).centerIndex - 1
+      ]?.text
+    ).toBe('deallocation');
+
+    // 3. Leading unspaced multi-char Chinese phrase + broken OOV tail ("vegedeqlloc" -> "这个的强罗c")
+    const prefixedBroken = localDecoder.decodeClause(tokenize('vegedeqlloc'));
+    expect(prefixedBroken[0]).toMatchObject({ lang: 'zh', text: '这个', raw: 'vege' });
+    const pSpan = {
+      startSegIndex: 0,
+      endSegIndex: prefixedBroken.length - 1,
+      raw: 'vegedeqlloc',
+    };
+    const pPrefixSlot = localDecoder.getSlotMachineCandidatesForClause(prefixedBroken, 0, 2, pSpan);
+    expect(pPrefixSlot.options.some((o) => o.text === 'vegedeqlloc')).toBe(false);
+    const pTailRawIdx = prefixedBroken.findIndex((s) => s.lang === 'raw');
+    const pTailSlot = localDecoder.getSlotMachineCandidatesForClause(
+      prefixedBroken,
+      pTailRawIdx,
+      1,
+      pSpan
+    );
+    expect(pTailSlot.options[pTailSlot.centerIndex - 1]).toMatchObject({
+      text: 'deqlloc',
+      detail: '整词原文',
+      startSegIndex: 1,
+      endSegIndex: prefixedBroken.length - 1,
+    });
+
+    // 4. UserLexicon English prefix protection: learning deqlloc keeps deqllo live English
+    ulex.recordSelection('deqlloc', 'deqlloc');
+    expect(ulex.hasEnglishPrefix('deqllo')).toBe(true);
+    expect(localDecoder.isValidEnglishPrefix('deqllo')).toBe(true);
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('deqllo'))).text).toBe(
+      'deqllo'
+    );
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('deqlloc'))).text).toBe(
+      'deqlloc'
+    );
+  });
+
+  it('supports aj -> an Xiaohe zero-initial alias without lexicon bloat or English collisions', () => {
+    expect(isValidXiaoheCode('aj')).toBe(true);
+    expect(isCompleteXiaoheSequence('ajqr')).toBe(true);
+    expect(canonicalizeXiaoheCode('aj')).toBe('an');
+    expect(canonicalizeXiaoheSequence('ajqr')).toBe('anqr');
+    expect(canonicalizeXiaoheSequence('fhaj')).toBe('fhan');
+    expect(canonicalizeXiaoheSequence('ajax')).toBe('anax');
+    expect(fullLexicon.chars.aj).toBeUndefined();
+
+    const ulex = new UserLexicon();
+    const localDecoder = new JointDecoder(fullLexicon, ulex);
+
+    // Single syllable & ReselectBar
+    const ajSegs = localDecoder.decodeClause(tokenize('aj'));
+    expect(ajSegs[0].lang).toBe('zh');
+    expect(['安', '案', '按']).toContain(ajSegs[0].text);
+    const ajSlot = localDecoder.getSlotMachineCandidatesForClause(ajSegs, 0, 1);
+    const lowerTexts = ajSlot.options.slice(ajSlot.centerIndex + 1).map((o) => o.text);
+    const upperTexts = ajSlot.options.slice(0, ajSlot.centerIndex).map((o) => o.text);
+    expect(upperTexts).toContain('aj');
+    expect(['安', '按', '案'].some((ch) => lowerTexts.includes(ch) || ajSegs[0].text === ch)).toBe(
+      true
+    );
+
+    // Multi-syllable phrases & productive constructions
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('ajqr'))).text).toBe('安全');
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('ajvl'))).text).toBe('安装');
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('fhaj'))).text).toBe('方案');
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('daaj'))).text).toBe('答案');
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('ajbuaj'))).text).toBe(
+      '安不安'
+    );
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('anbuaj'))).text).toBe(
+      '安不安'
+    );
+
+    // English words containing "aj" stay pure English
+    for (const enWord of ['ajax', 'ajar', 'major']) {
+      expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize(enWord))).text).toBe(
+        enWord
+      );
+    }
+
+    // UserLexicon canonical sharing between aj* and an* for Chinese only
+    ulex.recordSelection('ajqr', '安全');
+    expect(ulex.hasLearnedWord('anqr', '安全')).toBe(true);
+    expect(ulex.hasLearnedWord('ajqr', '安全')).toBe(true);
+    ulex.recordSelection('an', 'an');
+    expect(localDecoder.decodeClause(tokenize('aj'))[0].lang).toBe('zh');
+    ulex.recordSelection('ajax', 'ajax');
+    expect(ulex.exportData().unigrams.anax).toBeUndefined();
+    expect(ulex.hasLearnedWord('ajax', 'ajax')).toBe(true);
+
+    // Legacy persisted aj* Chinese entries migrate cleanly to canonical an* on load()
+    const migrated = new UserLexicon({
+      unigrams: { ajqr: { '暗器': 2 }, ajax: { ajax: 1 } },
+      bigrams: {},
+      updatedAt: 1000,
+    });
+    expect(migrated.hasLearnedWord('anqr', '暗器')).toBe(true);
+    expect(migrated.hasLearnedWord('ajqr', '暗器')).toBe(true);
+    expect(migrated.hasLearnedWord('ajax', 'ajax')).toBe(true);
+  });
+
+  it('v0.3.7 Finding 1: keeps unspaced 的 + English (deerror/debuild/deprompt/debranch/decheck/detoken) while preserving real morphology', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+
+    for (const [typed, expected] of [
+      ['Python deerror', 'Python 的 error'],
+      ['Python deerror ', 'Python 的 error'],
+      ['Chrome debuild', 'Chrome 的 build'],
+      ['Chrome debuild ', 'Chrome 的 build'],
+      ['OpenJev deprompt', 'OpenJev 的 prompt'],
+      ['OpenJev deprompt ', 'OpenJev 的 prompt'],
+      ['GitHub debranch', 'GitHub 的 branch'],
+      ['GitHub debranch ', 'GitHub 的 branch'],
+      ['PR decheck', 'PR 的 check'],
+      ['PR decheck ', 'PR 的 check'],
+      ['LLM detoken', 'LLM 的 token'],
+      ['LLM detoken ', 'LLM 的 token'],
+      ['debuild', '的 build'],
+      ['debuild ', '的 build'],
+      ['deprompt', '的 prompt'],
+      ['deprompt ', '的 prompt'],
+      ['deerror', '的 error'],
+      ['deerror ', '的 error'],
+    ] as const) {
+      expect(
+        renderSegmentsWithSpans(localDecoder.decodeClause(tokenize(typed))).text,
+        `typed=${JSON.stringify(typed)}`
+      ).toBe(expected);
+    }
+
+    for (const nonMorph of ['deerror', 'debuild', 'deprompt', 'debranch', 'decheck', 'detoken']) {
+      expect(localDecoder.isMorphologicalEnglishWord(nonMorph)).toBe(false);
+    }
+
+    // Productive Latinate/systems OOV morphology and curated words remain English
+    for (const enWord of [
+      'deallocation',
+      'deallocate',
+      'devirtualization',
+      'misallocation',
+      'revalue',
+      'recolor',
+      'uninitialized',
+      'deallocated',
+      'deserialized',
+      'devirtualized',
+      'defragment',
+      'deduplication',
+    ]) {
+      expect(
+        renderSegmentsWithSpans(localDecoder.decodeClause(tokenize(`${enWord} `))).text,
+        `enWord=${enWord}`
+      ).toBe(enWord);
+    }
+    expect(
+      renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('deallocation'))).text
+    ).toBe('deallocation');
+    expect(
+      renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('misallocation'))).text
+    ).toBe('misallocation');
+
+    // Non-dictionary de-morph guesses allow mixed "的 + <EN>" competition (e.g. page hotword)
+    // whereas exact dictionary words like "deallocate" keep skipMixed=true.
+    const hotDecoder = new JointDecoder(fullLexicon);
+    hotDecoder.setHotwords({
+      enMap: { comment: 'comment', allocate: 'allocate' },
+      zhMap: {},
+      pageSummary: '',
+      domainKind: 'github',
+      extractedAt: Date.now(),
+    });
+    expect(renderSegmentsWithSpans(hotDecoder.decodeClause(tokenize('decomment '))).text).toBe(
+      '的 comment'
+    );
+    expect(renderSegmentsWithSpans(hotDecoder.decodeClause(tokenize('deallocate '))).text).toBe(
+      'deallocate'
+    );
+  });
+
+  it('v0.3.7 Finding 2: prevents edit-1 typos from morph-matching and restores auto-correction', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+    const typoPairs = [
+      ['defaut', 'default'],
+      ['reember', 'remember'],
+      ['undersand', 'understand'],
+      ['undefied', 'undefined'],
+      ['detools', 'DevTools'],
+      ['refator', 'refactor'],
+      ['refacor', 'refactor'],
+      ['refacto', 'refactor'],
+      ['realky', 'really'],
+      ['deplay', 'deploy'],
+      ['deview', 'review'],
+      ['decause', 'because'],
+      ['prefile', 'profile'],
+      ['unother', 'another'],
+    ] as const;
+
+    for (const [typo, expected] of typoPairs) {
+      expect(localDecoder.isMorphologicalEnglishWord(typo), `morph(${typo})`).toBe(false);
+      expect(
+        renderSegmentsWithSpans(localDecoder.decodeClause(tokenize(`${typo} `))).text,
+        `decode(${typo} )`
+      ).toBe(expected);
+    }
+
+    // Step 1c retains edit-1 spell suggestions after raw in alternatives
+    const deallocatedSegs = localDecoder.decodeClause(tokenize('deallocated '));
+    expect(deallocatedSegs[0].text).toBe('deallocated');
+    expect(deallocatedSegs[0].alternatives).toContain('deallocate');
+  });
+
+  it('v0.3.7 Finding 3: bypasses stale mid-word (p.start > 0) Chinese priors inside strong English tokens', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+    const midWordCases = [
+      { word: 'delete', start: 2, end: 4, raw: 'le', text: '了' },
+      { word: 'developer', start: 2, end: 4, raw: 've', text: '这' },
+      { word: 'memory', start: 2, end: 4, raw: 'mo', text: '模' },
+      { word: 'camera', start: 2, end: 4, raw: 'me', text: '么' },
+      { word: 'misallocation', start: 2, end: 4, raw: 'sa', text: '撒' },
+    ] as const;
+
+    for (const tc of midWordCases) {
+      for (const hadRightContext of [true, false]) {
+        const segs = localDecoder.decodeClause(tokenize(tc.word), {
+          spanPriors: [
+            {
+              start: tc.start,
+              end: tc.end,
+              raw: tc.raw,
+              text: tc.text,
+              lang: 'zh',
+              confidence: 0.9,
+              pass2Verified: true,
+              hadRightContext,
+            },
+          ],
+        });
+        expect(
+          renderSegmentsWithSpans(segs).text,
+          `${tc.word} hrc=${hadRightContext}`
+        ).toBe(tc.word);
+      }
+    }
+
+    // userLocked sub-word priors, diyige, and unspaced mixed clauses remain protected
+    const lockedDelete = localDecoder.decodeClause(tokenize('delete'), {
+      spanPriors: [
+        {
+          start: 2,
+          end: 4,
+          raw: 'le',
+          text: '了',
+          lang: 'zh',
+          confidence: 0.99,
+          pass2Verified: true,
+          hadRightContext: true,
+          userLocked: true,
+        },
+      ],
+    });
+    expect(renderSegmentsWithSpans(lockedDelete).text).toBe('的了特');
+
+    const diyigeSegs = localDecoder.decodeClause(tokenize('diyige'), {
+      spanPriors: [
+        {
+          start: 0,
+          end: 2,
+          raw: 'di',
+          text: '地',
+          lang: 'zh',
+          confidence: 0.92,
+          pass2Verified: true,
+          hadRightContext: true,
+        },
+      ],
+    });
+    expect(renderSegmentsWithSpans(diyigeSegs).text).toBe('地一个');
+
+    const mixedSegs = localDecoder.decodeClause(tokenize('wodedebug'), {
+      spanPriors: [
+        {
+          start: 2,
+          end: 4,
+          raw: 'de',
+          text: '的',
+          lang: 'zh',
+          confidence: 0.92,
+          pass2Verified: true,
+          hadRightContext: true,
+        },
+      ],
+    });
+    expect(renderSegmentsWithSpans(mixedSegs).text).toBe('我的 debug');
+  });
+
+  it('v0.3.7 Finding 4: does not leak whole-token ASCII candidates onto leading pure Chinese phrases before broken tails', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+    const segs = localDecoder.decodeClause(tokenize('vegewomfqahebz'));
+    expect(segs.map((s) => `${s.lang}:${s.text}`)).toEqual([
+      'zh:这个',
+      'zh:我们',
+      'raw:qa',
+      'zh:和',
+      'raw:bz',
+    ]);
+    const span = { startSegIndex: 0, endSegIndex: segs.length - 1, raw: 'vegewomfqahebz' };
+
+    for (const leadingIdx of [0, 1]) {
+      const slot = localDecoder.getSlotMachineCandidatesForClause(segs, leadingIdx, 1, span);
+      expect(
+        slot.options.some(
+          (o) => o.text === 'vegewomfqahebz' || o.text === 'Vegewomfqahebz'
+        ),
+        `leading segIndex=${leadingIdx}`
+      ).toBe(false);
+    }
+
+    for (const tailIdx of [2, 3, 4]) {
+      const slot = localDecoder.getSlotMachineCandidatesForClause(segs, tailIdx, 1, span);
+      expect(slot.options[slot.centerIndex - 1]).toMatchObject({
+        text: 'qahebz',
+        detail: '整词原文',
+        startSegIndex: 2,
+        endSegIndex: 4,
+      });
+      expect(slot.options[slot.centerIndex - 2]?.text).toBe('Qahebz');
+    }
+
+    // Single-char leading "的" before multi-skip broken OOV tail (deserialization) still recovers whole token
+    const deserSegs: DecodedSegment[] = [
+      { id: 'seg-0', raw: 'de', text: '的', lang: 'zh', alternatives: ['的'], selectedIndex: 0, confidence: 0.5, uncertain: true, userLocked: false, spaceBefore: false },
+      { id: 'seg-1', raw: 's', text: 's', lang: 'raw', alternatives: ['s'], selectedIndex: 0, confidence: 0.5, uncertain: true, userLocked: false, spaceBefore: false },
+      { id: 'seg-2', raw: 'er', text: '而', lang: 'zh', alternatives: ['而'], selectedIndex: 0, confidence: 0.5, uncertain: true, userLocked: false, spaceBefore: false },
+      { id: 'seg-3', raw: 'ia', text: 'ia', lang: 'raw', alternatives: ['ia'], selectedIndex: 0, confidence: 0.5, uncertain: true, userLocked: false, spaceBefore: false },
+      { id: 'seg-4', raw: 'li', text: '理', lang: 'zh', alternatives: ['理'], selectedIndex: 0, confidence: 0.5, uncertain: true, userLocked: false, spaceBefore: false },
+      { id: 'seg-5', raw: 'za', text: '杂', lang: 'zh', alternatives: ['杂'], selectedIndex: 0, confidence: 0.5, uncertain: true, userLocked: false, spaceBefore: false },
+      { id: 'seg-6', raw: 'ti', text: '体', lang: 'zh', alternatives: ['体'], selectedIndex: 0, confidence: 0.5, uncertain: true, userLocked: false, spaceBefore: false },
+      { id: 'seg-7', raw: 'on', text: 'on', lang: 'raw', alternatives: ['on'], selectedIndex: 0, confidence: 0.5, uncertain: true, userLocked: false, spaceBefore: false },
+    ];
+    const deserSpan = { startSegIndex: 0, endSegIndex: 7, raw: 'deserialization' };
+    const deserSlot = localDecoder.getSlotMachineCandidatesForClause(deserSegs, 4, 1, deserSpan);
+    expect(deserSlot.options[deserSlot.centerIndex - 1]).toMatchObject({
+      text: 'deserialization',
+      detail: '整词原文',
+      startSegIndex: 0,
+      endSegIndex: 7,
+    });
+  });
+
+  it('v0.3.7 Finding 5: marks completed odd-length morphological words as settled/strong English while keeping dewater/defocus split', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+
+    for (const enWord of ['revalue', 'recolor', 'refocus', 'uncolor', 'misallocate']) {
+      const segs = localDecoder.decodeClause(tokenize(`${enWord} `));
+      expect(segs).toHaveLength(1);
+      expect(segs[0].lang).toBe('en');
+      expect(segs[0].text).toBe(enWord);
+      expect(segs[0].uncertain, `uncertain(${enWord})`).toBe(false);
+    }
+
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('dewater '))).text).toBe(
+      '的 water'
+    );
+    expect(renderSegmentsWithSpans(localDecoder.decodeClause(tokenize('defocus '))).text).toBe(
+      '的 focus'
+    );
+  });
+
+  it('v0.3.7 R2 Fix 1: blocksDeSplitForLowFreqTypo allows de*-prefixed typos while blocking high-freq unspaced de+<EN> slips', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+
+    const deTypoCases: Array<[string, string]> = [
+      ['destory ', 'destroy'],
+      ['fix desing ', 'fix design'],
+      ['desinged ', 'designed'],
+      ['desinger ', 'designer'],
+      ['defind ', 'defend'],
+      ['deeloped ', 'developed'],
+      ['deeloping ', 'developing'],
+      ['deermine ', 'determine'],
+      ['deserv ', 'deserve'],
+    ];
+    for (const [input, expected] of deTypoCases) {
+      expect(
+        renderSegmentsWithSpans(localDecoder.decodeClause(tokenize(input))).text,
+        `deTypo(${input})`
+      ).toBe(expected);
+    }
+
+    const deSplitCases: Array<[string, string]> = [
+      ['Python deerror ', 'Python 的 error'],
+      ['Chrome debuild ', 'Chrome 的 build'],
+      ['PR decheck ', 'PR 的 check'],
+      ['debuild ', '的 build'],
+    ];
+    for (const [input, expected] of deSplitCases) {
+      expect(
+        renderSegmentsWithSpans(localDecoder.decodeClause(tokenize(input))).text,
+        `deSplit(${input})`
+      ).toBe(expected);
+    }
+  });
+
+  it('v0.3.7 R2 Fix 2: gates longRawPenalty to unspaced de+<exactEn> without penalizing OOV English words', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+
+    const intactEnCases: Array<[string, string]> = [
+      ['langgraph ', 'langgraph'],
+      ['use langgraph ', 'use langgraph'],
+      ['zustand ', 'zustand'],
+      ['codepaths ', 'codepaths'],
+      ['datatypes ', 'datatypes'],
+      ['deploing ', 'deploing'],
+      ['authenticatn ', 'authenticatn'],
+      ['devloper', 'devloper'],
+      ['configuraton', 'configuraton'],
+      ['haproxy', 'haproxy'],
+    ];
+    for (const [input, expected] of intactEnCases) {
+      expect(
+        renderSegmentsWithSpans(localDecoder.decodeClause(tokenize(input))).text,
+        `intactEn(${input})`
+      ).toBe(expected);
+    }
+
+    const deExactCases: Array<[string, string]> = [
+      ['Python deerror ', 'Python 的 error'],
+      ['Chrome debuild ', 'Chrome 的 build'],
+      ['OpenJev deprompt ', 'OpenJev 的 prompt'],
+      ['GitHub debranch ', 'GitHub 的 branch'],
+      ['PR decheck ', 'PR 的 check'],
+      ['LLM detoken ', 'LLM 的 token'],
+      ['debuild ', '的 build'],
+      ['deprompt ', '的 prompt'],
+      ['deerror ', '的 error'],
+    ];
+    for (const [input, expected] of deExactCases) {
+      expect(
+        renderSegmentsWithSpans(localDecoder.decodeClause(tokenize(input))).text,
+        `deExact(${input})`
+      ).toBe(expected);
+    }
+  });
+
+  it('v0.3.7 R2 Fix 3: tightens isMorphologicalEnglishWord +s/+d carve-outs and lowers edit-1 threshold to 7.5', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+
+    for (const validMorph of ['deallocated', 'deserialized', 'devirtualized', 'reallocated']) {
+      expect(localDecoder.isMorphologicalEnglishWord(validMorph), validMorph).toBe(true);
+    }
+
+    for (const badTypo of [
+      'unlesss',
+      'microservicess',
+      'deallocationss',
+      'coroutiness',
+      'subcommandss',
+      'reallys',
+      'outsided',
+      'mistaked',
+    ]) {
+      expect(localDecoder.isMorphologicalEnglishWord(badTypo), badTypo).toBe(false);
+    }
+
+    const curatedTechTypos: Array<[string, string]> = [
+      ['cocurrent ', 'concurrent'],
+      ['substing ', 'substring'],
+      ['reactoring ', 'refactoring'],
+      ['autocompete ', 'autocomplete'],
+      ['unbloked ', 'unblocked'],
+      ['resilence ', 'resilience'],
+    ];
+    for (const [input, expected] of curatedTechTypos) {
+      expect(
+        renderSegmentsWithSpans(localDecoder.decodeClause(tokenize(input))).text,
+        `techTypo(${input})`
+      ).toBe(expected);
+    }
+  });
+
+  it('v0.3.7 R2 Fix 4: legal-Xiaohe branch in filterGrowthBypassedPriors only bypasses for exact >=6-char English words', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+
+    // Exact >=6-char legal-Xiaohe English words still bypass subword zh priors
+    const deletePrior: AiSpanPrior[] = [
+      { start: 0, end: 2, raw: 'de', text: '的', lang: 'zh', confidence: 0.9, pass2Verified: true },
+    ];
+    expect(
+      renderSegmentsWithSpans(
+        localDecoder.decodeClause(tokenize('delete '), { spanPriors: deletePrior })
+      ).text
+    ).toBe('delete');
+
+    // Legal-Xiaohe edit-1 typos (e.g. whlole, nameda, villta) must NOT wipe valid Pass-2 hadRightContext zh priors
+    const rightCtxPrior: AiSpanPrior[] = [
+      {
+        start: 0,
+        end: 4,
+        raw: 'name',
+        text: '那么',
+        lang: 'zh',
+        confidence: 0.95,
+        pass2Verified: true,
+        hadRightContext: true,
+      },
+    ];
+    expect(
+      renderSegmentsWithSpans(
+        localDecoder.decodeClause(tokenize('nameda '), { spanPriors: rightCtxPrior })
+      ).text
+    ).toBe('那么大');
+  });
+
+  it('v0.3.7 R2 Fix 5: offers whole-token ASCII symmetrically on all-Chinese multi-segment tokens while suppressing broken tails', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+
+    const symmetricCases: Array<[string, string[]]> = [
+      ['satori', ['zh:洒脱', 'zh:日']],
+      ['naruto', ['zh:纳入', 'zh:托']],
+      ['minato', ['zh:米娜', 'zh:托']],
+      ['womfde', ['zh:我们', 'zh:的']],
+    ];
+    for (const [token, expectedSegs] of symmetricCases) {
+      const segs = localDecoder.decodeClause(tokenize(token));
+      expect(segs.map((s) => `${s.lang}:${s.text}`), token).toEqual(expectedSegs);
+      const span = { startSegIndex: 0, endSegIndex: segs.length - 1, raw: token };
+      for (const segIdx of [0, 1]) {
+        const slot = localDecoder.getSlotMachineCandidatesForClause(segs, segIdx, 1, span);
+        expect(
+          slot.options.some((o) => o.text === token && o.detail === '整词原文'),
+          `${token} segIndex=${segIdx}`
+        ).toBe(true);
+      }
+    }
+
+    // Broken-tail vegewomfqahebz still suppresses whole-token ASCII on leading zh segments
+    const brokenSegs = localDecoder.decodeClause(tokenize('vegewomfqahebz'));
+    const brokenSpan = {
+      startSegIndex: 0,
+      endSegIndex: brokenSegs.length - 1,
+      raw: 'vegewomfqahebz',
+    };
+    for (const leadingIdx of [0, 1]) {
+      const slot = localDecoder.getSlotMachineCandidatesForClause(
+        brokenSegs,
+        leadingIdx,
+        1,
+        brokenSpan
+      );
+      expect(
+        slot.options.some(
+          (o) => o.text === 'vegewomfqahebz' || o.text === 'Vegewomfqahebz'
+        ),
+        `vegewomfqahebz segIndex=${leadingIdx}`
+      ).toBe(false);
+    }
+  });
+
+  it('v0.3.7 R3 Fix 1: bypasses non-locked incomplete-Xiaohe subword zh priors for strong English words while preserving Pass-2 hadRightContext', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+
+    const bypassCases: Array<{ word: string; expected?: string; prior: AiSpanPrior }> = [
+      {
+        word: 'focus',
+        prior: { start: 0, end: 3, raw: 'foc', text: '否', lang: 'zh', confidence: 0.9, pass2Verified: true },
+      },
+      {
+        word: 'video',
+        prior: { start: 0, end: 3, raw: 'vid', text: '微', lang: 'zh', confidence: 0.9, pass2Verified: true },
+      },
+      {
+        word: 'linux',
+        expected: 'Linux',
+        prior: { start: 0, end: 3, raw: 'lin', text: '林', lang: 'zh', confidence: 0.9, pass2Verified: true },
+      },
+      {
+        word: 'regex',
+        prior: { start: 0, end: 3, raw: 'reg', text: '热', lang: 'zh', confidence: 0.9, pass2Verified: true },
+      },
+      {
+        word: 'token',
+        prior: { start: 0, end: 3, raw: 'tok', text: '头', lang: 'zh', confidence: 0.9, pass2Verified: true },
+      },
+      {
+        word: 'revalue',
+        prior: { start: 2, end: 5, raw: 'val', text: '瓦', lang: 'zh', confidence: 0.9, pass2Verified: true },
+      },
+    ];
+    for (const { word, expected, prior } of bypassCases) {
+      expect(
+        renderSegmentsWithSpans(
+          localDecoder.decodeClause(tokenize(`${word} `), { spanPriors: [prior] })
+        ).text,
+        word
+      ).toBe(expected ?? word);
+    }
+
+    const namedaPrior: AiSpanPrior[] = [
+      {
+        start: 0,
+        end: 4,
+        raw: 'name',
+        text: '那么',
+        lang: 'zh',
+        confidence: 0.95,
+        pass2Verified: true,
+        hadRightContext: true,
+      },
+    ];
+    expect(
+      renderSegmentsWithSpans(
+        localDecoder.decodeClause(tokenize('nameda '), { spanPriors: namedaPrior })
+      ).text
+    ).toBe('那么大');
+
+    const vsgodePrior: AiSpanPrior[] = [
+      {
+        start: 0,
+        end: 4,
+        raw: 'vsgo',
+        text: '中国',
+        lang: 'zh',
+        confidence: 0.95,
+        pass2Verified: true,
+        hadRightContext: true,
+      },
+    ];
+    expect(
+      renderSegmentsWithSpans(
+        localDecoder.decodeClause(tokenize('vsgode '), { spanPriors: vsgodePrior })
+      ).text
+    ).toBe('中国的');
+  });
+
+  it('v0.3.7 R3 Fix 2: decodes curated past-tense tech words verbatim instead of stripping to base verbs', () => {
+    const localDecoder = new JointDecoder(fullLexicon);
+    for (const word of ['autocompleted', 'autosaved', 'prereleased', 'autoscaled']) {
+      expect(
+        renderSegmentsWithSpans(localDecoder.decodeClause(tokenize(`${word} `))).text,
+        word
+      ).toBe(word);
+    }
   });
 });

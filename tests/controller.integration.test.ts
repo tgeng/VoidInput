@@ -5660,4 +5660,138 @@ describe('VoidInputController end-to-end integration', () => {
       delete (globalThis as unknown as { Highlight?: unknown }).Highlight;
     }
   });
+
+  it('types deallocation and OOV misallocation interactively with simulated OpenJev de/mi priors without splitting', async () => {
+    controller.destroy();
+    document.body.innerHTML = `<input id="oov-input" type="text" />`;
+    const priorReqs: string[] = [];
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req: RescoreRequest) => {
+        priorReqs.push(req.segments.map((s) => `${s.raw}:${s.text}`).join('|'));
+        const deSeg = req.segments.find((s) => s.raw === 'de' && s.text === '的');
+        const miSeg = req.segments.find((s) => s.raw === 'mi' && (s.text === '迷' || s.text === '密'));
+        const target = deSeg ?? miSeg;
+        if (target) {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 3,
+            patches: [],
+            confirmations: [{ segmentId: target.id, text: target.text, confidence: 0.94 }],
+          };
+        }
+        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 3, patches: [] };
+      },
+    });
+    await controller.init();
+
+    const input = document.getElementById('oov-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // Simulate typing "deallo" and pausing so OpenJev confirms de=[的] prior (or mid-word prior)
+    typeString(input, 'de');
+    await new Promise((r) => setTimeout(r, 25));
+    typeString(input, 'allocation');
+    expect(input.value).toBe('deallocation');
+    expect(controller.getActiveClause()?.aiOverrides.some((o) => o.raw === 'de')).toBe(false);
+
+    fireKey(input, ' ');
+    // Simulate OOV morphological word "misallocation" with mi=[密] prior mid-word
+    typeString(input, 'mi');
+    await new Promise((r) => setTimeout(r, 25));
+    typeString(input, 'sa');
+    await new Promise((r) => setTimeout(r, 25));
+    typeString(input, 'llocation');
+    expect(input.value).toBe('deallocation misallocation');
+    expect(controller.getActiveClause()?.aiOverrides.some((o) => o.raw === 'mi')).toBe(false);
+    expect(priorReqs.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('recovers broken OOV token (deqlloc and vegedeqlloc) in 1 ArrowUp via ReselectBar and learns prefix protection into UserLexicon', () => {
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // 1. Standalone broken OOV word "deqlloc" -> Shift + 1 ArrowUp replaces whole span with "deqlloc"
+    typeString(input, 'deqlloc');
+    expect(input.value).not.toBe('deqlloc');
+
+    fireKey(input, 'Shift');
+    const bar = controller.getReselectBar();
+    expect(bar.isVisible()).toBe(true);
+    fireKey(input, 'ArrowUp');
+    expect(input.value).toBe('deqlloc');
+    fireKey(input, 'Enter');
+    expect(bar.isVisible()).toBe(false);
+    controller.flushPendingLearnings(true);
+
+    // Re-typing prefix "deqllo" and full "deqlloc" stays English cleanly via UserLexicon
+    input.value = '';
+    input.setSelectionRange(0, 0);
+    typeString(input, 'deqllo');
+    expect(input.value).toBe('deqllo');
+    fireKey(input, 'c');
+    expect(input.value).toBe('deqlloc');
+
+    // 2. Leading unspaced Chinese phrase + broken OOV tail ("vegedexyz" -> "这个的寻z" -> 1 ArrowUp -> "这个 dexyz")
+    fireKey(input, 'Enter');
+    input.value = '';
+    input.setSelectionRange(0, 0);
+    typeString(input, 'vegedexyz');
+    expect(input.value.startsWith('这个')).toBe(true);
+    expect(input.value).not.toBe('这个 dexyz');
+
+    fireKey(input, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    fireKey(input, 'ArrowUp');
+    expect(input.value).toBe('这个 dexyz');
+    fireKey(input, 'ArrowRight');
+    expect(bar.isVisible()).toBe(false);
+  });
+
+  it('types aj->an Chinese words and phrases interactively while keeping ajax/major in English', () => {
+    const input = document.getElementById('single-input') as HTMLInputElement;
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeString(input, 'ajqrfhajdaaj');
+    expect(input.value).toBe('安全方案答案');
+
+    fireKey(input, ' ');
+    typeString(input, 'ajax');
+    expect(input.value).toBe('安全方案答案 ajax');
+
+    fireKey(input, ' ');
+    typeString(input, 'major');
+    expect(input.value).toBe('安全方案答案 ajax major');
+
+    // Continuing with ajqr switches back cleanly to Chinese 安全 after English
+    fireKey(input, ' ');
+    typeString(input, 'ajqr');
+    expect(input.value).toBe('安全方案答案 ajax major 安全');
+
+    // Single syllable aj in a fresh clause decodes to Chinese and opens ReselectBar with an-series characters and raw "aj"
+    fireKey(input, 'Enter');
+    input.value = '';
+    input.setSelectionRange(0, 0);
+    typeString(input, 'aj');
+    expect(input.value).toMatch(/^[安按案]$/);
+    fireKey(input, 'Shift');
+    const bar = controller.getReselectBar();
+    expect(bar.isVisible()).toBe(true);
+    const cands = bar.getState().candidates;
+    expect(cands).toContain('aj');
+    expect(cands).toContain('按');
+    expect(cands).toContain('安');
+  });
 });

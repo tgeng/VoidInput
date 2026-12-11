@@ -3350,6 +3350,7 @@ export class VoidInputController {
               seg.lang === 'en' &&
               !seg.aiResolved &&
               (this.decoder.isExactEnglishWord(seg.raw) ||
+                this.decoder.isMorphologicalEnglishWord(seg.raw) ||
                 /[a-z][A-Z]/.test(seg.raw) ||
                 seg.text.toLowerCase() !== seg.raw.toLowerCase())
             ) {

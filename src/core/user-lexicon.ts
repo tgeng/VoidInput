@@ -1,4 +1,5 @@
 import type { UserLexiconData, UserLexiconEntryMeta } from '../shared/types';
+import { canonicalizeXiaoheSequence, isCompleteXiaoheSequence } from './xiaohe';
 
 const MAX_UNIGRAM_KEYS = 500;
 const MAX_BIGRAM_KEYS = 500;
@@ -19,6 +20,22 @@ const MIN_ACTIVE_WEIGHT = 0.15;
 
 function metaKey(rawLower: string, text: string): string {
   return `${rawLower}|${text}`;
+}
+
+function isPureCjkText(text: string): boolean {
+  return /^[\u4e00-\u9fff]+$/.test(text);
+}
+
+function normalizeUserLexiconRaw(rawLower: string, text: string): string {
+  if (
+    isPureCjkText(text) &&
+    /^[a-z]+$/.test(rawLower) &&
+    rawLower.length === [...text].length * 2 &&
+    isCompleteXiaoheSequence(rawLower)
+  ) {
+    return canonicalizeXiaoheSequence(rawLower);
+  }
+  return rawLower;
 }
 
 function normalizeContextKey(prevText?: string): string {
@@ -134,27 +151,65 @@ export class UserLexicon {
     this.meta = {};
     if (data?.unigrams) {
       for (const [k, bucket] of Object.entries(data.unigrams)) {
-        if (bucket && typeof bucket === 'object') {
-          this.unigrams[k] = { ...bucket };
+        if (!bucket || typeof bucket !== 'object') continue;
+        for (const [text, val] of Object.entries(bucket)) {
+          if (typeof val !== 'number') continue;
+          const normKey = normalizeUserLexiconRaw(k, text);
+          if (!this.unigrams[normKey]) this.unigrams[normKey] = {};
+          const prev = this.unigrams[normKey][text] ?? 0;
+          if (val > prev) {
+            this.unigrams[normKey][text] = val;
+          }
         }
       }
     }
     if (data?.bigrams) {
       for (const [k, bucket] of Object.entries(data.bigrams)) {
-        if (bucket && typeof bucket === 'object') {
-          this.bigrams[k] = { ...bucket };
+        if (!bucket || typeof bucket !== 'object') continue;
+        const sep = k.lastIndexOf('|');
+        const ctxPrefix = sep >= 0 ? k.slice(0, sep) : '';
+        const bgRaw = sep >= 0 ? k.slice(sep + 1) : k;
+        for (const [text, val] of Object.entries(bucket)) {
+          if (typeof val !== 'number') continue;
+          const normRaw = normalizeUserLexiconRaw(bgRaw, text);
+          const normBgKey = sep >= 0 ? `${ctxPrefix}|${normRaw}` : normRaw;
+          if (!this.bigrams[normBgKey]) this.bigrams[normBgKey] = {};
+          const prev = this.bigrams[normBgKey][text] ?? 0;
+          if (val > prev) {
+            this.bigrams[normBgKey][text] = val;
+          }
         }
       }
     }
     if (data?.meta) {
       for (const [mk, entry] of Object.entries(data.meta)) {
-        if (entry && typeof entry === 'object' && typeof entry.weight === 'number') {
-          this.meta[mk] = {
-            count: typeof entry.count === 'number' ? entry.count : Math.max(1, Math.round(entry.weight)),
-            weight: entry.weight,
-            lastConfirmedAt: typeof entry.lastConfirmedAt === 'number' ? entry.lastConfirmedAt : 0,
-            lastAppearedAt: typeof entry.lastAppearedAt === 'number' ? entry.lastAppearedAt : 0,
-            demotions: typeof entry.demotions === 'number' ? entry.demotions : 0,
+        if (!entry || typeof entry !== 'object' || typeof entry.weight !== 'number') continue;
+        const sep = mk.indexOf('|');
+        const rawPart = sep > 0 ? mk.slice(0, sep) : '';
+        const textPart = sep > 0 ? mk.slice(sep + 1) : '';
+        const normKey =
+          rawPart && textPart
+            ? metaKey(normalizeUserLexiconRaw(rawPart, textPart), textPart)
+            : mk;
+        const nextEntry: UserLexiconEntryMeta = {
+          count: typeof entry.count === 'number' ? entry.count : Math.max(1, Math.round(entry.weight)),
+          weight: entry.weight,
+          lastConfirmedAt: typeof entry.lastConfirmedAt === 'number' ? entry.lastConfirmedAt : 0,
+          lastAppearedAt: typeof entry.lastAppearedAt === 'number' ? entry.lastAppearedAt : 0,
+          demotions: typeof entry.demotions === 'number' ? entry.demotions : 0,
+        };
+        const existing = this.meta[normKey];
+        if (!existing || nextEntry.weight > existing.weight) {
+          this.meta[normKey] = {
+            count: existing ? Math.max(existing.count, nextEntry.count) : nextEntry.count,
+            weight: nextEntry.weight,
+            lastConfirmedAt: existing
+              ? Math.max(existing.lastConfirmedAt, nextEntry.lastConfirmedAt)
+              : nextEntry.lastConfirmedAt,
+            lastAppearedAt: existing
+              ? Math.max(existing.lastAppearedAt, nextEntry.lastAppearedAt)
+              : nextEntry.lastAppearedAt,
+            demotions: existing ? Math.min(existing.demotions, nextEntry.demotions) : nextEntry.demotions,
           };
         }
       }
@@ -190,14 +245,16 @@ export class UserLexicon {
     const rawLower = raw.trim().toLowerCase();
     const chosen = text.trim();
     if (!rawLower || !chosen) return false;
-    return this.getEffectiveWeight(rawLower, chosen) > MIN_ACTIVE_WEIGHT;
+    const normKey = normalizeUserLexiconRaw(rawLower, chosen);
+    return this.getEffectiveWeight(normKey, chosen) > MIN_ACTIVE_WEIGHT;
   }
 
   getEntryMeta(raw: string, text: string): UserLexiconEntryMeta | null {
     const rawLower = raw.trim().toLowerCase();
     const chosen = text.trim();
     if (!rawLower || !chosen) return null;
-    const entry = this.meta[metaKey(rawLower, chosen)];
+    const normKey = normalizeUserLexiconRaw(rawLower, chosen);
+    const entry = this.meta[metaKey(normKey, chosen)];
     return entry ? { ...entry } : null;
   }
 
@@ -212,7 +269,8 @@ export class UserLexicon {
     const chosen = text.trim();
     if (!rawLower || !chosen) return;
 
-    const mk = metaKey(rawLower, chosen);
+    const normKey = normalizeUserLexiconRaw(rawLower, chosen);
+    const mk = metaKey(normKey, chosen);
     const prevMeta = this.meta[mk];
     const nextCount = (prevMeta?.count ?? 0) + 1;
     const nextWeight = Math.min(20, (prevMeta ? Math.max(0, prevMeta.weight) : 0) + 1.0);
@@ -225,7 +283,7 @@ export class UserLexicon {
       demotions: prevMeta?.demotions ?? 0,
     };
 
-    setNestedWeight(this.unigrams, rawLower, chosen, nextWeight, (k, trimmedText) => {
+    setNestedWeight(this.unigrams, normKey, chosen, nextWeight, (k, trimmedText) => {
       delete this.meta[metaKey(k, trimmedText)];
     });
     pruneRecord(this.unigrams, MAX_UNIGRAM_KEYS, (k, bucket) => {
@@ -236,7 +294,7 @@ export class UserLexicon {
 
     const ctxKey = normalizeContextKey(prevText);
     if (ctxKey) {
-      adjustNestedCount(this.bigrams, `${ctxKey}|${rawLower}`, chosen, 1);
+      adjustNestedCount(this.bigrams, `${ctxKey}|${normKey}`, chosen, 1);
       pruneRecord(this.bigrams, MAX_BIGRAM_KEYS);
     }
 
@@ -252,26 +310,27 @@ export class UserLexicon {
     const chosen = text.trim();
     if (!rawLower || !chosen) return;
 
-    const mk = metaKey(rawLower, chosen);
+    const normKey = normalizeUserLexiconRaw(rawLower, chosen);
+    const mk = metaKey(normKey, chosen);
     const entry = this.meta[mk];
     if (entry) {
       const nextCount = Math.max(0, entry.count - 1);
       const nextWeight = Math.max(0, Math.round((entry.weight - 1.0) * 100) / 100);
       if (nextCount <= 0 || nextWeight <= MIN_ACTIVE_WEIGHT) {
         delete this.meta[mk];
-        setNestedWeight(this.unigrams, rawLower, chosen, 0);
+        setNestedWeight(this.unigrams, normKey, chosen, 0);
       } else {
         entry.count = nextCount;
         entry.weight = nextWeight;
-        setNestedWeight(this.unigrams, rawLower, chosen, nextWeight);
+        setNestedWeight(this.unigrams, normKey, chosen, nextWeight);
       }
-    } else if (this.unigrams[rawLower]?.[chosen]) {
-      adjustNestedCount(this.unigrams, rawLower, chosen, -1);
+    } else if (this.unigrams[normKey]?.[chosen]) {
+      adjustNestedCount(this.unigrams, normKey, chosen, -1);
     }
 
     const ctxKey = normalizeContextKey(prevText);
     if (ctxKey) {
-      adjustNestedCount(this.bigrams, `${ctxKey}|${rawLower}`, chosen, -1);
+      adjustNestedCount(this.bigrams, `${ctxKey}|${normKey}`, chosen, -1);
     }
 
     this.updatedAt = Date.now();
@@ -286,13 +345,14 @@ export class UserLexicon {
     const chosen = text.trim();
     if (!rawLower || !chosen) return;
 
-    const mk = metaKey(rawLower, chosen);
+    const normKey = normalizeUserLexiconRaw(rawLower, chosen);
+    const mk = metaKey(normKey, chosen);
     const existing = this.meta[mk];
     if (existing && existing.weight > MIN_ACTIVE_WEIGHT) {
       existing.lastAppearedAt = now;
       return;
     }
-    const legacyVal = this.unigrams[rawLower]?.[chosen];
+    const legacyVal = this.unigrams[normKey]?.[chosen];
     if (legacyVal && legacyVal > MIN_ACTIVE_WEIGHT) {
       this.meta[mk] = {
         count: Math.max(1, Math.round(legacyVal)),
@@ -322,10 +382,11 @@ export class UserLexicon {
     const rejected = rejectedText.trim();
     if (!rawLower || !rejected) return false;
 
-    const mk = metaKey(rawLower, rejected);
+    const normKey = normalizeUserLexiconRaw(rawLower, rejected);
+    const mk = metaKey(normKey, rejected);
     let entry = this.meta[mk];
     if (!entry) {
-      const legacyVal = this.unigrams[rawLower]?.[rejected];
+      const legacyVal = this.unigrams[normKey]?.[rejected];
       if (!legacyVal || legacyVal <= MIN_ACTIVE_WEIGHT) return false;
       entry = {
         count: Math.max(1, Math.round(legacyVal)),
@@ -361,15 +422,15 @@ export class UserLexicon {
 
     if (entry.weight <= MIN_ACTIVE_WEIGHT) {
       delete this.meta[mk];
-      setNestedWeight(this.unigrams, rawLower, rejected, 0);
+      setNestedWeight(this.unigrams, normKey, rejected, 0);
     } else {
-      setNestedWeight(this.unigrams, rawLower, rejected, entry.weight);
+      setNestedWeight(this.unigrams, normKey, rejected, entry.weight);
     }
 
     // Also demote matching contextual bigram if present
     const ctxKey = normalizeContextKey(prevText);
     if (ctxKey) {
-      const bgKey = `${ctxKey}|${rawLower}`;
+      const bgKey = `${ctxKey}|${normKey}`;
       const prevBg = this.bigrams[bgKey]?.[rejected];
       if (prevBg && prevBg > 0) {
         const nextBg = entry.weight <= MIN_ACTIVE_WEIGHT ? 0 : Math.max(0, prevBg * 0.4 - 0.5);
@@ -395,14 +456,16 @@ export class UserLexicon {
     const chosen = chosenText.trim();
     if (!rawLower || !chosen) return [];
 
-    const bucket = this.unigrams[rawLower];
+    const normKey = normalizeUserLexiconRaw(rawLower, chosen);
+    const bucket = this.unigrams[normKey];
     if (!bucket) return [];
 
     const demoted: string[] = [];
     for (const candidate of Object.keys(bucket)) {
       if (candidate === chosen) continue;
+      if (normKey !== rawLower && !isPureCjkText(candidate)) continue;
       if (
-        this.demoteIfLowCountAndRecent(rawLower, candidate, prevText, {
+        this.demoteIfLowCountAndRecent(normKey, candidate, prevText, {
           appearedInSameClause: false,
           now,
         })
@@ -414,7 +477,8 @@ export class UserLexicon {
   }
 
   getUnigramBoost(rawLower: string, text: string): number {
-    const weight = this.getEffectiveWeight(rawLower, text);
+    const normKey = normalizeUserLexiconRaw(rawLower, text);
+    const weight = this.getEffectiveWeight(normKey, text);
     if (weight <= MIN_ACTIVE_WEIGHT) return 0;
     if (weight < 1) {
       return Math.round(weight * 1.8 * 1000) / 1000;
@@ -425,7 +489,8 @@ export class UserLexicon {
   getBigramBoost(prevText: string, rawLower: string, text: string): number {
     if (!prevText) return 0;
     const ctxKey = normalizeContextKey(prevText);
-    const count = this.bigrams[`${ctxKey}|${rawLower}`]?.[text];
+    const normKey = normalizeUserLexiconRaw(rawLower, text);
+    const count = this.bigrams[`${ctxKey}|${normKey}`]?.[text];
     if (!count || count <= MIN_ACTIVE_WEIGHT) return 0;
     if (count < 1) {
       return Math.round(count * 1.9 * 1000) / 1000;
@@ -434,12 +499,56 @@ export class UserLexicon {
   }
 
   getLearnedCandidates(rawLower: string): Array<{ text: string; count: number }> {
-    const bucket = this.unigrams[rawLower];
-    if (!bucket) return [];
-    return Object.entries(bucket)
-      .map(([text]) => ({ text, count: this.getEffectiveWeight(rawLower, text) }))
-      .filter((item) => item.count > MIN_ACTIVE_WEIGHT)
+    const out = new Map<string, number>();
+    const addBucket = (key: string, cjkOnly: boolean): void => {
+      const bucket = this.unigrams[key];
+      if (!bucket) return;
+      for (const text of Object.keys(bucket)) {
+        if (cjkOnly && !isPureCjkText(text)) continue;
+        const count = this.getEffectiveWeight(key, text);
+        if (count > MIN_ACTIVE_WEIGHT) {
+          const prev = out.get(text) ?? 0;
+          if (count > prev) {
+            out.set(text, count);
+          }
+        }
+      }
+    };
+    addBucket(rawLower, false);
+    if (/^[a-z]+$/.test(rawLower) && isCompleteXiaoheSequence(rawLower)) {
+      const canon = canonicalizeXiaoheSequence(rawLower);
+      if (canon !== rawLower) {
+        addBucket(canon, true);
+      }
+    }
+    return Array.from(out.entries())
+      .map(([text, count]) => ({ text, count }))
       .sort((a, b) => b.count - a.count);
+  }
+
+  hasEnglishPrefix(lowerPrefix: string): boolean {
+    const prefix = lowerPrefix.trim().toLowerCase();
+    if (!prefix || !/^[a-z]+$/.test(prefix)) return false;
+    for (const [rawKey, bucket] of Object.entries(this.unigrams)) {
+      if (rawKey.length < 3 || !/^[a-z]+$/.test(rawKey) || !rawKey.startsWith(prefix)) {
+        continue;
+      }
+      let bestEn = 0;
+      let bestZh = 0;
+      for (const text of Object.keys(bucket)) {
+        const w = this.getEffectiveWeight(rawKey, text);
+        if (w <= MIN_ACTIVE_WEIGHT) continue;
+        if (/[\u4e00-\u9fff]/.test(text)) {
+          if (w > bestZh) bestZh = w;
+        } else if (/^[A-Za-z0-9_.'/-]+$/.test(text)) {
+          if (w > bestEn) bestEn = w;
+        }
+      }
+      if (bestEn > 0 && bestEn > bestZh) {
+        return true;
+      }
+    }
+    return false;
   }
 
   getMaxLearnedKeyLength(): number {

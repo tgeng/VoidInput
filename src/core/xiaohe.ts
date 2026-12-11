@@ -47,6 +47,7 @@ export const XIAOHE_ZERO_INITIAL_TO_PINYIN: Record<string, string> = {
   aa: 'a',
   ai: 'ai',
   an: 'an',
+  aj: 'an',
   ah: 'ang',
   ao: 'ao',
   ee: 'e',
@@ -56,6 +57,11 @@ export const XIAOHE_ZERO_INITIAL_TO_PINYIN: Record<string, string> = {
   er: 'er',
   oo: 'o',
   ou: 'ou',
+};
+
+/** Optional zero-initial keystroke aliases mapped to their canonical 2-key Xiaohe code. */
+export const XIAOHE_ZERO_INITIAL_ALIASES: Record<string, string> = {
+  aj: 'an',
 };
 
 const PINYIN_ZERO_TO_XIAOHE: Record<string, string> = {
@@ -173,6 +179,29 @@ export const VALID_XIAOHE_CODES = new Set(Object.keys(XIAOHE_TO_PINYIN_MAP));
 /** Check whether a 2-letter lowercase string is a valid Xiaohe Shuangpin syllable. */
 export function isValidXiaoheCode(code: string): boolean {
   return code.length === 2 && VALID_XIAOHE_CODES.has(code);
+}
+
+/** Canonicalize a 2-letter lowercase Xiaohe syllable alias (e.g. "aj" -> "an"). */
+export function canonicalizeXiaoheCode(code: string): string {
+  return XIAOHE_ZERO_INITIAL_ALIASES[code] ?? code;
+}
+
+/**
+ * Canonicalize 2-key aligned zero-initial aliases inside a lowercase Xiaohe sequence
+ * (e.g. "ajqr" -> "anqr", "fhaj" -> "fhan"), leaving any trailing odd key untouched.
+ */
+export function canonicalizeXiaoheSequence(seq: string): string {
+  if (!seq.includes('aj')) return seq;
+  let out = '';
+  let i = 0;
+  for (; i + 2 <= seq.length; i += 2) {
+    const pair = seq.slice(i, i + 2);
+    out += XIAOHE_ZERO_INITIAL_ALIASES[pair] ?? pair;
+  }
+  if (i < seq.length) {
+    out += seq.slice(i);
+  }
+  return out;
 }
 
 /**
