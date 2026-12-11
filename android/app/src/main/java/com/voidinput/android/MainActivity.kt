@@ -68,7 +68,10 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(
+    ExperimentalMaterial3Api::class,
+    androidx.compose.foundation.layout.ExperimentalLayoutApi::class,
+)
 @Composable
 private fun VoidInputSetupScreen(
     prefs: VoidInputPrefs,
@@ -166,34 +169,33 @@ private fun VoidInputSetupScreen(
                 }
             }
 
-            // Input scheme foundation (Xiaohe now, Quanpin & more schemes coming next)
+            // Input scheme selector (all 7 mainstream Shuangpin schemes live in v0.5.0!)
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        "输入方案",
+                        "双拼方案（7 套全支持 · 通用词库）",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(
-                            selected = settings.inputScheme == "xiaohe",
-                            onClick = { updateSettings(settings.copy(inputScheme = "xiaohe")) },
-                            label = { Text("小鹤双拼") },
-                        )
+                    androidx.compose.foundation.layout.FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        ShuangpinSchemeOption.entries.forEach { scheme ->
+                            FilterChip(
+                                selected = settings.inputScheme == scheme.id,
+                                onClick = { updateSettings(settings.copy(inputScheme = scheme.id)) },
+                                label = { Text(scheme.displayName) },
+                            )
+                        }
                         FilterChip(
                             selected = false,
                             onClick = {},
                             enabled = false,
                             label = { Text("全拼（即将推出）") },
-                        )
-                        FilterChip(
-                            selected = false,
-                            onClick = {},
-                            enabled = false,
-                            label = { Text("自然码（即将推出）") },
                         )
                     }
                 }
@@ -226,7 +228,7 @@ private fun VoidInputSetupScreen(
                     }
 
                     SettingSwitchRow(
-                        title = "键帽显示小鹤韵母提示",
+                        title = "键帽显示双拼键位提示",
                         checked = settings.showXiaoheHints,
                         onCheckedChange = { updateSettings(settings.copy(showXiaoheHints = it)) },
                     )

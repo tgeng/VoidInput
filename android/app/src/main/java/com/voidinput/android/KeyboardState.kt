@@ -32,6 +32,35 @@ data class ReselectCandidateUi(
     val priority: Float = 1f,
 )
 
+enum class ShuangpinSchemeOption(
+    val id: String,
+    val displayName: String,
+    val shortName: String,
+    val usesSemicolon: Boolean = false,
+) {
+    XIAOHE("xiaohe", "小鹤双拼", "小鹤"),
+    ZRM("zrm", "自然码", "自然"),
+    MICROSOFT("microsoft", "微软双拼", "微软", usesSemicolon = true),
+    SOGOU("sogou", "搜狗双拼", "搜狗", usesSemicolon = true),
+    ABC("abc", "智能ABC", "ABC"),
+    ZIGUANG("ziguang", "紫光双拼", "紫光", usesSemicolon = true),
+    JIAJIA("jiajia", "拼音加加", "加加");
+
+    companion object {
+        fun fromId(raw: String?): ShuangpinSchemeOption =
+            entries.firstOrNull { it.id == raw } ?: XIAOHE
+    }
+}
+
+val DEFAULT_XIAOHE_HINTS: Map<String, String> = mapOf(
+    "q" to "iu", "w" to "ei", "e" to "e", "r" to "uan", "t" to "ue",
+    "y" to "un", "u" to "sh", "i" to "ch", "o" to "uo", "p" to "ie",
+    "a" to "a", "s" to "ong", "d" to "ai", "f" to "en", "g" to "eng",
+    "h" to "ang", "j" to "an", "k" to "ing", "l" to "iang",
+    "z" to "ou", "x" to "ia/ua", "c" to "ao", "v" to "zh/ui", "b" to "in",
+    "n" to "iao", "m" to "ian",
+)
+
 data class KeyboardUiState(
     val mode: ActivationMode = ActivationMode.ACTIVE,
     val layer: KeyboardLayer = KeyboardLayer.ALPHA,
@@ -48,6 +77,9 @@ data class KeyboardUiState(
     val honeycombAnchorY: Float? = null,
     val enterAction: EnterAction = EnterAction.NEWLINE,
     val showXiaoheHints: Boolean = true,
+    val schemeShortName: String = "小鹤",
+    val usesSemicolon: Boolean = false,
+    val keyHints: Map<String, String> = DEFAULT_XIAOHE_HINTS,
     val splitMode: SplitKeyboardMode = SplitKeyboardMode.AUTO,
     val engineReady: Boolean = false,
     val openjevConnected: Boolean = false,

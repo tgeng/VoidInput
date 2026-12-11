@@ -295,8 +295,8 @@ fun VoidInputKeyboardView(
     val keyHeight = if (isSplit) 48.dp else 50.dp
     val centerGap = if (isSplit) 56.dp else 0.dp
 
-    // Clear stale key geometry when switching between Compact & Split layouts (fold/unfold!)
-    LaunchedEffect(isSplit, config.screenWidthDp) {
+    // Clear stale key geometry when switching between Compact/Split or 9/10-key Row 2 (';' schemes)
+    LaunchedEffect(isSplit, config.screenWidthDp, state.usesSemicolon, state.mode) {
         spatialModel.clearGeometries()
     }
 
@@ -421,25 +421,33 @@ fun VoidInputKeyboardView(
                             palette = palette,
                             shiftActive = state.shiftOnce,
                             showHints = state.showXiaoheHints && state.mode == ActivationMode.ACTIVE,
+                            keyHints = state.keyHints,
                             pressedKeys = pressedSet,
                             padRootPos = alphaPadRootPos,
                             spatialModel = spatialModel,
                         )
 
-                        // Row 2: A S D F G | H J K L
+                        // Row 2: A S D F G | H J K L (plus ';' = ing for Microsoft / Sogou / Ziguang!)
+                        val showSemicolonKey = state.usesSemicolon && state.mode == ActivationMode.ACTIVE
+                        val row2Right = if (showSemicolonKey) {
+                            ALPHA_ROW_2.subList(5, 9) + ";"
+                        } else {
+                            ALPHA_ROW_2.subList(5, 9)
+                        }
                         SpatialKeyRow(
                             leftKeys = ALPHA_ROW_2.subList(0, 5),
-                            rightKeys = ALPHA_ROW_2.subList(5, 9),
+                            rightKeys = row2Right,
                             isSplit = isSplit,
                             centerGap = centerGap,
                             keyHeight = keyHeight,
                             palette = palette,
                             shiftActive = state.shiftOnce,
                             showHints = state.showXiaoheHints && state.mode == ActivationMode.ACTIVE,
+                            keyHints = state.keyHints,
                             pressedKeys = pressedSet,
                             padRootPos = alphaPadRootPos,
                             spatialModel = spatialModel,
-                            sideInset = if (isSplit) 0.dp else 12.dp,
+                            sideInset = if (isSplit || showSemicolonKey) 0.dp else 12.dp,
                         )
 
                         // Row 3: Shift + Z X C V | B N M + Backspace
@@ -467,7 +475,7 @@ fun VoidInputKeyboardView(
                                     rawKey = raw,
                                     letter = if (state.shiftOnce) raw.uppercase() else raw,
                                     hint = if (state.showXiaoheHints && state.mode == ActivationMode.ACTIVE) {
-                                        XIAOHE_HINTS[raw]
+                                        state.keyHints[raw]
                                     } else {
                                         null
                                     },
@@ -489,7 +497,7 @@ fun VoidInputKeyboardView(
                                     rawKey = raw,
                                     letter = if (state.shiftOnce) raw.uppercase() else raw,
                                     hint = if (state.showXiaoheHints && state.mode == ActivationMode.ACTIVE) {
-                                        XIAOHE_HINTS[raw]
+                                        state.keyHints[raw]
                                     } else {
                                         null
                                     },
@@ -871,7 +879,7 @@ private fun WhisperStripWithHoneycombTrigger(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 val badge = when (state.mode) {
-                    ActivationMode.ACTIVE -> if (state.engineReady) "忘 · 空间小鹤" else "忘 · 加载中"
+                    ActivationMode.ACTIVE -> if (state.engineReady) "忘 · ${state.schemeShortName}" else "忘 · 加载中"
                     ActivationMode.INACTIVE -> "EN 直出"
                     ActivationMode.BYPASSED -> "🔒 EN 安全旁路"
                 }
@@ -934,6 +942,7 @@ private fun SpatialKeyRow(
     palette: KeyboardPalette,
     shiftActive: Boolean,
     showHints: Boolean,
+    keyHints: Map<String, String>,
     pressedKeys: Set<String>,
     padRootPos: Offset,
     spatialModel: SpatialTouchModel,
@@ -950,7 +959,7 @@ private fun SpatialKeyRow(
             SpatialLetterKey(
                 rawKey = raw,
                 letter = if (shiftActive) raw.uppercase() else raw,
-                hint = if (showHints) XIAOHE_HINTS[raw] else null,
+                hint = if (showHints) keyHints[raw] else null,
                 pressed = raw in pressedKeys,
                 height = keyHeight,
                 palette = palette,
@@ -966,7 +975,7 @@ private fun SpatialKeyRow(
             SpatialLetterKey(
                 rawKey = raw,
                 letter = if (shiftActive) raw.uppercase() else raw,
-                hint = if (showHints) XIAOHE_HINTS[raw] else null,
+                hint = if (showHints) keyHints[raw] else null,
                 pressed = raw in pressedKeys,
                 height = keyHeight,
                 palette = palette,

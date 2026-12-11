@@ -3,11 +3,12 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pinyin, polyphonic, convert } from 'pinyin-pro';
-import {
-  pinyinSyllableToXiaohe,
-  pinyinListToXiaohe,
-  VALID_XIAOHE_CODES,
-} from '../src/core/xiaohe.ts';
+import { getShuangpinAdapter } from '../src/core/shuangpin.ts';
+
+const XIAOHE_ADAPTER = getShuangpinAdapter('xiaohe');
+const pinyinSyllableToXiaohe = (s) => XIAOHE_ADAPTER.pinyinToCode(s);
+const pinyinListToXiaohe = (list) => XIAOHE_ADAPTER.pinyinListToCode(list);
+const VALID_XIAOHE_CODES = XIAOHE_ADAPTER.validCodes;
 
 const require = createRequire(import.meta.url);
 const __dirname = dirname(fileURLToPath(import.meta.url));

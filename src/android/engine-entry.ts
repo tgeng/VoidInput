@@ -14,7 +14,11 @@ import {
   decodeClauseWithSpatialModel,
   type TouchKeyDistribution,
 } from '../core/spatial-decoder';
-import { isShuangpinSchemeId, type ShuangpinSchemeId } from '../core/shuangpin';
+import {
+  isShuangpinSchemeId,
+  SHUANGPIN_SCHEMES,
+  type ShuangpinSchemeId,
+} from '../core/shuangpin';
 import { UserLexicon } from '../core/user-lexicon';
 import {
   CHINESE_PUNCTUATION_MAP,
@@ -946,6 +950,17 @@ const rpc = {
   updateSettings(settingsJson: string): string {
     engine.updateSettings(JSON.parse(settingsJson) as Partial<AndroidEngineSettings>);
     return JSON.stringify({ ok: true });
+  },
+  getSchemeMeta(schemeId?: string): string {
+    const resolved = resolveAndroidScheme(schemeId as AndroidEngineSettings['inputScheme'] | undefined);
+    const spec = SHUANGPIN_SCHEMES[resolved];
+    return JSON.stringify({
+      id: spec.id,
+      name: spec.name,
+      shortName: spec.shortName,
+      usesSemicolon: spec.usesSemicolon,
+      keyHints: spec.keyHints,
+    });
   },
   exportUserLexicon(): string {
     return JSON.stringify(engine.exportUserLexicon());

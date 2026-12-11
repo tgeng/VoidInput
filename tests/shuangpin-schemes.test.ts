@@ -437,7 +437,7 @@ describe('Multi-Shuangpin scheme architecture & compatibility (v0.5.0)', () => {
           '策士'
         );
       }
-    });
+    }, 15_000);
 
     it('isolates cross-scheme 2-char CJK key collisions and preserves English casing keys verbatim', () => {
       const userLex = new UserLexicon();

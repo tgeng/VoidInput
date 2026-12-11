@@ -91,15 +91,24 @@ class VoidInputImeService :
             compactJson = prefs.loadSpatialOffsetsJson(isSplit = false),
             splitJson = prefs.loadSpatialOffsetsJson(isSplit = true),
         )
+        val initialScheme = ShuangpinSchemeOption.fromId(settings.inputScheme)
         uiState = uiState.copy(
             showXiaoheHints = settings.showXiaoheHints,
+            schemeShortName = initialScheme.shortName,
+            usesSemicolon = initialScheme.usesSemicolon,
             splitMode = settings.splitMode,
         )
 
         engine = VoidInputEngineBridge(this)
         serviceScope.launch {
             engine.initialize(prefs.loadUserLexiconJson(), settings)
-            uiState = uiState.copy(engineReady = true)
+            val meta = engine.getSchemeMeta(settings.inputScheme)
+            uiState = uiState.copy(
+                engineReady = true,
+                schemeShortName = meta?.shortName ?: uiState.schemeShortName,
+                usesSemicolon = meta?.usesSemicolon ?: uiState.usesSemicolon,
+                keyHints = meta?.keyHints?.takeIf { it.isNotEmpty() } ?: uiState.keyHints,
+            )
             refreshOpenJevHealth()
         }
     }
@@ -192,6 +201,7 @@ class VoidInputImeService :
         } ?: EnterAction.NEWLINE
 
         rescoreJob?.cancel()
+        val schemeOpt = ShuangpinSchemeOption.fromId(settings.inputScheme)
         uiState = uiState.copy(
             mode = mode,
             layer = KeyboardLayer.ALPHA,
@@ -208,6 +218,8 @@ class VoidInputImeService :
             honeycombAnchorY = null,
             enterAction = enterAction,
             showXiaoheHints = settings.showXiaoheHints,
+            schemeShortName = schemeOpt.shortName,
+            usesSemicolon = schemeOpt.usesSemicolon,
             splitMode = settings.splitMode,
         )
 
@@ -215,6 +227,14 @@ class VoidInputImeService :
             if (engine.isInitialized) {
                 engine.updateSettings(settings)
                 engine.reset()
+                val meta = engine.getSchemeMeta(settings.inputScheme)
+                if (meta != null) {
+                    uiState = uiState.copy(
+                        schemeShortName = meta.shortName,
+                        usesSemicolon = meta.usesSemicolon,
+                        keyHints = meta.keyHints.takeIf { it.isNotEmpty() } ?: uiState.keyHints,
+                    )
+                }
             }
             refreshOpenJevHealth()
         }

@@ -30,6 +30,14 @@ data class OpenJevPendingRequest(
     val bodyJson: String,
 )
 
+data class SchemeMeta(
+    val id: String,
+    val name: String,
+    val shortName: String,
+    val usesSemicolon: Boolean,
+    val keyHints: Map<String, String>,
+)
+
 /**
  * Thread-safe bridge hosting VoidInput's exact TypeScript `JointDecoder` + `SpatialTouchDecoder`
  * + `UserLexicon` bundle (`assets/voidinput-core.js`) inside an in-process QuickJS runtime.
@@ -86,6 +94,28 @@ class VoidInputEngineBridge(private val context: Context) {
             put("inputScheme", settings.inputScheme)
         }.toString()
         qjs.evaluate<String>("VoidInputEngine.updateSettings(${JSONObject.quote(json)})")
+    }
+
+    suspend fun getSchemeMeta(schemeId: String): SchemeMeta? = withContext(jsDispatcher) {
+        val qjs = quickJs ?: return@withContext null
+        val raw = qjs.evaluate<String>("VoidInputEngine.getSchemeMeta(${JSONObject.quote(schemeId)})")
+        val obj = JSONObject(raw)
+        val hintsObj = obj.optJSONObject("keyHints")
+        val hints = HashMap<String, String>(32)
+        if (hintsObj != null) {
+            val keys = hintsObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                hints[k] = hintsObj.optString(k, "")
+            }
+        }
+        SchemeMeta(
+            id = obj.optString("id", "xiaohe"),
+            name = obj.optString("name", "小鹤双拼"),
+            shortName = obj.optString("shortName", "小鹤"),
+            usesSemicolon = obj.optBoolean("usesSemicolon", false),
+            keyHints = hints,
+        )
     }
 
     suspend fun onLetter(

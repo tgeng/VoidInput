@@ -129,10 +129,13 @@ jobs:
           cat <<EOF > release-notes.md
           最新 \`main\` 分支自动构建产物（commit \`${SHORT_SHA}\`：${COMMIT_MSG}）。
 
-          ### 📱 Android 安装步骤（直接手机下载，无需电脑）
-          1. 在手机浏览器打开本页，直接下载下方 **\`VoidInput-android.apk\`** 并点击安装。
-          2. 打开 **忘筌 · VoidInput** App，按首页 2 步引导启用并切换到「忘筌输入法」。
-          3. 折叠屏（如 Pixel Fold）展开内屏自动切换分体键盘，可在设置中调整布局或选填 OpenJev 服务地址。
+          ### 📱 Android 安装步骤
+          - **方式 A（个人手机直接装，无需电脑）**：在手机浏览器下载下方 **\`VoidInput-android.apk\`** 并点击安装。
+          - **方式 B（公司 MDM 管理设备 / 开发者工具安装）**：在电脑下载下方 **\`VoidInput-android.apk\`** 后运行：
+            \`\`\`bash
+            adb install -r VoidInput-android.apk
+            \`\`\`
+          - 安装完成后打开 **忘筌 · VoidInput** App，按首页 2 步引导启用并切换到「忘筌输入法」（支持 7 套双拼方案、2D 高斯空间容错、蜂巢聚拢选词与折叠屏自动分体键盘）。
 
           ### 💻 Chrome 扩展安装 / 升级步骤（无需 Node.js 与手动构建）
           1. 下载下方 **\`VoidInput-chrome-dist.zip\`** 并解压到一个固定文件夹（如 \`~/VoidInput-dist\`，升级时直接覆盖解压）。
