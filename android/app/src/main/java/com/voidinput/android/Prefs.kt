@@ -72,6 +72,15 @@ class VoidInputPrefs(context: Context) {
         prefs.edit().putString(KEY_USER_LEXICON, json).apply()
     }
 
+    fun loadSpatialOffsetsJson(isSplit: Boolean): String? =
+        prefs.getString(if (isSplit) KEY_SPATIAL_SPLIT else KEY_SPATIAL_COMPACT, null)
+
+    fun saveSpatialOffsetsJson(isSplit: Boolean, json: String) {
+        prefs.edit()
+            .putString(if (isSplit) KEY_SPATIAL_SPLIT else KEY_SPATIAL_COMPACT, json)
+            .apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "voidinput_android_prefs"
         private const val KEY_XIAOHE_HINTS = "show_xiaohe_hints"
@@ -83,6 +92,8 @@ class VoidInputPrefs(context: Context) {
         private const val KEY_OPENJEV_MODEL = "openjev_model"
         private const val KEY_INPUT_SCHEME = "input_scheme"
         private const val KEY_USER_LEXICON = "user_lexicon_json"
+        private const val KEY_SPATIAL_COMPACT = "spatial_offsets_compact_json"
+        private const val KEY_SPATIAL_SPLIT = "spatial_offsets_split_json"
         private const val APP_STATE_PREFIX = "app_active_"
     }
 }

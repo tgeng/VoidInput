@@ -158,8 +158,8 @@ private fun VoidInputSetupScreen(
                     OutlinedTextField(
                         value = sandboxText,
                         onValueChange = { sandboxText = it },
-                        label = { Text("点此试试小鹤混输（如 womfysreact）") },
-                        placeholder = { Text("空格滑动移光标 · 轻点「选词」或 Shift 换同音字") },
+                        label = { Text("点此试试空间容错混输（如故意按偏 womd / reavt）") },
+                        placeholder = { Text("按住顶部字符拖动松手蜂巢选字 · 或点击再点击 · 空格滑动移光标") },
                         minLines = 3,
                         modifier = Modifier.fillMaxWidth(),
                     )

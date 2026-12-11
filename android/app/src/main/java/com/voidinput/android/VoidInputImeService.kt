@@ -1,13 +1,16 @@
 package com.voidinput.android
 
 import android.content.Intent
+import android.graphics.Rect
 import android.inputmethodservice.InputMethodService
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.UnderlineSpan
 import android.view.KeyEvent
 import android.view.View
+import android.view.inputmethod.CursorAnchorInfo
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -31,6 +34,12 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+private data class RecordedSpatialTap(
+    val padX: Float,
+    val padY: Float,
+    val isSplit: Boolean,
+)
+
 class VoidInputImeService :
     InputMethodService(),
     LifecycleOwner,
@@ -49,12 +58,24 @@ class VoidInputImeService :
 
     private lateinit var prefs: VoidInputPrefs
     private lateinit var engine: VoidInputEngineBridge
+    private val spatialModel = SpatialTouchModel()
     private val openJevClient = OpenJevClient()
 
     private var settings = VoidInputAndroidSettings()
     private var currentPackageName: String? = null
     private var currentEditorInfo: EditorInfo? = null
     private var rescoreJob: Job? = null
+
+    /** Measured height of the docked keyboard panel so `onComputeInsets` keeps top area 100% click-through */
+    private var measuredKeyboardHeightPx: Int = 0
+
+    /** Live on-screen caret coordinates reported by host app via `CursorAnchorInfo` */
+    private var cursorScreenX: Float? = null
+    private var cursorScreenY: Float? = null
+
+    /** Recent touch coordinates for online EMA spatial personalization */
+    private val recentWordTaps = ArrayList<RecordedSpatialTap>(16)
+    private var lastResolvedRaw: String? = null
 
     private var uiState by mutableStateOf(KeyboardUiState())
 
@@ -66,6 +87,10 @@ class VoidInputImeService :
 
         prefs = VoidInputPrefs(this)
         settings = prefs.loadSettings()
+        spatialModel.loadPersonalOffsets(
+            compactJson = prefs.loadSpatialOffsetsJson(isSplit = false),
+            splitJson = prefs.loadSpatialOffsetsJson(isSplit = true),
+        )
         uiState = uiState.copy(
             showXiaoheHints = settings.showXiaoheHints,
             splitMode = settings.splitMode,
@@ -93,8 +118,9 @@ class VoidInputImeService :
             setViewTreeViewModelStoreOwner(this@VoidInputImeService)
             setViewTreeSavedStateRegistryOwner(this@VoidInputImeService)
             setContent {
-                VoidInputKeyboardView(
+                VoidInputImeRootView(
                     state = uiState,
+                    spatialModel = spatialModel,
                     hapticEnabled = settings.hapticEnabled,
                     callbacks = keyboardCallbacks,
                 )
@@ -102,12 +128,55 @@ class VoidInputImeService :
         }
     }
 
+    /**
+     * Critical IME insets contract:
+     * - Host apps only resize for `measuredKeyboardHeightPx` (`contentTopInsets`), NEVER for the transparent overlay space.
+     * - When Honeycomb is CLOSED: `TOUCHABLE_INSETS_CONTENT` makes everything above the keyboard 100% click-through!
+     * - When Honeycomb is OPEN: `TOUCHABLE_INSETS_FRAME` allows full-screen touch/drag directly on the floating Honeycomb!
+     */
+    override fun onComputeInsets(outInsets: Insets) {
+        super.onComputeInsets(outInsets)
+        val decorHeight = window?.window?.decorView?.height ?: 0
+        if (decorHeight <= 0 || measuredKeyboardHeightPx <= 0) {
+            return
+        }
+        val keyboardTop = (decorHeight - measuredKeyboardHeightPx).coerceAtLeast(0)
+        outInsets.contentTopInsets = keyboardTop
+        outInsets.visibleTopInsets = keyboardTop
+        outInsets.touchableInsets = if (uiState.reselectActive) {
+            Insets.TOUCHABLE_INSETS_FRAME
+        } else {
+            Insets.TOUCHABLE_INSETS_CONTENT
+        }
+    }
+
+    override fun onUpdateCursorAnchorInfo(cursorAnchorInfo: CursorAnchorInfo?) {
+        super.onUpdateCursorAnchorInfo(cursorAnchorInfo)
+        if (cursorAnchorInfo == null) return
+        val x = cursorAnchorInfo.insertionMarkerHorizontal
+        val top = cursorAnchorInfo.insertionMarkerTop
+        val bottom = cursorAnchorInfo.insertionMarkerBottom
+        if (!x.isNaN() && !top.isNaN() && !bottom.isNaN()) {
+            val pts = floatArrayOf(x, (top + bottom) * 0.5f)
+            cursorAnchorInfo.matrix?.mapPoints(pts)
+            cursorScreenX = pts[0]
+            cursorScreenY = pts[1]
+        }
+    }
+
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
         currentEditorInfo = attribute
         currentPackageName = attribute?.packageName
+        cursorScreenX = null
+        cursorScreenY = null
+        recentWordTaps.clear()
+        lastResolvedRaw = null
 
-        // Reload settings in case user tweaked them in MainActivity
+        currentInputConnection?.requestCursorUpdates(
+            InputConnection.CURSOR_UPDATE_IMMEDIATE or InputConnection.CURSOR_UPDATE_MONITOR
+        )
+
         settings = prefs.loadSettings()
 
         val bypassed = attribute != null &&
@@ -128,10 +197,15 @@ class VoidInputImeService :
             layer = KeyboardLayer.ALPHA,
             shiftOnce = false,
             ghostKey = "",
+            composingText = "",
             hasActiveClause = false,
             hasUncertain = false,
             reselectActive = false,
+            reselectCenterText = "",
             reselectOptions = emptyList(),
+            hoveredCandidateIndex = null,
+            honeycombAnchorX = null,
+            honeycombAnchorY = null,
             enterAction = enterAction,
             showXiaoheHints = settings.showXiaoheHints,
             splitMode = settings.splitMode,
@@ -149,6 +223,7 @@ class VoidInputImeService :
     override fun onFinishInput() {
         super.onFinishInput()
         rescoreJob?.cancel()
+        flushSpatialCalibration()
         serviceScope.launch {
             if (engine.isInitialized) {
                 engine.reset()
@@ -156,10 +231,15 @@ class VoidInputImeService :
         }
         uiState = uiState.copy(
             ghostKey = "",
+            composingText = "",
             hasActiveClause = false,
             hasUncertain = false,
             reselectActive = false,
+            reselectCenterText = "",
             reselectOptions = emptyList(),
+            hoveredCandidateIndex = null,
+            honeycombAnchorX = null,
+            honeycombAnchorY = null,
         )
     }
 
@@ -174,7 +254,7 @@ class VoidInputImeService :
         super.onDestroy()
     }
 
-    // Physical / Bluetooth keyboard support (great for Pixel 11 Fold + external keyboard!)
+    // Physical / Bluetooth keyboard support
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (event == null || uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) {
             return super.onKeyDown(keyCode, event)
@@ -185,7 +265,14 @@ class VoidInputImeService :
         }
         val unicode = event.unicodeChar
         if (unicode in 'a'.code..'z'.code || unicode in 'A'.code..'Z'.code) {
-            keyboardCallbacks.onLetter(unicode.toChar().toString())
+            val ch = unicode.toChar().toString()
+            keyboardCallbacks.onSpatialLetter(
+                primaryKey = ch,
+                distribution = listOf(TouchKeyProb(ch, 0.0)),
+                padX = 0f,
+                padY = 0f,
+                isSplit = false,
+            )
             return true
         }
         if (keyCode == KeyEvent.KEYCODE_SPACE && uiState.hasActiveClause) {
@@ -227,7 +314,53 @@ class VoidInputImeService :
         }
     }
 
-    private fun applySnapshotToInputConnection(snap: EngineSnapshot) {
+    private fun flushSpatialCalibration() {
+        val resolved = lastResolvedRaw
+        if (resolved != null && resolved.length == recentWordTaps.size && recentWordTaps.isNotEmpty()) {
+            var updatedCompact = false
+            var updatedSplit = false
+            for (i in resolved.indices) {
+                val tap = recentWordTaps[i]
+                if (tap.padX == 0f && tap.padY == 0f) continue
+                val changed = spatialModel.recordCalibration(
+                    isSplit = tap.isSplit,
+                    x = tap.padX,
+                    y = tap.padY,
+                    intendedKey = resolved[i].toString(),
+                )
+                if (changed) {
+                    if (tap.isSplit) updatedSplit = true else updatedCompact = true
+                }
+            }
+            if (updatedCompact) {
+                prefs.saveSpatialOffsetsJson(false, spatialModel.exportPersonalOffsets(false))
+            }
+            if (updatedSplit) {
+                prefs.saveSpatialOffsetsJson(true, spatialModel.exportPersonalOffsets(true))
+            }
+        }
+        recentWordTaps.clear()
+        lastResolvedRaw = null
+    }
+
+    private fun resolveCursorAnchorInImeWindow(): Pair<Float?, Float?> {
+        val sx = cursorScreenX ?: return Pair(null, null)
+        val sy = cursorScreenY ?: return Pair(null, null)
+        val decor = window?.window?.decorView ?: return Pair(null, null)
+        val loc = IntArray(2)
+        decor.getLocationOnScreen(loc)
+        val localX = sx - loc[0]
+        val localY = sy - loc[1]
+        val valid = localX >= 0f && localX <= decor.width && localY >= 0f && localY <= decor.height
+        return if (valid) Pair(localX, localY) else Pair(null, null)
+    }
+
+    private fun applySnapshotToInputConnection(
+        snap: EngineSnapshot,
+        overrideAnchorX: Float? = null,
+        overrideAnchorY: Float? = null,
+        preserveAnchor: Boolean = false,
+    ) {
         val ic = currentInputConnection
         if (ic != null) {
             ic.beginBatchEdit()
@@ -238,7 +371,6 @@ class VoidInputImeService :
                 }
                 if (snap.composingText.isNotEmpty()) {
                     val spannable = SpannableString(snap.composingText)
-                    // Only underline genuinely uncertain ranges — zero noise on confident words!
                     for (range in snap.uncertainRanges) {
                         val s = range.first.coerceIn(0, spannable.length)
                         val e = (range.last + 1).coerceIn(s, spannable.length)
@@ -260,13 +392,46 @@ class VoidInputImeService :
             }
         }
 
+        if (!snap.resolvedLastRaw.isNullOrEmpty()) {
+            lastResolvedRaw = snap.resolvedLastRaw
+        }
+
+        val nextAnchorX: Float?
+        val nextAnchorY: Float?
+        if (!snap.reselectActive) {
+            nextAnchorX = null
+            nextAnchorY = null
+        } else if (preserveAnchor && uiState.honeycombAnchorX != null) {
+            nextAnchorX = uiState.honeycombAnchorX
+            nextAnchorY = uiState.honeycombAnchorY
+        } else if (overrideAnchorX != null && overrideAnchorY != null) {
+            nextAnchorX = overrideAnchorX
+            nextAnchorY = overrideAnchorY
+        } else {
+            // Prefer exact on-screen character coordinates from CursorAnchorInfo!
+            val (cx, cy) = resolveCursorAnchorInImeWindow()
+            nextAnchorX = cx
+            nextAnchorY = cy
+        }
+
+        val wasReselectActive = uiState.reselectActive
         uiState = uiState.copy(
             ghostKey = snap.ghostKey,
+            composingText = snap.composingText,
             hasActiveClause = snap.composingText.isNotEmpty() || snap.ghostKey.isNotEmpty(),
             hasUncertain = snap.uncertainRanges.isNotEmpty(),
             reselectActive = snap.reselectActive,
+            reselectCenterText = snap.reselectCenterText,
             reselectOptions = snap.reselectOptions,
+            hoveredCandidateIndex = if (snap.reselectActive) uiState.hoveredCandidateIndex else null,
+            honeycombAnchorX = nextAnchorX,
+            honeycombAnchorY = nextAnchorY,
         )
+
+        // Refresh window touchable insets whenever Honeycomb toggles open/closed!
+        if (wasReselectActive != snap.reselectActive) {
+            window?.window?.decorView?.requestLayout()
+        }
 
         if (snap.userLexiconDirty) {
             serviceScope.launch {
@@ -277,7 +442,7 @@ class VoidInputImeService :
             }
         }
 
-        if (snap.needsRescore && settings.openjevUrl.isNotBlank() && snap.composingText.isNotEmpty()) {
+        if (snap.needsRescore && settings.openjevUrl.isNotBlank() && snap.composingText.isNotEmpty() && !snap.reselectActive) {
             scheduleOpenJevRescore(snap.revision)
         } else {
             rescoreJob?.cancel()
@@ -302,28 +467,37 @@ class VoidInputImeService :
     }
 
     private val keyboardCallbacks = object : KeyboardCallbacks {
-        override fun onLetter(ch: String) {
+        override fun onSpatialLetter(
+            primaryKey: String,
+            distribution: List<TouchKeyProb>,
+            padX: Float,
+            padY: Float,
+            isSplit: Boolean,
+        ) {
             val wasShift = uiState.shiftOnce
             if (wasShift) {
                 uiState = uiState.copy(shiftOnce = false)
             }
 
             if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) {
-                currentInputConnection?.commitText(ch, 1)
+                currentInputConnection?.commitText(primaryKey, 1)
                 return
             }
 
+            recentWordTaps.add(RecordedSpatialTap(padX, padY, isSplit))
+
             serviceScope.launch {
-                val snap = engine.onLetter(ch, getLeftContext())
+                val snap = engine.onLetter(primaryKey, getLeftContext(), distribution)
                 if (snap.handled) {
                     applySnapshotToInputConnection(snap)
                 } else {
-                    currentInputConnection?.commitText(ch, 1)
+                    currentInputConnection?.commitText(primaryKey, 1)
                 }
             }
         }
 
         override fun onSymbol(ch: String) {
+            flushSpatialCalibration()
             if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) {
                 currentInputConnection?.commitText(ch, 1)
                 return
@@ -344,6 +518,7 @@ class VoidInputImeService :
         }
 
         override fun onSpace() {
+            flushSpatialCalibration()
             if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) {
                 currentInputConnection?.commitText(" ", 1)
                 return
@@ -359,6 +534,9 @@ class VoidInputImeService :
         }
 
         override fun onBackspace() {
+            if (recentWordTaps.isNotEmpty()) {
+                recentWordTaps.removeAt(recentWordTaps.lastIndex)
+            }
             if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) {
                 sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
                 return
@@ -374,6 +552,7 @@ class VoidInputImeService :
         }
 
         override fun onEnter() {
+            flushSpatialCalibration()
             val ic = currentInputConnection ?: return
             serviceScope.launch {
                 if (uiState.hasActiveClause && engine.isInitialized) {
@@ -405,13 +584,12 @@ class VoidInputImeService :
         }
 
         override fun onShiftTap() {
-            // Single-tap Shift while actively composing Chinese opens the Slot-Machine reel!
             if (uiState.mode == ActivationMode.ACTIVE &&
                 uiState.hasActiveClause &&
                 !uiState.shiftOnce &&
                 engine.isInitialized
             ) {
-                onOpenReselect()
+                onOpenReselect(caretOffset = null, anchorX = null, anchorY = null)
                 return
             }
             uiState = uiState.copy(shiftOnce = !uiState.shiftOnce)
@@ -419,6 +597,7 @@ class VoidInputImeService :
 
         override fun onToggleMode() {
             if (uiState.mode == ActivationMode.BYPASSED) return
+            flushSpatialCalibration()
             val nextActive = uiState.mode != ActivationMode.ACTIVE
             prefs.setAppActive(currentPackageName, nextActive)
 
@@ -443,10 +622,41 @@ class VoidInputImeService :
             uiState = uiState.copy(layer = next, shiftOnce = false)
         }
 
-        override fun onOpenReselect() {
+        override fun onOpenReselect(caretOffset: Int?, anchorX: Float?, anchorY: Float?) {
             if (!engine.isInitialized) return
             serviceScope.launch {
-                val snap = engine.openReselect(caretOffset = null, force = true)
+                val snap = engine.openReselect(caretOffset = caretOffset, force = true)
+                applySnapshotToInputConnection(
+                    snap = snap,
+                    overrideAnchorX = anchorX,
+                    overrideAnchorY = anchorY,
+                )
+            }
+        }
+
+        override fun onPreviewCandidate(index: Int?) {
+            uiState = uiState.copy(hoveredCandidateIndex = index)
+            if (index == null || !engine.isInitialized) return
+            serviceScope.launch {
+                val snap = engine.previewCandidate(index)
+                applySnapshotToInputConnection(snap, preserveAnchor = true)
+            }
+        }
+
+        override fun onConfirmPreview() {
+            if (!engine.isInitialized) return
+            serviceScope.launch {
+                val snap = engine.confirmPreview()
+                uiState = uiState.copy(hoveredCandidateIndex = null)
+                applySnapshotToInputConnection(snap)
+            }
+        }
+
+        override fun onCancelPreview() {
+            if (!engine.isInitialized) return
+            serviceScope.launch {
+                val snap = engine.cancelPreview()
+                uiState = uiState.copy(hoveredCandidateIndex = null)
                 applySnapshotToInputConnection(snap)
             }
         }
@@ -455,20 +665,17 @@ class VoidInputImeService :
             if (!engine.isInitialized) return
             serviceScope.launch {
                 val snap = engine.selectCandidate(index)
+                uiState = uiState.copy(hoveredCandidateIndex = null)
                 applySnapshotToInputConnection(snap)
             }
         }
 
         override fun onCloseReselect() {
-            if (!engine.isInitialized) return
-            serviceScope.launch {
-                val snap = engine.closeReselect()
-                applySnapshotToInputConnection(snap)
-            }
+            onCancelPreview()
         }
 
         override fun onMoveCursor(delta: Int) {
-            // Commit active composing cleanly before moving native cursor horizontally
+            flushSpatialCalibration()
             serviceScope.launch {
                 if (uiState.hasActiveClause && engine.isInitialized) {
                     val committed = engine.commit(preserveSpace = false)
@@ -484,6 +691,13 @@ class VoidInputImeService :
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             startActivity(intent)
+        }
+
+        override fun onKeyboardHeightChanged(heightPx: Int) {
+            if (heightPx > 0 && heightPx != measuredKeyboardHeightPx) {
+                measuredKeyboardHeightPx = heightPx
+                window?.window?.decorView?.requestLayout()
+            }
         }
     }
 }

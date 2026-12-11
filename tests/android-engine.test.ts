@@ -81,11 +81,11 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(opened.reselectActive).toBe(true);
     expect(opened.reselectOptions.length).toBeGreaterThan(1);
 
-    const altIdx = opened.reselectOptions.findIndex((o) => !o.isCurrent);
-    expect(altIdx).toBeGreaterThanOrEqual(0);
-    const chosen = engine.selectCandidate(altIdx);
+    const alt = opened.reselectOptions.find((o) => !o.isCurrent)!;
+    expect(alt).toBeDefined();
+    const chosen = engine.selectCandidate(alt.index);
     expect(chosen.reselectActive).toBe(false);
-    expect(chosen.composingText).toBe(opened.reselectOptions[altIdx].text);
+    expect(chosen.composingText).toBe(alt.replacementText);
     expect(chosen.userLexiconDirty).toBe(true);
 
     const exported = engine.exportUserLexicon();
@@ -113,4 +113,79 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
       expect(safe!.composingText).not.toContain('完全幻觉词');
     }
   });
+
+  it('heals mis-tapped adjacent Xiaohe keys using 2D Gaussian spatial distributions + LM', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon);
+
+    // User intended "womf" (我们) but tapped near 'p'/'o' border and 'd'/'f' border -> nearest keys "wpmd"!
+    engine.onLetter('w', '', [{ key: 'w', logProb: 0 }]);
+    engine.onLetter('p', '', [
+      { key: 'p', logProb: -0.25 },
+      { key: 'o', logProb: -0.45 },
+    ]);
+    engine.onLetter('m', '', [{ key: 'm', logProb: 0 }]);
+    const snap = engine.onLetter('d', '', [
+      { key: 'd', logProb: -0.22 },
+      { key: 'f', logProb: -0.38 },
+      { key: 's', logProb: -1.8 },
+    ]);
+
+    expect(snap.composingText).toBe('我们');
+    expect(snap.resolvedLastRaw).toBe('womf');
+  });
+
+  it('heals mis-tapped English words ("reavt" -> "React") and mixed Chinese+English via spatial model', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon);
+
+    // Intended "react" -> tapped 'v' near 'c'/'v' border ("reavt")
+    engine.onLetter('r', '', [{ key: 'r', logProb: 0 }]);
+    engine.onLetter('e', '', [{ key: 'e', logProb: 0 }]);
+    engine.onLetter('a', '', [{ key: 'a', logProb: 0 }]);
+    engine.onLetter('v', '', [
+      { key: 'v', logProb: -0.2 },
+      { key: 'c', logProb: -0.35 },
+    ]);
+    const snap = engine.onLetter('t', '', [{ key: 't', logProb: 0 }]);
+
+    expect(snap.composingText.toLowerCase()).toBe('react');
+  });
+
+  it('supports Honeycomb live preview -> cancel -> preview -> confirm workflow with priority-ranked candidates', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon);
+
+    for (const ch of 'nihc') {
+      engine.onLetter(ch);
+    }
+
+    const opened = engine.openReselect(2, true);
+    expect(opened.reselectActive).toBe(true);
+    expect(opened.reselectCenterText.length).toBeGreaterThan(0);
+    // Candidates must be ordered descending by probability priority (closest to center first!)
+    expect(opened.reselectOptions[0].priority).toBeGreaterThanOrEqual(
+      opened.reselectOptions[opened.reselectOptions.length - 1].priority
+    );
+
+    const alt = opened.reselectOptions.find((o) => !o.isCurrent)!;
+    const previewed = engine.previewCandidate(alt.index);
+    expect(previewed.reselectActive).toBe(true);
+    expect(previewed.composingText).toBe(alt.replacementText);
+
+    // Dragging back to center / canceling restores original "你好"
+    const canceled = engine.cancelPreview();
+    expect(canceled.reselectActive).toBe(false);
+    expect(canceled.composingText).toBe('你好');
+
+    // Re-open, preview, and confirm on finger release
+    const reopened = engine.openReselect(2, true);
+    const alt2 = reopened.reselectOptions.find((o) => !o.isCurrent)!;
+    engine.previewCandidate(alt2.index);
+    const confirmed = engine.confirmPreview();
+    expect(confirmed.reselectActive).toBe(false);
+    expect(confirmed.composingText).toBe(alt2.replacementText);
+    expect(confirmed.userLexiconDirty).toBe(true);
+  });
 });
+

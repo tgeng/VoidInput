@@ -15,12 +15,14 @@ data class EngineSnapshot(
     val handled: Boolean = false,
     val ghostKey: String = "",
     val uncertainRanges: List<IntRange> = emptyList(),
+    val reselectCenterText: String = "",
     val reselectOptions: List<ReselectCandidateUi> = emptyList(),
     val reselectSelectedIndex: Int = 0,
     val reselectActive: Boolean = false,
     val revision: Int = 0,
     val needsRescore: Boolean = false,
     val userLexiconDirty: Boolean = false,
+    val resolvedLastRaw: String? = null,
 )
 
 data class OpenJevPendingRequest(
@@ -29,8 +31,8 @@ data class OpenJevPendingRequest(
 )
 
 /**
- * Thread-safe bridge hosting VoidInput's exact TypeScript `JointDecoder` + `UserLexicon`
- * bundle (`assets/voidinput-core.js`) inside an in-process QuickJS runtime on a single thread.
+ * Thread-safe bridge hosting VoidInput's exact TypeScript `JointDecoder` + `SpatialTouchDecoder`
+ * + `UserLexicon` bundle (`assets/voidinput-core.js`) inside an in-process QuickJS runtime.
  */
 class VoidInputEngineBridge(private val context: Context) {
     private val jsDispatcher: ExecutorCoroutineDispatcher =
@@ -86,8 +88,20 @@ class VoidInputEngineBridge(private val context: Context) {
         qjs.evaluate<String>("VoidInputEngine.updateSettings(${JSONObject.quote(json)})")
     }
 
-    suspend fun onLetter(ch: String, leftContext: String): EngineSnapshot =
-        callSnapshot("VoidInputEngine.onLetter(${JSONObject.quote(ch)}, ${JSONObject.quote(leftContext)})")
+    suspend fun onLetter(
+        ch: String,
+        leftContext: String,
+        touchDist: List<TouchKeyProb>? = null,
+    ): EngineSnapshot {
+        val distArg = if (!touchDist.isNullOrEmpty()) {
+            JSONObject.quote(SpatialTouchModel.toJson(touchDist))
+        } else {
+            "undefined"
+        }
+        return callSnapshot(
+            "VoidInputEngine.onLetter(${JSONObject.quote(ch)}, ${JSONObject.quote(leftContext)}, $distArg)"
+        )
+    }
 
     suspend fun onSpace(leftContext: String): EngineSnapshot =
         callSnapshot("VoidInputEngine.onSpace(${JSONObject.quote(leftContext)})")
@@ -108,6 +122,15 @@ class VoidInputEngineBridge(private val context: Context) {
         val arg = caretOffset?.toString() ?: "undefined"
         return callSnapshot("VoidInputEngine.openReselect($arg, $force)")
     }
+
+    suspend fun previewCandidate(index: Int): EngineSnapshot =
+        callSnapshot("VoidInputEngine.previewCandidate($index)")
+
+    suspend fun confirmPreview(): EngineSnapshot =
+        callSnapshot("VoidInputEngine.confirmPreview()")
+
+    suspend fun cancelPreview(): EngineSnapshot =
+        callSnapshot("VoidInputEngine.cancelPreview()")
 
     suspend fun selectCandidate(index: Int): EngineSnapshot =
         callSnapshot("VoidInputEngine.selectCandidate($index)")
@@ -182,12 +205,15 @@ class VoidInputEngineBridge(private val context: Context) {
         if (rawOpts != null) {
             for (i in 0 until rawOpts.length()) {
                 val item = rawOpts.optJSONObject(i) ?: continue
+                val text = item.optString("text", "")
                 options.add(
                     ReselectCandidateUi(
                         index = item.optInt("index", i),
-                        text = item.optString("text", ""),
+                        text = text,
+                        replacementText = item.optString("replacementText", text),
                         kind = item.optString("kind", "zh"),
                         isCurrent = item.optBoolean("isCurrent", false),
+                        priority = item.optDouble("priority", 1.0).toFloat(),
                     )
                 )
             }
@@ -198,6 +224,11 @@ class VoidInputEngineBridge(private val context: Context) {
         } else {
             null
         }
+        val resolvedRaw = if (obj.has("resolvedLastRaw") && !obj.isNull("resolvedLastRaw")) {
+            obj.optString("resolvedLastRaw")
+        } else {
+            null
+        }
 
         return EngineSnapshot(
             composingText = obj.optString("composingText", ""),
@@ -205,12 +236,14 @@ class VoidInputEngineBridge(private val context: Context) {
             handled = obj.optBoolean("handled", false),
             ghostKey = obj.optString("ghostKey", ""),
             uncertainRanges = ranges,
+            reselectCenterText = obj.optString("reselectCenterText", ""),
             reselectOptions = options,
             reselectSelectedIndex = obj.optInt("reselectSelectedIndex", 0),
             reselectActive = obj.optBoolean("reselectActive", false),
             revision = obj.optInt("revision", 0),
             needsRescore = obj.optBoolean("needsRescore", false),
             userLexiconDirty = obj.optBoolean("userLexiconDirty", false),
+            resolvedLastRaw = resolvedRaw,
         )
     }
 }

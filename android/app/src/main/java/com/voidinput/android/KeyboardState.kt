@@ -26,8 +26,10 @@ enum class EnterAction(val label: String) {
 data class ReselectCandidateUi(
     val index: Int,
     val text: String,
+    val replacementText: String = text,
     val kind: String,
     val isCurrent: Boolean,
+    val priority: Float = 1f,
 )
 
 data class KeyboardUiState(
@@ -35,10 +37,15 @@ data class KeyboardUiState(
     val layer: KeyboardLayer = KeyboardLayer.ALPHA,
     val shiftOnce: Boolean = false,
     val ghostKey: String = "",
+    val composingText: String = "",
     val hasActiveClause: Boolean = false,
     val hasUncertain: Boolean = false,
     val reselectActive: Boolean = false,
+    val reselectCenterText: String = "",
     val reselectOptions: List<ReselectCandidateUi> = emptyList(),
+    val hoveredCandidateIndex: Int? = null,
+    val honeycombAnchorX: Float? = null,
+    val honeycombAnchorY: Float? = null,
     val enterAction: EnterAction = EnterAction.NEWLINE,
     val showXiaoheHints: Boolean = true,
     val splitMode: SplitKeyboardMode = SplitKeyboardMode.AUTO,

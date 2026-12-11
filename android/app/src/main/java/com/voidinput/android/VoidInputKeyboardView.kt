@@ -4,6 +4,7 @@ import android.content.res.Configuration
 import android.view.HapticFeedbackConstants
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -13,28 +14,40 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerId
+import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -62,7 +75,13 @@ private val SYMBOL_ROW_2 = listOf("，", "。", "？", "！", "；", "：", "、
 private val SYMBOL_ROW_3 = listOf("@", "#", "-", "_", "/", "\"", "'", ".")
 
 interface KeyboardCallbacks {
-    fun onLetter(ch: String)
+    fun onSpatialLetter(
+        primaryKey: String,
+        distribution: List<TouchKeyProb>,
+        padX: Float,
+        padY: Float,
+        isSplit: Boolean,
+    )
     fun onSymbol(ch: String)
     fun onSpace()
     fun onBackspace()
@@ -70,16 +89,21 @@ interface KeyboardCallbacks {
     fun onShiftTap()
     fun onToggleMode()
     fun onToggleLayer()
-    fun onOpenReselect()
+    fun onOpenReselect(caretOffset: Int? = null, anchorX: Float? = null, anchorY: Float? = null)
+    fun onPreviewCandidate(index: Int?)
+    fun onConfirmPreview()
+    fun onCancelPreview()
     fun onSelectCandidate(index: Int)
     fun onCloseReselect()
     fun onMoveCursor(delta: Int)
     fun onOpenSettings()
+    fun onKeyboardHeightChanged(heightPx: Int)
 }
 
 private data class KeyboardPalette(
     val bg: Color,
     val keyBg: Color,
+    val keyPressedBg: Color,
     val funcKeyBg: Color,
     val accentBg: Color,
     val accentText: Color,
@@ -97,6 +121,7 @@ private fun rememberKeyboardPalette(): KeyboardPalette {
             KeyboardPalette(
                 bg = Color(0xFF14161A),
                 keyBg = Color(0xFF282C34),
+                keyPressedBg = Color(0xFF3E4654),
                 funcKeyBg = Color(0xFF1F232A),
                 accentBg = Color(0xFF2F81F7),
                 accentText = Color.White,
@@ -109,6 +134,7 @@ private fun rememberKeyboardPalette(): KeyboardPalette {
             KeyboardPalette(
                 bg = Color(0xFFE8ECF2),
                 keyBg = Color(0xFFFFFFFF),
+                keyPressedBg = Color(0xFFDCE6F7),
                 funcKeyBg = Color(0xFFD5DCE6),
                 accentBg = Color(0xFF1A73E8),
                 accentText = Color.White,
@@ -121,9 +147,137 @@ private fun rememberKeyboardPalette(): KeyboardPalette {
     }
 }
 
+/**
+ * Full IME root view:
+ * - Transparent top area lets touches pass directly through to host apps when Honeycomb is closed
+ *   (controlled by `VoidInputImeService.onComputeInsets`).
+ * - When Honeycomb is open, renders the radial hex cluster directly around the edited character
+ *   (on-screen via `CursorAnchorInfo` or above the pressed character pill) with BOTH
+ *   press-hold-drag-release AND tap-to-tap support!
+ */
+@Composable
+fun VoidInputImeRootView(
+    state: KeyboardUiState,
+    spatialModel: SpatialTouchModel,
+    hapticEnabled: Boolean,
+    callbacks: KeyboardCallbacks,
+) {
+    val view = LocalView.current
+    val density = LocalDensity.current
+
+    var rootWidthPx by remember { mutableFloatStateOf(0f) }
+    var rootHeightPx by remember { mutableFloatStateOf(0f) }
+    var keyboardHeightPx by remember { mutableFloatStateOf(0f) }
+
+    val hexRadiusPx = with(density) { 28.dp.toPx() }
+
+    val honeycombCells = remember(
+        state.reselectActive,
+        state.reselectCenterText,
+        state.reselectOptions,
+        state.honeycombAnchorX,
+        state.honeycombAnchorY,
+        rootWidthPx,
+        rootHeightPx,
+        keyboardHeightPx,
+    ) {
+        if (!state.reselectActive || state.reselectOptions.isEmpty() || rootWidthPx <= 0f || rootHeightPx <= 0f) {
+            emptyList()
+        } else {
+            val defaultAnchorX = rootWidthPx * 0.5f
+            val defaultAnchorY = (rootHeightPx - keyboardHeightPx - hexRadiusPx * 2.5f)
+                .coerceAtLeast(hexRadiusPx * 2.5f)
+            val anchorX = state.honeycombAnchorX ?: defaultAnchorX
+            val anchorY = state.honeycombAnchorY ?: defaultAnchorY
+            val overlayMaxH = (rootHeightPx - keyboardHeightPx * 0.35f).coerceAtLeast(hexRadiusPx * 5f)
+
+            HoneycombLayoutEngine.buildCells(
+                centerText = state.reselectCenterText,
+                candidates = state.reselectOptions,
+                anchorX = anchorX,
+                anchorY = anchorY,
+                viewportWidth = rootWidthPx,
+                viewportHeight = overlayMaxH,
+                baseRadiusPx = hexRadiusPx,
+            )
+        }
+    }
+
+    fun hoverTickHaptic() {
+        if (hapticEnabled) {
+            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+    }
+
+    MaterialTheme {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .onGloballyPositioned { coords ->
+                    rootWidthPx = coords.size.width.toFloat()
+                    rootHeightPx = coords.size.height.toFloat()
+                }
+        ) {
+            // Docked keyboard at bottom of IME window
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .onGloballyPositioned { coords ->
+                        val h = coords.size.height
+                        if (h > 0 && h.toFloat() != keyboardHeightPx) {
+                            keyboardHeightPx = h.toFloat()
+                            callbacks.onKeyboardHeightChanged(h)
+                        }
+                    }
+            ) {
+                VoidInputKeyboardView(
+                    state = state,
+                    spatialModel = spatialModel,
+                    honeycombCells = honeycombCells,
+                    hapticEnabled = hapticEnabled,
+                    callbacks = callbacks,
+                )
+            }
+
+            // Floating Honeycomb Radial Candidate Overlay (appears above/around target char!)
+            if (state.reselectActive && honeycombCells.isNotEmpty()) {
+                HoneycombRadialOverlay(
+                    cells = honeycombCells,
+                    hoveredCandidateIndex = state.hoveredCandidateIndex,
+                    onHoverCandidate = { idx ->
+                        if (idx != state.hoveredCandidateIndex) {
+                            hoverTickHaptic()
+                            callbacks.onPreviewCandidate(idx)
+                        }
+                    },
+                    onTapCandidate = { idx ->
+                        if (hapticEnabled) {
+                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        }
+                        callbacks.onSelectCandidate(idx)
+                    },
+                    onDragReleaseCandidate = { idx ->
+                        if (idx != null) {
+                            callbacks.onConfirmPreview()
+                        } else {
+                            callbacks.onCancelPreview()
+                        }
+                    },
+                    onDismiss = {
+                        callbacks.onCancelPreview()
+                    },
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun VoidInputKeyboardView(
     state: KeyboardUiState,
+    spatialModel: SpatialTouchModel,
+    honeycombCells: List<HoneycombCell>,
     hapticEnabled: Boolean,
     callbacks: KeyboardCallbacks,
 ) {
@@ -141,371 +295,583 @@ fun VoidInputKeyboardView(
     val keyHeight = if (isSplit) 48.dp else 50.dp
     val centerGap = if (isSplit) 56.dp else 0.dp
 
+    // Clear stale key geometry when switching between Compact & Split layouts (fold/unfold!)
+    LaunchedEffect(isSplit, config.screenWidthDp) {
+        spatialModel.clearGeometries()
+    }
+
     fun tapHaptic() {
         if (hapticEnabled) {
             view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         }
     }
 
-    MaterialTheme {
-        Surface(
-            color = palette.bg,
-            modifier = Modifier.fillMaxWidth()
+    fun tickHaptic() {
+        if (hapticEnabled) {
+            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+    }
+
+    // Track active multi-touch pointers inside the unified alpha spatial canvas
+    val activePointerKeys = remember { mutableStateMapOf<PointerId, String>() }
+    var alphaPadRootPos by remember { mutableStateOf(Offset.Zero) }
+    var shiftBoundsRoot by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
+    var backspaceBoundsRoot by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
+
+    Surface(
+        color = palette.bg,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp, vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                // Zero-clutter whisper bar (expands into Slot-Machine candidate reel ONLY when opened!)
-                WhisperOrReselectBar(
-                    state = state,
-                    palette = palette,
-                    onTapHaptic = ::tapHaptic,
-                    callbacks = callbacks,
-                )
+            // Compact whisper strip with press-and-hold character pills to bloom the Honeycomb!
+            WhisperStripWithHoneycombTrigger(
+                state = state,
+                palette = palette,
+                honeycombCells = honeycombCells,
+                onTapHaptic = ::tapHaptic,
+                onTickHaptic = ::tickHaptic,
+                callbacks = callbacks,
+            )
 
-                if (state.layer == KeyboardLayer.ALPHA) {
-                    // Row 1: Q W E R T | Y U I O P
-                    SplitableKeyRow(
-                        leftKeys = ALPHA_ROW_1.subList(0, 5),
-                        rightKeys = ALPHA_ROW_1.subList(5, 10),
-                        isSplit = isSplit,
-                        centerGap = centerGap,
-                        keyHeight = keyHeight,
-                        palette = palette,
-                        shiftActive = state.shiftOnce,
-                        showHints = state.showXiaoheHints && state.mode == ActivationMode.ACTIVE,
-                        onKeyPress = { raw ->
-                            tapHaptic()
-                            val out = if (state.shiftOnce) raw.uppercase() else raw
-                            callbacks.onLetter(out)
-                        },
-                    )
+            if (state.layer == KeyboardLayer.ALPHA) {
+                // Unified Multi-Touch Spatial Keypad Surface (handles pure (x, y) coords for all 26 keys!)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onGloballyPositioned { coords ->
+                            alphaPadRootPos = coords.positionInRoot()
+                        }
+                        .pointerInput(isSplit, state.shiftOnce) {
+                            awaitEachGesture {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    for (change in event.changes) {
+                                        val localPos = change.position
+                                        val rootX = alphaPadRootPos.x + localPos.x
+                                        val rootY = alphaPadRootPos.y + localPos.y
 
-                    // Row 2: A S D F G | H J K L
-                    SplitableKeyRow(
-                        leftKeys = ALPHA_ROW_2.subList(0, 5),
-                        rightKeys = ALPHA_ROW_2.subList(5, 9),
-                        isSplit = isSplit,
-                        centerGap = centerGap,
-                        keyHeight = keyHeight,
-                        palette = palette,
-                        shiftActive = state.shiftOnce,
-                        showHints = state.showXiaoheHints && state.mode == ActivationMode.ACTIVE,
-                        sideInset = if (isSplit) 0.dp else 12.dp,
-                        onKeyPress = { raw ->
-                            tapHaptic()
-                            val out = if (state.shiftOnce) raw.uppercase() else raw
-                            callbacks.onLetter(out)
-                        },
-                    )
-
-                    // Row 3: Shift + Z X C V | B N M + Backspace
-                    Row(
+                                        // Do not hijack touches targeting Shift or Backspace edge buttons
+                                        val inShift = shiftBoundsRoot?.contains(Offset(rootX, rootY)) == true
+                                        val inBs = backspaceBoundsRoot?.contains(Offset(rootX, rootY)) == true
+                                        if (change.changedToDownIgnoreConsumed()) {
+                                            if (inShift || inBs) continue
+                                            val nearest = spatialModel.findNearestKey(localPos.x, localPos.y, isSplit)
+                                            if (nearest != null) {
+                                                activePointerKeys[change.id] = nearest
+                                                change.consume()
+                                            }
+                                        } else if (change.changedToUpIgnoreConsumed()) {
+                                            val wasTracked = activePointerKeys.remove(change.id) != null
+                                            if (wasTracked) {
+                                                change.consume()
+                                                val dist = spatialModel.classifyTouch(
+                                                    x = localPos.x,
+                                                    y = localPos.y,
+                                                    isSplit = isSplit,
+                                                    uppercase = state.shiftOnce,
+                                                )
+                                                val primary = dist.firstOrNull()?.key
+                                                if (primary != null) {
+                                                    tapHaptic()
+                                                    callbacks.onSpatialLetter(
+                                                        primaryKey = primary,
+                                                        distribution = dist,
+                                                        padX = localPos.x,
+                                                        padY = localPos.y,
+                                                        isSplit = isSplit,
+                                                    )
+                                                }
+                                            }
+                                        } else if (change.pressed) {
+                                            if (activePointerKeys.containsKey(change.id)) {
+                                                val nearest = spatialModel.findNearestKey(localPos.x, localPos.y, isSplit)
+                                                if (nearest != null) {
+                                                    activePointerKeys[change.id] = nearest
+                                                }
+                                            }
+                                        } else {
+                                            activePointerKeys.remove(change.id)
+                                        }
+                                    }
+                                    if (event.changes.none { it.pressed }) {
+                                        activePointerKeys.clear()
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                ) {
+                    val pressedSet = activePointerKeys.values.toSet()
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        FuncKey(
-                            label = if (state.shiftOnce) "⇧" else "↑",
-                            bg = if (state.shiftOnce) palette.accentBg else palette.funcKeyBg,
-                            fg = if (state.shiftOnce) palette.accentText else palette.keyText,
-                            height = keyHeight,
-                            modifier = Modifier.weight(1.45f),
-                            onClick = {
-                                tapHaptic()
-                                callbacks.onShiftTap()
-                            },
+                        // Row 1: Q W E R T | Y U I O P
+                        SpatialKeyRow(
+                            leftKeys = ALPHA_ROW_1.subList(0, 5),
+                            rightKeys = ALPHA_ROW_1.subList(5, 10),
+                            isSplit = isSplit,
+                            centerGap = centerGap,
+                            keyHeight = keyHeight,
+                            palette = palette,
+                            shiftActive = state.shiftOnce,
+                            showHints = state.showXiaoheHints && state.mode == ActivationMode.ACTIVE,
+                            pressedKeys = pressedSet,
+                            padRootPos = alphaPadRootPos,
+                            spatialModel = spatialModel,
                         )
 
-                        ALPHA_ROW_3.subList(0, 4).forEach { raw ->
-                            LetterKey(
-                                letter = if (state.shiftOnce) raw.uppercase() else raw,
-                                hint = if (state.showXiaoheHints && state.mode == ActivationMode.ACTIVE) {
-                                    XIAOHE_HINTS[raw]
-                                } else {
-                                    null
+                        // Row 2: A S D F G | H J K L
+                        SpatialKeyRow(
+                            leftKeys = ALPHA_ROW_2.subList(0, 5),
+                            rightKeys = ALPHA_ROW_2.subList(5, 9),
+                            isSplit = isSplit,
+                            centerGap = centerGap,
+                            keyHeight = keyHeight,
+                            palette = palette,
+                            shiftActive = state.shiftOnce,
+                            showHints = state.showXiaoheHints && state.mode == ActivationMode.ACTIVE,
+                            pressedKeys = pressedSet,
+                            padRootPos = alphaPadRootPos,
+                            spatialModel = spatialModel,
+                            sideInset = if (isSplit) 0.dp else 12.dp,
+                        )
+
+                        // Row 3: Shift + Z X C V | B N M + Backspace
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            FuncKey(
+                                label = if (state.shiftOnce) "⇧" else "↑",
+                                bg = if (state.shiftOnce) palette.accentBg else palette.funcKeyBg,
+                                fg = if (state.shiftOnce) palette.accentText else palette.keyText,
+                                height = keyHeight,
+                                modifier = Modifier
+                                    .weight(1.45f)
+                                    .onGloballyPositioned { shiftBoundsRoot = it.boundsInRoot() },
+                                onClick = {
+                                    tapHaptic()
+                                    callbacks.onShiftTap()
                                 },
+                            )
+
+                            ALPHA_ROW_3.subList(0, 4).forEach { raw ->
+                                SpatialLetterKey(
+                                    rawKey = raw,
+                                    letter = if (state.shiftOnce) raw.uppercase() else raw,
+                                    hint = if (state.showXiaoheHints && state.mode == ActivationMode.ACTIVE) {
+                                        XIAOHE_HINTS[raw]
+                                    } else {
+                                        null
+                                    },
+                                    pressed = raw in pressedSet,
+                                    height = keyHeight,
+                                    palette = palette,
+                                    padRootPos = alphaPadRootPos,
+                                    spatialModel = spatialModel,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+
+                            if (isSplit) {
+                                Spacer(modifier = Modifier.width(centerGap))
+                            }
+
+                            ALPHA_ROW_3.subList(4, 7).forEach { raw ->
+                                SpatialLetterKey(
+                                    rawKey = raw,
+                                    letter = if (state.shiftOnce) raw.uppercase() else raw,
+                                    hint = if (state.showXiaoheHints && state.mode == ActivationMode.ACTIVE) {
+                                        XIAOHE_HINTS[raw]
+                                    } else {
+                                        null
+                                    },
+                                    pressed = raw in pressedSet,
+                                    height = keyHeight,
+                                    palette = palette,
+                                    padRootPos = alphaPadRootPos,
+                                    spatialModel = spatialModel,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+
+                            RepeatingBackspaceKey(
                                 height = keyHeight,
                                 palette = palette,
-                                modifier = Modifier.weight(1f),
-                                onClick = {
+                                modifier = Modifier
+                                    .weight(1.45f)
+                                    .onGloballyPositioned { backspaceBoundsRoot = it.boundsInRoot() },
+                                onStep = {
                                     tapHaptic()
-                                    val out = if (state.shiftOnce) raw.uppercase() else raw
-                                    callbacks.onLetter(out)
+                                    callbacks.onBackspace()
                                 },
                             )
                         }
-
-                        if (isSplit) {
-                            Spacer(modifier = Modifier.width(centerGap))
-                        }
-
-                        ALPHA_ROW_3.subList(4, 7).forEach { raw ->
-                            LetterKey(
-                                letter = if (state.shiftOnce) raw.uppercase() else raw,
-                                hint = if (state.showXiaoheHints && state.mode == ActivationMode.ACTIVE) {
-                                    XIAOHE_HINTS[raw]
-                                } else {
-                                    null
-                                },
-                                height = keyHeight,
-                                palette = palette,
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    tapHaptic()
-                                    val out = if (state.shiftOnce) raw.uppercase() else raw
-                                    callbacks.onLetter(out)
-                                },
-                            )
-                        }
-
-                        RepeatingBackspaceKey(
-                            height = keyHeight,
-                            palette = palette,
-                            modifier = Modifier.weight(1.45f),
-                            onStep = {
-                                tapHaptic()
-                                callbacks.onBackspace()
-                            },
-                        )
-                    }
-                } else {
-                    // Symbol / Number layer
-                    SplitableSymbolRow(
-                        leftKeys = SYMBOL_ROW_1.subList(0, 5),
-                        rightKeys = SYMBOL_ROW_1.subList(5, 10),
-                        isSplit = isSplit,
-                        centerGap = centerGap,
-                        keyHeight = keyHeight,
-                        palette = palette,
-                        onPress = { sym ->
-                            tapHaptic()
-                            callbacks.onSymbol(sym)
-                        },
-                    )
-                    SplitableSymbolRow(
-                        leftKeys = SYMBOL_ROW_2.subList(0, 5),
-                        rightKeys = SYMBOL_ROW_2.subList(5, 9),
-                        isSplit = isSplit,
-                        centerGap = centerGap,
-                        keyHeight = keyHeight,
-                        palette = palette,
-                        onPress = { sym ->
-                            tapHaptic()
-                            callbacks.onSymbol(sym)
-                        },
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        SYMBOL_ROW_3.subList(0, 4).forEach { sym ->
-                            FuncKey(
-                                label = sym,
-                                bg = palette.keyBg,
-                                fg = palette.keyText,
-                                height = keyHeight,
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    tapHaptic()
-                                    callbacks.onSymbol(sym)
-                                },
-                            )
-                        }
-                        if (isSplit) {
-                            Spacer(modifier = Modifier.width(centerGap))
-                        }
-                        SYMBOL_ROW_3.subList(4, 8).forEach { sym ->
-                            FuncKey(
-                                label = sym,
-                                bg = palette.keyBg,
-                                fg = palette.keyText,
-                                height = keyHeight,
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    tapHaptic()
-                                    callbacks.onSymbol(sym)
-                                },
-                            )
-                        }
-                        RepeatingBackspaceKey(
-                            height = keyHeight,
-                            palette = palette,
-                            modifier = Modifier.weight(1.45f),
-                            onStep = {
-                                tapHaptic()
-                                callbacks.onBackspace()
-                            },
-                        )
                     }
                 }
-
-                // Bottom row: 123/ABC · 中/EN · ， · Space (cursor swipe!) · 。 · Enter
+            } else {
+                // Symbol / Number layer
+                SplitableSymbolRow(
+                    leftKeys = SYMBOL_ROW_1.subList(0, 5),
+                    rightKeys = SYMBOL_ROW_1.subList(5, 10),
+                    isSplit = isSplit,
+                    centerGap = centerGap,
+                    keyHeight = keyHeight,
+                    palette = palette,
+                    onPress = { sym ->
+                        tapHaptic()
+                        callbacks.onSymbol(sym)
+                    },
+                )
+                SplitableSymbolRow(
+                    leftKeys = SYMBOL_ROW_2.subList(0, 5),
+                    rightKeys = SYMBOL_ROW_2.subList(5, 9),
+                    isSplit = isSplit,
+                    centerGap = centerGap,
+                    keyHeight = keyHeight,
+                    palette = palette,
+                    onPress = { sym ->
+                        tapHaptic()
+                        callbacks.onSymbol(sym)
+                    },
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    FuncKey(
-                        label = if (state.layer == KeyboardLayer.ALPHA) "123" else "ABC",
-                        bg = palette.funcKeyBg,
-                        fg = palette.keyText,
-                        height = keyHeight,
-                        modifier = Modifier.weight(1.25f),
-                        onClick = {
-                            tapHaptic()
-                            callbacks.onToggleLayer()
-                        },
-                    )
-
-                    FuncKey(
-                        label = when (state.mode) {
-                            ActivationMode.ACTIVE -> "忘"
-                            ActivationMode.INACTIVE -> "EN"
-                            ActivationMode.BYPASSED -> "🔒"
-                        },
-                        bg = if (state.mode == ActivationMode.ACTIVE) palette.accentBg.copy(alpha = 0.2f) else palette.funcKeyBg,
-                        fg = if (state.mode == ActivationMode.ACTIVE) palette.accentBg else palette.keyText,
-                        height = keyHeight,
-                        modifier = Modifier.weight(1.1f),
-                        onClick = {
-                            tapHaptic()
-                            callbacks.onToggleMode()
-                        },
-                    )
-
-                    FuncKey(
-                        label = if (state.mode == ActivationMode.ACTIVE) "，" else ",",
-                        bg = palette.funcKeyBg,
-                        fg = palette.keyText,
-                        height = keyHeight,
-                        modifier = Modifier.weight(0.9f),
-                        onClick = {
-                            tapHaptic()
-                            callbacks.onSymbol(",")
-                        },
-                    )
-
-                    SpaceCursorSliderKey(
-                        label = if (state.mode == ActivationMode.ACTIVE) "忘筌 · 滑动移光标" else "Space",
+                    SYMBOL_ROW_3.subList(0, 4).forEach { sym ->
+                        FuncKey(
+                            label = sym,
+                            bg = palette.keyBg,
+                            fg = palette.keyText,
+                            height = keyHeight,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                tapHaptic()
+                                callbacks.onSymbol(sym)
+                            },
+                        )
+                    }
+                    if (isSplit) {
+                        Spacer(modifier = Modifier.width(centerGap))
+                    }
+                    SYMBOL_ROW_3.subList(4, 8).forEach { sym ->
+                        FuncKey(
+                            label = sym,
+                            bg = palette.keyBg,
+                            fg = palette.keyText,
+                            height = keyHeight,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                tapHaptic()
+                                callbacks.onSymbol(sym)
+                            },
+                        )
+                    }
+                    RepeatingBackspaceKey(
                         height = keyHeight,
                         palette = palette,
-                        modifier = Modifier.weight(if (isSplit) 4.0f else 3.4f),
-                        onTap = {
+                        modifier = Modifier.weight(1.45f),
+                        onStep = {
                             tapHaptic()
-                            callbacks.onSpace()
-                        },
-                        onCursorDelta = { delta ->
-                            tapHaptic()
-                            callbacks.onMoveCursor(delta)
-                        },
-                    )
-
-                    FuncKey(
-                        label = if (state.mode == ActivationMode.ACTIVE) "。" else ".",
-                        bg = palette.funcKeyBg,
-                        fg = palette.keyText,
-                        height = keyHeight,
-                        modifier = Modifier.weight(0.9f),
-                        onClick = {
-                            tapHaptic()
-                            callbacks.onSymbol(".")
-                        },
-                    )
-
-                    FuncKey(
-                        label = state.enterAction.label,
-                        bg = palette.accentBg,
-                        fg = palette.accentText,
-                        height = keyHeight,
-                        modifier = Modifier.weight(1.65f),
-                        onClick = {
-                            tapHaptic()
-                            callbacks.onEnter()
+                            callbacks.onBackspace()
                         },
                     )
                 }
-
-                Spacer(modifier = Modifier.height(2.dp))
             }
+
+            // Bottom row: 123/ABC · 忘/EN · ， · Space (cursor swipe!) · 。 · Enter
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FuncKey(
+                    label = if (state.layer == KeyboardLayer.ALPHA) "123" else "ABC",
+                    bg = palette.funcKeyBg,
+                    fg = palette.keyText,
+                    height = keyHeight,
+                    modifier = Modifier.weight(1.25f),
+                    onClick = {
+                        tapHaptic()
+                        callbacks.onToggleLayer()
+                    },
+                )
+
+                FuncKey(
+                    label = when (state.mode) {
+                        ActivationMode.ACTIVE -> "忘"
+                        ActivationMode.INACTIVE -> "EN"
+                        ActivationMode.BYPASSED -> "🔒"
+                    },
+                    bg = if (state.mode == ActivationMode.ACTIVE) palette.accentBg.copy(alpha = 0.2f) else palette.funcKeyBg,
+                    fg = if (state.mode == ActivationMode.ACTIVE) palette.accentBg else palette.keyText,
+                    height = keyHeight,
+                    modifier = Modifier.weight(1.1f),
+                    onClick = {
+                        tapHaptic()
+                        callbacks.onToggleMode()
+                    },
+                )
+
+                FuncKey(
+                    label = if (state.mode == ActivationMode.ACTIVE) "，" else ",",
+                    bg = palette.funcKeyBg,
+                    fg = palette.keyText,
+                    height = keyHeight,
+                    modifier = Modifier.weight(0.9f),
+                    onClick = {
+                        tapHaptic()
+                        callbacks.onSymbol(",")
+                    },
+                )
+
+                SpaceCursorSliderKey(
+                    label = if (state.mode == ActivationMode.ACTIVE) "忘筌 · 滑动移光标" else "Space",
+                    height = keyHeight,
+                    palette = palette,
+                    modifier = Modifier.weight(if (isSplit) 4.0f else 3.4f),
+                    onTap = {
+                        tapHaptic()
+                        callbacks.onSpace()
+                    },
+                    onCursorDelta = { delta ->
+                        tapHaptic()
+                        callbacks.onMoveCursor(delta)
+                    },
+                )
+
+                FuncKey(
+                    label = if (state.mode == ActivationMode.ACTIVE) "。" else ".",
+                    bg = palette.funcKeyBg,
+                    fg = palette.keyText,
+                    height = keyHeight,
+                    modifier = Modifier.weight(0.9f),
+                    onClick = {
+                        tapHaptic()
+                        callbacks.onSymbol(".")
+                    },
+                )
+
+                FuncKey(
+                    label = state.enterAction.label,
+                    bg = palette.accentBg,
+                    fg = palette.accentText,
+                    height = keyHeight,
+                    modifier = Modifier.weight(1.65f),
+                    onClick = {
+                        tapHaptic()
+                        callbacks.onEnter()
+                    },
+                )
+            }
+
+            Spacer(modifier = Modifier.height(2.dp))
         }
     }
 }
 
+/**
+ * Ultra-minimal whisper bar:
+ * - Idle / Happy Path: just `忘 · 小鹤` badge + optional odd `ghostKey` + `⚙`.
+ * - Active clause: shows compact interactive character pills — **press & hold any character**
+ *   to bloom the radial Honeycomb right above it and drag-release to pick, OR **quick-tap**
+ *   to keep the Honeycomb open for tap-to-select!
+ */
 @Composable
-private fun WhisperOrReselectBar(
+private fun WhisperStripWithHoneycombTrigger(
     state: KeyboardUiState,
     palette: KeyboardPalette,
+    honeycombCells: List<HoneycombCell>,
     onTapHaptic: () -> Unit,
+    onTickHaptic: () -> Unit,
     callbacks: KeyboardCallbacks,
 ) {
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val liftAnchorOffsetPx = with(density) { 86.dp.toPx() }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(36.dp)
+            .height(38.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(palette.barBg)
             .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        if (state.reselectActive && state.reselectOptions.isNotEmpty()) {
+        if (state.hasActiveClause && state.composingText.isNotEmpty() && state.mode == ActivationMode.ACTIVE) {
+            // Show tail characters as tactile Honeycomb triggers (press-hold-drag OR tap!)
+            val fullText = state.composingText
+            val startIdx = (fullText.length - 12).coerceAtLeast(0)
+            val visibleChars = remember(fullText, startIdx) {
+                (startIdx until fullText.length).map { i -> Pair(i + 1, fullText[i].toString()) }
+            }
+
             LazyRow(
                 modifier = Modifier.weight(1f),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
                 contentPadding = PaddingValues(end = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                items(state.reselectOptions, key = { it.index }) { item ->
-                    val bg = if (item.isCurrent) palette.accentBg else palette.chipBg
-                    val fg = if (item.isCurrent) palette.accentText else palette.keyText
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(bg)
-                            .clickable {
-                                onTapHaptic()
-                                callbacks.onSelectCandidate(item.index)
-                            }
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = item.text,
-                            color = fg,
-                            fontSize = 15.sp,
-                            fontWeight = if (item.isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                itemsIndexed(visibleChars, key = { _, pair -> pair.first }) { _, (endOffset, ch) ->
+                    if (ch.isBlank()) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                    } else {
+                        var chipRootCenter by remember { mutableStateOf(Offset.Zero) }
+                        Box(
+                            modifier = Modifier
+                                .onGloballyPositioned { coords ->
+                                    val b = coords.boundsInRoot()
+                                    chipRootCenter = Offset(b.center.x, b.center.y)
+                                }
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(palette.chipBg)
+                                .pointerInput(endOffset, honeycombCells) {
+                                    awaitEachGesture {
+                                        val down = awaitPointerEvent().changes.firstOrNull { it.changedToDownIgnoreConsumed() }
+                                            ?: return@awaitEachGesture
+                                        down.consume()
+
+                                        var openedViaHold = false
+                                        var lastHover: Int? = null
+                                        val holdJob = scope.launch {
+                                            delay(150)
+                                            openedViaHold = true
+                                            onTapHaptic()
+                                            callbacks.onOpenReselect(
+                                                caretOffset = endOffset,
+                                                anchorX = chipRootCenter.x,
+                                                anchorY = (chipRootCenter.y - liftAnchorOffsetPx).coerceAtLeast(120f),
+                                            )
+                                        }
+
+                                        while (true) {
+                                            val ev = awaitPointerEvent()
+                                            val chg = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                            val rootPos = Offset(
+                                                chipRootCenter.x - size.width / 2f + chg.position.x,
+                                                chipRootCenter.y - size.height / 2f + chg.position.y,
+                                            )
+
+                                            if (chg.changedToUpIgnoreConsumed()) {
+                                                holdJob.cancel()
+                                                if (openedViaHold) {
+                                                    if (lastHover != null) {
+                                                        callbacks.onConfirmPreview()
+                                                    } else {
+                                                        // Held & released without moving -> keep Honeycomb open for tap-to-select!
+                                                        callbacks.onPreviewCandidate(null)
+                                                    }
+                                                } else {
+                                                    // Quick tap -> open Honeycomb in Tap-to-Select mode (uses on-screen cursor if available!)
+                                                    onTapHaptic()
+                                                    callbacks.onOpenReselect(
+                                                        caretOffset = endOffset,
+                                                        anchorX = null,
+                                                        anchorY = null,
+                                                    )
+                                                }
+                                                break
+                                            }
+
+                                            // If finger drags upward/outward > 18px, trigger hold-drag Honeycomb immediately!
+                                            val dragDist = (chg.position - down.position).getDistance()
+                                            if (!openedViaHold && dragDist > 18f) {
+                                                holdJob.cancel()
+                                                openedViaHold = true
+                                                onTapHaptic()
+                                                callbacks.onOpenReselect(
+                                                    caretOffset = endOffset,
+                                                    anchorX = chipRootCenter.x,
+                                                    anchorY = (chipRootCenter.y - liftAnchorOffsetPx).coerceAtLeast(120f),
+                                                )
+                                            }
+
+                                            if (openedViaHold && honeycombCells.isNotEmpty()) {
+                                                val hit = HoneycombLayoutEngine.hitTest(
+                                                    rootPos.x,
+                                                    rootPos.y,
+                                                    honeycombCells,
+                                                )
+                                                val nextHover = hit?.takeUnless { it.isCenter }?.candidateIndex
+                                                if (nextHover != lastHover) {
+                                                    lastHover = nextHover
+                                                    onTickHaptic()
+                                                    callbacks.onPreviewCandidate(nextHover)
+                                                }
+                                            }
+                                            chg.consume()
+                                        }
+                                    }
+                                }
+                                .padding(horizontal = 7.dp, vertical = 3.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = ch,
+                                color = palette.keyText,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
                     }
                 }
             }
 
+            if (state.ghostKey.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(palette.accentBg.copy(alpha = 0.16f))
+                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                ) {
+                    Text(
+                        text = state.ghostKey,
+                        color = palette.accentBg,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.width(6.dp))
+
             Text(
-                text = "✕",
-                color = palette.hintText,
-                fontSize = 14.sp,
+                text = if (state.reselectActive) "✕" else "蜂巢",
+                color = if (state.hasUncertain || state.reselectActive) palette.accentBg else palette.hintText,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
+                    .background(palette.chipBg)
                     .clickable {
                         onTapHaptic()
-                        callbacks.onCloseReselect()
+                        if (state.reselectActive) {
+                            callbacks.onCancelPreview()
+                        } else {
+                            callbacks.onOpenReselect(caretOffset = null, anchorX = null, anchorY = null)
+                        }
                     }
                     .padding(horizontal = 8.dp, vertical = 4.dp),
             )
         } else {
-            // Minimal whisper status (zero candidate bar clutter on Happy Path!)
+            // Minimal whisper status (zero candidate clutter on Happy Path!)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 val badge = when (state.mode) {
-                    ActivationMode.ACTIVE -> if (state.engineReady) "忘 · 小鹤" else "忘 · 加载中"
+                    ActivationMode.ACTIVE -> if (state.engineReady) "忘 · 空间小鹤" else "忘 · 加载中"
                     ActivationMode.INACTIVE -> "EN 直出"
                     ActivationMode.BYPASSED -> "🔒 EN 安全旁路"
                 }
@@ -542,52 +908,24 @@ private fun WhisperOrReselectBar(
                 }
             }
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                if (state.hasActiveClause && state.mode == ActivationMode.ACTIVE) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(
-                                if (state.hasUncertain) palette.accentBg.copy(alpha = 0.2f)
-                                else palette.chipBg
-                            )
-                            .clickable {
-                                onTapHaptic()
-                                callbacks.onOpenReselect()
-                            }
-                            .padding(horizontal = 10.dp, vertical = 3.dp),
-                    ) {
-                        Text(
-                            text = if (state.hasUncertain) "选词 •" else "选词",
-                            color = if (state.hasUncertain) palette.accentBg else palette.keyText,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
+            Text(
+                text = "⚙",
+                color = palette.hintText,
+                fontSize = 15.sp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable {
+                        onTapHaptic()
+                        callbacks.onOpenSettings()
                     }
-                }
-
-                Text(
-                    text = "⚙",
-                    color = palette.hintText,
-                    fontSize = 15.sp,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable {
-                            onTapHaptic()
-                            callbacks.onOpenSettings()
-                        }
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                )
-            }
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
         }
     }
 }
 
 @Composable
-private fun SplitableKeyRow(
+private fun SpatialKeyRow(
     leftKeys: List<String>,
     rightKeys: List<String>,
     isSplit: Boolean,
@@ -596,8 +934,10 @@ private fun SplitableKeyRow(
     palette: KeyboardPalette,
     shiftActive: Boolean,
     showHints: Boolean,
+    pressedKeys: Set<String>,
+    padRootPos: Offset,
+    spatialModel: SpatialTouchModel,
     sideInset: Dp = 0.dp,
-    onKeyPress: (String) -> Unit,
 ) {
     Row(
         modifier = Modifier
@@ -607,27 +947,91 @@ private fun SplitableKeyRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         leftKeys.forEach { raw ->
-            LetterKey(
+            SpatialLetterKey(
+                rawKey = raw,
                 letter = if (shiftActive) raw.uppercase() else raw,
                 hint = if (showHints) XIAOHE_HINTS[raw] else null,
+                pressed = raw in pressedKeys,
                 height = keyHeight,
                 palette = palette,
+                padRootPos = padRootPos,
+                spatialModel = spatialModel,
                 modifier = Modifier.weight(1f),
-                onClick = { onKeyPress(raw) },
             )
         }
         if (isSplit) {
             Spacer(modifier = Modifier.width(centerGap))
         }
         rightKeys.forEach { raw ->
-            LetterKey(
+            SpatialLetterKey(
+                rawKey = raw,
                 letter = if (shiftActive) raw.uppercase() else raw,
                 hint = if (showHints) XIAOHE_HINTS[raw] else null,
+                pressed = raw in pressedKeys,
                 height = keyHeight,
                 palette = palette,
+                padRootPos = padRootPos,
+                spatialModel = spatialModel,
                 modifier = Modifier.weight(1f),
-                onClick = { onKeyPress(raw) },
             )
+        }
+    }
+}
+
+@Composable
+private fun SpatialLetterKey(
+    rawKey: String,
+    letter: String,
+    hint: String?,
+    pressed: Boolean,
+    height: Dp,
+    palette: KeyboardPalette,
+    padRootPos: Offset,
+    spatialModel: SpatialTouchModel,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .height(height)
+            .onGloballyPositioned { coords ->
+                val b = coords.boundsInRoot()
+                val relCx = b.center.x - padRootPos.x
+                val relCy = b.center.y - padRootPos.y
+                if (b.width > 1f && b.height > 1f) {
+                    spatialModel.updateKeyGeometry(
+                        KeyGeometry(
+                            key = rawKey,
+                            centerX = relCx,
+                            centerY = relCy,
+                            width = b.width,
+                            height = b.height,
+                        )
+                    )
+                }
+            }
+            .clip(RoundedCornerShape(7.dp))
+            .background(if (pressed) palette.keyPressedBg else palette.keyBg)
+            .padding(vertical = 2.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Text(
+                text = letter,
+                color = palette.keyText,
+                fontSize = 19.sp,
+                fontWeight = if (pressed) FontWeight.SemiBold else FontWeight.Normal,
+            )
+            if (hint != null) {
+                Text(
+                    text = hint,
+                    color = palette.hintText,
+                    fontSize = 9.sp,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
@@ -669,46 +1073,6 @@ private fun SplitableSymbolRow(
                 modifier = Modifier.weight(1f),
                 onClick = { onPress(sym) },
             )
-        }
-    }
-}
-
-@Composable
-private fun LetterKey(
-    letter: String,
-    hint: String?,
-    height: Dp,
-    palette: KeyboardPalette,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit,
-) {
-    Box(
-        modifier = modifier
-            .height(height)
-            .clip(RoundedCornerShape(7.dp))
-            .background(palette.keyBg)
-            .clickable(onClick = onClick)
-            .padding(vertical = 2.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-        ) {
-            Text(
-                text = letter,
-                color = palette.keyText,
-                fontSize = 19.sp,
-                fontWeight = FontWeight.Normal,
-            )
-            if (hint != null) {
-                Text(
-                    text = hint,
-                    color = palette.hintText,
-                    fontSize = 9.sp,
-                    maxLines = 1,
-                )
-            }
         }
     }
 }
