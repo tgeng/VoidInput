@@ -2,10 +2,11 @@ import { pinyin, polyphonic } from 'pinyin-pro';
 import {
   AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD,
   ASCII_DOT_SUFFIXES,
-  BILINGUAL_HOMOGRAPHS,
   CHINESE_PUNCTUATION_MAP,
+  CODE_STATEMENT_KEYWORDS,
   ZH_TO_ASCII_PUNCTUATION_MAP,
   countRightNonPunctChars,
+  getBilingualHomographForScheme,
   isBilingualHomographRaw,
   isSettledAiSegment,
 } from '../shared/constants';
@@ -18,21 +19,13 @@ import type {
   OneDropWindowInfo,
   RescoreSpanCandidate,
   SegmentLang,
+  ShuangpinSchemeId,
   SpanSegmentBreakdownItem,
 } from '../shared/types';
 import { scoreChineseBigram } from './bigram';
+import { getShuangpinAdapter, type ShuangpinAdapter } from './shuangpin';
 import { EnglishSpellChecker, type SpellCandidate } from './spell-correct';
 import { UserLexicon } from './user-lexicon';
-import {
-  canonicalizeXiaoheCode,
-  canonicalizeXiaoheSequence,
-  expandSingleXiaoheKey,
-  findValidOneDropPositions,
-  hasIllegalXiaohePair,
-  isCompleteXiaoheSequence,
-  pinyinSyllableToXiaohe,
-  XIAOHE_TO_PINYIN_MAP,
-} from './xiaohe';
 
 export interface ClauseToken {
   kind: 'word' | 'space' | 'punct';
@@ -40,6 +33,20 @@ export interface ClauseToken {
   /** Optional Layer 1 punctuation classification persisted on punct tokens */
   punctUseZh?: boolean;
   punctUncertain?: boolean;
+}
+
+export interface SemicolonRoutingContext {
+  ghostKey?: string;
+  lastTokenKind?: ClauseToken['kind'];
+  lastTokenRaw?: string;
+  lastSegLang?: SegmentLang;
+  lastContentSegLang?: SegmentLang;
+  lastContentSegRaw?: string;
+  prevContentSegLang?: SegmentLang;
+  prevContentSegRaw?: string;
+  hasChineseContext: boolean;
+  isAsciiCodeBeforeClause: boolean;
+  preferEnglishAfterSpace?: boolean;
 }
 
 export interface DecodeOptions {
@@ -133,7 +140,18 @@ export interface SynthesizedDomClause {
 /** High-frequency core 2-letter English words that legitimately compete in lowercase. */
 const CORE_EN_2_LETTER = new Set([
   'is', 'at', 'as', 'to', 'in', 'on', 'of', 'or', 'no', 'me', 'do', 'so',
-  'we', 'he', 'be', 'it', 'if', 'by', 'up', 'my', 'go', 'an', 'ok',
+  'we', 'he', 'be', 'it', 'if', 'by', 'up', 'my', 'go', 'an', 'ok', 'oh',
+  'am', 'us', 'hi',
+]);
+
+/**
+ * Core 2-letter English function words shielded with illegal-pair parity when a Shuangpin
+ * scheme defines them as valid zero-initial or consonant-vowel syllables (e.g. `or`/`of`/`ok`/`oh`
+ * in Microsoft/Sogou, `in`/`as`/`at`/`us`/`is` in Ziguang/ABC), without altering `do/go/he/me/so/to/no/an`.
+ */
+const HIGH_FREQ_EN_2_LETTER_SHIELD = new Set([
+  'or', 'of', 'ok', 'oh', 'in', 'is', 'at', 'as', 'it', 'on',
+  'if', 'by', 'up', 'my', 'us', 'am', 'we', 'be', 'hi',
 ]);
 
 const CHAR_BASELINE = 16.2;
@@ -412,18 +430,50 @@ export class JointDecoder {
   private userLexicon: UserLexicon = new UserLexicon();
   private maxPhraseKeyLen = 8;
   private charToReadings: Map<string, Array<{ code: string; freq: number }>> | null = null;
+  private pinyinScheme: ShuangpinSchemeId = 'xiaohe';
+  private adapter: ShuangpinAdapter = getShuangpinAdapter('xiaohe');
 
-  constructor(lexicon: LexiconData, userLexicon?: UserLexicon) {
+  constructor(
+    lexicon: LexiconData,
+    userLexicon?: UserLexicon,
+    options?: { pinyinScheme?: ShuangpinSchemeId } | ShuangpinSchemeId
+  ) {
     this.lexicon = lexicon;
     this.spellChecker = new EnglishSpellChecker(lexicon.english);
+    const scheme = typeof options === 'string' ? options : options?.pinyinScheme;
+    if (scheme) {
+      this.adapter = getShuangpinAdapter(scheme);
+      this.pinyinScheme = this.adapter.id;
+    }
     if (userLexicon) {
       this.userLexicon = userLexicon;
       this.recomputeMaxPhraseKeyLen();
+    }
+    this.userLexicon.setScheme(this.pinyinScheme);
+  }
+
+  getPinyinScheme(): ShuangpinSchemeId {
+    return this.pinyinScheme;
+  }
+
+  getShuangpinAdapter(): ShuangpinAdapter {
+    return this.adapter;
+  }
+
+  setPinyinScheme(scheme: ShuangpinSchemeId): void {
+    const next = getShuangpinAdapter(scheme);
+    if (next.id === this.pinyinScheme) return;
+    this.pinyinScheme = next.id;
+    this.adapter = next;
+    this.userLexicon.setScheme(this.pinyinScheme);
+    if (this.hotwords) {
+      this.setHotwords(this.hotwords);
     }
   }
 
   setUserLexicon(userLexicon: UserLexicon): void {
     this.userLexicon = userLexicon;
+    this.userLexicon.setScheme(this.pinyinScheme);
     this.recomputeMaxPhraseKeyLen();
   }
 
@@ -468,7 +518,8 @@ export class JointDecoder {
       raw,
       chosenText,
       prevText,
-      now
+      now,
+      this.pinyinScheme
     );
     if (demoted.length > 0) {
       this.recomputeMaxPhraseKeyLen();
@@ -490,7 +541,7 @@ export class JointDecoder {
         !isCustom &&
         display === display.toLowerCase() &&
         lower.length >= 2 &&
-        isCompleteXiaoheSequence(lower) &&
+        this.adapter.isCompleteSequence(lower) &&
         !this.spellChecker.hasBaseWord(lower)
       ) {
         continue;
@@ -564,7 +615,7 @@ export class JointDecoder {
     const lower = word.toLowerCase();
     if (lower.length < 6 || !/^[a-z]+$/.test(lower)) return false;
     if (this.hasExactChinesePhrase(lower)) return false;
-    if (!hasIllegalXiaohePair(lower) && isCompleteXiaoheSequence(lower)) return false;
+    if (!this.adapter.hasIllegalPair(lower) && this.adapter.isCompleteSequence(lower)) return false;
     const topEdit1 = this.spellChecker.suggest(lower, 1)[0];
     const isSuffixInflectionOfTopEdit1 =
       Boolean(topEdit1) &&
@@ -597,8 +648,8 @@ export class JointDecoder {
   private isMorphologicalEnglishPrefix(lower: string): boolean {
     if (lower.length < 5 || !/^[a-z]+$/.test(lower)) return false;
     if (this.hasExactChinesePhrase(lower)) return false;
-    const illegal = hasIllegalXiaohePair(lower);
-    if (!illegal && isCompleteXiaoheSequence(lower)) return false;
+    const illegal = this.adapter.hasIllegalPair(lower);
+    if (!illegal && this.adapter.isCompleteSequence(lower)) return false;
     for (const prefix of EN_MORPH_PREFIXES) {
       if (!lower.startsWith(prefix)) continue;
       const rem = lower.slice(prefix.length);
@@ -622,11 +673,13 @@ export class JointDecoder {
   }
 
   private getLexiconChars(code: string): Array<[string, number]> | undefined {
-    return this.lexicon.chars[canonicalizeXiaoheCode(code)];
+    const canon = this.adapter.toCanonicalPair(code);
+    return canon ? this.lexicon.chars[canon] : undefined;
   }
 
   private getLexiconPhrases(code: string): Array<[string, number]> | undefined {
-    return this.lexicon.phrases[canonicalizeXiaoheSequence(code)];
+    const canon = this.adapter.toCanonicalSequence(code);
+    return canon ? this.lexicon.phrases[canon] : undefined;
   }
 
   private getVerifiedChinesePhrases(code: string): string[] {
@@ -653,7 +706,7 @@ export class JointDecoder {
   isVerifiedChinesePhrase(rawLower: string, text: string): boolean {
     if (!rawLower || !text) return false;
     const chars = [...text];
-    if (chars.length < 2 || rawLower.length !== chars.length * 2 || !/^[a-z]+$/.test(rawLower)) {
+    if (chars.length < 2 || rawLower.length !== chars.length * 2 || !this.adapter.isCodeString(rawLower)) {
       return false;
     }
     if (this.getVerifiedChinesePhrases(rawLower).includes(text)) {
@@ -673,7 +726,7 @@ export class JointDecoder {
       !rawLower ||
       rawLower.length < 4 ||
       rawLower.length % 2 !== 0 ||
-      !/^[a-z]+$/.test(rawLower) ||
+      !this.adapter.isCodeString(rawLower) ||
       [...text].length < 2
     ) {
       return {};
@@ -715,16 +768,21 @@ export class JointDecoder {
     const leftRawLower = neighbors.leftRaw?.toLowerCase();
     const rightRawLower = neighbors.rightRaw?.toLowerCase();
     const leftCharsPool =
-      leftRawLower && /^[a-z]{2}$/.test(leftRawLower)
+      leftRawLower && this.adapter.isValidPair(leftRawLower)
         ? this.getLexiconChars(leftRawLower)?.slice(0, 32).map((x) => x[0]) ?? []
         : [];
     const rightCharsPool =
-      rightRawLower && /^[a-z]{2}$/.test(rightRawLower)
+      rightRawLower && this.adapter.isValidPair(rightRawLower)
         ? this.getLexiconChars(rightRawLower)?.slice(0, 32).map((x) => x[0]) ?? []
         : [];
 
     const leftPhraseTailChars = new Set<string>();
-    if (leftRawLower && /^[a-z]{2,4}$/.test(leftRawLower)) {
+    if (
+      leftRawLower &&
+      leftRawLower.length >= 2 &&
+      leftRawLower.length <= 4 &&
+      this.adapter.isCodeString(leftRawLower)
+    ) {
       const lp = this.getLexiconPhrases(leftRawLower + code2);
       if (lp) {
         for (const [pText] of lp.slice(0, 12)) {
@@ -734,7 +792,12 @@ export class JointDecoder {
       }
     }
     const rightPhraseHeadChars = new Set<string>();
-    if (rightRawLower && /^[a-z]{2,4}$/.test(rightRawLower)) {
+    if (
+      rightRawLower &&
+      rightRawLower.length >= 2 &&
+      rightRawLower.length <= 4 &&
+      this.adapter.isCodeString(rightRawLower)
+    ) {
       const rp = this.getLexiconPhrases(code2 + rightRawLower);
       if (rp) {
         for (const [pText] of rp.slice(0, 12)) {
@@ -804,9 +867,87 @@ export class JointDecoder {
     return [...topHead.slice(0, keepLen), ...inject];
   }
 
-  hasExactChinesePhrase(code: string): boolean {
-    if (!code) return false;
-    return Boolean(this.getLexiconPhrases(code.toLowerCase())?.length);
+  /** Returns true when `schemeRaw` maps cleanly to at least one Chinese lexicon phrase in the active scheme. */
+  hasExactChinesePhrase(schemeRaw: string): boolean {
+    if (!schemeRaw) return false;
+    return Boolean(this.getLexiconPhrases(schemeRaw.toLowerCase())?.length);
+  }
+
+  /**
+   * Decides whether an unshifted `;` at the active clause end should be routed as a Shuangpin
+   * `ing` final key in semicolon-using schemes (Microsoft, Sogou, Ziguang) rather than literal `;`.
+   */
+  shouldRouteSemicolonAsShuangpin(ctx: SemicolonRoutingContext): boolean {
+    if (!this.adapter.usesSemicolon) return false;
+    const isCodeKeyword = (raw?: string): boolean =>
+      Boolean(raw && CODE_STATEMENT_KEYWORDS.has(raw.toLowerCase()));
+
+    if (ctx.ghostKey) {
+      if (!/^[a-z]$/.test(ctx.ghostKey)) return false;
+      if (!this.adapter.semicolonInitials.has(ctx.ghostKey)) return false;
+      // Mid-Chinese word (e.g. `本地 AI mo` + ghost `x` -> `;` in `模型`): always route `;`
+      if (ctx.lastTokenKind === 'word' && ctx.lastSegLang === 'zh') {
+        return true;
+      }
+      if (ctx.lastTokenKind === 'word' && ctx.lastSegLang === 'en') {
+        return false;
+      }
+      // At start of a new word after Space/Punct/clause start: protect pure-EN/code semicolons like `return x;`
+      if (
+        ctx.lastContentSegLang === 'en' &&
+        (!ctx.hasChineseContext || isCodeKeyword(ctx.lastContentSegRaw))
+      ) {
+        return false;
+      }
+      return !ctx.isAsciiCodeBeforeClause;
+    }
+
+    if (ctx.lastTokenKind !== 'word' || !ctx.lastTokenRaw || /[A-Z]/.test(ctx.lastTokenRaw)) {
+      return false;
+    }
+    const rawLower = ctx.lastTokenRaw.toLowerCase();
+    if (!this.adapter.isCodeString(rawLower)) return false;
+    const lastCh = rawLower.slice(-1);
+    if (!this.adapter.semicolonInitials.has(lastCh)) return false;
+    if (ctx.isAsciiCodeBeforeClause) return false;
+
+    const prefix = rawLower.slice(0, -1);
+    const prevIsCodeOrPureEn =
+      ctx.prevContentSegLang === 'en' &&
+      (!ctx.hasChineseContext || isCodeKeyword(ctx.prevContentSegRaw));
+
+    if (rawLower.length % 2 === 1) {
+      if (prefix.length === 0) {
+        if (ctx.lastSegLang === 'en' || prevIsCodeOrPureEn) {
+          return false;
+        }
+        return true;
+      }
+      if (!this.adapter.isCompleteSequence(prefix)) return false;
+      if (prevIsCodeOrPureEn) return false;
+
+      const isZhPhraseWithSemi = this.hasExactChinesePhrase(`${rawLower};`);
+      if (this.isExactEnglishWord(rawLower)) {
+        return isZhPhraseWithSemi && !isCodeKeyword(rawLower);
+      }
+      if (ctx.lastSegLang === 'en') {
+        if (
+          (!isZhPhraseWithSemi || isCodeKeyword(rawLower)) &&
+          !ctx.hasChineseContext
+        ) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    if (this.isExactEnglishWord(rawLower)) return false;
+    return (
+      rawLower.length >= 4 &&
+      ctx.lastSegLang !== 'en' &&
+      !this.isValidEnglishPrefix(rawLower) &&
+      this.adapter.findValidOneDropPositions(prefix).length > 0
+    );
   }
 
   private getChineseHotwordLists(code: string): {
@@ -816,15 +957,24 @@ export class JointDecoder {
     if (!this.hotwords) {
       return { explicitList: [], scrapedList: [] };
     }
-    const canon = canonicalizeXiaoheSequence(code);
+    const schemeCanon = this.adapter.canonicalizeSequence(code);
+    const xhCanon = this.adapter.toCanonicalSequence(code);
     const mergeMap = (map?: Record<string, string[]>): string[] => {
       if (!map) return [];
-      const primary = map[code];
-      if (canon === code) return primary ?? [];
-      const fallback = map[canon];
-      if (!primary?.length) return fallback ?? [];
-      if (!fallback?.length) return primary;
-      return dedupeStrings([...primary, ...fallback], 32);
+      if (this.pinyinScheme !== 'xiaohe') {
+        if (!xhCanon) return [];
+        const vals = map[xhCanon];
+        return vals && vals.length > 0 ? dedupeStrings(vals, 32) : [];
+      }
+      const keys = [code];
+      if (schemeCanon !== code) keys.push(schemeCanon);
+      if (xhCanon && xhCanon !== code && xhCanon !== schemeCanon) keys.push(xhCanon);
+      const lists: string[] = [];
+      for (const k of keys) {
+        const vals = map[k];
+        if (vals && vals.length > 0) lists.push(...vals);
+      }
+      return lists.length > 0 ? dedupeStrings(lists, 32) : [];
     };
     const hasSplitMaps = Boolean(
       this.hotwords.customZhMap || this.hotwords.scrapedZhMap
@@ -902,7 +1052,7 @@ export class JointDecoder {
       }
     }
 
-    const homo = BILINGUAL_HOMOGRAPHS[code];
+    const homo = getBilingualHomographForScheme(code, this.pinyinScheme);
     if (homo) {
       for (let i = 0; i < homo.zh.length; i++) {
         const term = homo.zh[i];
@@ -971,7 +1121,7 @@ export class JointDecoder {
       }
     }
 
-    const homo = BILINGUAL_HOMOGRAPHS[code];
+    const homo = getBilingualHomographForScheme(code, this.pinyinScheme);
     if (homo) {
       for (let i = 0; i < homo.zh.length; i++) {
         const term = homo.zh[i];
@@ -1032,7 +1182,7 @@ export class JointDecoder {
     limit = 6
   ): string[] {
     const n = lowerSlice.length;
-    if (n < 2 || n % 2 !== 0 || !/^[a-z]+$/.test(lowerSlice) || hasIllegalXiaohePair(lowerSlice)) {
+    if (n < 2 || n % 2 !== 0 || !this.adapter.isCodeString(lowerSlice) || this.adapter.hasIllegalPair(lowerSlice)) {
       return [];
     }
     if (n === 2) {
@@ -1111,7 +1261,7 @@ export class JointDecoder {
     if (lowerSlice.length === 2) {
       const chars = this.getZhCharCandidates(lowerSlice);
       if (chars.length > 0) return chars;
-      const pyFallback = XIAOHE_TO_PINYIN_MAP[lowerSlice]?.[0];
+      const pyFallback = this.adapter.getPinyinList(lowerSlice)?.[0];
       return pyFallback ? [{ text: pyFallback, score: 2.0 }] : [];
     }
     if (lowerSlice.length >= 4 && lowerSlice.length % 2 === 0) {
@@ -1161,7 +1311,7 @@ export class JointDecoder {
     exclude?: Set<string>,
     limit = 10
   ): string[] {
-    if (!/^[a-z]{4}$/.test(lower4) || hasIllegalXiaohePair(lower4)) return [];
+    if (lower4.length !== 4 || !this.adapter.isCodeString(lower4) || this.adapter.hasIllegalPair(lower4)) return [];
     const syl1 = lower4.slice(0, 2);
     const syl2 = lower4.slice(2, 4);
     const c1List = this.getZhCharCandidates(syl1).slice(0, 14);
@@ -1209,7 +1359,7 @@ export class JointDecoder {
       return null;
     }
 
-    const hasIllegal = hasIllegalXiaohePair(lower);
+    const hasIllegal = this.adapter.hasIllegalPair(lower);
     const hasZhPrior = priors.some(
       (p) => p.lang === 'zh' && p.start >= 0 && p.end <= len && p.start < p.end
     );
@@ -1329,7 +1479,7 @@ export class JointDecoder {
         const codeForCands =
           pinnedZh.isOneDrop &&
           canonLower &&
-          /^[a-z]+$/.test(canonLower) &&
+          this.adapter.isCodeString(canonLower) &&
           canonLower.length % 2 === 0
             ? canonLower
             : sliceLower;
@@ -1369,7 +1519,7 @@ export class JointDecoder {
         const code2 = lower.slice(pos, pos + 2);
         let effectiveCharCands = this.getZhCharCandidates(code2);
         if (effectiveCharCands.length === 0) {
-          const pyFallback = XIAOHE_TO_PINYIN_MAP[code2]?.[0];
+          const pyFallback = this.adapter.getPinyinList(code2)?.[0];
           if (pyFallback) {
             effectiveCharCands = [{ text: pyFallback, score: 2.0 }];
           }
@@ -1572,7 +1722,7 @@ export class JointDecoder {
             !crossesAnyPrior(pos, pos + 1) &&
             (isFinalSingle ||
               !matchedZhAtPos ||
-              (pos >= 2 && pos + 3 <= evenLen && !hasIllegalXiaohePair(lower.slice(pos + 1, pos + 3))))
+              (pos >= 2 && pos + 3 <= evenLen && !this.adapter.hasIllegalPair(lower.slice(pos + 1, pos + 3))))
           ) {
             const ch = raw[pos];
             const pen = isFinalSingle && isTrailing ? TRAILING_RAW_PENALTY : RAW_SKIP_1_PENALTY;
@@ -1665,7 +1815,7 @@ export class JointDecoder {
         const codeForComp =
           step.priorRef?.isOneDrop &&
           step.priorRef.canonicalRaw &&
-          /^[a-z]+$/.test(step.priorRef.canonicalRaw.toLowerCase()) &&
+          this.adapter.isCodeString(step.priorRef.canonicalRaw.toLowerCase()) &&
           step.priorRef.canonicalRaw.length % 2 === 0
             ? step.priorRef.canonicalRaw.toLowerCase()
             : step.sliceRaw.toLowerCase();
@@ -1751,7 +1901,14 @@ export class JointDecoder {
   ): TokenHypothesis | null {
     const { raw, lower, spaceBefore, isTrailing } = word;
     const len = lower.length;
-    if (isTrailing || len < 5 || len > 35 || len % 2 !== 1 || !/^[a-z]+$/.test(raw)) {
+    if (
+      isTrailing ||
+      len < 5 ||
+      len > 35 ||
+      len % 2 !== 1 ||
+      /[A-Z]/.test(raw) ||
+      !this.adapter.hasValidSemicolonPlacement(lower, true)
+    ) {
       return null;
     }
 
@@ -1773,7 +1930,7 @@ export class JointDecoder {
       }
     }
 
-    const dropPositions = findValidOneDropPositions(lower);
+    const dropPositions = this.adapter.findValidOneDropPositions(lower);
     if (dropPositions.length === 0) {
       return null;
     }
@@ -1855,7 +2012,7 @@ export class JointDecoder {
       const sylCount = sEnd - sBegin;
       if (sylCount <= 0) return [];
       const localDrop = dropK - sBegin;
-      const expandedAtDrop = expandSingleXiaoheKey(lower[2 * dropK]);
+      const expandedAtDrop = this.adapter.expandSingleKey(lower[2 * dropK]);
       if (expandedAtDrop.length === 0) return [];
 
       const beamWidth = 24;
@@ -1893,16 +2050,16 @@ export class JointDecoder {
             let canonCode = '';
             let expCode = '';
             if (pinned.canonicalRaw && pinned.canonicalRaw.length === m * 2) {
-              canonCode = canonicalizeXiaoheSequence(pinned.canonicalRaw.toLowerCase());
+              canonCode = this.adapter.canonicalizeSequence(pinned.canonicalRaw.toLowerCase());
               if (spansDrop) {
                 const rel = localDrop - i;
                 expCode = canonCode.slice(rel * 2, rel * 2 + 2);
               }
             } else if (!spansDrop) {
-              canonCode = canonicalizeXiaoheSequence(lower.slice(pFrom, pTo));
+              canonCode = this.adapter.canonicalizeSequence(lower.slice(pFrom, pTo));
             } else {
-              const pre = canonicalizeXiaoheSequence(lower.slice(pFrom, 2 * dropK));
-              const suf = canonicalizeXiaoheSequence(lower.slice(2 * dropK + 1, pTo));
+              const pre = this.adapter.canonicalizeSequence(lower.slice(pFrom, 2 * dropK));
+              const suf = this.adapter.canonicalizeSequence(lower.slice(2 * dropK + 1, pTo));
               expCode = expandedAtDrop[0];
               canonCode = pre + expCode + suf;
             }
@@ -1989,7 +2146,7 @@ export class JointDecoder {
                 }
               }
             } else {
-              const code2 = canonicalizeXiaoheCode(lower.slice(pFrom, pTo));
+              const code2 = this.adapter.canonicalizePair(lower.slice(pFrom, pTo));
               const cCands = this.getZhCharCandidates(code2).slice(0, charLimitNormal);
               for (let ci = 0; ci < cCands.length; ci++) {
                 const cand = cCands[ci];
@@ -2039,8 +2196,8 @@ export class JointDecoder {
           const spansDrop = i <= localDrop && localDrop < i + m;
 
           if (spansDrop) {
-            const pre = canonicalizeXiaoheSequence(lower.slice(pFrom, 2 * dropK));
-            const suf = canonicalizeXiaoheSequence(lower.slice(2 * dropK + 1, pTo));
+            const pre = this.adapter.canonicalizeSequence(lower.slice(pFrom, 2 * dropK));
+            const suf = this.adapter.canonicalizeSequence(lower.slice(2 * dropK + 1, pTo));
             for (const expCode of expandedAtDrop) {
               const fullCanon = pre + expCode + suf;
               const pCands = getPhraseCandsWithConstruct(fullCanon).slice(0, phraseLimit);
@@ -2083,7 +2240,7 @@ export class JointDecoder {
               }
             }
           } else {
-            const fullCanon = canonicalizeXiaoheSequence(lower.slice(pFrom, pTo));
+            const fullCanon = this.adapter.canonicalizeSequence(lower.slice(pFrom, pTo));
             const pCands = getPhraseCandsWithConstruct(fullCanon).slice(0, phraseLimit);
             for (let ci = 0; ci < pCands.length; ci++) {
               const cand = pCands[ci];
@@ -2497,7 +2654,7 @@ export class JointDecoder {
     if (this.spellChecker.lookupExact(lower)) return true;
     const learned = this.getLearnedEnglishCandidate(lower);
     if (!learned) return false;
-    return lower.length >= 3 || hasIllegalXiaohePair(lower);
+    return lower.length >= 3 || this.adapter.hasIllegalPair(lower);
   }
 
   private resolveEnglishCandidatePresentation(
@@ -2690,6 +2847,7 @@ export class JointDecoder {
     preferDotSuffix = false
   ): (TokenHypothesis & { strongEn?: boolean }) | null {
     const { raw, lower, spaceBefore, isTrailing, suppressScrapedRecase } = word;
+    if (raw.includes(';')) return null;
 
     const CONTRACTION_SUFFIXES = new Set(['re', 'll', 've', 'm', 's', 't', 'd']);
     if (preferEnglish && CONTRACTION_SUFFIXES.has(lower)) {
@@ -2738,9 +2896,17 @@ export class JointDecoder {
       return null;
     }
 
-    const illegalXiaohe = hasIllegalXiaohePair(lower);
-    const illegalBonus = illegalXiaohe ? ILLEGAL_XIAOHE_EN_BONUS : 0;
-    // Users never hold Shift to type Xiaohe Chinese; explicit uppercase strongly signals English (e.g. "Next", "PR", "Edge")
+    const illegalXiaohe = this.adapter.hasIllegalPair(lower);
+    const shieldBonus =
+      this.pinyinScheme !== 'xiaohe' &&
+      !illegalXiaohe &&
+      lower.length === 2 &&
+      raw === lower &&
+      HIGH_FREQ_EN_2_LETTER_SHIELD.has(lower)
+        ? ILLEGAL_XIAOHE_EN_BONUS
+        : 0;
+    const illegalBonus = illegalXiaohe ? ILLEGAL_XIAOHE_EN_BONUS : shieldBonus;
+    // Users never hold Shift to type Shuangpin Chinese; explicit uppercase strongly signals English (e.g. "Next", "PR", "Edge")
     const hasExplicitUpper = /[A-Z]/.test(raw);
     const capBonus = hasExplicitUpper ? 6.5 : 0;
 
@@ -2748,8 +2914,8 @@ export class JointDecoder {
     const exact = this.spellChecker.lookupExact(lower);
     const learnedEn = this.getLearnedEnglishCandidate(lower);
     if (exact || learnedEn) {
-      const isHomo = isBilingualHomographRaw(raw);
-      const homo = isHomo ? BILINGUAL_HOMOGRAPHS[lower] : undefined;
+      const isHomo = isBilingualHomographRaw(raw, this.pinyinScheme);
+      const homo = isHomo ? getBilingualHomographForScheme(raw, this.pinyinScheme) : undefined;
       // Odd-length exact English words (e.g. "bug", "src", "dir", "fix") cannot be complete Xiaohe;
       // boost them above incomplete "zh + 1-char raw" so "有一个 bug" never gets stuck on "有一个不g".
       const oddExactBonus = lower.length >= 3 && lower.length % 2 === 1 ? 5.5 : 0;
@@ -3307,10 +3473,10 @@ export class JointDecoder {
             alts.push(exactEn.word);
           }
           if (
-            /^[a-z]+$/.test(subLower) &&
+            this.adapter.isCodeString(subLower) &&
             subLower.length >= 2 &&
             subLower.length % 2 === 0 &&
-            !hasIllegalXiaohePair(subLower)
+            !this.adapter.hasIllegalPair(subLower)
           ) {
             for (const c of this.getZhCandidatesForSlice(subLower).slice(0, 10)) {
               if (!alts.includes(c.text)) alts.push(c.text);
@@ -3347,7 +3513,7 @@ export class JointDecoder {
         const rawSlice = raw.slice(pos, pos + edgeLen);
         if (/[A-Z]/.test(rawSlice)) break;
         const sub = lower.slice(pos, pos + edgeLen);
-        if (hasIllegalXiaohePair(sub)) break;
+        if (this.adapter.hasIllegalPair(sub)) break;
 
         if (edgeLen === 2) {
           const charCands = this.getZhCharCandidates(sub);
@@ -3422,13 +3588,14 @@ export class JointDecoder {
         if (pos === 0 && edgeLen === len) continue;
         if (crossesAnyPrior(pos, pos + edgeLen)) continue;
         const sub = lower.slice(pos, pos + edgeLen);
+        if (sub.includes(';')) continue;
         if (edgeLen === 2 && !SHORT_EN_ACRONYMS.has(sub)) continue;
 
         const exact = this.spellChecker.lookupExact(sub);
         const learnedEn = !exact ? this.getLearnedEnglishCandidate(sub) : null;
         const sliceRawPre = raw.slice(pos, pos + edgeLen);
         if (!exact && !learnedEn && edgeLen >= 2 && edgeLen <= 8 && /^[A-Z]{2,8}$/.test(sliceRawPre)) {
-          const score = 3.5 + (hasIllegalXiaohePair(sub) ? ILLEGAL_XIAOHE_EN_BONUS : 0);
+          const score = 3.5 + (this.adapter.hasIllegalPair(sub) ? ILLEGAL_XIAOHE_EN_BONUS : 0);
           tryRelax(
             pos,
             pos + edgeLen,
@@ -3450,7 +3617,7 @@ export class JointDecoder {
           // (e.g. obscure freq-2.57 "lene" hijacking "可以了呢") or unspaced scraped short hotwords (e.g. "eng" in "fgeng").
           const sliceRaw = raw.slice(pos, pos + edgeLen);
           const hasUpper = /[A-Z]/.test(sliceRaw);
-          const illegalXiaohe = hasIllegalXiaohePair(sub);
+          const illegalXiaohe = this.adapter.hasIllegalPair(sub);
           const suppressScraped2Letter = this.isSuppressedScraped2Letter(
             sliceRaw,
             sub,
@@ -3510,7 +3677,7 @@ export class JointDecoder {
         }
 
         // Conservative typo-corrected embedded English word (single edit or transposition, len >= 5)
-        if (edgeLen >= 5 && hasIllegalXiaohePair(sub)) {
+        if (edgeLen >= 5 && this.adapter.hasIllegalPair(sub)) {
           const suggestions = this.spellChecker.suggest(sub, 2);
           if (suggestions.length > 0 && suggestions[0].word.length >= 4) {
             const best = suggestions[0];
@@ -3559,7 +3726,7 @@ export class JointDecoder {
         const rem = len - pos;
         const tailLower = lower.slice(pos);
         const tailRaw = raw.slice(pos);
-        const tailIllegal = hasIllegalXiaohePair(tailLower);
+        const tailIllegal = this.adapter.hasIllegalPair(tailLower);
         const tailHasUpper = /[A-Z]/.test(tailRaw);
         if (rem === 1) {
           tryRelax(
@@ -3578,7 +3745,9 @@ export class JointDecoder {
           );
         } else if (
           rem <= 12 &&
-          // NEVER hijack an even-length lowercase legal-Xiaohe Chinese tail ("lene" -> "了呢")
+          !tailLower.includes(';') &&
+          !(rem === 2 && SHORT_EN_ACRONYMS.has(tailLower) && this.spellChecker.lookupExact(tailLower)) &&
+          // NEVER hijack an even-length lowercase legal-Shuangpin Chinese tail ("lene" -> "了呢")
           // or a 3-char "2-char syllable + 1 trailing key" ("nih" -> "你h") into a raw English prefix!
           (tailIllegal || tailHasUpper || (rem >= 5 && rem % 2 === 1)) &&
           this.isValidEnglishPrefix(tailLower)
@@ -3644,9 +3813,9 @@ export class JointDecoder {
         !p.userLocked &&
         p.lang === 'zh' &&
         Boolean(enHyp?.strongEn) &&
-        (hasIllegalXiaohePair(word.lower) ||
+        (this.adapter.hasIllegalPair(word.lower) ||
           ((!word.isTrailing || p.start > 0) &&
-            !isCompleteXiaoheSequence(word.lower)) ||
+            !this.adapter.isCompleteSequence(word.lower)) ||
           (this.isExactEnglishWord(word.lower) &&
             word.raw.length >= 6 &&
             !this.hasExactChinesePhrase(word.lower)));
@@ -3724,7 +3893,7 @@ export class JointDecoder {
             suffix.length <= 3 &&
             this.isValidEnglishPrefix(word.lower) &&
             (suffix.length === 1 ||
-              hasIllegalXiaohePair(suffix) ||
+              this.adapter.hasIllegalPair(suffix) ||
               /^(?:s|es|ed|er|ly|ing|al|ty)$/.test(suffix))
           ) {
             continue;
@@ -3753,7 +3922,17 @@ export class JointDecoder {
     const { raw, lower, spaceBefore } = word;
 
     // Non-ASCII or alphanumeric/symbol tokens stay raw (unless exact hotword or learned match like "next.js")
-    if (!/^[a-zA-Z]+$/.test(raw)) {
+    const mayBeChineseWithSemicolon =
+      this.adapter.usesSemicolon &&
+      raw.includes(';') &&
+      !/[A-Z];/.test(raw) &&
+      this.adapter.hasValidSemicolonPlacement(lower, true) &&
+      !(
+        raw.endsWith(';') &&
+        this.isExactEnglishWord(lower.slice(0, -1)) &&
+        !this.hasExactChinesePhrase(lower)
+      );
+    if (!/^[a-zA-Z]+$/.test(raw) && !mayBeChineseWithSemicolon) {
       const exactNonAlpha = this.spellChecker.lookupExact(lower);
       const learnedNonAlpha = !exactNonAlpha ? this.getLearnedEnglishCandidate(lower) : null;
       if (exactNonAlpha || learnedNonAlpha) {
@@ -3845,7 +4024,7 @@ export class JointDecoder {
       if (!zhHyp || wholePrior.isOneDrop) {
         const canonCode = wholePrior.canonicalRaw?.toLowerCase();
         const sliceForAlts =
-          canonCode && /^[a-z]+$/.test(canonCode) && canonCode.length % 2 === 0
+          canonCode && this.adapter.isCodeString(canonCode) && canonCode.length % 2 === 0
             ? canonCode
             : lower;
         const baseFallbackAlts = [
@@ -4177,7 +4356,7 @@ export class JointDecoder {
                 ? !(
                     w.lower.length >= 4 &&
                     w.raw === w.lower &&
-                    isCompleteXiaoheSequence(w.lower) &&
+                    this.adapter.isCompleteSequence(w.lower) &&
                     !this.isExactEnglishWord(w.lower) &&
                     !this.isValidEnglishPrefix(w.lower)
                   )
@@ -4371,9 +4550,7 @@ export class JointDecoder {
         for (let sIdx = 0; sIdx < chosen.segments.length; sIdx++) {
           const seg = chosen.segments[sIdx];
           const segLower = seg.raw.toLowerCase();
-          const homo = isBilingualHomographRaw(seg.raw)
-            ? BILINGUAL_HOMOGRAPHS[segLower]
-            : undefined;
+          const homo = getBilingualHomographForScheme(seg.raw, this.pinyinScheme);
           const isExplicitUpperEn =
             seg.lang === 'en' && seg.raw.length >= 2 && /[A-Z]/.test(seg.raw);
 
@@ -4574,7 +4751,7 @@ export class JointDecoder {
     for (let i = 0; i < decoded.length; i++) {
       const seg = decoded[i];
       const rl = (seg.isOneDrop && seg.canonicalRaw ? seg.canonicalRaw : seg.raw).toLowerCase();
-      if (seg.lang !== 'zh' || !/^[a-z]{2}$/.test(rl)) continue;
+      if (seg.lang !== 'zh' || !this.adapter.isValidPair(rl)) continue;
       const leftSeg = i > 0 && !seg.spaceBefore && decoded[i - 1].lang === 'zh' ? decoded[i - 1] : undefined;
       const rightSeg =
         i + 1 < decoded.length && !decoded[i + 1].spaceBefore && decoded[i + 1].lang === 'zh'
@@ -4674,7 +4851,7 @@ export class JointDecoder {
       let combinedRaw = '';
       for (let i = startIdx; i <= endIdx; i++) {
         const s = segments[i];
-        if (!s || s.lang !== 'zh' || !/^[a-zA-Z]+$/.test(s.raw)) return;
+        if (!s || s.lang !== 'zh' || /[A-Z]/.test(s.raw) || !this.adapter.isCodeString(s.raw.toLowerCase())) return;
         combinedRaw += s.raw;
       }
       const lower = combinedRaw.toLowerCase();
@@ -5057,9 +5234,9 @@ export class JointDecoder {
       return (
         s.lang === 'zh' &&
         chars.length >= 2 &&
-        /^[a-z]+$/.test(rl) &&
+        this.adapter.isCodeString(rl) &&
         rl.length === chars.length * 2 &&
-        !hasIllegalXiaohePair(rl)
+        !this.adapter.hasIllegalPair(rl)
       );
     };
 
@@ -5159,7 +5336,7 @@ export class JointDecoder {
         !isLeadingChineseBeforeBrokenTail &&
         (isBrokenAsciiWord ||
           (!spanHasNonZh && effectiveSpan.raw.length <= 10) ||
-          (hasIllegalXiaohePair(effectiveSpan.raw.toLowerCase()) &&
+          (this.adapter.hasIllegalPair(effectiveSpan.raw.toLowerCase()) &&
             spanZhChars <= 2 &&
             effectiveSpan.raw.length <= 12))
     );
@@ -5176,7 +5353,7 @@ export class JointDecoder {
     const segChars = [...seg.text];
     const isOneDropZh =
       seg.lang === 'zh' &&
-      (Boolean(seg.isOneDrop) || (/^[a-z]+$/.test(rawLower) && rawLower.length % 2 === 1));
+      (Boolean(seg.isOneDrop) || (this.adapter.isCodeString(rawLower) && rawLower.length % 2 === 1));
 
     // === MODE 1-DROP: RECOVERED DROPPED-KEY WINDOW + SAFE CANONICAL HOMOPHONES ===
     if (isOneDropZh) {
@@ -5403,10 +5580,10 @@ export class JointDecoder {
       // Safely add single-char homophones using canonicalRaw (never slicing odd physical raw)
       const canonLower = seg.canonicalRaw?.toLowerCase() ?? '';
       if (
-        /^[a-z]+$/.test(canonLower) &&
+        this.adapter.isCodeString(canonLower) &&
         canonLower.length >= 2 &&
         canonLower.length === segChars.length * 2 &&
-        !hasIllegalXiaohePair(canonLower)
+        !this.adapter.hasIllegalPair(canonLower)
       ) {
         const targetSyl = canonLower.slice(targetCharIdxInSeg * 2, targetCharIdxInSeg * 2 + 2);
         const prefixText = segments
@@ -5455,10 +5632,10 @@ export class JointDecoder {
 
     const isPureXiaoheZh =
       seg.lang === 'zh' &&
-      /^[a-z]+$/.test(rawLower) &&
+      this.adapter.isCodeString(rawLower) &&
       rawLower.length >= 2 &&
       rawLower.length === segChars.length * 2 &&
-      !hasIllegalXiaohePair(rawLower);
+      !this.adapter.hasIllegalPair(rawLower);
 
     // === MODE A: SINGLE TARGET CHINESE CHARACTER + DYNAMIC NEIGHBOR ADJUSTMENT ===
     if (isPureXiaoheZh) {
@@ -5470,12 +5647,12 @@ export class JointDecoder {
       const targetSyl = rawLower.slice(targetCharIdxInSeg * 2, targetCharIdxInSeg * 2 + 2);
       const currentChar = segChars[targetCharIdxInSeg];
 
-      // Build local contiguous Xiaohe Chinese neighborhood [runStart .. runEnd] (max ~6 chars)
+      // Build local contiguous Shuangpin Chinese neighborhood [runStart .. runEnd] (max ~6 chars)
       const isJoinableZh = (s: DecodedSegment | undefined): boolean => {
         if (!s || s.lang !== 'zh') return false;
         const rl = s.raw.toLowerCase();
         const sc = [...s.text];
-        return /^[a-z]+$/.test(rl) && rl.length === sc.length * 2 && !hasIllegalXiaohePair(rl);
+        return this.adapter.isCodeString(rl) && rl.length === sc.length * 2 && !this.adapter.hasIllegalPair(rl);
       };
 
       let runStart = segIndex;
@@ -5592,7 +5769,7 @@ export class JointDecoder {
       };
 
       if (!hasOtherPinnedInSeg) {
-        const homo = BILINGUAL_HOMOGRAPHS[rawLower];
+        const homo = getBilingualHomographForScheme(rawLower, this.pinyinScheme);
         const exactEn = this.spellChecker.lookupExact(rawLower);
         const pushWholeTokenModeA = (): void => {
           if (!canOfferWholeTokenAscii || !effectiveSpan) return;
@@ -5714,11 +5891,11 @@ export class JointDecoder {
       // Rank primary reading candidates first, then append secondary readings for polyphonic chars
       const scoredLower = buildLowerForReading(targetSyl, syls, runRaw);
       const lowerWing = scoredLower.map((item) => item.opt);
-      const allReadings = this.getAllXiaoheCodesForChar(currentChar);
+      const allReadings = this.getAllSchemeCodesForChar(currentChar);
       if (allReadings.length > 1) {
         let secondaryCount = 0;
         for (const altSyl of allReadings) {
-          if (canonicalizeXiaoheCode(altSyl) === canonicalizeXiaoheCode(targetSyl)) continue;
+          if (this.adapter.canonicalizePair(altSyl) === this.adapter.canonicalizePair(targetSyl)) continue;
           const altSyls = [...syls];
           altSyls[globalCharIdx] = altSyl;
           const altRunRaw = altSyls.join('');
@@ -5901,10 +6078,10 @@ export class JointDecoder {
     }
 
     const canDecodeXiaohe =
-      /^[a-z]+$/.test(rawLower) &&
+      this.adapter.isCodeString(rawLower) &&
       rawLower.length >= 2 &&
       rawLower.length % 2 === 0 &&
-      !hasIllegalXiaohePair(rawLower);
+      !this.adapter.hasIllegalPair(rawLower);
 
     if (canDecodeXiaohe) {
       if (rawLower.length === 2) {
@@ -5961,7 +6138,7 @@ export class JointDecoder {
   } {
     const lower = raw.toLowerCase();
     const n = lower.length;
-    if (n < 4 || n > 14 || n % 2 !== 0 || hasIllegalXiaohePair(lower)) {
+    if (n < 4 || n > 14 || n % 2 !== 0 || this.adapter.hasIllegalPair(lower)) {
       return { alternatives: currentText ? [currentText] : [], alternativeSegments: {} };
     }
 
@@ -6014,7 +6191,7 @@ export class JointDecoder {
         const s = segs[idx];
         if (s.alternatives) continue;
         const rl = s.raw.toLowerCase();
-        if (/^[a-z]+$/.test(rl) && rl.length === 2) {
+        if (this.adapter.isCodeString(rl) && rl.length === 2) {
           const left = idx > 0 ? segs[idx - 1] : undefined;
           const right = idx + 1 < segs.length ? segs[idx + 1] : undefined;
           s.alternatives = this.buildPromoted1CharAlts(
@@ -6029,7 +6206,7 @@ export class JointDecoder {
             [],
             16
           );
-        } else if (/^[a-z]+$/.test(rl) && rl.length >= 4 && rl.length % 2 === 0) {
+        } else if (this.adapter.isCodeString(rl) && rl.length >= 4 && rl.length % 2 === 0) {
           const segAlts = [s.text];
           const segSeen = new Set<string>([s.text]);
           const addAlt = (t: string) => {
@@ -6397,10 +6574,10 @@ export class JointDecoder {
       const rl = seg.raw.toLowerCase();
       const charLen = [...seg.text].length;
       return (
-        /^[a-z]+$/.test(rl) &&
+        this.adapter.isCodeString(rl) &&
         rl.length >= 2 &&
         rl.length === charLen * 2 &&
-        !hasIllegalXiaohePair(rl)
+        !this.adapter.hasIllegalPair(rl)
       );
     };
 
@@ -6751,16 +6928,16 @@ export class JointDecoder {
     const codeForZh =
       !isAscii &&
       opts?.isOneDrop &&
-      /^[a-z]+$/.test(canonLower) &&
+      this.adapter.isCodeString(canonLower) &&
       canonLower.length >= 2 &&
       canonLower.length % 2 === 0 &&
-      !hasIllegalXiaohePair(canonLower)
+      !this.adapter.hasIllegalPair(canonLower)
         ? canonLower
         : lower;
     let alts: string[] = [];
     let dictInfo: { isDictPhrase?: boolean; dictPhrases?: string[] } = {};
 
-    if (/^[a-z]+$/.test(codeForZh) && codeForZh.length === 2 && !isAscii) {
+    if (this.adapter.isCodeString(codeForZh) && codeForZh.length === 2 && !isAscii) {
       alts = this.buildPromoted1CharAlts(
         codeForZh,
         text,
@@ -6787,7 +6964,7 @@ export class JointDecoder {
       if (opts?.preferredAlts) {
         for (const pa of opts.preferredAlts) pushAlt(pa);
       }
-      if (/^[a-z]+$/.test(codeForZh) && codeForZh.length >= 4 && codeForZh.length % 2 === 0 && !isAscii) {
+      if (this.adapter.isCodeString(codeForZh) && codeForZh.length >= 4 && codeForZh.length % 2 === 0 && !isAscii) {
         for (const p of this.getZhPhraseCandidates(codeForZh).slice(0, 12)) {
           pushAlt(p.text);
         }
@@ -6835,7 +7012,7 @@ export class JointDecoder {
       const prevText = i > 0 ? segments[i - 1].text : undefined;
       const isOddOrOneDropZh =
         seg.lang === 'zh' &&
-        (Boolean(seg.isOneDrop) || rawLower.length % 2 === 1 || hasIllegalXiaohePair(rawLower));
+        (Boolean(seg.isOneDrop) || rawLower.length % 2 === 1 || this.adapter.hasIllegalPair(rawLower));
       if (!isOddOrOneDropZh && this.userLexicon.hasLearnedWord(rawLower, seg.text)) {
         const key = `${rawOffset}:${rawLower}:${seg.text}`;
         if (!seen.has(key)) {
@@ -6860,7 +7037,7 @@ export class JointDecoder {
       const rl = seg.raw.toLowerCase();
       const isPureZh =
         seg.lang === 'zh' &&
-        /^[a-z]+$/.test(rl) &&
+        this.adapter.isCodeString(rl) &&
         rl.length >= 2 &&
         rl.length === [...seg.text].length * 2;
       if (!isPureZh) {
@@ -6881,7 +7058,7 @@ export class JointDecoder {
         const nrl = nextSeg.raw.toLowerCase();
         if (
           nextSeg.lang !== 'zh' ||
-          !/^[a-z]+$/.test(nrl) ||
+          !this.adapter.isCodeString(nrl) ||
           nrl.length < 2 ||
           nrl.length !== [...nextSeg.text].length * 2
         ) {
@@ -7129,10 +7306,10 @@ export class JointDecoder {
       const rl = seg.raw.toLowerCase();
       return (
         seg.lang === 'zh' &&
-        /^[a-z]+$/.test(rl) &&
+        this.adapter.isCodeString(rl) &&
         rl.length >= 2 &&
         rl.length === [...seg.text].length * 2 &&
-        !hasIllegalXiaohePair(rl)
+        !this.adapter.hasIllegalPair(rl)
       );
     };
 
@@ -7153,7 +7330,7 @@ export class JointDecoder {
           seg.lang === 'zh' &&
           (Boolean(seg.isOneDrop) ||
             seg.raw.length % 2 === 1 ||
-            hasIllegalXiaohePair(seg.raw.toLowerCase()));
+            this.adapter.hasIllegalPair(seg.raw.toLowerCase()));
         if (seg.userLocked && seg.lang !== 'punct' && seg.lang !== 'raw' && !isOddOrOneDropZh) {
           const initText = getInitialTextForRawRange(segRawStart, segRawEnd);
           if (initText !== null && initText !== seg.text) {
@@ -7324,9 +7501,11 @@ export class JointDecoder {
    *           `一A一A` (一步一步/一个一个)
    */
   private getProductiveChineseConstructionCandidates(lowerSlice: string): ScoredCandidate[] {
-    const canonSlice = canonicalizeXiaoheSequence(lowerSlice);
+    if (lowerSlice.length !== 6 && lowerSlice.length !== 8) return [];
+    const canonSlice = this.adapter.toCanonicalSequence(lowerSlice);
+    if (!canonSlice) return [];
+    const activeNorm = this.adapter.fromCanonicalSequence(canonSlice) ?? lowerSlice;
     const len = canonSlice.length;
-    if (len !== 6 && len !== 8) return [];
 
     const out: ScoredCandidate[] = [];
     const seen = new Set<string>();
@@ -7342,12 +7521,15 @@ export class JointDecoder {
     };
 
     // Preserve any existing dictionary/user phrases for this exact keystroke slice first
-    const existingPhrases = this.getZhPhraseCandidates(canonSlice);
+    const existingPhrases = this.getZhPhraseCandidates(activeNorm);
+    const buCode = this.adapter.fromCanonicalPair('bu') ?? 'bu';
+    const mwCode = this.adapter.fromCanonicalPair('mw') ?? 'mw';
 
     if (len === 6) {
       const s0 = canonSlice.slice(0, 2);
       const s1 = canonSlice.slice(2, 4);
       const s2 = canonSlice.slice(4, 6);
+      const a0 = activeNorm.slice(0, 2);
       if (s0 !== s2) return [];
 
       // 1. X 不 X (A-not-A question: 行不行, 爽不爽, 好不好, 对不对, 卡不卡, 稳不稳, 准不准, 要不要)
@@ -7355,13 +7537,13 @@ export class JointDecoder {
         for (const p of existingPhrases) addCand(p.text, p.score);
         // Check dictionary `不 + X` phrases (e.g. 不爽 -> 爽, 不行 -> 行, 不好 -> 好) for super-accurate X ranking!
         const buPhraseScore = new Map<string, number>();
-        for (const bp of this.getZhPhraseCandidates(`bu${s0}`)) {
+        for (const bp of this.getZhPhraseCandidates(`${buCode}${a0}`)) {
           if (bp.text.length === 2 && bp.text[0] === '不') {
             const xCh = bp.text[1];
             buPhraseScore.set(xCh, Math.max(buPhraseScore.get(xCh) ?? 0, bp.score));
           }
         }
-        const charPool = this.getZhCharCandidates(s0).slice(0, 14);
+        const charPool = this.getZhCharCandidates(a0).slice(0, 14);
         for (const ch of charPool) {
           const buBoost = buPhraseScore.get(ch.text);
           const isPred = PREDICATE_CHARS_FOR_BU.has(ch.text);
@@ -7379,13 +7561,13 @@ export class JointDecoder {
         // 2. X 没 X (perfective A-not-A question: 有没有, 去没去, 看没看, 吃没吃, 改没改, 测没测)
         for (const p of existingPhrases) addCand(p.text, p.score);
         const mwPhraseScore = new Map<string, number>();
-        for (const mp of this.getZhPhraseCandidates(`mw${s0}`)) {
+        for (const mp of this.getZhPhraseCandidates(`${mwCode}${a0}`)) {
           if (mp.text.length === 2 && mp.text[0] === '没') {
             const xCh = mp.text[1];
             mwPhraseScore.set(xCh, Math.max(mwPhraseScore.get(xCh) ?? 0, mp.score));
           }
         }
-        const charPool = this.getZhCharCandidates(s0).slice(0, 14);
+        const charPool = this.getZhCharCandidates(a0).slice(0, 14);
         for (const ch of charPool) {
           const mwBoost = mwPhraseScore.get(ch.text);
           const isAct = REDUPLICABLE_ACTION_CHARS.has(ch.text) || ch.text === '有';
@@ -7403,7 +7585,7 @@ export class JointDecoder {
         // 3 & 4. X 一 X (试一试, 看一看, 刷一刷) & X 了 X (试了试, 看了看, 改了改, 想了想)
         const mid = s1 === 'yi' ? '一' : '了';
         for (const p of existingPhrases) addCand(p.text, p.score);
-        const charPool = this.getZhCharCandidates(s0).slice(0, 18);
+        const charPool = this.getZhCharCandidates(a0).slice(0, 18);
         for (const ch of charPool) {
           const isVerb = REDUPLICABLE_ACTION_CHARS.has(ch.text);
           const sc = isVerb
@@ -7419,11 +7601,15 @@ export class JointDecoder {
       const s1 = canonSlice.slice(2, 4);
       const s2 = canonSlice.slice(4, 6);
       const s3 = canonSlice.slice(6, 8);
+      const a0 = activeNorm.slice(0, 2);
+      const a1 = activeNorm.slice(2, 4);
+      const a2 = activeNorm.slice(4, 6);
+      const a3 = activeNorm.slice(6, 8);
       let matchedPattern = false;
 
       // 5. X 不 XY (离合词 & 双音节正反问句: 开不开会, 跑不跑步, 喜不喜欢, 可不可以, 高不高兴, 知不知道)
       if (s1 === 'bu' && s0 === s2 && s0 !== 'bu') {
-        const xyCands = this.getZhPhraseCandidates(s2 + s3).filter((c) => c.score >= 5.0).slice(0, 6);
+        const xyCands = this.getZhPhraseCandidates(a2 + a3).filter((c) => c.score >= 5.0).slice(0, 6);
         if (xyCands.length > 0) {
           matchedPattern = true;
           for (const xy of xyCands) {
@@ -7437,7 +7623,7 @@ export class JointDecoder {
 
       // 6. X 没 XY (已完成体离合词正反问句: 吃没吃饭, 开没开会, 跑没跑步, 看没看见, 睡没睡觉)
       if (s1 === 'mw' && s0 === s2 && s0 !== 'mw') {
-        const xyCands = this.getZhPhraseCandidates(s2 + s3).filter((c) => c.score >= 5.0).slice(0, 6);
+        const xyCands = this.getZhPhraseCandidates(a2 + a3).filter((c) => c.score >= 5.0).slice(0, 6);
         if (xyCands.length > 0) {
           matchedPattern = true;
           for (const xy of xyCands) {
@@ -7452,7 +7638,7 @@ export class JointDecoder {
       // 7. X 来 X 去 (动词反复式: 想来想去, 看来看去, 改来改去, 跑来跑去, 切来切去, 试来试去)
       if (s0 === s2 && s1 === 'ld' && s3 === 'qu' && s0 !== 'ld' && s0 !== 'qu') {
         matchedPattern = true;
-        const charPool = this.getZhCharCandidates(s0).slice(0, 14);
+        const charPool = this.getZhCharCandidates(a0).slice(0, 14);
         for (const ch of charPool) {
           const isVerb = REDUPLICABLE_ACTION_CHARS.has(ch.text);
           const sc = isVerb
@@ -7464,7 +7650,7 @@ export class JointDecoder {
 
       // 8. AABB 重叠式 (高高兴兴, 清清楚楚, 明明白白, 简简单单, 认认真真, 干干净净, 轻轻松松)
       if (s0 === s1 && s2 === s3 && s0 !== s2) {
-        const abCands = this.getZhPhraseCandidates(s0 + s2).filter((c) => c.score >= 6.0).slice(0, 5);
+        const abCands = this.getZhPhraseCandidates(a0 + a2).filter((c) => c.score >= 6.0).slice(0, 5);
         if (abCands.length > 0) {
           matchedPattern = true;
           for (const ab of abCands) {
@@ -7481,7 +7667,7 @@ export class JointDecoder {
 
       // 9. ABAB 双音节动词重叠 (测试测试, 讨论讨论, 考虑考虑, 整理整理, 休息休息, 学习学习)
       if (s0 === s2 && s1 === s3 && s0 !== s1) {
-        const abCands = this.getZhPhraseCandidates(s0 + s1).filter((c) => c.score >= 6.0).slice(0, 5);
+        const abCands = this.getZhPhraseCandidates(a0 + a1).filter((c) => c.score >= 6.0).slice(0, 5);
         if (abCands.length > 0) {
           matchedPattern = true;
           for (const ab of abCands) {
@@ -7498,7 +7684,7 @@ export class JointDecoder {
       // 10. 一 A 一 A 逐一数量叠词 (一步一步, 一个一个, 一次一次, 一天一天, 一句一句, 一点一点)
       if (s0 === 'yi' && s2 === 'yi' && s1 === s3 && s1 !== 'yi') {
         matchedPattern = true;
-        const charPool = this.getZhCharCandidates(s1).slice(0, 14);
+        const charPool = this.getZhCharCandidates(a1).slice(0, 14);
         for (const ch of charPool) {
           const isCls = ONE_A_ONE_A_CLASSIFIERS.has(ch.text);
           const sc = isCls
@@ -7531,7 +7717,7 @@ export class JointDecoder {
         exact.isHotword &&
         !exact.isCustomHotword &&
         !CORE_EN_2_LETTER.has(lower) &&
-        !hasIllegalXiaohePair(lower) &&
+        !this.adapter.hasIllegalPair(lower) &&
         (this.getLexiconChars(lower)?.length ?? 0) > 0
     );
   }
@@ -7545,7 +7731,7 @@ export class JointDecoder {
       .replace(/[1-5]/g, '');
     if (!norm) return null;
     const mapped = norm === 'ng' || norm === 'n' || norm === 'm' ? 'en' : norm;
-    return pinyinSyllableToXiaohe(mapped);
+    return getShuangpinAdapter('xiaohe').pinyinToCode(mapped);
   }
 
   private ensureCharToReadings(): Map<string, Array<{ code: string; freq: number }>> {
@@ -7578,13 +7764,15 @@ export class JointDecoder {
     return this.ensureCharToReadings().get(ch) ?? [];
   }
 
-  private getAllXiaoheCodesForChar(ch: string): string[] {
-    const codes: string[] = [];
+  private getAllSchemeCodesForChar(ch: string): string[] {
+    const canonCodes: string[] = [];
     const seen = new Set<string>();
-    const addCode = (code: string | null | undefined): void => {
-      if (code && !seen.has(code)) {
-        seen.add(code);
-        codes.push(code);
+    const addCode = (canonCode: string | null | undefined): void => {
+      if (!canonCode) return;
+      const schemeCode = this.adapter.fromCanonicalPair(canonCode) ?? canonCode;
+      if (schemeCode && !seen.has(schemeCode)) {
+        seen.add(schemeCode);
+        canonCodes.push(schemeCode);
       }
     };
     for (const entry of this.getCharReadings(ch)) {
@@ -7602,10 +7790,10 @@ export class JointDecoder {
     } catch {
       // Fallback safely if pinyin lookup fails
     }
-    return codes;
+    return canonCodes;
   }
 
-  private disambiguateChineseWindowXiaohe(windowText: string): string[] | null {
+  private disambiguateChineseWindowScheme(windowText: string): string[] | null {
     const chars = [...windowText];
     const n = chars.length;
     if (n === 0) return null;
@@ -7709,7 +7897,7 @@ export class JointDecoder {
     }
 
     if (!dp[n]) {
-      return candCodes.map((c) => c[0].code);
+      return candCodes.map((c) => this.adapter.fromCanonicalPair(c[0].code) ?? c[0].code);
     }
     const reversedChunks: string[][] = [];
     let cursor = n;
@@ -7718,7 +7906,7 @@ export class JointDecoder {
       cursor = dp[cursor]!.prevPos;
     }
     reversedChunks.reverse();
-    return reversedChunks.flat();
+    return reversedChunks.flat().map((c) => this.adapter.fromCanonicalPair(c) ?? c);
   }
 
   /**
@@ -7819,12 +8007,12 @@ export class JointDecoder {
       }
 
       let windowText = norm.slice(winStart, winEnd);
-      let syls = this.disambiguateChineseWindowXiaohe(windowText);
+      let syls = this.disambiguateChineseWindowScheme(windowText);
       if (!syls) {
         winStart = targetIdx;
         winEnd = targetIdx + 1;
         windowText = norm.slice(winStart, winEnd);
-        syls = this.disambiguateChineseWindowXiaohe(windowText);
+        syls = this.disambiguateChineseWindowScheme(windowText);
         if (!syls) return null;
       }
 
@@ -7929,7 +8117,7 @@ export class JointDecoder {
         alts.push(s.word);
       }
     }
-    if (/^[a-z]+$/.test(lower) && isCompleteXiaoheSequence(lower)) {
+    if (this.adapter.isCodeString(lower) && this.adapter.isCompleteSequence(lower)) {
       if (lower.length === 2) {
         for (const c of this.getZhCharCandidates(lower).slice(0, 8)) {
           alts.push(c.text);

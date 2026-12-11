@@ -4,6 +4,10 @@
  * build strictly against these interfaces.
  */
 
+import type { ShuangpinSchemeId } from '../core/shuangpin';
+
+export type { ShuangpinSchemeId };
+
 export type AppScopeKey = string;
 
 export type ActivationMode = 'active' | 'inactive' | 'bypassed';
@@ -20,6 +24,7 @@ export type DomainKind = 'github' | 'slack' | 'gmail' | 'notion' | 'docs' | 'cod
 
 export interface VoidInputSettings {
   defaultActive: boolean;
+  pinyinScheme: ShuangpinSchemeId;
   toggleHotkey: ToggleHotkey;
   secondaryHotkey: ToggleHotkey;
   /** Shortcut chord to force-open the candidate menu on any word (default: 'Ctrl+Space') */
@@ -194,7 +199,7 @@ export interface DecodedSegment {
   dictPhrases?: string[];
   /** True when this Chinese segment contains a recovered single-dropped-key syllable */
   isOneDrop?: boolean;
-  /** Canonical even-length Xiaohe code for this segment (populated for 1-drop Chinese segments) */
+  /** Active-scheme even-length Shuangpin code for this segment (populated for 1-drop Chinese segments) */
   canonicalRaw?: string;
   /** Top-N non-slicing 1-drop window candidates attached to the 1-drop segment */
   oneDropWindow?: OneDropWindowInfo;
@@ -266,7 +271,12 @@ export interface RescoreRequest {
   /** When true, skip Pass 1 span re-segmentation and run only Pass 2 per-slot polish */
   skipSpanResegment?: boolean;
   settings: Pick<VoidInputSettings, 'aiBackend' | 'ollamaUrl' | 'ollamaModel'> &
-    Partial<Pick<VoidInputSettings, 'openjevUrl' | 'openjevModel' | 'openjevMinConfidence'>>;
+    Partial<
+      Pick<
+        VoidInputSettings,
+        'openjevUrl' | 'openjevModel' | 'openjevMinConfidence' | 'pinyinScheme'
+      >
+    >;
 }
 
 export interface RescorePatch {

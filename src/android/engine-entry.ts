@@ -14,11 +14,12 @@ import {
   decodeClauseWithSpatialModel,
   type TouchKeyDistribution,
 } from '../core/spatial-decoder';
+import { isShuangpinSchemeId, type ShuangpinSchemeId } from '../core/shuangpin';
 import { UserLexicon } from '../core/user-lexicon';
-import { isCompleteXiaoheSequence } from '../core/xiaohe';
 import {
   CHINESE_PUNCTUATION_MAP,
   isCasingOnlyEnSegment,
+  isTrailingAsciiCodeClauseBoundary,
 } from '../shared/constants';
 import type {
   DecodedSegment,
@@ -32,8 +33,15 @@ import type {
 export interface AndroidEngineSettings {
   autoPunctuation: boolean;
   autoSpaceCjkLatin: boolean;
-  inputScheme: 'xiaohe' | 'quanpin' | 'ziranma' | 'ms_shuangpin';
+  inputScheme: ShuangpinSchemeId | 'quanpin' | 'ziranma' | 'ms_shuangpin';
   openjevMinConfidence: number;
+}
+
+function resolveAndroidScheme(inputScheme: AndroidEngineSettings['inputScheme'] | undefined): ShuangpinSchemeId {
+  if (inputScheme === 'ziranma') return 'zrm';
+  if (inputScheme === 'ms_shuangpin') return 'microsoft';
+  if (inputScheme === 'quanpin') return 'xiaohe';
+  return isShuangpinSchemeId(inputScheme) ? inputScheme : 'xiaohe';
 }
 
 export interface AndroidReselectItem {
@@ -162,19 +170,29 @@ export class AndroidVoidInputEngine {
     settings?: Partial<AndroidEngineSettings>
   ): void {
     this.lexicon = lexicon;
-    this.userLexicon = new UserLexicon();
+    this.settings = { ...DEFAULT_ANDROID_SETTINGS, ...(settings ?? {}) };
+    const scheme = resolveAndroidScheme(this.settings.inputScheme);
+    this.userLexicon = new UserLexicon(undefined, scheme);
     if (userLexiconData) {
       this.userLexicon.load(userLexiconData);
     }
-    this.decoder = new JointDecoder(lexicon, this.userLexicon);
-    this.settings = { ...DEFAULT_ANDROID_SETTINGS, ...(settings ?? {}) };
+    this.decoder = new JointDecoder(lexicon, this.userLexicon, { pinyinScheme: scheme });
     this.clause = null;
     this.reselect = null;
     this.userLexiconDirty = false;
   }
 
   updateSettings(partial: Partial<AndroidEngineSettings>): void {
+    const prevScheme = resolveAndroidScheme(this.settings.inputScheme);
     this.settings = { ...this.settings, ...partial };
+    const scheme = resolveAndroidScheme(this.settings.inputScheme);
+    if (scheme !== prevScheme) {
+      this.clause = null;
+      this.reselect = null;
+      this.lastRescoreReq = null;
+    }
+    this.userLexicon.setScheme(scheme);
+    this.decoder?.setPinyinScheme(scheme);
   }
 
   setHotwords(hotwords: HotwordBundle): void {
@@ -307,7 +325,7 @@ export class AndroidVoidInputEngine {
           !seg.userLocked &&
           seg.uncertain &&
           seg.alternatives.length > 1 &&
-          !isCasingOnlyEnSegment(seg)
+          !isCasingOnlyEnSegment(seg, this.decoder?.getPinyinScheme() ?? 'xiaohe')
         ) {
           uncertainRanges.push([span.start, span.end]);
           needsRescore = true;
@@ -369,7 +387,12 @@ export class AndroidVoidInputEngine {
     _leftContext = '',
     touchDist?: TouchKeyDistribution | null
   ): AndroidEngineSnapshot {
-    if (!this.decoder || !isLetter(ch)) {
+    if (!this.decoder) {
+      return this.buildSnapshot(false);
+    }
+    const adapter = this.decoder.getShuangpinAdapter();
+    const isCodeKey = isLetter(ch) || (adapter.usesSemicolon && ch === ';');
+    if (!isCodeKey) {
       return this.buildSnapshot(false);
     }
 
@@ -407,7 +430,7 @@ export class AndroidVoidInputEngine {
         lastTok.kind === 'punct' ||
         (lastTok.kind === 'word' &&
           lastSeg?.lang === 'zh' &&
-          isCompleteXiaoheSequence(lastTok.raw)));
+          adapter.isCompleteSequence(lastTok.raw)));
 
     if (canHoldOddGhost) {
       c.ghostKey = ch;
@@ -458,6 +481,40 @@ export class AndroidVoidInputEngine {
     this.reselect = null;
     if (!this.decoder) {
       return this.buildSnapshot(false);
+    }
+    const adapter = this.decoder.getShuangpinAdapter();
+    if (adapter.usesSemicolon && ch === ';' && this.clause) {
+      const c = this.clause;
+      const lastTok = c.tokens[c.tokens.length - 1];
+      const lastSeg = c.segments[c.segments.length - 1];
+      const contentSegs = c.segments.filter((s) => s.lang !== 'punct');
+      const lastContentSeg = contentSegs[contentSegs.length - 1];
+      const prevContentSeg =
+        contentSegs.length >= 2 ? contentSegs[contentSegs.length - 2] : undefined;
+      const hasZhInClause = c.segments.some((s) => s.lang === 'zh');
+      const hasChineseContext =
+        hasZhInClause || (Boolean(leftContext) && /[\u4e00-\u9fff]/.test(leftContext));
+      const lineBeforeClause = leftContext.slice(leftContext.lastIndexOf('\n') + 1);
+      const isAsciiCodeBeforeClause = isTrailingAsciiCodeClauseBoundary(
+        lineBeforeClause,
+        hasChineseContext
+      );
+      if (
+        this.decoder.shouldRouteSemicolonAsShuangpin({
+          ghostKey: c.ghostKey,
+          lastTokenKind: lastTok?.kind,
+          lastTokenRaw: lastTok?.raw,
+          lastSegLang: lastSeg?.lang,
+          lastContentSegLang: lastContentSeg?.lang,
+          lastContentSegRaw: lastContentSeg?.raw,
+          prevContentSegLang: prevContentSeg?.lang,
+          prevContentSegRaw: prevContentSeg?.raw,
+          hasChineseContext,
+          isAsciiCodeBeforeClause,
+        })
+      ) {
+        return this.onLetter(ch, leftContext);
+      }
     }
 
     if (this.clause?.ghostKey) {
@@ -809,6 +866,7 @@ export class AndroidVoidInputEngine {
         ollamaModel: '',
         openjevModel: model,
         openjevMinConfidence: this.settings.openjevMinConfidence,
+        pinyinScheme: this.decoder?.getPinyinScheme() ?? 'xiaohe',
       },
     };
 

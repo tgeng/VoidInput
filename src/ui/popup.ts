@@ -1,5 +1,6 @@
+import { SHUANGPIN_SCHEMES, isShuangpinSchemeId } from '../core/shuangpin';
 import type { RuntimeMessage, RuntimeResponseMap, TabImeStateSnapshot } from '../shared/messages';
-import { getSiteState, loadSettings, setSiteState } from '../shared/storage';
+import { getSiteState, loadSettings, saveSettings, setSiteState } from '../shared/storage';
 import type { ActivationMode, BackendHealthStatus, VoidInputSettings } from '../shared/types';
 
 function byId<T extends HTMLElement>(id: string): T {
@@ -16,6 +17,8 @@ const scopeKeyTextEl = byId<HTMLDivElement>('scopeKeyText');
 const pageTitleTextEl = byId<HTMLDivElement>('pageTitleText');
 const scopeNoticeEl = byId<HTMLDivElement>('scopeNotice');
 const toggleSwitchEl = byId<HTMLInputElement>('toggleSwitch');
+const schemeBadgeEl = byId<HTMLSpanElement>('schemeBadge');
+const popupSchemeSelectEl = byId<HTMLSelectElement>('popupSchemeSelect');
 const hotwordCountEl = byId<HTMLSpanElement>('hotwordCount');
 const hotwordDetailEl = byId<HTMLDivElement>('hotwordDetail');
 const backendDotEl = byId<HTMLSpanElement>('backendDot');
@@ -146,6 +149,11 @@ async function initPopup(): Promise<void> {
     versionBadgeEl.textContent = `v${chrome.runtime.getManifest().version}`;
   }
   const settings = await loadSettings();
+  const activeScheme = isShuangpinSchemeId(settings.pinyinScheme)
+    ? settings.pinyinScheme
+    : 'xiaohe';
+  popupSchemeSelectEl.value = activeScheme;
+  schemeBadgeEl.textContent = SHUANGPIN_SCHEMES[activeScheme].shortName;
 
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
   const activeTab = tabs[0];
@@ -206,6 +214,22 @@ async function initPopup(): Promise<void> {
     backendDetailEl.textContent = '后台服务暂未响应（可进入设置页检测）';
   }
 }
+
+popupSchemeSelectEl.addEventListener('change', async () => {
+  const scheme = isShuangpinSchemeId(popupSchemeSelectEl.value)
+    ? popupSchemeSelectEl.value
+    : 'xiaohe';
+  schemeBadgeEl.textContent = SHUANGPIN_SCHEMES[scheme].shortName;
+  const next = await saveSettings({ pinyinScheme: scheme });
+  if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+    try {
+      const msg: RuntimeMessage = { type: 'SETTINGS_UPDATED', payload: next };
+      await chrome.runtime.sendMessage(msg);
+    } catch {
+      // Ignore if background worker is unavailable
+    }
+  }
+});
 
 toggleSwitchEl.addEventListener('change', async () => {
   const nextActive = toggleSwitchEl.checked;

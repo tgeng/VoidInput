@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>忘筌 · VoidInput — 零选词框小鹤双拼与中英混输 Web 演示</title>
+  <title>忘筌 · VoidInput — 零选词框多方案双拼与中英混输 Web 演示</title>
   <meta
     name="description"
-    content="忘筌 (VoidInput) 纯静态在线演示：零选词框小鹤双拼与英文混输，支持浏览器端 WebGPU OpenJev 异步语义自愈与移动端触控双拼键盘。"
+    content="忘筌 (VoidInput) 纯静态在线演示：零选词框多方案双拼与英文混输，支持浏览器端 WebGPU OpenJev 异步语义自愈与移动端触控双拼键盘。"
   />
   <link rel="icon" type="image/png" href="./icons/icon32.png" />
   <link rel="apple-touch-icon" href="./icons/icon128.png" />
@@ -20,9 +20,9 @@
         <div class="brand-copy">
           <div class="brand-title-row">
             <h1>忘筌 · VoidInput</h1>
-            <span class="version-badge">v0.4.0</span>
+            <span class="version-badge">v0.5.0</span>
           </div>
-          <p class="tagline">零选词框小鹤双拼 + 英文混输 · 纯静态本地运行</p>
+          <p class="tagline">零选词框多方案双拼 + 英文混输 · 纯静态本地运行</p>
         </div>
       </div>
 
@@ -128,7 +128,7 @@
             id="demoTextarea"
             class="demo-editor"
             rows="4"
-            placeholder="直接盲打小鹤双拼或英文，如 womfysreactisgzlevggeui 或 bauserdenamegdyixx；移动光标按 Shift（或下方“选词”）可随时微调任意字词…"
+            placeholder="直接盲打双拼或英文，如 womfysreactisgzlevggeui 或 bauserdenamegdyixx；移动光标按 Shift（或下方“选词”）可随时微调任意字词…"
             autocomplete="off"
             autocapitalize="off"
             autocorrect="off"
@@ -180,13 +180,22 @@
           </div>
 
           <div class="quick-toggles">
-            <label class="toggle-pill" title="在页面底部显示小鹤双拼触控键盘">
+            <select id="schemeSelect" class="scheme-select-pill" aria-label="双拼方案" title="切换双拼键位方案">
+              <option value="xiaohe">小鹤双拼</option>
+              <option value="zrm">自然码</option>
+              <option value="microsoft">微软双拼</option>
+              <option value="sogou">搜狗双拼</option>
+              <option value="abc">智能ABC</option>
+              <option value="ziguang">紫光双拼</option>
+              <option value="jiajia">拼音加加</option>
+            </select>
+            <label class="toggle-pill" title="在页面底部显示双拼触控键盘">
               <input type="checkbox" id="toggleKeyboardChk" />
               <span>触控键盘</span>
             </label>
-            <label class="toggle-pill" title="在字母键下方显示小鹤双拼韵母助记">
+            <label class="toggle-pill" title="在字母键下方显示双拼韵母助记">
               <input type="checkbox" id="toggleHintsChk" checked />
-              <span>小鹤助记</span>
+              <span id="toggleHintsLabel">小鹤助记</span>
             </label>
           </div>
         </div>

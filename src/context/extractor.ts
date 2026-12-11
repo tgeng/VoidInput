@@ -1,6 +1,7 @@
 import { pinyin } from 'pinyin-pro';
-import { isCompleteXiaoheSequence, pinyinListToXiaohe } from '../core/xiaohe';
-import type { DomainKind, HotwordBundle } from '../shared/types';
+import { getShuangpinAdapter } from '../core/shuangpin';
+import { pinyinListToXiaohe } from '../core/xiaohe';
+import type { DomainKind, HotwordBundle, ShuangpinSchemeId } from '../shared/types';
 
 const MAX_PAGE_SUMMARY_LEN = 220;
 const MAX_ZH_TERMS = 80;
@@ -417,7 +418,8 @@ function shouldKeepEnglishToken(
   token: string,
   fromCodeOrMention: boolean,
   englishLexicon?: Record<string, unknown>,
-  customEnMap?: Record<string, string>
+  customEnMap?: Record<string, string>,
+  pinyinScheme: ShuangpinSchemeId = 'xiaohe'
 ): boolean {
   if (token.length < 2 || token.length > 36) return false;
   if (/^[0-9]+$/.test(token)) return false;
@@ -445,11 +447,11 @@ function shouldKeepEnglishToken(
     return true;
   }
 
-  // Never let scraped all-lowercase non-dictionary legal Xiaohe sequences (e.g. `antvge`, `dawj`)
+  // Never let scraped all-lowercase non-dictionary legal Shuangpin sequences (e.g. `antvge`, `dawj`)
   // enter English hotwords and hijack Chinese input.
   if (
     !hasUpper &&
-    isCompleteXiaoheSequence(lower) &&
+    getShuangpinAdapter(pinyinScheme).isCompleteSequence(lower) &&
     !customEnMap?.[lower] &&
     englishLexicon &&
     !Object.prototype.hasOwnProperty.call(englishLexicon, lower)
@@ -467,7 +469,8 @@ function addEnglishCandidates(
   enMap: Record<string, string>,
   enCountRef: { count: number },
   englishLexicon?: Record<string, unknown>,
-  customEnMap?: Record<string, string>
+  customEnMap?: Record<string, string>,
+  pinyinScheme: ShuangpinSchemeId = 'xiaohe'
 ): void {
   if (!text || enCountRef.count >= MAX_EN_TERMS) return;
   const matches = text.match(/[A-Za-z][A-Za-z0-9]{1,35}/g);
@@ -475,7 +478,7 @@ function addEnglishCandidates(
 
   for (const token of matches) {
     if (enCountRef.count >= MAX_EN_TERMS) break;
-    if (!shouldKeepEnglishToken(token, fromCodeOrMention, englishLexicon, customEnMap)) continue;
+    if (!shouldKeepEnglishToken(token, fromCodeOrMention, englishLexicon, customEnMap, pinyinScheme)) continue;
 
     const lower = token.toLowerCase();
     const existing = enMap[lower];
@@ -636,7 +639,8 @@ export function extractWebpageContext(
   doc: Document,
   activeEl: Element | null,
   customHotwords: string[] = [],
-  englishLexicon?: Record<string, unknown>
+  englishLexicon?: Record<string, unknown>,
+  pinyinScheme: ShuangpinSchemeId = 'xiaohe'
 ): HotwordBundle {
   const startTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const isOverBudget = (): boolean =>
@@ -671,7 +675,7 @@ export function extractWebpageContext(
           enMap[lower] = word;
           enCountRef.count++;
         }
-        addEnglishCandidates(word, true, enMap, enCountRef, englishLexicon, customEnMap);
+        addEnglishCandidates(word, true, enMap, enCountRef, englishLexicon, customEnMap, pinyinScheme);
       }
     }
   }
@@ -679,7 +683,7 @@ export function extractWebpageContext(
   // 2. Document title (high-signal zone)
   const title = normalizeWhitespace(doc?.title || '');
   if (title) {
-    addEnglishCandidates(title, false, enMap, enCountRef, englishLexicon, customEnMap);
+    addEnglishCandidates(title, false, enMap, enCountRef, englishLexicon, customEnMap, pinyinScheme);
     extractChineseTermsFromText(title, 5, scrapedZhStatsMap, true);
   }
 
@@ -715,7 +719,7 @@ export function extractWebpageContext(
       headings.push(text);
       hCount++;
       hChars += text.length;
-      addEnglishCandidates(text, false, enMap, enCountRef, englishLexicon, customEnMap);
+      addEnglishCandidates(text, false, enMap, enCountRef, englishLexicon, customEnMap, pinyinScheme);
       extractChineseTermsFromText(text, 4, scrapedZhStatsMap, true);
     }
   }
@@ -723,7 +727,7 @@ export function extractWebpageContext(
   // 4. Nearby siblings / recent chat messages around activeEl (require count >= 2 for prose Chinese)
   const nearbyText = collectNearbyText(activeEl, 1600);
   if (nearbyText) {
-    addEnglishCandidates(nearbyText, false, enMap, enCountRef, englishLexicon, customEnMap);
+    addEnglishCandidates(nearbyText, false, enMap, enCountRef, englishLexicon, customEnMap, pinyinScheme);
     extractChineseTermsFromText(nearbyText, 3, scrapedZhStatsMap, false);
   }
 
@@ -748,7 +752,7 @@ export function extractWebpageContext(
       if (!text) continue;
       cCount++;
       cChars += text.length;
-      addEnglishCandidates(text, true, enMap, enCountRef, englishLexicon, customEnMap);
+      addEnglishCandidates(text, true, enMap, enCountRef, englishLexicon, customEnMap, pinyinScheme);
       extractChineseTermsFromText(text, 2, scrapedZhStatsMap, false);
     }
   }
@@ -764,7 +768,7 @@ export function extractWebpageContext(
       if (hasHiddenAncestor(el)) continue;
       const text = collectVisibleText(el, 48).replace(/^@/, '');
       if (!text) continue;
-      addEnglishCandidates(text, true, enMap, enCountRef, englishLexicon, customEnMap);
+      addEnglishCandidates(text, true, enMap, enCountRef, englishLexicon, customEnMap, pinyinScheme);
       if (/^[\u4e00-\u9fff]{2,4}$/.test(text)) {
         addChineseCandidateStats(text, scrapedZhStatsMap, 5, true);
       }
@@ -781,7 +785,7 @@ export function extractWebpageContext(
       activeEl
     );
     if (bodySample) {
-      addEnglishCandidates(bodySample, false, enMap, enCountRef, englishLexicon, customEnMap);
+      addEnglishCandidates(bodySample, false, enMap, enCountRef, englishLexicon, customEnMap, pinyinScheme);
       extractChineseTermsFromText(bodySample, 2, scrapedZhStatsMap, false);
     }
   }
@@ -794,7 +798,7 @@ export function extractWebpageContext(
     if (/^[\u4e00-\u9fff]{2,4}$/.test(handle)) {
       addChineseCandidateStats(handle, scrapedZhStatsMap, 5, true);
     } else {
-      addEnglishCandidates(handle, true, enMap, enCountRef, englishLexicon, customEnMap);
+      addEnglishCandidates(handle, true, enMap, enCountRef, englishLexicon, customEnMap, pinyinScheme);
     }
   }
 
@@ -927,7 +931,8 @@ export function mergePlainTextIntoHotwords(
   base: HotwordBundle,
   plainText: string,
   customHotwords: string[] = [],
-  englishLexicon?: Record<string, unknown>
+  englishLexicon?: Record<string, unknown>,
+  pinyinScheme: ShuangpinSchemeId = 'xiaohe'
 ): HotwordBundle {
   const rawLines = plainText
     .split(/\r?\n/)
@@ -946,7 +951,7 @@ export function mergePlainTextIntoHotwords(
   const enCountRef = { count: Object.keys(enMap).length };
 
   if (firstLine && firstLine.length <= 120) {
-    addEnglishCandidates(firstLine, true, enMap, enCountRef, englishLexicon, customEnMap);
+    addEnglishCandidates(firstLine, true, enMap, enCountRef, englishLexicon, customEnMap, pinyinScheme);
     extractChineseTermsFromText(firstLine, 4, scrapedZhStatsMap, true);
   }
 
@@ -956,7 +961,7 @@ export function mergePlainTextIntoHotwords(
       ? `${cleanText.slice(0, 600)} ${cleanText.slice(-(MAX_TEXT_BUDGET - 600))}`
       : cleanText;
 
-  addEnglishCandidates(clipped, false, enMap, enCountRef, englishLexicon, customEnMap);
+  addEnglishCandidates(clipped, false, enMap, enCountRef, englishLexicon, customEnMap, pinyinScheme);
   extractChineseTermsFromText(clipped, 2, scrapedZhStatsMap, false);
 
   // Also capture explicit @mentions or CamelCase/UPPER acronyms as strong signals
@@ -966,7 +971,7 @@ export function mergePlainTextIntoHotwords(
     if (/^[\u4e00-\u9fff]{2,4}$/.test(handle)) {
       addChineseCandidateStats(handle, scrapedZhStatsMap, 5, true);
     } else {
-      addEnglishCandidates(handle, true, enMap, enCountRef, englishLexicon, customEnMap);
+      addEnglishCandidates(handle, true, enMap, enCountRef, englishLexicon, customEnMap, pinyinScheme);
     }
   }
 

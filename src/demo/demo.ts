@@ -6,6 +6,12 @@ import {
 } from '../ai/rescorer';
 import { VoidInputController } from '../content/controller';
 import { loadLexiconFromUrl } from '../core/lexicon-loader';
+import {
+  SHUANGPIN_SCHEMES,
+  getShuangpinAdapter,
+  isShuangpinSchemeId,
+  type ShuangpinSchemeId,
+} from '../core/shuangpin';
 import { DEFAULT_SETTINGS } from '../shared/constants';
 import type {
   AIBackendPreference,
@@ -27,6 +33,7 @@ const PREFS_STORAGE_KEY = 'voidinput_demo_prefs';
 type DemoBackendChoice = 'heuristic' | 'webgpu' | 'openjev' | 'chrome-builtin';
 
 interface DemoPrefs {
+  scheme: ShuangpinSchemeId;
   backend: DemoBackendChoice;
   webgpuModelId: WebGpuModelId;
   openjevUrl: string;
@@ -34,6 +41,58 @@ interface DemoPrefs {
   showXiaoheHints: boolean;
   ctxTechEnabled: boolean;
   ctxMeetingEnabled: boolean;
+}
+
+const PRESET_ENGLISH_TOKENS = new Set([
+  'react',
+  'user',
+  'name',
+  'code',
+  'typescript',
+  'debug',
+  'type',
+]);
+
+const PRESET_EXACT_CASE_ENGLISH_TOKENS = new Set(['UI']);
+
+export function translateDemoPreset(
+  baseRaw: string,
+  baseSpaced: string,
+  scheme: ShuangpinSchemeId
+): { raw: string; spaced: string } {
+  if (scheme === 'xiaohe') {
+    return { raw: baseRaw, spaced: baseSpaced };
+  }
+  const adapter = getShuangpinAdapter(scheme);
+  const tokens = baseSpaced.trim().split(/\s+/);
+  const spacedOut: string[] = [];
+  const rawOut: string[] = [];
+  for (const tok of tokens) {
+    if (!tok) continue;
+    const lower = tok.toLowerCase();
+    if (PRESET_EXACT_CASE_ENGLISH_TOKENS.has(tok) || PRESET_ENGLISH_TOKENS.has(lower)) {
+      spacedOut.push(tok);
+      const rawTok = tok === 'TypeScript' ? 'TypeScript' : lower;
+      if (
+        tok === lower &&
+        lower === 'user' &&
+        adapter.isValidPair(lower.slice(0, 2)) &&
+        rawOut.length > 0
+      ) {
+        rawOut.push(` ${rawTok} `);
+      } else {
+        rawOut.push(rawTok);
+      }
+      continue;
+    }
+    const translated = adapter.fromCanonicalSequence(lower) ?? lower;
+    spacedOut.push(translated);
+    rawOut.push(translated);
+  }
+  return {
+    raw: rawOut.join('').replace(/\s+/g, ' ').trim(),
+    spaced: spacedOut.join(' '),
+  };
 }
 
 function detectTouchMobileDevice(): boolean {
@@ -53,6 +112,7 @@ function detectTouchMobileDevice(): boolean {
 
 function loadDemoPrefs(): DemoPrefs {
   const defaults: DemoPrefs = {
+    scheme: 'xiaohe',
     backend: 'heuristic',
     webgpuModelId: 'onnx-community/Qwen3-0.6B-ONNX-OPT',
     openjevUrl: DEFAULT_SETTINGS.openjevUrl,
@@ -65,6 +125,9 @@ function loadDemoPrefs(): DemoPrefs {
     const raw = window.localStorage?.getItem(PREFS_STORAGE_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<DemoPrefs>;
+    const validScheme: ShuangpinSchemeId = isShuangpinSchemeId(parsed.scheme)
+      ? parsed.scheme
+      : defaults.scheme;
     const validModel = WEBGPU_MODELS.some((m) => m.id === parsed.webgpuModelId)
       ? parsed.webgpuModelId!
       : defaults.webgpuModelId;
@@ -76,6 +139,7 @@ function loadDemoPrefs(): DemoPrefs {
         ? parsed.backend
         : defaults.backend;
     return {
+      scheme: validScheme,
       backend: validBackend,
       webgpuModelId: validModel,
       openjevUrl:
@@ -197,8 +261,10 @@ export async function initDemo(): Promise<void> {
   const drawerToggleBtn = byId<HTMLButtonElement>('drawerToggleBtn');
   const drawerSummaryMeta = byId<HTMLSpanElement>('drawerSummaryMeta');
   const controlsDrawer = byId<HTMLDivElement>('controlsDrawer');
+  const schemeSelect = byId<HTMLSelectElement>('schemeSelect');
   const toggleKeyboardChk = byId<HTMLInputElement>('toggleKeyboardChk');
   const toggleHintsChk = byId<HTMLInputElement>('toggleHintsChk');
+  const toggleHintsLabel = byId<HTMLSpanElement>('toggleHintsLabel');
   const webgpuModelSelect = byId<HTMLSelectElement>('webgpuModelSelect');
   const webgpuCapBadge = byId<HTMLSpanElement>('webgpuCapBadge');
   const loadWebgpuBtn = byId<HTMLButtonElement>('loadWebgpuBtn');
@@ -221,7 +287,13 @@ export async function initDemo(): Promise<void> {
   let activeEditorTab: 'textarea' | 'rich' = 'textarea';
   let webgpuSupport: WebGpuSupportInfo | null = null;
   let replayAbort: AbortController | null = null;
-  let lastSelectedPreset: { raw: string; spaced: string; expected: string } | null = null;
+  let lastSelectedPreset: {
+    baseRaw: string;
+    baseSpaced: string;
+    raw: string;
+    spaced: string;
+    expected: string;
+  } | null = null;
 
   const semanticRescorer = new SemanticRescorer();
   const webgpuEngine = new WebGpuOpenJevEngine({
@@ -251,6 +323,7 @@ export async function initDemo(): Promise<void> {
 
   const buildSettings = (): VoidInputSettings => ({
     ...DEFAULT_SETTINGS,
+    pinyinScheme: prefs.scheme,
     aiBackend: mapControllerAiBackend(activeBackendChoice, webgpuEngine.isReady()),
     openjevUrl: openjevUrlInput.value.trim() || DEFAULT_SETTINGS.openjevUrl,
     openjevModel:
@@ -452,6 +525,7 @@ export async function initDemo(): Promise<void> {
 
   const touchKeyboard = new TouchKeyboard({
     container: kbdDock,
+    scheme: prefs.scheme,
     showHints: prefs.showXiaoheHints,
     initialMode: 'active',
     getTarget: () => getActiveEditorEl(),
@@ -478,7 +552,23 @@ export async function initDemo(): Promise<void> {
     controller.registerUiContainer(touchKbdRoot);
   }
 
+  const syncSchemeUiLabels = (): void => {
+    const spec = SHUANGPIN_SCHEMES[prefs.scheme];
+    toggleHintsLabel.textContent = `${spec.shortName}助记`;
+    if (lastSelectedPreset) {
+      const translated = translateDemoPreset(
+        lastSelectedPreset.baseRaw,
+        lastSelectedPreset.baseSpaced,
+        prefs.scheme
+      );
+      lastSelectedPreset.raw = translated.raw;
+      lastSelectedPreset.spaced = translated.spaced;
+      presetHintCode.textContent = `${translated.raw}（${spec.shortName}拆分: ${translated.spaced}）`;
+    }
+  };
+
   // Restore saved UI controls state
+  schemeSelect.value = prefs.scheme;
   webgpuModelSelect.value = prefs.webgpuModelId;
   openjevUrlInput.value = prefs.openjevUrl;
   toggleHintsChk.checked = prefs.showXiaoheHints;
@@ -486,6 +576,7 @@ export async function initDemo(): Promise<void> {
   ctxMeetingToggle.checked = prefs.ctxMeetingEnabled;
   ctxCardTech.hidden = !prefs.ctxTechEnabled;
   ctxCardMeeting.hidden = !prefs.ctxMeetingEnabled;
+  syncSchemeUiLabels();
 
   const backendRadio = document.querySelector<HTMLInputElement>(
     `input[name="aiBackend"][value="${activeBackendChoice}"]`
@@ -493,6 +584,18 @@ export async function initDemo(): Promise<void> {
   if (backendRadio) backendRadio.checked = true;
 
   // Bind UI event listeners
+  schemeSelect.addEventListener('change', () => {
+    const nextScheme: ShuangpinSchemeId = isShuangpinSchemeId(schemeSelect.value)
+      ? schemeSelect.value
+      : 'xiaohe';
+    prefs.scheme = nextScheme;
+    saveDemoPrefs(prefs);
+    controller.applySettings(buildSettings());
+    touchKeyboard.setScheme(nextScheme);
+    syncSchemeUiLabels();
+    refreshStatusHeader();
+    refreshTelemetryClause();
+  });
   drawerToggleBtn.addEventListener('click', () => {
     const expanded = drawerToggleBtn.getAttribute('aria-expanded') === 'true';
     drawerToggleBtn.setAttribute('aria-expanded', expanded ? 'false' : 'true');
@@ -592,11 +695,19 @@ export async function initDemo(): Promise<void> {
     chip.addEventListener('click', () => {
       document.querySelectorAll('.preset-chip').forEach((c) => c.classList.remove('is-active'));
       chip.classList.add('is-active');
-      const raw = chip.dataset.raw || '';
-      const spaced = chip.dataset.spaced || raw;
+      const baseRaw = chip.dataset.raw || '';
+      const baseSpaced = chip.dataset.spaced || baseRaw;
       const expected = chip.dataset.expected || '';
-      lastSelectedPreset = { raw, spaced, expected };
-      presetHintCode.textContent = `${raw}（音节拆分: ${spaced}）`;
+      const translated = translateDemoPreset(baseRaw, baseSpaced, prefs.scheme);
+      const spec = SHUANGPIN_SCHEMES[prefs.scheme];
+      lastSelectedPreset = {
+        baseRaw,
+        baseSpaced,
+        raw: translated.raw,
+        spaced: translated.spaced,
+        expected,
+      };
+      presetHintCode.textContent = `${translated.raw}（${spec.shortName}拆分: ${translated.spaced}）`;
       presetHintExpected.textContent = expected;
       presetHintBar.hidden = false;
       getActiveEditorEl().focus({ preventScroll: true });

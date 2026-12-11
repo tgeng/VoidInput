@@ -3,7 +3,7 @@ import {
   type ClauseToken,
   type DecodeOptions,
 } from './decoder';
-import { canonicalizeXiaoheCode, XIAOHE_TO_PINYIN_MAP } from './xiaohe';
+import type { ShuangpinAdapter } from './shuangpin';
 import type { DecodedSegment, LexiconData } from '../shared/types';
 
 export interface TouchKeyCandidate {
@@ -27,11 +27,6 @@ const MAX_CHINESE_BEAM = 14;
 const MAX_EVAL_HYPOTHESES = 7;
 const SPATIAL_LAMBDA = 3.2;
 
-function isValidXiaohePair(code: string): boolean {
-  const canon = canonicalizeXiaoheCode(code.toLowerCase());
-  return Boolean(XIAOHE_TO_PINYIN_MAP[canon]);
-}
-
 function normalizeDist(dist: TouchKeyDistribution | undefined, fallbackChar: string): TouchKeyDistribution {
   if (!dist || dist.length === 0) {
     return [{ key: fallbackChar, logProb: 0 }];
@@ -45,12 +40,13 @@ function normalizeDist(dist: TouchKeyDistribution | undefined, fallbackChar: str
 }
 
 /**
- * Generate plausible Xiaohe Chinese raw keystroke hypotheses from a sequence of
+ * Generate plausible Shuangpin Chinese raw keystroke hypotheses from a sequence of
  * probabilistic touch distributions using syllable legality pruning + dictionary phrase bonuses.
  */
 function generateChineseSpatialHypotheses(
   dists: TouchKeyDistribution[],
-  lexicon: LexiconData
+  lexicon: LexiconData,
+  adapter: ShuangpinAdapter
 ): SpatialHypothesis[] {
   const len = dists.length;
   if (len < 2 || len % 2 !== 0 || len > 16) {
@@ -66,15 +62,15 @@ function generateChineseSpatialHypotheses(
 
     for (const c1 of d1) {
       const k1 = c1.key.toLowerCase();
-      if (!/^[a-z]$/.test(k1)) continue;
+      if (!adapter.isValidCodeChar(k1)) continue;
       for (const c2 of d2) {
         const k2 = c2.key.toLowerCase();
-        if (!/^[a-z]$/.test(k2)) continue;
+        if (!adapter.isValidCodeChar(k2)) continue;
         const lp = c1.logProb + c2.logProb;
         if (lp < MAX_PAIR_SPATIAL_DROP) continue;
         const syl = k1 + k2;
-        if (!isValidXiaohePair(syl)) continue;
-        const canon = canonicalizeXiaoheCode(syl);
+        if (!adapter.isValidPair(syl)) continue;
+        const canon = adapter.toCanonicalPair(syl) ?? syl;
         const topCharFreq = lexicon.chars[canon]?.[0]?.[1] ?? 1.0;
         validPairs.push({ syl, lp, charFreq: topCharFreq });
       }
@@ -99,7 +95,8 @@ function generateChineseSpatialHypotheses(
         for (const phraseLen of [4, 6, 8]) {
           if (nextRaw.length >= phraseLen) {
             const tail = nextRaw.slice(-phraseLen);
-            const entries = lexicon.phrases[tail];
+            const canonTail = adapter.toCanonicalSequence(tail) ?? tail;
+            const entries = lexicon.phrases[canonTail];
             if (entries && entries.length > 0) {
               bonus += 4.5 + entries[0][1] * 0.45;
             }
@@ -227,7 +224,8 @@ function generateEnglishSpatialHypotheses(
  */
 function scoreDecodedSegments(
   segments: DecodedSegment[],
-  lexicon: LexiconData
+  lexicon: LexiconData,
+  adapter: ShuangpinAdapter
 ): number {
   let score = 0;
   for (const seg of segments) {
@@ -244,7 +242,11 @@ function scoreDecodedSegments(
     }
     // Chinese segment
     const charLen = [...seg.text].length;
-    const canonRaw = canonicalizeXiaoheCode(seg.raw.toLowerCase());
+    const rawLower = (seg.isOneDrop && seg.canonicalRaw ? seg.canonicalRaw : seg.raw).toLowerCase();
+    const canonRaw =
+      charLen >= 2
+        ? (adapter.toCanonicalSequence(rawLower) ?? rawLower)
+        : (adapter.toCanonicalPair(rawLower) ?? rawLower);
     if (charLen >= 2) {
       const phraseList = lexicon.phrases[canonRaw];
       const matched = phraseList?.find(([p]) => p === seg.text);
@@ -282,6 +284,7 @@ export function decodeClauseWithSpatialModel(
   lastWordTouchStream: TouchKeyDistribution[] | null | undefined,
   options: DecodeOptions = {}
 ): SpatialDecodeResult {
+  const adapter = decoder.getShuangpinAdapter();
   const baseSegments = decoder.decodeClause(tokens, options);
   if (!lastWordTouchStream || lastWordTouchStream.length === 0 || tokens.length === 0) {
     return { segments: baseSegments };
@@ -322,8 +325,8 @@ export function decodeClauseWithSpatialModel(
     priorBonus: 0,
   });
 
-  // 1. Whole-token Chinese Xiaohe spatial beam
-  for (const h of generateChineseSpatialHypotheses(normDists, lexicon).slice(0, 5)) {
+  // 1. Whole-token Chinese Shuangpin spatial beam
+  for (const h of generateChineseSpatialHypotheses(normDists, lexicon, adapter).slice(0, 5)) {
     if (!candidateMap.has(h.raw) || h.spatialLogProb > candidateMap.get(h.raw)!.spatialLogProb) {
       candidateMap.set(h.raw, h);
     }
@@ -339,7 +342,7 @@ export function decodeClauseWithSpatialModel(
   // 3. Mixed Chinese-prefix + English-suffix spatial split (e.g. "womdysreavt" -> "我们用 React")
   if (normDists.length >= 6) {
     for (let split = 2; split <= normDists.length - 2; split += 2) {
-      const zhPrefix = generateChineseSpatialHypotheses(normDists.slice(0, split), lexicon);
+      const zhPrefix = generateChineseSpatialHypotheses(normDists.slice(0, split), lexicon, adapter);
       if (zhPrefix.length === 0) continue;
       const enSuffix = generateEnglishSpatialHypotheses(normDists.slice(split), lexicon);
       if (enSuffix.length === 0) continue;
@@ -389,7 +392,7 @@ export function decodeClauseWithSpatialModel(
             tokens.map((t, i) => (i === lastWordIdx ? { ...t, raw: hyp.raw } : t)),
             options
           );
-    const lmScore = scoreDecodedSegments(segs, lexicon);
+    const lmScore = scoreDecodedSegments(segs, lexicon, adapter);
     const jointScore = lmScore + SPATIAL_LAMBDA * hyp.spatialLogProb;
     evaluated.push({ hyp, segments: segs, jointScore });
   }

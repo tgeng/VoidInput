@@ -20,7 +20,6 @@ import {
 } from '../core/decoder';
 import { createFallbackLexicon, loadLexiconFromUrl } from '../core/lexicon-loader';
 import { UserLexicon } from '../core/user-lexicon';
-import { isCompleteXiaoheSequence } from '../core/xiaohe';
 import { extractWebpageContext, mergePlainTextIntoHotwords } from '../context/extractor';
 import {
   AI_SETTLED_CONFIDENCE_THRESHOLD,
@@ -29,11 +28,13 @@ import {
   CHINESE_PUNCTUATION_MAP,
   DEFAULT_SETTINGS,
   KNOWN_FILE_EXTENSIONS,
+  STORAGE_KEY_SETTINGS,
   ZH_TO_ASCII_PUNCTUATION_MAP,
   countRightNonPunctChars,
   isBilingualHomographRaw,
   isCasingOnlyEnSegment,
   isSettledAiSegment,
+  isTrailingAsciiCodeClauseBoundary,
 } from '../shared/constants';
 import type { DebugLogSnapshot, RuntimeMessage, TabImeStateSnapshot } from '../shared/messages';
 import { loadSettings, loadUserLexicon, saveUserLexicon } from '../shared/storage';
@@ -49,6 +50,7 @@ import type {
   RescoreRequest,
   RescoreResponse,
   RescoreSpanPatch,
+  ShuangpinSchemeId,
   SpanSegmentBreakdownItem,
   VoidInputSettings,
 } from '../shared/types';
@@ -288,13 +290,16 @@ function removeOverlappingAiOverrides(
   return overrides.filter((o) => !(o.rawStart < end && o.rawEnd > start));
 }
 
-function markSingleOptionSegmentsVerified(segments: DecodedSegment[]): boolean {
+export function markSingleOptionSegmentsVerified(
+  segments: DecodedSegment[],
+  scheme: ShuangpinSchemeId = 'xiaohe'
+): boolean {
   let updated = false;
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
     if (seg.userLocked) continue;
     if (seg.lang !== 'zh' && seg.lang !== 'en') continue;
-    if (cleanOptionsForSlot(seg).length >= 2) continue;
+    if (cleanOptionsForSlot(seg, scheme).length >= 2) continue;
     const rightLenNow = countRightNonPunctChars(segments, i);
     const hadRightNow = rightLenNow > 0;
     const prevRightLen = seg.aiRightContextLen;
@@ -361,7 +366,8 @@ function persistSingleOptionZhOverrides(
   segments: DecodedSegment[],
   ranges: SegmentStreamRange[] | null,
   overrides: AiSpanOverride[],
-  targetRevision: number
+  targetRevision: number,
+  scheme: ShuangpinSchemeId = 'xiaohe'
 ): boolean {
   if (!ranges) return false;
   let updated = false;
@@ -370,7 +376,7 @@ function persistSingleOptionZhOverrides(
     const segRange = ranges[i];
     if (!segRange || seg.userLocked || seg.lang !== 'zh' || !seg.aiPass2Verified) continue;
     if (seg.pinnedChars && Object.keys(seg.pinnedChars).length > 0) continue;
-    if (cleanOptionsForSlot(seg).length >= 2) continue;
+    if (cleanOptionsForSlot(seg, scheme).length >= 2) continue;
     if (
       hasOverlappingOverrideWithRevision(
         overrides,
@@ -784,7 +790,7 @@ export class VoidInputController {
   private readonly uiContainers = new Set<HTMLElement>();
 
   /** Persistent spell-check-like history of committed clauses per editable element */
-  private readonly clauseHistory = new WeakMap<HTMLElement, ActiveClause[]>();
+  private clauseHistory = new WeakMap<HTMLElement, ActiveClause[]>();
   /** Clauses with manual edits awaiting debounced final-state self-learning */
   private readonly pendingLearningClauses = new Set<ActiveClause>();
 
@@ -870,7 +876,11 @@ export class VoidInputController {
       }
     }
 
-    this.decoder = new JointDecoder(options.lexicon ?? createFallbackLexicon(), this.userLexicon);
+    this.decoder = new JointDecoder(
+      options.lexicon ?? createFallbackLexicon(),
+      this.userLexicon,
+      { pinyinScheme: this.settings.pinyinScheme }
+    );
     this.hotwords = {
       zhMap: {},
       enMap: {},
@@ -957,6 +967,21 @@ export class VoidInputController {
     }
   }
 
+  private readonly onStorageChanged = (
+    changes: Record<string, chrome.storage.StorageChange>,
+    areaName: string
+  ): void => {
+    if (areaName !== 'local' || !this.mounted) return;
+    const nextRaw = changes[STORAGE_KEY_SETTINGS]?.newValue as Partial<VoidInputSettings> | undefined;
+    if (nextRaw && typeof nextRaw === 'object') {
+      this.applySettings({
+        ...this.settings,
+        ...nextRaw,
+        ...(this.initialSettingsOverride ?? {}),
+      });
+    }
+  };
+
   async init(): Promise<void> {
     if (this.mounted) return;
     this.mounted = true;
@@ -996,6 +1021,9 @@ export class VoidInputController {
     if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
       chrome.runtime.onMessage.addListener(this.onRuntimeMessage);
     }
+    if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+      chrome.storage.onChanged.addListener(this.onStorageChanged);
+    }
 
     if (this.editorAdapter.isEditableElement(this.doc.activeElement)) {
       this.handleElementFocused(this.doc.activeElement);
@@ -1026,6 +1054,9 @@ export class VoidInputController {
 
     if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
       chrome.runtime.onMessage.removeListener(this.onRuntimeMessage);
+    }
+    if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+      chrome.storage.onChanged.removeListener(this.onStorageChanged);
     }
 
     this.caretIndicator.destroy();
@@ -1173,7 +1204,9 @@ export class VoidInputController {
   }
 
   setLexicon(data: LexiconData): void {
-    this.decoder = new JointDecoder(data, this.userLexicon);
+    this.decoder = new JointDecoder(data, this.userLexicon, {
+      pinyinScheme: this.settings.pinyinScheme,
+    });
     this.decoder.setHotwords(this.hotwords);
     if (this.mounted) {
       this.refreshWebpageContextNow(this.activeElement ?? this.doc.activeElement);
@@ -1186,7 +1219,43 @@ export class VoidInputController {
   }
 
   applySettings(next: VoidInputSettings): void {
+    const prevScheme = this.decoder.getPinyinScheme();
     this.settings = { ...DEFAULT_SETTINGS, ...next };
+    if (this.settings.pinyinScheme !== prevScheme) {
+      if (this.rescoreTimer !== null) {
+        clearTimeout(this.rescoreTimer);
+        this.rescoreTimer = null;
+      }
+      if (this.idlePatchTimer !== null) {
+        clearTimeout(this.idlePatchTimer);
+        this.idlePatchTimer = null;
+      }
+      if (this.retainedRefreshTimer !== null) {
+        clearTimeout(this.retainedRefreshTimer);
+        this.retainedRefreshTimer = null;
+      }
+      for (const timer of this.followUpTimers) {
+        clearTimeout(timer);
+      }
+      this.followUpTimers.clear();
+      if (this.previewSession) {
+        this.cancelPreviewSession();
+      } else {
+        this.reselectBar.hide();
+      }
+      this.flushPendingLearnings(true);
+      this.pendingPatches.clear();
+      if (this.activeClause) {
+        this.commitActiveClause();
+      }
+      this.pendingPatches.clear();
+      this.clauseHistory = new WeakMap<HTMLElement, ActiveClause[]>();
+      this.pendingEnglishSwitch = null;
+      if (this.activeElement) {
+        this.editorAdapter.updateUncertainHighlights(this.activeElement, []);
+      }
+      this.decoder.setPinyinScheme(this.settings.pinyinScheme);
+    }
     this.stateManager.setDefaultActive(this.settings.defaultActive);
     this.shiftDetector.setEnabledHotkeys(this.getEffectiveToggleHotkeys());
     this.reselectShiftDetector.setEnabledHotkeys(
@@ -1310,7 +1379,8 @@ export class VoidInputController {
         this.doc,
         target,
         this.settings.customHotwords,
-        this.decoder.getEnglishLexicon()
+        this.decoder.getEnglishLexicon(),
+        this.settings.pinyinScheme
       );
       const currentUrl = this.getEffectiveDocUrl();
       const activeGdocsEl =
@@ -1337,7 +1407,8 @@ export class VoidInputController {
             this.hotwords,
             combined,
             this.settings.customHotwords,
-            this.decoder.getEnglishLexicon()
+            this.decoder.getEnglishLexicon(),
+            this.settings.pinyinScheme
           );
         }
         if (
@@ -1362,7 +1433,8 @@ export class VoidInputController {
                 this.hotwords,
                 nextCombined,
                 this.settings.customHotwords,
-                this.decoder.getEnglishLexicon()
+                this.decoder.getEnglishLexicon(),
+                this.settings.pinyinScheme
               );
               this.decoder.setHotwords(this.hotwords);
             })
@@ -2571,6 +2643,26 @@ export class VoidInputController {
     }
 
     // 7. Punctuation commits/extends active clause with smart Layer 1 classification & dynamic glued reversal
+    //    Wait: in semicolon-using Shuangpin schemes (Microsoft, Sogou, Ziguang), unshifted ';'
+    //    following a valid initial inside an active Chinese syllable serves as the `ing` key.
+    if (
+      e.key === ';' &&
+      !e.shiftKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      this.shouldRouteSemicolonAsShuangpinKey(target)
+    ) {
+      if (this.previewSession) {
+        this.confirmPreviewSession();
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
+      this.handleLetterKey(target, ';');
+      return;
+    }
+
     if (isBoundaryPunctuation(e.key)) {
       this.lastZhSyllableLandedAt = 0;
       if (this.previewSession) {
@@ -2957,8 +3049,8 @@ export class VoidInputController {
       // that is NOT a known English word or prefix (e.g. `strongRelativeWin.xlniviqm` -> "像你之前").
       if (
         afterDotRaw.length >= 4 &&
-        /^[a-z]+$/.test(afterDotRaw) &&
-        isCompleteXiaoheSequence(afterDotRaw) &&
+        this.decoder.getShuangpinAdapter().isCodeString(afterDotRaw) &&
+        this.decoder.getShuangpinAdapter().isCompleteSequence(afterDotRaw) &&
         !this.decoder.isExactEnglishWord(afterDotRaw) &&
         !this.decoder.isValidEnglishPrefix(afterDotRaw)
       ) {
@@ -2989,11 +3081,12 @@ export class VoidInputController {
   private markZhSyllableLandedIfApplicable(clause: ActiveClause): void {
     const lastSeg = clause.segments[clause.segments.length - 1];
     const lastTok = clause.tokens[clause.tokens.length - 1];
+    const adapter = this.decoder.getShuangpinAdapter();
     if (
       lastSeg?.lang === 'zh' &&
       lastTok?.kind === 'word' &&
       lastTok.raw.length >= 2 &&
-      /^[a-z]{2}$/.test(lastTok.raw.slice(-2)) &&
+      adapter.isValidPair(lastTok.raw.slice(-2).toLowerCase()) &&
       lastSeg.raw.length >= 2 &&
       lastSeg.raw.length % 2 === 0
     ) {
@@ -3649,6 +3742,60 @@ export class VoidInputController {
     return this.classifyPunctuationLayer1Internal(key, activeClause, beforeCaret).decision;
   }
 
+  private shouldRouteSemicolonAsShuangpinKey(target: HTMLElement): boolean {
+    const adapter = this.decoder.getShuangpinAdapter();
+    if (!adapter.usesSemicolon) return false;
+    const clause = this.activeClause;
+    if (!clause || clause.element !== target) return false;
+    if (!this.isCaretAtActiveClauseEnd(target)) return false;
+    if (clause.trailingSpace && !clause.ghostKey) return false;
+    if (this.isClauseContinuingAsciiGlue(clause)) return false;
+
+    const lastSeg = clause.segments[clause.segments.length - 1];
+    const lastTok = clause.tokens[clause.tokens.length - 1];
+    const contentSegs = clause.segments.filter((s) => s.lang !== 'punct');
+    const lastContentSeg = contentSegs[contentSegs.length - 1];
+    const prevContentSeg = contentSegs.length >= 2 ? contentSegs[contentSegs.length - 2] : undefined;
+    const hasZhInClause = clause.segments.some((s) => s.lang === 'zh');
+
+    const posNow = this.getEffectiveTextAndCaret(target);
+    const beforeClause = posNow
+      ? posNow.text.slice(0, clause.anchorOffset).replace(/\u00A0/g, ' ')
+      : '';
+    const hasChineseBeforeOrInClause =
+      hasZhInClause || (Boolean(beforeClause) && /[\u4e00-\u9fff]/.test(beforeClause));
+
+    const isAsciiCodeContextBeforeClause = (): boolean => {
+      if (!beforeClause) return false;
+      const lineBeforeClause = beforeClause.slice(beforeClause.lastIndexOf('\n') + 1);
+      if (
+        findUnclosedBracketPair(beforeClause, ')') === 'ascii' ||
+        findUnclosedBracketPair(beforeClause, '>') === 'ascii'
+      ) {
+        return true;
+      }
+      const unclosedDelim = findInnermostUnclosedAsciiDelimiter(lineBeforeClause);
+      if (unclosedDelim && !/[\u4e00-\u9fff]/.test(unclosedDelim.contentAfter)) {
+        return true;
+      }
+      return isTrailingAsciiCodeClauseBoundary(lineBeforeClause, hasChineseBeforeOrInClause);
+    };
+
+    return this.decoder.shouldRouteSemicolonAsShuangpin({
+      ghostKey: clause.ghostKey,
+      lastTokenKind: lastTok?.kind,
+      lastTokenRaw: lastTok?.raw,
+      lastSegLang: lastSeg?.lang,
+      lastContentSegLang: lastContentSeg?.lang,
+      lastContentSegRaw: lastContentSeg?.raw,
+      prevContentSegLang: prevContentSeg?.lang,
+      prevContentSegRaw: prevContentSeg?.raw,
+      hasChineseContext: hasChineseBeforeOrInClause,
+      isAsciiCodeBeforeClause: isAsciiCodeContextBeforeClause(),
+      preferEnglishAfterSpace: clause.preferEnglishAfterSpace,
+    });
+  }
+
   private canFinalizeOneDropTrailing(clause: ActiveClause): boolean {
     if (
       clause.trailingSpace ||
@@ -3658,12 +3805,14 @@ export class VoidInputController {
       return false;
     }
     const lastTok = clause.tokens[clause.tokens.length - 1];
+    const rawLower = lastTok?.raw.toLowerCase() ?? '';
     return Boolean(
       lastTok &&
         lastTok.kind === 'word' &&
+        !/[A-Z]/.test(lastTok.raw) &&
         lastTok.raw.length >= 5 &&
         lastTok.raw.length % 2 === 1 &&
-        /^[a-z]+$/.test(lastTok.raw)
+        this.decoder.getShuangpinAdapter().isCodeString(rawLower)
     );
   }
 
@@ -4060,7 +4209,7 @@ export class VoidInputController {
         !inEnglishContext &&
         lastSeg?.lang === 'zh' &&
         lastTok.raw.length >= 2 &&
-        /^[a-z]{2}$/.test(lastTok.raw.slice(-2)) &&
+        this.decoder.getShuangpinAdapter().isValidPair(lastTok.raw.slice(-2).toLowerCase()) &&
         lastSeg.raw.length >= 2 &&
         lastSeg.raw.length % 2 === 0;
       const shouldSplitToInitial =
@@ -4559,7 +4708,7 @@ export class VoidInputController {
           seg.uncertain &&
           !seg.userLocked &&
           seg.alternatives.length > 1 &&
-          !isCasingOnlyEnSegment(seg)
+          !isCasingOnlyEnSegment(seg, this.settings.pinyinScheme)
       );
       if (!hasUncertain) {
         continue;
@@ -4581,7 +4730,7 @@ export class VoidInputController {
           seg.uncertain &&
           !seg.userLocked &&
           seg.alternatives.length > 1 &&
-          !isCasingOnlyEnSegment(seg)
+          !isCasingOnlyEnSegment(seg, this.settings.pinyinScheme)
         ) {
           ranges.push({
             start: clause.anchorOffset + sp.start,
@@ -4632,6 +4781,7 @@ export class VoidInputController {
           aiBackend: this.settings.aiBackend,
           ollamaUrl: this.settings.ollamaUrl,
           ollamaModel: this.settings.ollamaModel,
+          pinyinScheme: this.settings.pinyinScheme,
         },
       };
       const slots = getOpenJevTargetSlots(reqLike, true);
@@ -4678,7 +4828,7 @@ export class VoidInputController {
             s.aiResolved === true &&
             s.aiHadRightContext === false &&
             hasTrailingRight)) &&
-        !isCasingOnlyEnSegment(s)
+        !isCasingOnlyEnSegment(s, this.settings.pinyinScheme)
     );
   }
 
@@ -4986,6 +5136,7 @@ export class VoidInputController {
         openjevMinConfidence: this.settings.openjevMinConfidence,
         ollamaUrl: this.settings.ollamaUrl,
         ollamaModel: this.settings.ollamaModel,
+        pinyinScheme: this.settings.pinyinScheme,
       },
     };
 
@@ -5003,13 +5154,17 @@ export class VoidInputController {
     if (res.patches.length === 0 && spanPatchCount === 0 && confCount === 0) {
       if (res.backendUsed === 'openjev') {
         if (clause.revision === targetRevision && this.previewSession?.clause !== clause) {
-          const marked = markSingleOptionSegmentsVerified(clause.segments);
+          const marked = markSingleOptionSegmentsVerified(
+            clause.segments,
+            this.settings.pinyinScheme
+          );
           const curRanges = computeSegmentStreamRanges(clause.tokens, clause.segments);
           const persisted = persistSingleOptionZhOverrides(
             clause.segments,
             curRanges,
             clause.aiOverrides,
-            targetRevision
+            targetRevision,
+            this.settings.pinyinScheme
           );
           if (marked || persisted) {
             this.updateHighlightsForElement(clause.element);
@@ -5515,7 +5670,7 @@ export class VoidInputController {
         const reqSeg = evalReqSegments[idx];
         if (!r || !reqSeg || reqSeg.userLocked || reqSeg.lang !== 'zh') continue;
         if (overlapsRejectedSpan(r.rawStart, r.rawEnd)) continue;
-        if (cleanOptionsForSlot(reqSeg).length >= 2) continue;
+        if (cleanOptionsForSlot(reqSeg, this.settings.pinyinScheme).length >= 2) continue;
         if (!isSafeInflightRange(r.rawStart, r.rawEnd, r.raw)) continue;
         if (
           hasOverlappingOverrideWithRevision(
@@ -5986,7 +6141,10 @@ export class VoidInputController {
         const rawItems: SpanSegmentBreakdownItem[] = validBreakdown
           ? sp.newSegments!
           : [{ raw: origRaw, text: sp.newText }];
-        const items = normalizeSpanPatchItems(rawItems);
+        const items = normalizeSpanPatchItems(
+          rawItems,
+          this.decoder.getShuangpinAdapter().usesSemicolon
+        );
         const outerLeftSeg = sp.startSegIndex > 0 ? nextSegments[sp.startSegIndex - 1] : undefined;
         const outerRightSeg =
           sp.endSegIndex + 1 < nextSegments.length ? nextSegments[sp.endSegIndex + 1] : undefined;
@@ -6295,7 +6453,7 @@ export class VoidInputController {
       ((!spanChanged && (!spanPatches || spanPatches.length === 0)) ||
         (pass2Chained && pass2SegsAligned))
     ) {
-      if (markSingleOptionSegmentsVerified(nextSegments)) {
+      if (markSingleOptionSegmentsVerified(nextSegments, this.settings.pinyinScheme)) {
         metadataChanged = true;
       }
       if (
@@ -6303,7 +6461,8 @@ export class VoidInputController {
           nextSegments,
           activeRanges,
           nextOverrides,
-          targetRevision
+          targetRevision,
+          this.settings.pinyinScheme
         )
       ) {
         metadataChanged = true;
@@ -6430,14 +6589,17 @@ export class VoidInputController {
       if (seg.userLocked || seg.lang === 'punct' || seg.lang === 'raw') return false;
       let eligible: boolean;
       if (openjevLikelyActive) {
-        const opts = cleanOptionsForSlot(seg);
+        const opts = cleanOptionsForSlot(seg, this.settings.pinyinScheme);
         eligible =
           opts.length >= 2 &&
           (seg.lang === 'zh' ||
             seg.uncertain ||
-            isBilingualHomographRaw(seg.raw));
+            isBilingualHomographRaw(seg.raw, this.settings.pinyinScheme));
       } else {
-        eligible = seg.alternatives.length > 1 && seg.uncertain && !isCasingOnlyEnSegment(seg);
+        eligible =
+          seg.alternatives.length > 1 &&
+          seg.uncertain &&
+          !isCasingOnlyEnSegment(seg, this.settings.pinyinScheme);
       }
       if (!eligible) return false;
 
@@ -6527,7 +6689,10 @@ export class VoidInputController {
     // Confidence gating: auto-popup ONLY for uncertain, unlocked words (never casing-only EN);
     // high-confidence, locked, or casing-only EN words require explicit `force` (`Shift`).
     const allowPopup =
-      opts.force || (seg.uncertain && !seg.userLocked && !isCasingOnlyEnSegment(seg));
+      opts.force ||
+      (seg.uncertain &&
+        !seg.userLocked &&
+        !isCasingOnlyEnSegment(seg, this.settings.pinyinScheme));
     if (!allowPopup) {
       return false;
     }

@@ -388,7 +388,7 @@ body {
 }
 
 .demo-rich-editor:empty::before {
-  content: "在富文本容器中直接盲打小鹤双拼与英文，不确定分词将通过 CSS.highlights 绘制轻量虚线…";
+  content: "在富文本容器中直接盲打双拼与英文，不确定分词将通过 CSS.highlights 绘制轻量虚线…";
   color: var(--text-muted);
   pointer-events: none;
 }
@@ -491,7 +491,20 @@ body {
 .quick-toggles {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
+}
+
+.scheme-select-pill {
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--text);
+  cursor: pointer;
 }
 
 .toggle-pill {
@@ -874,6 +887,10 @@ body {
 
 .vi-kbd-row-offset {
   padding: 0 4.5%;
+}
+
+.vi-kbd-row-10 {
+  padding: 0;
 }
 
 .vi-kbd-key {

@@ -1,11 +1,47 @@
+import {
+  getShuangpinAdapter,
+  type ShuangpinSchemeId,
+} from '../core/shuangpin';
 import type { SegmentLang, VoidInputSettings } from './types';
 
 export const STORAGE_KEY_SETTINGS = 'voidinput:settings:v1';
 export const STORAGE_KEY_SITE_STATES = 'voidinput:siteStates:v1';
 export const STORAGE_KEY_USER_LEXICON = 'voidinput:userLexicon:v1';
 
+/** Keywords that introduce or conclude ASCII code statements where trailing `;` stays literal. */
+export const CODE_STATEMENT_KEYWORDS: ReadonlySet<string> = new Set([
+  'return', 'let', 'const', 'var', 'int', 'float', 'double', 'string', 'bool', 'boolean',
+  'void', 'char', 'long', 'short', 'unsigned', 'struct', 'enum', 'class', 'interface',
+  'type', 'import', 'export', 'new', 'throw', 'await', 'yield', 'delete',
+  'typeof', 'sizeof', 'break', 'continue', 'goto', 'print',
+  'printf', 'echo', 'package',
+]);
+
+/**
+ * Returns true when `lineBeforeClause` ends right after an ASCII operator/delimiter or
+ * a space-terminated identifier in pure-ASCII / code-keyword context.
+ */
+export function isTrailingAsciiCodeClauseBoundary(
+  lineBeforeClause: string,
+  hasChineseContext: boolean
+): boolean {
+  if (!lineBeforeClause) return false;
+  if (/[A-Za-z0-9_'"\]})]\s*[=<>+\-*/&|,;(\[{:]\s*$/.test(lineBeforeClause)) {
+    return true;
+  }
+  const trailingWordMatch = lineBeforeClause.match(/([A-Za-z_][A-Za-z0-9_]*)\s+$/);
+  if (trailingWordMatch) {
+    return (
+      !hasChineseContext ||
+      CODE_STATEMENT_KEYWORDS.has(trailingWordMatch[1].toLowerCase())
+    );
+  }
+  return false;
+}
+
 export const DEFAULT_SETTINGS: VoidInputSettings = {
   defaultActive: true,
+  pinyinScheme: 'xiaohe',
   toggleHotkey: 'ctrl-space',
   secondaryHotkey: 'alt-shift-v',
   reselectHotkey: 'Shift',
@@ -173,14 +209,112 @@ export interface CasingCheckableSegment {
   alternatives: string[];
 }
 
+export const CANONICAL_HOMOGRAPH_ZH_BY_XIAOHE: Record<string, string[]> = {
+  er: ['而', '儿', '二'],
+  en: ['嗯', '恩'],
+  ao: ['奥', '澳'],
+  ah: ['昂'],
+  ui: ['是', '时', '事', '使'],
+  ai: ['爱', '矮'],
+  go: ['过', '国', '果'],
+  do: ['多', '朵'],
+  he: ['和', '合', '何', '喝'],
+  me: ['么'],
+  no: ['诺'],
+  so: ['所', '锁'],
+  to: ['拖', '托'],
+  an: ['安', '案', '按'],
+  is: ['冲', '充'],
+  ug: ['生', '声', '省'],
+  uv: ['水', '谁', '税'],
+  uh: ['上', '商', '伤'],
+  vg: ['正', '整', '证'],
+  ig: ['成', '城', '程'],
+  ih: ['常', '长', '场'],
+  vs: ['中', '种', '重'],
+  vy: ['准'],
+  vi: ['之', '知', '只'],
+  bk: ['并', '兵'],
+  mk: ['明', '名'],
+  mb: ['民', '敏'],
+  if: ['陈', '沉'],
+  iy: ['春', '纯'],
+  ii: ['吃', '持', '池', '迟'],
+  vh: ['长', '张', '章', '掌'],
+  uj: ['山', '善', '删', '闪'],
+  uy: ['顺', '瞬'],
+  vl: ['装', '状', '撞', '壮'],
+  vv: ['追', '坠', '缀'],
+  bb: ['宾', '滨'],
+  iv: ['吹', '垂', '锤'],
+  vd: ['债', '宅', '摘'],
+  ud: ['晒', '筛'],
+  id: ['拆', '柴', '差'],
+  iz: ['抽', '仇', '筹', '丑'],
+};
+
+const EN_DISPLAY_BY_LOWER: Record<string, string> = {
+  ui: 'UI',
+  ai: 'AI',
+  go: 'Go',
+};
+
+const SCHEME_COLLIDING_EN_2_LETTER = new Set([
+  'or', 'of', 'ok', 'oh', 'in', 'is', 'it', 'at', 'as', 'us',
+  'by', 'my', 'an', 'up', 'am', 'to', 'do', 'go', 'he', 'me',
+  'no', 'so', 'ui', 'ai',
+]);
+
+/**
+ * Resolve scheme-aware bilingual homograph metadata for `raw`.
+ * In `'xiaohe'`, delegates directly to `BILINGUAL_HOMOGRAPHS`; in other schemes,
+ * excludes Xiaohe-only collisions (e.g. `ui` when invalid) while adding
+ * scheme-specific 2-letter collisions (e.g. `or/of/ok/oh` in Microsoft/Sogou).
+ */
+export function getBilingualHomographForScheme(
+  raw: string,
+  scheme: ShuangpinSchemeId = 'xiaohe'
+): { en: string; zh: string[] } | undefined {
+  if (!raw || (raw.length >= 2 && /[A-Z]/.test(raw))) return undefined;
+  const lower = raw.toLowerCase();
+  if (scheme === 'xiaohe') {
+    return BILINGUAL_HOMOGRAPHS[lower];
+  }
+  const adapter = getShuangpinAdapter(scheme);
+  const baseHomo = BILINGUAL_HOMOGRAPHS[lower];
+  if (baseHomo) {
+    const canon = adapter.toCanonicalSequence(lower);
+    if (canon === lower) {
+      return baseHomo;
+    }
+    if (lower.length === 2 && canon) {
+      const zh = CANONICAL_HOMOGRAPH_ZH_BY_XIAOHE[canon];
+      if (zh && zh.length > 0) {
+        return { en: baseHomo.en, zh };
+      }
+    }
+    return undefined;
+  }
+  if (lower.length === 2 && SCHEME_COLLIDING_EN_2_LETTER.has(lower)) {
+    const canon = adapter.toCanonicalPair(lower);
+    const zh = canon ? CANONICAL_HOMOGRAPH_ZH_BY_XIAOHE[canon] : undefined;
+    if (zh && zh.length > 0) {
+      return { en: EN_DISPLAY_BY_LOWER[lower] ?? lower, zh };
+    }
+  }
+  return undefined;
+}
+
 /**
  * Returns true when `raw` should participate in bidirectional bilingual-homograph
  * disambiguation. Tokens with explicit Shift uppercase (`UI`, `AI`, `DP`, `Go`, `Code`)
  * are intentional English/acronyms and never invoke Chinese homograph alternatives.
  */
-export function isBilingualHomographRaw(raw: string): boolean {
-  if (!raw || (raw.length >= 2 && /[A-Z]/.test(raw))) return false;
-  return Boolean(BILINGUAL_HOMOGRAPHS[raw.toLowerCase()]);
+export function isBilingualHomographRaw(
+  raw: string,
+  scheme: ShuangpinSchemeId = 'xiaohe'
+): boolean {
+  return Boolean(getBilingualHomographForScheme(raw, scheme));
 }
 
 /**
@@ -189,10 +323,13 @@ export function isBilingualHomographRaw(raw: string): boolean {
  * dotted underlines, auto-popups, and generative SLMs, while remaining open to
  * OpenJev Pass 2 and explicit Shift reselection.
  */
-export function isCasingOnlyEnSegment(seg: CasingCheckableSegment): boolean {
+export function isCasingOnlyEnSegment(
+  seg: CasingCheckableSegment,
+  scheme: ShuangpinSchemeId = 'xiaohe'
+): boolean {
   return (
     seg.lang === 'en' &&
-    !isBilingualHomographRaw(seg.raw) &&
+    !isBilingualHomographRaw(seg.raw, scheme) &&
     seg.alternatives.length >= 2 &&
     seg.alternatives.every((a) => a.toLowerCase() === seg.raw.toLowerCase())
   );

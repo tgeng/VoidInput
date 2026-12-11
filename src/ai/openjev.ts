@@ -1,3 +1,4 @@
+import { getShuangpinAdapter } from '../core/shuangpin';
 import {
   AI_HYSTERESIS_MARGIN,
   AI_HYSTERESIS_MIN_CONFIDENCE,
@@ -14,6 +15,7 @@ import type {
   RescoreSegmentInput,
   RescoreSpanCandidate,
   RescoreSpanPatch,
+  ShuangpinSchemeId,
   SpanSegmentBreakdownItem,
 } from '../shared/types';
 import { getAmbiguousSegments } from './prompt';
@@ -88,10 +90,13 @@ export interface OpenJevChoiceAnswer {
   probabilities?: Record<string, number>;
 }
 
-export function cleanOptionsForSlot(seg: RescoreSegmentInput): string[] {
+export function cleanOptionsForSlot(
+  seg: RescoreSegmentInput,
+  scheme: ShuangpinSchemeId = 'xiaohe'
+): string[] {
   const seen = new Set<string>();
   const rawLower = seg.raw.toLowerCase();
-  const isHomograph = isBilingualHomographRaw(seg.raw);
+  const isHomograph = isBilingualHomographRaw(seg.raw, scheme);
   const deduped: string[] = [];
 
   const isExactTypedEnglish =
@@ -221,7 +226,8 @@ export function getOpenJevTargetSlots(
     const seg = req.segments[i];
     if (seg.userLocked || seg.lang === 'raw') continue;
 
-    const options = cleanOptionsForSlot(seg);
+    const scheme: ShuangpinSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
+    const options = cleanOptionsForSlot(seg, scheme);
     if (options.length < 2) continue;
 
     const hasFollowingContentSeg = req.segments
@@ -251,7 +257,7 @@ export function getOpenJevTargetSlots(
     }
 
     const isUncertain = uncertainIds.has(seg.id);
-    const isHomograph = isBilingualHomographRaw(seg.raw);
+    const isHomograph = isBilingualHomographRaw(seg.raw, scheme);
     // In OpenJev mode, also evaluate unlocked Chinese segments that have real homophone choices
     // (avoiding pure-English tokens that are already exact dictionary words unless uncertain/homograph).
     const isBroadCandidate =
@@ -819,15 +825,17 @@ export function parseOpenJevSpanResponse(
 }
 
 export function normalizeSpanPatchItems(
-  items: SpanSegmentBreakdownItem[]
+  items: SpanSegmentBreakdownItem[],
+  usesSemicolon = false
 ): SpanSegmentBreakdownItem[] {
   const normalized: SpanSegmentBreakdownItem[] = [];
+  const fourCharCodeRe = usesSemicolon ? /^[a-z;]{4}$/ : /^[a-z]{4}$/;
   for (const item of items) {
     const rawLower = item.raw.toLowerCase();
     const chars = [...item.text];
     if (
       item.isDictPhrase === false &&
-      /^[a-z]{4}$/.test(rawLower) &&
+      fourCharCodeRe.test(rawLower) &&
       chars.length === 2 &&
       !/^[\x00-\x7F]+$/.test(item.text)
     ) {
@@ -897,7 +905,8 @@ export function applySpanPatchesToRequest(
     const rawItems: SpanSegmentBreakdownItem[] = validBreakdown
       ? sp.newSegments!
       : [{ raw: origRaw, text: sp.newText }];
-    const items = normalizeSpanPatchItems(rawItems);
+    const usesSemicolon = getShuangpinAdapter(req.settings?.pinyinScheme ?? 'xiaohe').usesSemicolon;
+    const items = normalizeSpanPatchItems(rawItems, usesSemicolon);
     if (items.length !== rawItems.length) {
       hasUnenrichedReplacement = true;
     }

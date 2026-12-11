@@ -1,8 +1,9 @@
+import { getShuangpinAdapter, type ShuangpinAdapter } from '../core/shuangpin';
 import {
-  BILINGUAL_HOMOGRAPHS,
   CHINESE_PUNCTUATION_MAP,
   KNOWN_FILE_EXTENSIONS,
   ZH_TO_ASCII_PUNCTUATION_MAP,
+  getBilingualHomographForScheme,
   isBilingualHomographRaw,
 } from '../shared/constants';
 import type {
@@ -10,6 +11,7 @@ import type {
   RescorePatch,
   RescoreRequest,
   RescoreSegmentInput,
+  ShuangpinSchemeId,
 } from '../shared/types';
 
 interface NeighborContext {
@@ -756,11 +758,12 @@ function isRawEscapeHatch(
   seg: RescoreSegmentInput,
   cand: string,
   candIndex: number,
-  totalAlts: number
+  totalAlts: number,
+  scheme: ShuangpinSchemeId
 ): boolean {
   if (seg.lang !== 'zh') return false;
   const rawLower = seg.raw.toLowerCase();
-  if (isBilingualHomographRaw(seg.raw)) return false;
+  if (isBilingualHomographRaw(seg.raw, scheme)) return false;
   return cand === seg.raw && cand === rawLower && candIndex === totalAlts - 1;
 }
 
@@ -768,7 +771,9 @@ function scoreBilingualCandidate(
   seg: RescoreSegmentInput,
   cand: string,
   candIndex: number,
-  ctx: NeighborContext
+  ctx: NeighborContext,
+  scheme: ShuangpinSchemeId,
+  adapter: ShuangpinAdapter
 ): number {
   let score = candIndex === 0 ? 0.35 : candIndex === 1 ? 0.1 : 0;
   const rawLower = seg.raw.toLowerCase();
@@ -785,7 +790,20 @@ function scoreBilingualCandidate(
     /[A-Za-z0-9_'"\]})]\s*(?:[(\[{<:,=+\-*/&|]|=>|->)\s*$/.test(ctx.leftJoined) ||
     /[{\[]\s*$/.test(ctx.leftJoined);
 
-  const rule = BILINGUAL_RULES[rawLower];
+  const ruleCandidate = BILINGUAL_RULES[rawLower];
+  const sameCanonicalRule =
+    Boolean(ruleCandidate) &&
+    (scheme === 'xiaohe' || adapter.toCanonicalSequence(rawLower) === rawLower);
+  const schemeHomo = !sameCanonicalRule
+    ? getBilingualHomographForScheme(rawLower, scheme)
+    : undefined;
+  const rule =
+    ruleCandidate &&
+    (sameCanonicalRule ||
+      (schemeHomo !== undefined &&
+        schemeHomo.en.toLowerCase() === ruleCandidate.enWord.toLowerCase()))
+      ? ruleCandidate
+      : undefined;
   if (rule) {
     if (isCandEnglish && cand.toLowerCase() === rule.enWord.toLowerCase()) {
       if (cand === rule.enWord) {
@@ -815,7 +833,7 @@ function scoreBilingualCandidate(
       return score;
     }
 
-    const zhRule = rule.zhMap[cand];
+    const zhRule = sameCanonicalRule ? rule.zhMap[cand] : undefined;
     if (zhRule) {
       if (isPureEnglishContext || isImmediateCodeSyntaxLeft) {
         score -= 2.5;
@@ -898,13 +916,17 @@ function scoreHomophoneCandidate(
   return score;
 }
 
-function isBilingualCandidateSet(seg: RescoreSegmentInput, uniqueAlts: string[]): boolean {
-  if (isBilingualHomographRaw(seg.raw)) return true;
+function isBilingualCandidateSet(
+  seg: RescoreSegmentInput,
+  uniqueAlts: string[],
+  scheme: ShuangpinSchemeId
+): boolean {
+  if (isBilingualHomographRaw(seg.raw, scheme)) return true;
   let hasEn = false;
   let hasZh = false;
   for (let idx = 0; idx < uniqueAlts.length; idx++) {
     const alt = uniqueAlts[idx];
-    if (isRawEscapeHatch(seg, alt, idx, uniqueAlts.length)) continue;
+    if (isRawEscapeHatch(seg, alt, idx, uniqueAlts.length, scheme)) continue;
     if (ASCII_WORD_RE.test(alt)) hasEn = true;
     if (CHINESE_RE.test(alt)) hasZh = true;
     if (hasEn && hasZh) return true;
@@ -999,6 +1021,8 @@ function rescoreUncertainPunctCandidate(
 export function rescoreHeuristically(req: RescoreRequest): RescorePatch[] {
   const segments = req.segments;
   if (!segments || segments.length === 0) return [];
+  const scheme: ShuangpinSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
+  const adapter = getShuangpinAdapter(scheme);
 
   const workingTexts = segments.map((s) => s.text);
 
@@ -1033,8 +1057,8 @@ export function rescoreHeuristically(req: RescoreRequest): RescorePatch[] {
         continue;
       }
 
-      const bilingual = isBilingualCandidateSet(seg, uniqueAlts);
-      const isExplicitHomograph = isBilingualHomographRaw(seg.raw);
+      const bilingual = isBilingualCandidateSet(seg, uniqueAlts, scheme);
+      const isExplicitHomograph = isBilingualHomographRaw(seg.raw, scheme);
       if (!seg.uncertain && !isExplicitHomograph) continue;
       // Pure English casing-only ambiguities (e.g. am/AM, build/BUILD, React/react)
       // are gatekept by OpenJev Pass 2, never flipped by offline heuristic rules.
@@ -1048,11 +1072,11 @@ export function rescoreHeuristically(req: RescoreRequest): RescorePatch[] {
 
       for (let idx = 0; idx < uniqueAlts.length; idx++) {
         const cand = uniqueAlts[idx];
-        if (isRawEscapeHatch(seg, cand, idx, uniqueAlts.length) && cand !== workingTexts[i]) {
+        if (isRawEscapeHatch(seg, cand, idx, uniqueAlts.length, scheme) && cand !== workingTexts[i]) {
           continue;
         }
         const s = bilingual
-          ? scoreBilingualCandidate(seg, cand, idx, ctx)
+          ? scoreBilingualCandidate(seg, cand, idx, ctx, scheme, adapter)
           : scoreHomophoneCandidate(cand, idx, ctx);
 
         if (cand === workingTexts[i]) {

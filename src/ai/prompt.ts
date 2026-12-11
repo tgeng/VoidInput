@@ -1,5 +1,10 @@
 import { isCasingOnlyEnSegment } from '../shared/constants';
-import type { RescorePatch, RescoreRequest, RescoreSegmentInput } from '../shared/types';
+import type {
+  RescorePatch,
+  RescoreRequest,
+  RescoreSegmentInput,
+  ShuangpinSchemeId,
+} from '../shared/types';
 
 const MAX_PROMPT_SUMMARY_LEN = 220;
 const MAX_PROMPT_LEFT_LEN = 140;
@@ -24,12 +29,13 @@ export function getAmbiguousSegments(
   opts?: { includeCasingOnlyEn?: boolean }
 ): RescoreSegmentInput[] {
   const includeCasingOnlyEn = opts?.includeCasingOnlyEn ?? false;
+  const scheme: ShuangpinSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
   return req.segments.filter(
     (seg) =>
       !seg.userLocked &&
       seg.uncertain &&
       uniqueAlternatives(seg).length > 1 &&
-      (includeCasingOnlyEn || !isCasingOnlyEnSegment(seg))
+      (includeCasingOnlyEn || !isCasingOnlyEnSegment(seg, scheme))
   );
 }
 
@@ -37,11 +43,14 @@ export function hasAmbiguousSegments(req: RescoreRequest): boolean {
   return getAmbiguousSegments(req).length > 0;
 }
 
-function formatSentenceWithSlots(segments: RescoreSegmentInput[]): string {
+function formatSentenceWithSlots(
+  segments: RescoreSegmentInput[],
+  scheme: ShuangpinSchemeId = 'xiaohe'
+): string {
   const parts: string[] = [];
   for (const seg of segments) {
     const alts = uniqueAlternatives(seg);
-    if (!seg.userLocked && seg.uncertain && alts.length > 1 && !isCasingOnlyEnSegment(seg)) {
+    if (!seg.userLocked && seg.uncertain && alts.length > 1 && !isCasingOnlyEnSegment(seg, scheme)) {
       const shown = alts.slice(0, MAX_PROMPT_ALTS);
       // Ensure the segment's current text is visible if it exists in legal alternatives
       if (seg.text && alts.includes(seg.text) && !shown.includes(seg.text)) {
@@ -84,7 +93,10 @@ export function buildRescorePrompt(req: RescoreRequest): string {
         .join(', ')
     : '';
 
-  const sentence = formatSentenceWithSlots(req.segments);
+  const sentence = formatSentenceWithSlots(
+    req.segments,
+    req.settings?.pinyinScheme ?? 'xiaohe'
+  );
 
   return [
     'Pick the best option for each [id: opt1 | opt2] slot in this mixed Chinese-English input.',

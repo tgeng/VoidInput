@@ -6,10 +6,12 @@ import {
   saveSettings,
   setSiteState,
 } from '../shared/storage';
+import { isShuangpinSchemeId } from '../core/shuangpin';
 import type {
   AIBackendPreference,
   BackendHealthStatus,
   CaretIndicatorStyle,
+  ShuangpinSchemeId,
   SiteStateMap,
   ToggleHotkey,
   VoidInputSettings,
@@ -24,6 +26,7 @@ function byId<T extends HTMLElement>(id: string): T {
 }
 
 const saveBadgeEl = byId<HTMLSpanElement>('saveBadge');
+const pinyinSchemeEl = byId<HTMLSelectElement>('pinyinScheme');
 const defaultActiveEl = byId<HTMLInputElement>('defaultActive');
 const toggleHotkeyEl = byId<HTMLSelectElement>('toggleHotkey');
 const secondaryHotkeyEl = byId<HTMLSelectElement>('secondaryHotkey');
@@ -91,6 +94,9 @@ function parseHotwords(raw: string): string[] {
 }
 
 function populateSettingsForm(settings: VoidInputSettings): void {
+  pinyinSchemeEl.value = isShuangpinSchemeId(settings.pinyinScheme)
+    ? settings.pinyinScheme
+    : 'xiaohe';
   defaultActiveEl.checked = settings.defaultActive;
   toggleHotkeyEl.value = settings.toggleHotkey;
   secondaryHotkeyEl.value = settings.secondaryHotkey;
@@ -278,6 +284,13 @@ function renderBackendHealth(health: BackendHealthStatus): void {
 }
 
 function bindEvents(): void {
+  pinyinSchemeEl.addEventListener('change', () => {
+    const scheme = isShuangpinSchemeId(pinyinSchemeEl.value)
+      ? pinyinSchemeEl.value
+      : ('xiaohe' as ShuangpinSchemeId);
+    void persistPatch({ pinyinScheme: scheme });
+  });
+
   defaultActiveEl.addEventListener('change', () => {
     void persistPatch({ defaultActive: defaultActiveEl.checked });
   });

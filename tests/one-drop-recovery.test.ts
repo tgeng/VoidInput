@@ -692,6 +692,7 @@ describe('Single Dropped-Key (1-Drop) Regressions (v0.4.0 Audit Fixes #1-#7)', (
 
     // With autoPunctuation disabled, prose '.' calls commitActiveClause(false, true) directly
     controller.applySettings({
+      pinyinScheme: 'xiaohe',
       defaultActive: true,
       toggleHotkey: 'ctrl-space',
       secondaryHotkey: 'alt-shift-v',

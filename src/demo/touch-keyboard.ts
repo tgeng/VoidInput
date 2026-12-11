@@ -1,36 +1,16 @@
 import { EditorAdapter, isContentEditableElement, resolveContentEditableDomRange } from '../content/editor-adapter';
+import {
+  SHUANGPIN_SCHEMES,
+  getShuangpinAdapter,
+  type ShuangpinSchemeId,
+} from '../core/shuangpin';
 import type { ActivationMode } from '../shared/types';
 
 /**
  * Verified Xiaohe Shuangpin (小鹤双拼) key hints matching `src/core/xiaohe.ts`.
  */
 export const XIAOHE_KEY_HINTS: Record<string, string> = {
-  q: 'iu',
-  w: 'ei',
-  e: 'e',
-  r: 'uan',
-  t: 'ue',
-  y: 'un',
-  u: 'sh',
-  i: 'ch',
-  o: 'uo',
-  p: 'ie',
-  a: 'a',
-  s: 'ong',
-  d: 'ai',
-  f: 'en',
-  g: 'eng',
-  h: 'ang',
-  j: 'an',
-  k: 'ing',
-  l: 'iang',
-  z: 'ou',
-  x: 'ia/ua',
-  c: 'ao',
-  v: 'zh/ui',
-  b: 'in',
-  n: 'iao',
-  m: 'ian',
+  ...SHUANGPIN_SCHEMES.xiaohe.keyHints,
 };
 
 const ALPHA_ROWS: ReadonlyArray<ReadonlyArray<string>> = [
@@ -256,6 +236,7 @@ export interface TouchKeyboardOptions {
   onAfterKey?: (key: string) => void;
   showHints?: boolean;
   initialMode?: ActivationMode;
+  scheme?: ShuangpinSchemeId;
 }
 
 export class TouchKeyboard {
@@ -277,6 +258,7 @@ export class TouchKeyboard {
   private showHints: boolean;
   private shiftUpper: 'off' | 'once' | 'locked' = 'off';
   private mode: ActivationMode;
+  private scheme: ShuangpinSchemeId;
   private visible = true;
 
   private repeatTimer: ReturnType<typeof setTimeout> | null = null;
@@ -300,8 +282,27 @@ export class TouchKeyboard {
     this.onAfterKey = options.onAfterKey;
     this.showHints = options.showHints ?? true;
     this.mode = options.initialMode ?? 'active';
+    this.scheme = options.scheme ? getShuangpinAdapter(options.scheme).id : 'xiaohe';
 
     this.render();
+  }
+
+  getScheme(): ShuangpinSchemeId {
+    return this.scheme;
+  }
+
+  setScheme(scheme: ShuangpinSchemeId): void {
+    const next = getShuangpinAdapter(scheme).id;
+    if (this.scheme === next && this.rowsWrapEl) return;
+    this.scheme = next;
+    const spec = SHUANGPIN_SCHEMES[this.scheme];
+    if (this.rootEl) {
+      this.rootEl.setAttribute('aria-label', `${spec.name}触控键盘`);
+    }
+    if (this.hintsBtn) {
+      this.hintsBtn.textContent = `显示${spec.shortName}助记`;
+    }
+    this.renderRows();
   }
 
   getRootElement(): HTMLDivElement | null {
@@ -541,7 +542,8 @@ export class TouchKeyboard {
     }
     const isUpper = this.shiftUpper !== 'off';
     for (const [lower, { mainEl }] of this.letterKeyButtons.entries()) {
-      mainEl.textContent = isUpper ? lower.toUpperCase() : lower;
+      const isAlphaLetter = lower >= 'a' && lower <= 'z';
+      mainEl.textContent = isUpper && isAlphaLetter ? lower.toUpperCase() : lower;
     }
   }
 
@@ -573,11 +575,18 @@ export class TouchKeyboard {
     this.modeBtn = null;
 
     if (this.layout === 'alpha') {
-      // Row 1 & Row 2
+      const adapter = getShuangpinAdapter(this.scheme);
+      // Row 1 & Row 2 (append `;` after `l` for Microsoft/Sogou/Ziguang schemes)
       for (let r = 0; r < 2; r++) {
         const rowEl = this.doc.createElement('div');
-        rowEl.className = r === 1 ? 'vi-kbd-row vi-kbd-row-offset' : 'vi-kbd-row';
-        for (const ch of ALPHA_ROWS[r]) {
+        const keys = r === 1 && adapter.usesSemicolon ? [...ALPHA_ROWS[1], ';'] : ALPHA_ROWS[r];
+        rowEl.className =
+          r === 1
+            ? adapter.usesSemicolon
+              ? 'vi-kbd-row vi-kbd-row-10'
+              : 'vi-kbd-row vi-kbd-row-offset'
+            : 'vi-kbd-row';
+        for (const ch of keys) {
           rowEl.appendChild(this.buildAlphaKey(ch));
         }
         this.rowsWrapEl.appendChild(rowEl);
@@ -724,17 +733,19 @@ export class TouchKeyboard {
   }
 
   private buildAlphaKey(ch: string): HTMLButtonElement {
-    const hint = XIAOHE_KEY_HINTS[ch] ?? '';
+    const spec = SHUANGPIN_SCHEMES[this.scheme];
+    const hint = spec.keyHints[ch] ?? '';
+    const isAlphaLetter = ch >= 'a' && ch <= 'z';
     const btn = this.doc.createElement('button');
     btn.type = 'button';
     btn.className = 'vi-kbd-key vi-kbd-alpha';
     btn.tabIndex = -1;
     btn.setAttribute('data-key', ch);
-    btn.setAttribute('aria-label', hint ? `${ch} 小鹤 ${hint}` : ch);
+    btn.setAttribute('aria-label', hint ? `${ch} ${spec.shortName} ${hint}` : ch);
 
     const mainSpan = this.doc.createElement('span');
     mainSpan.className = 'vi-kbd-main';
-    mainSpan.textContent = this.shiftUpper !== 'off' ? ch.toUpperCase() : ch;
+    mainSpan.textContent = isAlphaLetter && this.shiftUpper !== 'off' ? ch.toUpperCase() : ch;
 
     const hintSpan = this.doc.createElement('span');
     hintSpan.className = 'vi-kbd-hint';
@@ -746,13 +757,13 @@ export class TouchKeyboard {
     this.letterKeyButtons.set(ch, { btn, mainEl: mainSpan });
 
     this.bindNonFocusingPress(btn, () => {
-      const upper = this.shiftUpper !== 'off';
+      const upper = isAlphaLetter && this.shiftUpper !== 'off';
       const sendKey = upper ? ch.toUpperCase() : ch;
       this.dispatchKey(sendKey, {
-        code: `Key${ch.toUpperCase()}`,
+        code: isAlphaLetter ? `Key${ch.toUpperCase()}` : keyToCode(ch),
         shiftKey: upper,
       });
-      if (this.shiftUpper === 'once') {
+      if (isAlphaLetter && this.shiftUpper === 'once') {
         this.shiftUpper = 'off';
         this.updateShiftUi();
       }
@@ -788,12 +799,13 @@ export class TouchKeyboard {
   private render(): void {
     this.container.textContent = '';
 
+    const spec = SHUANGPIN_SCHEMES[this.scheme];
     const root = this.doc.createElement('div');
     root.className = 'vi-kbd';
     root.setAttribute('data-voidinput-ui', 'touch-keyboard');
     root.setAttribute('data-hints', this.showHints ? 'on' : 'off');
     root.setAttribute('role', 'group');
-    root.setAttribute('aria-label', '小鹤双拼触控键盘');
+    root.setAttribute('aria-label', `${spec.name}触控键盘`);
 
     // Compact utility bar above QWERTY rows: caret left/right + hints toggle + collapse
     const toolbar = this.doc.createElement('div');
@@ -824,7 +836,7 @@ export class TouchKeyboard {
     const rightToolGroup = this.doc.createElement('div');
     rightToolGroup.className = 'vi-kbd-toolbar-group';
 
-    const hintsBtn = this.createKeyButton('vi-kbd-tool-btn', '显示小鹤助记', {
+    const hintsBtn = this.createKeyButton('vi-kbd-tool-btn', `显示${spec.shortName}助记`, {
       'data-action': 'toggle-hints',
       'aria-pressed': this.showHints ? 'true' : 'false',
     });
