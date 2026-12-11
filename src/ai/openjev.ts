@@ -541,10 +541,16 @@ export function parseOpenJevResponse(
       ? minConfidence
       : Math.max(minConfidence, 0.62);
 
-    // Guard against unanchored drift on full-width sentence punctuation when no right-hand text exists yet.
+    // Guard against unanchored drift on full-width sentence punctuation when preceding text is Chinese
+    // and no right-hand text exists yet (while still allowing halfwidth recovery after pure-English reversions).
+    const sentenceTail = req.leftContext.split(/[。？！?!\n]/).pop() ?? '';
+    const hasPrecedingZh =
+      req.segments.slice(0, segIndex).some((s) => s.lang === 'zh') ||
+      /[\u4e00-\u9fff]/.test(sentenceTail);
     const isFullwidthPunctToHalfwidthWithoutRight =
       seg.lang === 'punct' &&
       !hasRightContext &&
+      hasPrecedingZh &&
       !/^[\x00-\x7F]+$/.test(seg.text) &&
       /^[\x00-\x7F]+$/.test(chosen);
     if (isFullwidthPunctToHalfwidthWithoutRight) {
@@ -772,10 +778,12 @@ export function parseOpenJevSpanResponse(
     const hasRightContext =
       sp.endSegIndex < req.segments.length - 1 &&
       req.segments.slice(sp.endSegIndex + 1).some((s) => s.lang !== 'raw' && s.text.trim().length > 0);
-    const breaksDictPhrase = breaksVerifiedDictPhraseIntoNonDict(
-      sp.alternativeSegments?.[sp.currentText],
-      sp.alternativeSegments?.[chosen]
-    );
+    const breaksDictPhrase =
+      !sp.isOneDropSpan &&
+      breaksVerifiedDictPhraseIntoNonDict(
+        sp.alternativeSegments?.[sp.currentText],
+        sp.alternativeSegments?.[chosen]
+      );
     const effectiveMinConfidence = breaksDictPhrase
       ? Math.max(minConfidence, 0.80)
       : hasRightContext
@@ -924,6 +932,8 @@ export function applySpanPatchesToRequest(
         ...(item.dictPhrases && item.dictPhrases.length > 0
           ? { dictPhrases: item.dictPhrases }
           : {}),
+        ...(item.isOneDrop ? { isOneDrop: true } : {}),
+        ...(item.canonicalRaw ? { canonicalRaw: item.canonicalRaw } : {}),
       };
     });
 

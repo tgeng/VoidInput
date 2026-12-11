@@ -14,6 +14,8 @@ import type {
   DecodedSegment,
   HotwordBundle,
   LexiconData,
+  OneDropWindowCandidate,
+  OneDropWindowInfo,
   RescoreSpanCandidate,
   SegmentLang,
   SpanSegmentBreakdownItem,
@@ -24,6 +26,8 @@ import { UserLexicon } from './user-lexicon';
 import {
   canonicalizeXiaoheCode,
   canonicalizeXiaoheSequence,
+  expandSingleXiaoheKey,
+  findValidOneDropPositions,
   hasIllegalXiaohePair,
   isCompleteXiaoheSequence,
   pinyinSyllableToXiaohe,
@@ -49,6 +53,8 @@ export interface DecodeOptions {
   preferEnglishAfterSpace?: boolean;
   /** Optional persistent Layer 2 span priors in token-stream offsets */
   spanPriors?: AiSpanPrior[];
+  /** When true, finalize the trailing token as completed (used on Space/Enter boundary finalization) */
+  finalizeTrailing?: boolean;
 }
 
 export interface RenderedSpan {
@@ -84,6 +90,10 @@ export interface ReselectOption {
   highlightRangeInReplacement?: { start: number; end: number };
   /** Resulting per-character permanent pin map for `replacementText` if chosen */
   pinnedCharsInReplacement?: Record<number, string>;
+  /** Canonical even-length Xiaohe code preserved on 1-drop Chinese reselect options */
+  canonicalRaw?: string;
+  /** True when option replaces or adjusts a 1-drop recovered Chinese segment/window */
+  isOneDrop?: boolean;
   /** Optional subtle hint */
   detail?: string;
 }
@@ -257,6 +267,9 @@ interface SegmentDraft {
   secondScore: number;
   spaceBefore: boolean;
   prior?: AiSpanPrior;
+  isOneDrop?: boolean;
+  canonicalRaw?: string;
+  oneDropWindow?: OneDropWindowInfo;
 }
 
 interface TokenHypothesis {
@@ -526,6 +539,23 @@ export class JointDecoder {
       ) {
         return true;
       }
+    }
+    return false;
+  }
+
+  isCompoundEnglishWord(lower: string): boolean {
+    if (lower.length < 7 || !/^[a-z]+$/.test(lower)) return false;
+    for (let i = 3; i <= lower.length - 3; i++) {
+      const a = lower.slice(0, i);
+      const b = lower.slice(i);
+      const ea = this.spellChecker.lookupExact(a);
+      const eb = this.spellChecker.lookupExact(b);
+      if (!ea || !eb) continue;
+      const fa = ea.baseFreq > 0 ? ea.baseFreq : ea.freq;
+      const fb = eb.baseFreq > 0 ? eb.baseFreq : eb.freq;
+      const okA = a.length >= 4 ? fa >= 4.0 : fa >= 7.0;
+      const okB = b.length >= 4 ? fb >= 4.0 : fb >= 7.0;
+      if (okA && okB) return true;
     }
     return false;
   }
@@ -1180,19 +1210,30 @@ export class JointDecoder {
     }
 
     const hasIllegal = hasIllegalXiaohePair(lower);
+    const hasZhPrior = priors.some(
+      (p) => p.lang === 'zh' && p.start >= 0 && p.end <= len && p.start < p.end
+    );
     // For short tokens (len <= 5), any illegal Xiaohe pair immediately prunes Chinese
     // so short English words/identifiers/typos ("in", "st", "be", "ctx", "raect", "serde") stay pure English.
     // For streams of len >= 6, allow fault-tolerant beam decoding so ONE mistyped/missed/extra key
     // NEVER collapses an entire Chinese sentence into raw letters!
-    if (hasIllegal && len < 6) {
+    if (hasIllegal && len < 6 && !hasZhPrior) {
       return null;
     }
 
     // Also allow 1-char phase-shift recovery on long odd-length streams (len >= 9, e.g. 1 missed/extra key
     // inside a continuous Chinese sentence whose shifted pairs accidentally remained legal Xiaohe).
+    const hasOddZhPrior = priors.some(
+      (p) =>
+        p.lang === 'zh' &&
+        p.start >= 0 &&
+        p.end <= len &&
+        p.start < p.end &&
+        (p.isOneDrop || p.start % 2 === 1 || p.end % 2 === 1 || (p.end === len && len % 2 === 1))
+    );
     const allowFaultTolerant = hasIllegal || (len >= 9 && len % 2 === 1);
-    const evenLen = allowFaultTolerant ? len : len - (len % 2);
-    const hasTrailingKey = !allowFaultTolerant && len % 2 === 1;
+    const evenLen = allowFaultTolerant || hasOddZhPrior ? len : len - (len % 2);
+    const hasTrailingKey = !allowFaultTolerant && !hasOddZhPrior && len % 2 === 1;
     const BEAM_WIDTH = 4;
     const TOP_CANDS_PER_EDGE = 4;
     const TOP_CHAR_CANDS_PER_EDGE = 8;
@@ -1272,7 +1313,7 @@ export class JointDecoder {
       }
     };
 
-    const stepInc = allowFaultTolerant ? 1 : 2;
+    const stepInc = allowFaultTolerant || hasOddZhPrior ? 1 : 2;
     for (let pos = 0; pos < evenLen; pos += stepInc) {
       const curBeam = beams[pos];
       if (curBeam.length === 0) continue;
@@ -1283,18 +1324,25 @@ export class JointDecoder {
       // 0. Enforced Layer-2 Chinese span prior starting at `pos`
       if (pinnedZh) {
         matchedZhAtPos = true;
-        const edgeLen = pinnedZh.end - pos;
         const sliceLower = lower.slice(pos, pinnedZh.end);
-        const baseCands = this.getZhCandidatesForSlice(sliceLower);
+        const canonLower = pinnedZh.canonicalRaw?.toLowerCase();
+        const codeForCands =
+          pinnedZh.isOneDrop &&
+          canonLower &&
+          /^[a-z]+$/.test(canonLower) &&
+          canonLower.length % 2 === 0
+            ? canonLower
+            : sliceLower;
+        const baseCands = this.getZhCandidatesForSlice(codeForCands);
         const cands = baseCands.some((c) => c.text === pinnedZh.text)
           ? baseCands
           : [{ text: pinnedZh.text, score: 50 }, ...baseCands];
-        const charCount = Math.max(1, Math.floor(edgeLen / 2));
+        const charCount = Math.max(1, Math.floor(codeForCands.length / 2));
         for (const prev of curBeam) {
           const bigramBonus =
             prev.chosenText && prev.lang === 'zh'
               ? scoreChineseBigram(prev.chosenText, pinnedZh.text) +
-                this.userLexicon.getBigramBoost(prev.chosenText, sliceLower, pinnedZh.text)
+                this.userLexicon.getBigramBoost(prev.chosenText, codeForCands, pinnedZh.text)
               : 0;
           const edgeScore = 50 + bigramBonus;
           insertBeam(pinnedZh.end, {
@@ -1614,9 +1662,16 @@ export class JointDecoder {
         // Enrich 2-char Chinese phrase segments with top compositional char1+char2 alternatives
         // (e.g. juhx "菊花" -> +"句话", ybzi "因子" -> +"音字", viiu "指出" -> +"直出")
         // so OpenJev / Layer 2 can ALWAYS score compositional readings that aren't standalone dictionary entries!
-        if (step.sliceRaw.length === 4) {
+        const codeForComp =
+          step.priorRef?.isOneDrop &&
+          step.priorRef.canonicalRaw &&
+          /^[a-z]+$/.test(step.priorRef.canonicalRaw.toLowerCase()) &&
+          step.priorRef.canonicalRaw.length % 2 === 0
+            ? step.priorRef.canonicalRaw.toLowerCase()
+            : step.sliceRaw.toLowerCase();
+        if (codeForComp.length === 4) {
           for (const pair of this.getCompositional2CharCandidates(
-            step.sliceRaw.toLowerCase(),
+            codeForComp,
             new Set(baseAlts),
             10
           )) {
@@ -1646,6 +1701,8 @@ export class JointDecoder {
         secondScore: stepSecond,
         spaceBefore: i === 0 ? spaceBefore : false,
         prior: step.priorRef,
+        ...(step.priorRef?.isOneDrop ? { isOneDrop: true } : {}),
+        ...(step.priorRef?.canonicalRaw ? { canonicalRaw: step.priorRef.canonicalRaw } : {}),
       });
     }
 
@@ -1676,6 +1733,759 @@ export class JointDecoder {
       segments,
       topTexts:
         chain.length === 1
+          ? segments[0].alternatives.slice(0, 4)
+          : [segments.map((s) => s.text).join('')],
+    };
+  }
+
+  /**
+   * Recover a single dropped Xiaohe key on a completed (`!isTrailing`), odd-length
+   * (`len >= 5`) lowercase token when strong English/typo/morphology checks do not claim it.
+   * Produces Layer 1 Chinese segments (with `uncertain: true` on the dropped syllable),
+   * preserves physical `seg.raw` slices alongside `canonicalRaw`, and attaches non-slicing
+   * code-diverse Top-16 window candidates for OpenJev Pass 1 & ReselectBar.
+   */
+  private solveOneDropChineseHypothesis(
+    word: WordItem,
+    priors: AiSpanPrior[] = []
+  ): TokenHypothesis | null {
+    const { raw, lower, spaceBefore, isTrailing } = word;
+    const len = lower.length;
+    if (isTrailing || len < 5 || len > 35 || len % 2 !== 1 || !/^[a-z]+$/.test(raw)) {
+      return null;
+    }
+
+    const zhPriors = priors.filter(
+      (p) => p.lang === 'zh' && p.start >= 0 && p.end <= raw.length && p.start < p.end
+    );
+    const hasZhPrior = zhPriors.length > 0;
+
+    if (!hasZhPrior) {
+      if (this.getLearnedEnglishCandidate(lower)) return null;
+      if (this.isExactEnglishWord(lower)) return null;
+      if (this.isMorphologicalEnglishWord(lower)) return null;
+      if (this.isCompoundEnglishWord(lower)) return null;
+      if (lower.length <= 24) {
+        const spellHits = this.spellChecker.suggest(lower, 2);
+        if (spellHits.some((s) => s.distance === 1 || (lower.length >= 7 && s.freq >= 5.0))) {
+          return null;
+        }
+      }
+    }
+
+    const dropPositions = findValidOneDropPositions(lower);
+    if (dropPositions.length === 0) {
+      return null;
+    }
+
+    const L = (len + 1) >> 1;
+    const priorByRange = new Map<string, AiSpanPrior>();
+    for (const p of zhPriors) {
+      priorByRange.set(`${p.start}:${p.end}`, p);
+    }
+    const crossesZhPrior = (fromPhys: number, toPhys: number): boolean => {
+      for (const p of zhPriors) {
+        if (fromPhys < p.end && toPhys > p.start) {
+          if (fromPhys !== p.start || toPhys !== p.end) return true;
+        }
+      }
+      return false;
+    };
+
+    interface DropDpSeg {
+      sFrom: number;
+      sTo: number;
+      physStart: number;
+      physEnd: number;
+      raw: string;
+      canonicalRaw: string;
+      text: string;
+      isOneDrop: boolean;
+      expCode: string;
+      isPhrase: boolean;
+      edgeScore: number;
+      secondEdgeScore: number;
+      cands: ScoredCandidate[];
+      priorRef?: AiSpanPrior;
+    }
+
+    interface DropDpNode {
+      score: number;
+      lastText: string;
+      seg: DropDpSeg | null;
+      prev: DropDpNode | null;
+      phraseCount: number;
+    }
+
+    interface DropPathResult {
+      score: number;
+      segs: DropDpSeg[];
+      text: string;
+      dropK: number;
+      expCode: string;
+      phraseCount: number;
+    }
+
+    const physForDrop = (sylIdx: number, dropK: number): number =>
+      sylIdx <= dropK ? 2 * sylIdx : 2 * sylIdx - 1;
+
+    const getPhraseCandsWithConstruct = (canonCode: string): ScoredCandidate[] => {
+      const cands = [...this.getZhPhraseCandidates(canonCode)];
+      if (canonCode.length === 6 || canonCode.length === 8) {
+        const seen = new Set(cands.map((c) => c.text));
+        for (const pc of this.getProductiveChineseConstructionCandidates(canonCode)) {
+          if (!seen.has(pc.text)) {
+            seen.add(pc.text);
+            cands.push(pc);
+          }
+        }
+      }
+      return cands;
+    };
+
+    const runWindowOrFullDP = (
+      sBegin: number,
+      sEnd: number,
+      dropK: number,
+      maxResults: number,
+      leftBoundaryText: string,
+      rightBoundaryText: string,
+      enforcePriors: boolean
+    ): DropPathResult[] => {
+      const sylCount = sEnd - sBegin;
+      if (sylCount <= 0) return [];
+      const localDrop = dropK - sBegin;
+      const expandedAtDrop = expandSingleXiaoheKey(lower[2 * dropK]);
+      if (expandedAtDrop.length === 0) return [];
+
+      const beamWidth = 24;
+      const dropBeamWidth = 160;
+      const charLimitNormal = 10;
+      const charLimitDropPerCode = 8;
+      const phraseLimit = 6;
+      const states: DropDpNode[][] = Array.from({ length: sylCount + 1 }, () => []);
+      states[0].push({
+        score: 0,
+        lastText: leftBoundaryText,
+        seg: null,
+        prev: null,
+        phraseCount: 0,
+      });
+
+      const maxEdgeSyl = Math.min(4, Math.max(2, this.maxPhraseKeyLen >> 1), sylCount);
+
+      for (let i = 0; i < sylCount; i++) {
+        const cur = states[i];
+        if (cur.length === 0) continue;
+        const gFrom = sBegin + i;
+        const pFrom = physForDrop(gFrom, dropK);
+        const joinPen = gFrom > 0 ? -0.9 : 0;
+
+        // 0. Enforced Chinese span priors matching [pFrom, physEnd)
+        let matchedExactPriorStartingHere = false;
+        if (enforcePriors && hasZhPrior) {
+          for (let m = 1; i + m <= sylCount; m++) {
+            const pTo = physForDrop(gFrom + m, dropK);
+            const pinned = priorByRange.get(`${pFrom}:${pTo}`);
+            if (!pinned) continue;
+            matchedExactPriorStartingHere = true;
+            const spansDrop = i <= localDrop && localDrop < i + m;
+            let canonCode = '';
+            let expCode = '';
+            if (pinned.canonicalRaw && pinned.canonicalRaw.length === m * 2) {
+              canonCode = canonicalizeXiaoheSequence(pinned.canonicalRaw.toLowerCase());
+              if (spansDrop) {
+                const rel = localDrop - i;
+                expCode = canonCode.slice(rel * 2, rel * 2 + 2);
+              }
+            } else if (!spansDrop) {
+              canonCode = canonicalizeXiaoheSequence(lower.slice(pFrom, pTo));
+            } else {
+              const pre = canonicalizeXiaoheSequence(lower.slice(pFrom, 2 * dropK));
+              const suf = canonicalizeXiaoheSequence(lower.slice(2 * dropK + 1, pTo));
+              expCode = expandedAtDrop[0];
+              canonCode = pre + expCode + suf;
+            }
+            const baseCands = this.getZhCandidatesForSlice(canonCode);
+            const cands = baseCands.some((c) => c.text === pinned.text)
+              ? baseCands
+              : [{ text: pinned.text, score: 50 }, ...baseCands];
+            const seg: DropDpSeg = {
+              sFrom: gFrom,
+              sTo: gFrom + m,
+              physStart: pFrom,
+              physEnd: pTo,
+              raw: raw.slice(pFrom, pTo),
+              canonicalRaw: canonCode,
+              text: pinned.text,
+              isOneDrop: spansDrop,
+              expCode,
+              isPhrase: m >= 2,
+              edgeScore: 50,
+              secondEdgeScore: 0,
+              cands,
+              priorRef: pinned,
+            };
+            for (const prev of cur) {
+              const bg =
+                prev.lastText
+                  ? scoreChineseBigram(prev.lastText, pinned.text) +
+                    this.userLexicon.getBigramBoost(prev.lastText, canonCode, pinned.text)
+                  : 0;
+              states[i + m].push({
+                score: prev.score + 50 + bg,
+                lastText: pinned.text,
+                seg,
+                prev,
+                phraseCount: prev.phraseCount + (m >= 2 ? 1 : 0),
+              });
+            }
+          }
+          if (matchedExactPriorStartingHere) continue;
+        }
+
+        // 1. Single syllable edge
+        {
+          const pTo = physForDrop(gFrom + 1, dropK);
+          if (!enforcePriors || !crossesZhPrior(pFrom, pTo)) {
+            if (i === localDrop) {
+              for (const expCode of expandedAtDrop) {
+                const cCands = this.getZhCharCandidates(expCode).slice(0, charLimitDropPerCode);
+                for (let ci = 0; ci < cCands.length; ci++) {
+                  const cand = cCands[ci];
+                  const secondCandScore =
+                    cCands.length > 1
+                      ? cCands[ci === 0 ? 1 : 0].score - CHAR_BASELINE + joinPen
+                      : cand.score - CHAR_BASELINE + joinPen - 5.0;
+                  const seg: DropDpSeg = {
+                    sFrom: gFrom,
+                    sTo: gFrom + 1,
+                    physStart: pFrom,
+                    physEnd: pTo,
+                    raw: raw.slice(pFrom, pTo),
+                    canonicalRaw: expCode,
+                    text: cand.text,
+                    isOneDrop: true,
+                    expCode,
+                    isPhrase: false,
+                    edgeScore: cand.score - CHAR_BASELINE + joinPen,
+                    secondEdgeScore: secondCandScore,
+                    cands: cCands,
+                  };
+                  for (const prev of cur) {
+                    const bg =
+                      prev.lastText
+                        ? scoreChineseBigram(prev.lastText, cand.text) +
+                          this.userLexicon.getBigramBoost(prev.lastText, expCode, cand.text)
+                        : 0;
+                    states[i + 1].push({
+                      score: prev.score + (cand.score - CHAR_BASELINE) + joinPen + bg,
+                      lastText: cand.text,
+                      seg,
+                      prev,
+                      phraseCount: prev.phraseCount,
+                    });
+                  }
+                }
+              }
+            } else {
+              const code2 = canonicalizeXiaoheCode(lower.slice(pFrom, pTo));
+              const cCands = this.getZhCharCandidates(code2).slice(0, charLimitNormal);
+              for (let ci = 0; ci < cCands.length; ci++) {
+                const cand = cCands[ci];
+                const secondCandScore =
+                  cCands.length > 1
+                    ? cCands[ci === 0 ? 1 : 0].score - CHAR_BASELINE + joinPen
+                    : cand.score - CHAR_BASELINE + joinPen - 5.0;
+                const seg: DropDpSeg = {
+                  sFrom: gFrom,
+                  sTo: gFrom + 1,
+                  physStart: pFrom,
+                  physEnd: pTo,
+                  raw: raw.slice(pFrom, pTo),
+                  canonicalRaw: code2,
+                  text: cand.text,
+                  isOneDrop: false,
+                  expCode: '',
+                  isPhrase: false,
+                  edgeScore: cand.score - CHAR_BASELINE + joinPen,
+                  secondEdgeScore: secondCandScore,
+                  cands: cCands,
+                };
+                for (const prev of cur) {
+                  const bg =
+                    prev.lastText
+                      ? scoreChineseBigram(prev.lastText, cand.text) +
+                        this.userLexicon.getBigramBoost(prev.lastText, code2, cand.text)
+                      : 0;
+                  states[i + 1].push({
+                    score: prev.score + (cand.score - CHAR_BASELINE) + joinPen + bg,
+                    lastText: cand.text,
+                    seg,
+                    prev,
+                    phraseCount: prev.phraseCount,
+                  });
+                }
+              }
+            }
+          }
+        }
+
+        // 2. Multi-syllable phrase edges (m = 2..4)
+        for (let m = 2; m <= maxEdgeSyl && i + m <= sylCount; m++) {
+          const pTo = physForDrop(gFrom + m, dropK);
+          if (enforcePriors && crossesZhPrior(pFrom, pTo)) continue;
+          const bonus = (m - 2) * MULTI_CHAR_BONUS;
+          const spansDrop = i <= localDrop && localDrop < i + m;
+
+          if (spansDrop) {
+            const pre = canonicalizeXiaoheSequence(lower.slice(pFrom, 2 * dropK));
+            const suf = canonicalizeXiaoheSequence(lower.slice(2 * dropK + 1, pTo));
+            for (const expCode of expandedAtDrop) {
+              const fullCanon = pre + expCode + suf;
+              const pCands = getPhraseCandsWithConstruct(fullCanon).slice(0, phraseLimit);
+              for (let ci = 0; ci < pCands.length; ci++) {
+                const cand = pCands[ci];
+                const edgeBase = cand.score - PHRASE_BASELINE + bonus;
+                const secondEdgeScore =
+                  pCands.length > 1
+                    ? pCands[ci === 0 ? 1 : 0].score - PHRASE_BASELINE + bonus
+                    : edgeBase - 1.5;
+                const seg: DropDpSeg = {
+                  sFrom: gFrom,
+                  sTo: gFrom + m,
+                  physStart: pFrom,
+                  physEnd: pTo,
+                  raw: raw.slice(pFrom, pTo),
+                  canonicalRaw: fullCanon,
+                  text: cand.text,
+                  isOneDrop: true,
+                  expCode,
+                  isPhrase: true,
+                  edgeScore: edgeBase,
+                  secondEdgeScore,
+                  cands: pCands,
+                };
+                for (const prev of cur) {
+                  const bg =
+                    prev.lastText
+                      ? scoreChineseBigram(prev.lastText, cand.text) +
+                        this.userLexicon.getBigramBoost(prev.lastText, fullCanon, cand.text)
+                      : 0;
+                  states[i + m].push({
+                    score: prev.score + edgeBase + bg,
+                    lastText: cand.text,
+                    seg,
+                    prev,
+                    phraseCount: prev.phraseCount + 1,
+                  });
+                }
+              }
+            }
+          } else {
+            const fullCanon = canonicalizeXiaoheSequence(lower.slice(pFrom, pTo));
+            const pCands = getPhraseCandsWithConstruct(fullCanon).slice(0, phraseLimit);
+            for (let ci = 0; ci < pCands.length; ci++) {
+              const cand = pCands[ci];
+              const edgeBase = cand.score - PHRASE_BASELINE + bonus;
+              const secondEdgeScore =
+                pCands.length > 1
+                  ? pCands[ci === 0 ? 1 : 0].score - PHRASE_BASELINE + bonus
+                  : edgeBase - 1.5;
+              const seg: DropDpSeg = {
+                sFrom: gFrom,
+                sTo: gFrom + m,
+                physStart: pFrom,
+                physEnd: pTo,
+                raw: raw.slice(pFrom, pTo),
+                canonicalRaw: fullCanon,
+                text: cand.text,
+                isOneDrop: false,
+                expCode: '',
+                isPhrase: true,
+                edgeScore: edgeBase,
+                secondEdgeScore,
+                cands: pCands,
+              };
+              for (const prev of cur) {
+                const bg =
+                  prev.lastText
+                    ? scoreChineseBigram(prev.lastText, cand.text) +
+                      this.userLexicon.getBigramBoost(prev.lastText, fullCanon, cand.text)
+                    : 0;
+                states[i + m].push({
+                  score: prev.score + edgeBase + bg,
+                  lastText: cand.text,
+                  seg,
+                  prev,
+                  phraseCount: prev.phraseCount + 1,
+                });
+              }
+            }
+          }
+        }
+
+        // Prune beam at i + 1
+        const nextCap =
+          i + 1 === localDrop + 1
+            ? dropBeamWidth
+            : maxResults > 1
+              ? 80
+              : beamWidth;
+        if (states[i + 1].length > nextCap) {
+          states[i + 1].sort((a, b) => b.score - a.score);
+          const kept: DropDpNode[] = [];
+          const seenLast = new Set<string>();
+          for (const st of states[i + 1]) {
+            if (maxResults === 1 && i + 1 < sylCount) {
+              if (seenLast.has(st.lastText)) continue;
+              seenLast.add(st.lastText);
+            }
+            kept.push(st);
+            if (kept.length >= nextCap) break;
+          }
+          states[i + 1] = kept;
+        }
+      }
+
+      let endStates = states[sylCount];
+      if (endStates.length === 0) return [];
+      if (rightBoundaryText) {
+        endStates = endStates.map((st) => ({
+          ...st,
+          score: st.score + scoreChineseBigram(st.lastText, rightBoundaryText),
+        }));
+      }
+      endStates.sort((a, b) => b.score - a.score);
+
+      const seenFull = new Set<string>();
+      const out: DropPathResult[] = [];
+      for (const st of endStates) {
+        const segs: DropDpSeg[] = [];
+        for (let p: DropDpNode | null = st; p && p.seg; p = p.prev) {
+          segs.push(p.seg);
+        }
+        segs.reverse();
+        const text = segs.map((s) => s.text).join('');
+        const expSeg = segs.find((s) => s.isOneDrop);
+        const dedupeKey = maxResults > 1 ? `${text}\u0000${expSeg?.expCode ?? ''}` : text;
+        if (seenFull.has(dedupeKey)) continue;
+        seenFull.add(dedupeKey);
+        out.push({
+          score: st.score,
+          segs,
+          text,
+          dropK,
+          expCode: expSeg?.expCode ?? '',
+          phraseCount: st.phraseCount,
+        });
+        if (out.length >= maxResults) break;
+      }
+      return out;
+    };
+
+    const kResults: Array<{ dropK: number; top1: DropPathResult }> = [];
+    for (const k of dropPositions) {
+      const res = runWindowOrFullDP(0, L, k, 1, '', '', true);
+      if (res.length > 0) {
+        kResults.push({ dropK: k, top1: res[0] });
+      }
+    }
+    if (kResults.length === 0) {
+      return null;
+    }
+
+    kResults.sort((a, b) => b.top1.score - a.top1.score);
+    const best = kResults[0].top1;
+    const dropKTop = kResults[0].dropK;
+    const dpAvgPerChar = best.score / L;
+
+    if (!hasZhPrior && (best.phraseCount < 1 || dpAvgPerChar <= -3.2)) {
+      return null;
+    }
+
+    // Build non-slicing code-diverse Top-16 window around plausible drop positions
+    const plausible = kResults.filter((r) => r.top1.score >= best.score - 8.5).slice(0, 4);
+    const kMin = Math.min(...plausible.map((r) => r.dropK));
+    const kMax = Math.max(...plausible.map((r) => r.dropK));
+    const dropSegIdx = best.segs.findIndex((s) => s.isOneDrop);
+    if (dropSegIdx < 0) return null;
+
+    let segWinStart = dropSegIdx;
+    let segWinEnd = dropSegIdx;
+    const winLen = () => best.segs[segWinEnd].sTo - best.segs[segWinStart].sFrom;
+
+    if (!hasZhPrior && L <= 6 && dpAvgPerChar < -2.2) {
+      segWinStart = 0;
+      segWinEnd = best.segs.length - 1;
+    } else {
+      const targetStart = Math.max(0, kMin - 1);
+      const targetEnd = Math.min(L - 1, kMax + 1);
+      let expanded = true;
+      while (expanded) {
+        expanded = false;
+        if (segWinStart > 0 && best.segs[segWinStart - 1].sTo - 1 >= targetStart) {
+          const newChars = best.segs[segWinEnd].sTo - best.segs[segWinStart - 1].sFrom;
+          if (newChars <= 8) {
+            segWinStart--;
+            expanded = true;
+          }
+        }
+        if (segWinEnd + 1 < best.segs.length && best.segs[segWinEnd + 1].sFrom <= targetEnd) {
+          const newChars = best.segs[segWinEnd + 1].sTo - best.segs[segWinStart].sFrom;
+          if (newChars <= 8) {
+            segWinEnd++;
+            expanded = true;
+          }
+        }
+      }
+      if (winLen() === 1 && best.segs.length > 1) {
+        if (segWinStart > 0 && best.segs[segWinEnd].sTo - best.segs[segWinStart - 1].sFrom <= 8) {
+          segWinStart--;
+        } else if (
+          segWinEnd + 1 < best.segs.length &&
+          best.segs[segWinEnd + 1].sTo - best.segs[segWinStart].sFrom <= 8
+        ) {
+          segWinEnd++;
+        }
+      }
+    }
+
+    const winStart = best.segs[segWinStart].sFrom;
+    const winEnd = best.segs[segWinEnd].sTo - 1;
+    const coversWholeToken = winStart === 0 && winEnd === L - 1;
+    const windowRaw = raw.slice(physForDrop(winStart, dropKTop), physForDrop(winEnd + 1, dropKTop));
+    const leftBoundaryText = segWinStart > 0 ? best.segs[segWinStart - 1].text : '';
+    const rightBoundaryText =
+      segWinEnd + 1 < best.segs.length ? best.segs[segWinEnd + 1].text : '';
+
+    const toWindowBreakdown = (segs: DropDpSeg[]): SpanSegmentBreakdownItem[] => {
+      const out: SpanSegmentBreakdownItem[] = [];
+      for (let idx = 0; idx < segs.length; idx++) {
+        const s = segs[idx];
+        const prev = idx > 0 ? segs[idx - 1] : undefined;
+        const next = idx + 1 < segs.length ? segs[idx + 1] : undefined;
+        const canon = s.canonicalRaw.toLowerCase();
+        let alts: string[];
+        let dictInfo: { isDictPhrase?: boolean; dictPhrases?: string[] } = {};
+        if (canon.length === 2) {
+          alts = this.buildPromoted1CharAlts(
+            canon,
+            s.text,
+            {
+              leftRaw: prev?.canonicalRaw,
+              leftText: prev?.text,
+              rightRaw: next?.canonicalRaw,
+              rightText: next?.text,
+            },
+            [],
+            16
+          );
+        } else {
+          const seenA = new Set<string>([s.text]);
+          alts = [s.text];
+          for (const p of this.getZhPhraseCandidates(canon).slice(0, 10)) {
+            if (!seenA.has(p.text) && alts.length < 16) {
+              seenA.add(p.text);
+              alts.push(p.text);
+            }
+          }
+          if (canon.length === 4) {
+            for (const pair of this.getCompositional2CharCandidates(canon, seenA, 10)) {
+              if (!seenA.has(pair) && alts.length < 16) {
+                seenA.add(pair);
+                alts.push(pair);
+              }
+            }
+          }
+          dictInfo = this.getVerifiedDictPhraseInfo(canon, s.text);
+        }
+        out.push({
+          raw: s.raw,
+          text: s.text,
+          alternatives: alts,
+          ...dictInfo,
+          ...(s.isOneDrop ? { isOneDrop: true, canonicalRaw: s.canonicalRaw } : {}),
+        });
+      }
+      return out;
+    };
+
+    const top1WinSegs = best.segs.slice(segWinStart, segWinEnd + 1);
+    const top1WinText = top1WinSegs.map((s) => s.text).join('');
+
+    interface ScoredWindowPath {
+      text: string;
+      score: number;
+      dropK: number;
+      expCode: string;
+      segs: DropDpSeg[];
+    }
+    const allWinCands: ScoredWindowPath[] = [
+      {
+        text: top1WinText,
+        score: best.score + 1e-6,
+        dropK: dropKTop,
+        expCode: best.segs[dropSegIdx].expCode,
+        segs: top1WinSegs,
+      },
+    ];
+
+    for (const { dropK, top1 } of plausible) {
+      if (dropK < winStart || dropK > winEnd) continue;
+      const paths = runWindowOrFullDP(
+        winStart,
+        winEnd + 1,
+        dropK,
+        24,
+        leftBoundaryText,
+        rightBoundaryText,
+        false
+      );
+      const anchorOffset = paths.length > 0 ? top1.score - paths[0].score : 0;
+      for (const p of paths) {
+        allWinCands.push({
+          text: p.text,
+          score: p.score + anchorOffset,
+          dropK,
+          expCode: p.expCode,
+          segs: p.segs,
+        });
+      }
+    }
+
+    allWinCands.sort((a, b) => b.score - a.score);
+
+    const includeRawAscii = !hasZhPrior && coversWholeToken && dpAvgPerChar < -2.2;
+    const zhCap = includeRawAscii ? 15 : 16;
+
+    const selectedWinCands: ScoredWindowPath[] = [];
+    const divSeen = new Set<string>();
+    const codeCount = new Map<string, number>();
+
+    const pushWinCand = (c: ScoredWindowPath): void => {
+      divSeen.add(c.text);
+      const key = `${c.dropK}:${c.expCode}`;
+      codeCount.set(key, (codeCount.get(key) ?? 0) + 1);
+      selectedWinCands.push(c);
+    };
+
+    // Always seed #0 with current Layer-1 window text
+    pushWinCand(allWinCands[0]);
+
+    // Pass A: preserve 1 top candidate per unique (dropK, expCode) up to 10
+    for (const c of allWinCands) {
+      if (selectedWinCands.length >= Math.min(10, zhCap)) break;
+      if (divSeen.has(c.text)) continue;
+      const key = `${c.dropK}:${c.expCode}`;
+      if ((codeCount.get(key) ?? 0) >= 1) continue;
+      pushWinCand(c);
+    }
+    // Pass B: up to 3 per (dropK, expCode) up to zhCap
+    for (const c of allWinCands) {
+      if (selectedWinCands.length >= zhCap) break;
+      if (divSeen.has(c.text)) continue;
+      const key = `${c.dropK}:${c.expCode}`;
+      if ((codeCount.get(key) ?? 0) >= 3) continue;
+      pushWinCand(c);
+    }
+    // Pass C: backfill unconditionally to zhCap
+    for (const c of allWinCands) {
+      if (selectedWinCands.length >= zhCap) break;
+      if (divSeen.has(c.text)) continue;
+      pushWinCand(c);
+    }
+
+    const windowCandidates: OneDropWindowCandidate[] = selectedWinCands.map((c) => ({
+      text: c.text,
+      segments: toWindowBreakdown(c.segs),
+    }));
+    if (includeRawAscii && !divSeen.has(raw)) {
+      windowCandidates.push({
+        text: raw,
+        segments: [{ raw, text: raw, alternatives: [raw] }],
+      });
+    }
+
+    const oneDropWindow: OneDropWindowInfo = {
+      segsBefore: dropSegIdx - segWinStart,
+      segsAfter: segWinEnd - dropSegIdx,
+      windowRaw,
+      coversWholeToken,
+      wholeTokenRaw: raw,
+      dpAvgPerChar: Math.round(dpAvgPerChar * 1000) / 1000,
+      candidates: windowCandidates,
+    };
+
+    // Build TokenHypothesis SegmentDrafts reusing canonical alternatives
+    const segments: SegmentDraft[] = best.segs.map((step, idx) => {
+      const canon = step.canonicalRaw.toLowerCase();
+      let alts: string[];
+      if (step.isOneDrop) {
+        const dropAlts = [step.text];
+        const seenDA = new Set<string>([step.text]);
+        const addDA = (t: string) => {
+          if (t && !seenDA.has(t) && dropAlts.length < 16) {
+            seenDA.add(t);
+            dropAlts.push(t);
+          }
+        };
+        if (best.segs.length === 1) {
+          for (const wc of windowCandidates) {
+            addDA(wc.text);
+          }
+        } else {
+          for (const wc of windowCandidates) {
+            const matchSeg = wc.segments.find((ws) => ws.isOneDrop && ws.raw === step.raw);
+            if (matchSeg) addDA(matchSeg.text);
+          }
+        }
+        for (const c of step.cands.slice(0, 12)) {
+          addDA(c.text);
+        }
+        alts = dropAlts;
+      } else {
+        const baseAlts = [
+          step.text,
+          ...step.cands.slice(0, 16).map((c) => c.text).filter((t) => t !== step.text),
+        ];
+        if (canon.length === 4) {
+          for (const pair of this.getCompositional2CharCandidates(canon, new Set(baseAlts), 10)) {
+            baseAlts.push(pair);
+          }
+        }
+        alts = baseAlts;
+      }
+
+      return {
+        raw: step.raw,
+        text: step.text,
+        lang: 'zh',
+        alternatives: alts,
+        score: step.edgeScore,
+        secondScore: step.secondEdgeScore,
+        spaceBefore: idx === 0 ? spaceBefore : false,
+        prior: step.priorRef,
+        ...(step.isOneDrop
+          ? {
+              isOneDrop: true,
+              canonicalRaw: step.canonicalRaw,
+              oneDropWindow,
+            }
+          : {}),
+      };
+    });
+
+    // Scaled totalScore in [-3.0, -0.8] so standalone 1-drop beats raw-odd EN (-3.7) while
+    // Space-preceded EN (-1.3 vs -3.3..-5.5) and mixed de+EN tokens cleanly beat 1-drop offline.
+    const totalScore = Math.min(-0.8, Math.max(-3.0, -2.0 + (dpAvgPerChar + 2.5) * 1.4));
+
+    return {
+      lang: 'zh',
+      totalScore,
+      segments,
+      topTexts:
+        best.segs.length === 1
           ? segments[0].alternatives.slice(0, 4)
           : [segments.map((s) => s.text).join('')],
     };
@@ -3007,20 +3817,47 @@ export class JointDecoder {
         : null;
 
     const hypotheses: TokenHypothesis[] = [];
-    let zhHyp = this.solveChineseHypothesis(
-      word,
-      wholePrior ? (wholePrior.lang === 'zh' ? [wholePrior] : []) : activePriors
+    const bypassChineseForOneDropWholePrior = Boolean(
+      wholePrior?.lang === 'zh' && wholePrior.isOneDrop
     );
+    let zhHyp = bypassChineseForOneDropWholePrior
+      ? null
+      : this.solveChineseHypothesis(
+          word,
+          wholePrior ? (wholePrior.lang === 'zh' ? [wholePrior] : []) : activePriors
+        );
+
+    if (
+      !preferEnglish &&
+      !preferEnglishAfterSpace &&
+      !preferDotSuffix &&
+      !enHyp?.strongEn &&
+      !wholePrior &&
+      !word.isTrailing
+    ) {
+      const oneDropHyp = this.solveOneDropChineseHypothesis(word, activePriors);
+      if (oneDropHyp) {
+        zhHyp = oneDropHyp;
+      }
+    }
 
     if (wholePrior?.lang === 'zh') {
-      if (!zhHyp) {
-        const fallbackAlts = dedupeStrings(
-          [
-            wholePrior.text,
-            ...this.getZhCandidatesForSlice(lower).slice(0, 12).map((c) => c.text),
-          ],
-          14
-        );
+      if (!zhHyp || wholePrior.isOneDrop) {
+        const canonCode = wholePrior.canonicalRaw?.toLowerCase();
+        const sliceForAlts =
+          canonCode && /^[a-z]+$/.test(canonCode) && canonCode.length % 2 === 0
+            ? canonCode
+            : lower;
+        const baseFallbackAlts = [
+          wholePrior.text,
+          ...this.getZhCandidatesForSlice(sliceForAlts).slice(0, 12).map((c) => c.text),
+        ];
+        if (sliceForAlts.length === 4) {
+          baseFallbackAlts.push(
+            ...this.getCompositional2CharCandidates(sliceForAlts, new Set(baseFallbackAlts), 10)
+          );
+        }
+        const fallbackAlts = dedupeStrings(baseFallbackAlts, 14);
         zhHyp = {
           lang: 'zh',
           totalScore: 50,
@@ -3035,6 +3872,8 @@ export class JointDecoder {
               secondScore: 0,
               spaceBefore,
               prior: wholePrior,
+              ...(wholePrior.isOneDrop ? { isOneDrop: true } : {}),
+              ...(wholePrior.canonicalRaw ? { canonicalRaw: wholePrior.canonicalRaw } : {}),
             },
           ],
           topTexts: [wholePrior.text],
@@ -3270,7 +4109,7 @@ export class JointDecoder {
           raw: tok.raw,
           lower: tok.raw.toLowerCase(),
           spaceBefore: pendingSpace,
-          isTrailing: i === lastTokenIndex,
+          isTrailing: !options.finalizeTrailing && i === lastTokenIndex,
           streamStart: tokStart,
           streamEnd: tokEnd,
           suppressScrapedRecase: (gluedToPunct || ((preferEnglish || Boolean(options.preferAsciiDotSuffix)) && i === 0)) && tok.raw === tok.raw.toLowerCase(),
@@ -3599,6 +4438,8 @@ export class JointDecoder {
             chosenHypotheses.length >= 4 &&
             chosenHypotheses.every((h) => h.lang === 'en');
           const prior = seg.prior;
+          const isOneDropSeg = Boolean(seg.isOneDrop || prior?.isOneDrop);
+          const resolvedCanonicalRaw = seg.canonicalRaw ?? prior?.canonicalRaw;
           const intraMargin = seg.score - seg.secondScore;
           const isUncertain = prior
             ? prior.uncertain !== undefined
@@ -3607,14 +4448,17 @@ export class JointDecoder {
                   prior.pass2Verified &&
                   (prior.confidence ?? 0) >= AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD
                 )
-            : (isExplicitUpperEn || isExplicitPostSpaceEn) && chosen.strongEn
-              ? false
-              : isPureEnglishSentence && seg.lang === 'en' && chosen.strongEn
-                ? intraMargin < MARGIN_UNCERTAIN_THRESHOLD
-                : margin < MARGIN_UNCERTAIN_THRESHOLD || Boolean(homo);
+            : isOneDropSeg
+              ? true
+              : (isExplicitUpperEn || isExplicitPostSpaceEn) && chosen.strongEn
+                ? false
+                : isPureEnglishSentence && seg.lang === 'en' && chosen.strongEn
+                  ? intraMargin < MARGIN_UNCERTAIN_THRESHOLD
+                  : margin < MARGIN_UNCERTAIN_THRESHOLD || Boolean(homo);
 
+          const dictCode = resolvedCanonicalRaw?.toLowerCase() ?? segLower;
           const dictInfo =
-            seg.lang === 'zh' ? this.getVerifiedDictPhraseInfo(segLower, seg.text) : {};
+            seg.lang === 'zh' ? this.getVerifiedDictPhraseInfo(dictCode, seg.text) : {};
           decoded.push({
             id: `seg-${segCounter++}`,
             raw: seg.raw,
@@ -3627,6 +4471,9 @@ export class JointDecoder {
             userLocked: false,
             spaceBefore: seg.spaceBefore,
             ...dictInfo,
+            ...(isOneDropSeg ? { isOneDrop: true } : {}),
+            ...(resolvedCanonicalRaw ? { canonicalRaw: resolvedCanonicalRaw } : {}),
+            ...(seg.oneDropWindow ? { oneDropWindow: seg.oneDropWindow } : {}),
             ...(prior
               ? {
                   patched: true,
@@ -3726,7 +4573,7 @@ export class JointDecoder {
     // Neighbor-promoted 1-char alternative widening (covers top 16 + rare bigram/phrase chars like 剪/枝/截)
     for (let i = 0; i < decoded.length; i++) {
       const seg = decoded[i];
-      const rl = seg.raw.toLowerCase();
+      const rl = (seg.isOneDrop && seg.canonicalRaw ? seg.canonicalRaw : seg.raw).toLowerCase();
       if (seg.lang !== 'zh' || !/^[a-z]{2}$/.test(rl)) continue;
       const leftSeg = i > 0 && !seg.spaceBefore && decoded[i - 1].lang === 'zh' ? decoded[i - 1] : undefined;
       const rightSeg =
@@ -3738,9 +4585,9 @@ export class JointDecoder {
         rl,
         seg.text,
         {
-          leftRaw: leftSeg?.raw,
+          leftRaw: leftSeg?.canonicalRaw ?? leftSeg?.raw,
           leftText: leftSeg?.text,
-          rightRaw: rightSeg?.raw,
+          rightRaw: rightSeg?.canonicalRaw ?? rightSeg?.raw,
           rightText: rightSeg?.text,
         },
         prefix,
@@ -4296,6 +5143,17 @@ export class JointDecoder {
         effectiveSpan!.startSegIndex + off !== segIndex &&
         (s.userLocked || Boolean(s.pinnedChars && Object.keys(s.pinnedChars).length > 0))
     );
+    const hasOtherLockedInRawTokenSpan = Boolean(
+      hasValidTokenSpan &&
+        tokenSpan &&
+        segments
+          .slice(tokenSpan.startSegIndex, tokenSpan.endSegIndex + 1)
+          .some(
+            (s, off) =>
+              tokenSpan.startSegIndex + off !== segIndex &&
+              (s.userLocked || Boolean(s.pinnedChars && Object.keys(s.pinnedChars).length > 0))
+          )
+    );
     const isPlausibleWholeAscii = Boolean(
       effectiveSpan &&
         !isLeadingChineseBeforeBrokenTail &&
@@ -4316,6 +5174,285 @@ export class JointDecoder {
         isPlausibleWholeAscii
     );
     const segChars = [...seg.text];
+    const isOneDropZh =
+      seg.lang === 'zh' &&
+      (Boolean(seg.isOneDrop) || (/^[a-z]+$/.test(rawLower) && rawLower.length % 2 === 1));
+
+    // === MODE 1-DROP: RECOVERED DROPPED-KEY WINDOW + SAFE CANONICAL HOMOPHONES ===
+    if (isOneDropZh) {
+      const targetCharIdxInSeg = opts?.preferRight
+        ? Math.max(0, Math.min(charOffsetInSeg, segChars.length - 1))
+        : charOffsetInSeg > 0
+          ? Math.min(charOffsetInSeg - 1, segChars.length - 1)
+          : 0;
+      const w = seg.oneDropWindow;
+      const winStartSeg = w ? segIndex - w.segsBefore : segIndex;
+      const winEndSeg = w ? segIndex + w.segsAfter : segIndex;
+      const hasLockedSiblingInWindow = Boolean(
+        w &&
+          winStartSeg >= 0 &&
+          winEndSeg < segments.length &&
+          segments
+            .slice(winStartSeg, winEndSeg + 1)
+            .some(
+              (s, off) =>
+                winStartSeg + off !== segIndex &&
+                (s.userLocked || Boolean(s.pinnedChars && Object.keys(s.pinnedChars).length > 0))
+            )
+      );
+      const hasAlignedWindow = Boolean(
+        w &&
+          winStartSeg >= 0 &&
+          winEndSeg < segments.length &&
+          winStartSeg <= winEndSeg &&
+          !hasLockedSiblingInWindow &&
+          segments
+            .slice(winStartSeg, winEndSeg + 1)
+            .map((s) => s.raw)
+            .join('') === w.windowRaw
+      );
+
+      const useWinStart = hasAlignedWindow ? winStartSeg : segIndex;
+      const useWinEnd = hasAlignedWindow ? winEndSeg : segIndex;
+      const winRaw = hasAlignedWindow ? w!.windowRaw : seg.raw;
+      const winText = segments
+        .slice(useWinStart, useWinEnd + 1)
+        .map((s) => s.text)
+        .join('');
+      const windowCanonicalRaw = segments
+        .slice(useWinStart, useWinEnd + 1)
+        .map((s) => s.canonicalRaw ?? s.raw)
+        .join('');
+
+      const centerOpt: ReselectOption = {
+        text: winText,
+        replacementText: winText,
+        startSegIndex: useWinStart,
+        endSegIndex: useWinEnd,
+        raw: winRaw,
+        kind: [...winText].length >= 2 ? 'phrase' : 'char',
+        learnRaw: '',
+        learnText: '',
+        canonicalRaw: windowCanonicalRaw,
+        isOneDrop: true,
+        caretOffsetInReplacement: winText.length,
+        highlightRangeInReplacement: { start: 0, end: winText.length },
+      };
+
+      const seenOpts = new Set<string>([winText]);
+      const upperFromCenter: ReselectOption[] = [];
+      const isTokenSpanValidAndUnlocked = Boolean(
+        hasValidTokenSpan &&
+          tokenSpan &&
+          !hasOtherLockedInRawTokenSpan &&
+          segments
+            .slice(tokenSpan.startSegIndex, tokenSpan.endSegIndex + 1)
+            .map((s) => s.raw)
+            .join('') === tokenSpan.raw
+      );
+      const canUseWholeFromWindow = Boolean(
+        w?.wholeTokenRaw &&
+          ((isTokenSpanValidAndUnlocked && tokenSpan?.raw === w.wholeTokenRaw) ||
+            (hasAlignedWindow && w.coversWholeToken && winRaw === w.wholeTokenRaw))
+      );
+      const wholeRaw = canUseWholeFromWindow
+        ? w!.wholeTokenRaw
+        : isTokenSpanValidAndUnlocked && tokenSpan && !w?.wholeTokenRaw
+          ? tokenSpan.raw
+          : winRaw;
+      const wholeStart =
+        isTokenSpanValidAndUnlocked && tokenSpan && wholeRaw === tokenSpan.raw
+          ? tokenSpan.startSegIndex
+          : useWinStart;
+      const wholeEnd =
+        isTokenSpanValidAndUnlocked && tokenSpan && wholeRaw === tokenSpan.raw
+          ? tokenSpan.endSegIndex
+          : useWinEnd;
+      const wholeCoversCompleteToken =
+        (isTokenSpanValidAndUnlocked && tokenSpan && wholeRaw === tokenSpan.raw) ||
+        Boolean(hasAlignedWindow && w?.coversWholeToken && wholeRaw === w.wholeTokenRaw) ||
+        (!tokenSpan && !w && wholeRaw === seg.raw);
+
+      if (wholeCoversCompleteToken) {
+        if (wholeRaw && !seenOpts.has(wholeRaw)) {
+          seenOpts.add(wholeRaw);
+          upperFromCenter.push({
+            text: wholeRaw,
+            replacementText: wholeRaw,
+            startSegIndex: wholeStart,
+            endSegIndex: wholeEnd,
+            raw: wholeRaw,
+            kind: 'en',
+            learnRaw: wholeRaw,
+            learnText: wholeRaw,
+            caretOffsetInReplacement: wholeRaw.length,
+            highlightRangeInReplacement: { start: 0, end: wholeRaw.length },
+            detail: '整词原文',
+          });
+        }
+        if (/^[a-z]{3,24}$/.test(wholeRaw)) {
+          const capWhole = wholeRaw[0].toUpperCase() + wholeRaw.slice(1);
+          if (!seenOpts.has(capWhole)) {
+            seenOpts.add(capWhole);
+            upperFromCenter.push({
+              text: capWhole,
+              replacementText: capWhole,
+              startSegIndex: wholeStart,
+              endSegIndex: wholeEnd,
+              raw: wholeRaw,
+              kind: 'en',
+              learnRaw: wholeRaw,
+              learnText: capWhole,
+              caretOffsetInReplacement: capWhole.length,
+              highlightRangeInReplacement: { start: 0, end: capWhole.length },
+            });
+          }
+        }
+      } else if (winRaw && winRaw !== seg.raw && !seenOpts.has(winRaw)) {
+        seenOpts.add(winRaw);
+        upperFromCenter.push({
+          text: winRaw,
+          replacementText: winRaw,
+          startSegIndex: useWinStart,
+          endSegIndex: useWinEnd,
+          raw: winRaw,
+          kind: 'raw',
+          learnRaw: '',
+          learnText: '',
+          caretOffsetInReplacement: winRaw.length,
+          highlightRangeInReplacement: { start: 0, end: winRaw.length },
+          detail: '原文',
+        });
+      }
+      if (seg.raw && !seenOpts.has(seg.raw)) {
+        seenOpts.add(seg.raw);
+        upperFromCenter.push({
+          text: seg.raw,
+          replacementText: seg.raw,
+          startSegIndex: segIndex,
+          endSegIndex: segIndex,
+          raw: seg.raw,
+          kind: 'raw',
+          learnRaw: '',
+          learnText: '',
+          caretOffsetInReplacement: seg.raw.length,
+          highlightRangeInReplacement: { start: 0, end: seg.raw.length },
+          detail: '原文',
+        });
+      }
+      const upperWing = upperFromCenter.reverse();
+
+      const lowerWing: ReselectOption[] = [];
+      if (hasAlignedWindow && w) {
+        for (const cand of w.candidates) {
+          if (!cand.text || isAsciiWord(cand.text) || seenOpts.has(cand.text)) continue;
+          seenOpts.add(cand.text);
+          const candRaw = cand.segments.map((s) => s.raw).join('');
+          let candCanonicalRaw: string | undefined;
+          if (candRaw.toLowerCase() === winRaw.toLowerCase()) {
+            candCanonicalRaw = cand.segments.map((s) => s.canonicalRaw ?? s.raw).join('');
+          } else if (candRaw.toLowerCase() === seg.raw.toLowerCase()) {
+            const leftCanon = segments
+              .slice(useWinStart, segIndex)
+              .map((s) => s.canonicalRaw ?? s.raw)
+              .join('');
+            const rightCanon = segments
+              .slice(segIndex + 1, useWinEnd + 1)
+              .map((s) => s.canonicalRaw ?? s.raw)
+              .join('');
+            candCanonicalRaw = `${leftCanon}${cand.segments.map((s) => s.canonicalRaw ?? s.raw).join('')}${rightCanon}`;
+          } else {
+            candCanonicalRaw = cand.segments.find((s) => s.isOneDrop)?.canonicalRaw;
+          }
+          lowerWing.push({
+            text: cand.text,
+            replacementText: cand.text,
+            startSegIndex: useWinStart,
+            endSegIndex: useWinEnd,
+            raw: winRaw,
+            kind: [...cand.text].length >= 2 ? 'phrase' : 'char',
+            learnRaw: '',
+            learnText: '',
+            canonicalRaw: candCanonicalRaw,
+            isOneDrop: true,
+            caretOffsetInReplacement: cand.text.length,
+            highlightRangeInReplacement: { start: 0, end: cand.text.length },
+          });
+        }
+      } else {
+        for (const alt of seg.alternatives) {
+          if (!alt || isAsciiWord(alt) || seenOpts.has(alt)) continue;
+          seenOpts.add(alt);
+          lowerWing.push({
+            text: alt,
+            replacementText: alt,
+            startSegIndex: segIndex,
+            endSegIndex: segIndex,
+            raw: seg.raw,
+            kind: [...alt].length >= 2 ? 'phrase' : 'char',
+            learnRaw: '',
+            learnText: '',
+            canonicalRaw: seg.canonicalRaw,
+            isOneDrop: true,
+            caretOffsetInReplacement: alt.length,
+            highlightRangeInReplacement: { start: 0, end: alt.length },
+          });
+        }
+      }
+
+      // Safely add single-char homophones using canonicalRaw (never slicing odd physical raw)
+      const canonLower = seg.canonicalRaw?.toLowerCase() ?? '';
+      if (
+        /^[a-z]+$/.test(canonLower) &&
+        canonLower.length >= 2 &&
+        canonLower.length === segChars.length * 2 &&
+        !hasIllegalXiaohePair(canonLower)
+      ) {
+        const targetSyl = canonLower.slice(targetCharIdxInSeg * 2, targetCharIdxInSeg * 2 + 2);
+        const prefixText = segments
+          .slice(useWinStart, segIndex)
+          .map((s) => s.text)
+          .join('');
+        const suffixText = segments
+          .slice(segIndex + 1, useWinEnd + 1)
+          .map((s) => s.text)
+          .join('');
+        for (const c of this.getZhCharCandidates(targetSyl).slice(0, 8)) {
+          if (!c.text || c.text === segChars[targetCharIdxInSeg]) continue;
+          const nextSegText = segChars
+            .map((ch, idx) => (idx === targetCharIdxInSeg ? c.text : ch))
+            .join('');
+          const nextWinText = prefixText + nextSegText + suffixText;
+          if (seenOpts.has(nextWinText)) continue;
+          seenOpts.add(nextWinText);
+          lowerWing.push({
+            text: segChars.length === 1 && !hasAlignedWindow ? c.text : nextWinText,
+            replacementText: nextWinText,
+            startSegIndex: useWinStart,
+            endSegIndex: useWinEnd,
+            raw: winRaw,
+            kind: [...nextWinText].length >= 2 ? 'phrase' : 'char',
+            learnRaw: '',
+            learnText: '',
+            canonicalRaw: windowCanonicalRaw,
+            isOneDrop: true,
+            caretOffsetInReplacement: nextWinText.length,
+            highlightRangeInReplacement: { start: 0, end: nextWinText.length },
+          });
+        }
+      }
+
+      const options = [...upperWing, centerOpt, ...lowerWing];
+      return {
+        options,
+        centerIndex: upperWing.length,
+        enCount: upperWing.length,
+        zhCount: lowerWing.length,
+        targetMode: 'word',
+        targetRaw: seg.raw,
+      };
+    }
+
     const isPureXiaoheZh =
       seg.lang === 'zh' &&
       /^[a-z]+$/.test(rawLower) &&
@@ -5249,7 +6386,7 @@ export class JointDecoder {
       firstUnverifiedIdx !== -1 ? Math.max(0, firstUnverifiedIdx - 2) : tailAnchorIdx;
 
     const isEligibleZh = (seg: DecodedSegment | undefined, segIdx: number): boolean => {
-      if (!seg || seg.lang !== 'zh' || seg.userLocked) return false;
+      if (!seg || seg.lang !== 'zh' || seg.userLocked || seg.isOneDrop) return false;
       if (seg.pinnedChars && Object.keys(seg.pinnedChars).length > 0) return false;
       if (
         isSettledAiSegment(seg, segIdx, segments.length, segments) &&
@@ -5272,6 +6409,128 @@ export class JointDecoder {
       span: RescoreSpanCandidate;
       priority: number;
     }> = [];
+    const reservedIndices = new Set<number>();
+
+    // 0. Dedicated 1-drop recovery span windows (non-slicing code-diverse Top-16 candidates)
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      const w = seg?.oneDropWindow;
+      if (!seg || seg.lang !== 'zh' || !w || w.candidates.length < 2) continue;
+      const startIdx = i - w.segsBefore;
+      const endIdx = i + w.segsAfter;
+      if (startIdx < 0 || endIdx >= segments.length || startIdx > endIdx) continue;
+      let combinedRaw = '';
+      let currentText = '';
+      let blocked = false;
+      let allSettled = true;
+      let hasNeedSpanEval = false;
+      for (let k = startIdx; k <= endIdx; k++) {
+        const s = segments[k];
+        if (
+          !s ||
+          s.lang !== 'zh' ||
+          s.userLocked ||
+          (s.pinnedChars && Object.keys(s.pinnedChars).length > 0) ||
+          (k > startIdx && s.spaceBefore)
+        ) {
+          blocked = true;
+          break;
+        }
+        if (!isSettledAiSegment(s, k, segments.length, segments)) {
+          allSettled = false;
+        }
+        const curRightLen = countRightNonPunctChars(segments, k);
+        if (
+          !s.aiPass2Verified ||
+          (!s.aiHadRightContext && curRightLen > 0) ||
+          (s.aiRightContextLen !== undefined && s.aiRightContextLen < 2 && curRightLen >= 2)
+        ) {
+          hasNeedSpanEval = true;
+        }
+        combinedRaw += s.raw;
+        currentText += s.text;
+      }
+      if (blocked || allSettled || !hasNeedSpanEval || combinedRaw !== w.windowRaw) continue;
+      let overlapsReserved = false;
+      for (let k = startIdx; k <= endIdx; k++) {
+        if (reservedIndices.has(k)) {
+          overlapsReserved = true;
+          break;
+        }
+      }
+      if (overlapsReserved) continue;
+
+      const alternatives: string[] = [];
+      const alternativeSegments: Record<string, SpanSegmentBreakdownItem[]> = {};
+      const seenAlt = new Set<string>();
+      const currentBreakdown: SpanSegmentBreakdownItem[] = [];
+      for (let k = startIdx; k <= endIdx; k++) {
+        const s = segments[k];
+        currentBreakdown.push({
+          raw: s.raw,
+          text: s.text,
+          alternatives: s.alternatives.filter((a) => a !== s.raw || a === s.text),
+          ...(s.isDictPhrase !== undefined ? { isDictPhrase: s.isDictPhrase } : {}),
+          ...(s.dictPhrases ? { dictPhrases: s.dictPhrases } : {}),
+          ...(s.canonicalRaw ? { canonicalRaw: s.canonicalRaw } : {}),
+          ...(s.isOneDrop ? { isOneDrop: true } : {}),
+        });
+      }
+      if (currentText) {
+        alternatives.push(currentText);
+        alternativeSegments[currentText] = currentBreakdown;
+        seenAlt.add(currentText);
+      }
+      const MAX_ONE_DROP_SPAN_OPTIONS = 16;
+      const asciiCand = w.candidates.find(
+        (c) =>
+          c.text &&
+          /^[A-Za-z0-9_.'/-]+$/.test(c.text) &&
+          (c.text === w.wholeTokenRaw || c.text === combinedRaw)
+      );
+      if (asciiCand && !alternativeSegments[asciiCand.text]) {
+        alternativeSegments[asciiCand.text] = asciiCand.segments;
+      }
+      const reserveAsciiSlot = Boolean(asciiCand && !seenAlt.has(asciiCand.text));
+      const cjkLimit = reserveAsciiSlot ? MAX_ONE_DROP_SPAN_OPTIONS - 1 : MAX_ONE_DROP_SPAN_OPTIONS;
+
+      for (const cand of w.candidates) {
+        if (!cand.text) continue;
+        if (!alternativeSegments[cand.text]) {
+          alternativeSegments[cand.text] = cand.segments;
+        }
+        if (seenAlt.has(cand.text)) continue;
+        if (asciiCand && cand.text === asciiCand.text) continue;
+        if (alternatives.length >= cjkLimit) continue;
+        seenAlt.add(cand.text);
+        alternatives.push(cand.text);
+      }
+      if (asciiCand && !seenAlt.has(asciiCand.text) && alternatives.length < MAX_ONE_DROP_SPAN_OPTIONS) {
+        seenAlt.add(asciiCand.text);
+        alternatives.push(asciiCand.text);
+      }
+      if (alternatives.length < 2) continue;
+
+      for (let k = startIdx; k <= endIdx; k++) {
+        reservedIndices.add(k);
+      }
+      rawSpans.push({
+        priority: -1,
+        span: {
+          spanId: `span:${startIdx}..${endIdx}`,
+          startSegIndex: startIdx,
+          endSegIndex: endIdx,
+          raw: combinedRaw,
+          currentText,
+          alternatives,
+          alternativeSegments,
+          isOneDropSpan: true,
+        },
+      });
+    }
+
+    const isEligibleCleanZh = (seg: DecodedSegment | undefined, segIdx: number): boolean =>
+      !reservedIndices.has(segIdx) && isEligibleZh(seg, segIdx);
 
     const emitWindow = (startIdx: number, endIdx: number): void => {
       let combinedRaw = '';
@@ -5328,7 +6587,7 @@ export class JointDecoder {
     // Walk contiguous runs of eligible pure-Xiaohe Chinese segments
     let i = 0;
     while (i < segments.length) {
-      if (!isEligibleZh(segments[i], i)) {
+      if (!isEligibleCleanZh(segments[i], i)) {
         i++;
         continue;
       }
@@ -5336,7 +6595,7 @@ export class JointDecoder {
       while (
         j + 1 < segments.length &&
         !segments[j + 1].spaceBefore &&
-        isEligibleZh(segments[j + 1], j + 1)
+        isEligibleCleanZh(segments[j + 1], j + 1)
       ) {
         j++;
       }
@@ -5482,16 +6741,28 @@ export class JointDecoder {
       leftText?: string;
       rightRaw?: string;
       rightText?: string;
+      canonicalRaw?: string;
+      isOneDrop?: boolean;
     }
   ): DecodedSegment {
     const lower = raw.toLowerCase();
+    const canonLower = opts?.canonicalRaw?.toLowerCase() ?? '';
     const isAscii = /^[\x00-\x7F]+$/.test(text);
+    const codeForZh =
+      !isAscii &&
+      opts?.isOneDrop &&
+      /^[a-z]+$/.test(canonLower) &&
+      canonLower.length >= 2 &&
+      canonLower.length % 2 === 0 &&
+      !hasIllegalXiaohePair(canonLower)
+        ? canonLower
+        : lower;
     let alts: string[] = [];
     let dictInfo: { isDictPhrase?: boolean; dictPhrases?: string[] } = {};
 
-    if (/^[a-z]+$/.test(lower) && lower.length === 2 && !isAscii) {
+    if (/^[a-z]+$/.test(codeForZh) && codeForZh.length === 2 && !isAscii) {
       alts = this.buildPromoted1CharAlts(
-        lower,
+        codeForZh,
         text,
         opts
           ? {
@@ -5516,16 +6787,16 @@ export class JointDecoder {
       if (opts?.preferredAlts) {
         for (const pa of opts.preferredAlts) pushAlt(pa);
       }
-      if (/^[a-z]+$/.test(lower) && lower.length >= 4 && lower.length % 2 === 0 && !isAscii) {
-        for (const p of this.getZhPhraseCandidates(lower).slice(0, 12)) {
+      if (/^[a-z]+$/.test(codeForZh) && codeForZh.length >= 4 && codeForZh.length % 2 === 0 && !isAscii) {
+        for (const p of this.getZhPhraseCandidates(codeForZh).slice(0, 12)) {
           pushAlt(p.text);
         }
-        if (lower.length === 4) {
-          for (const pair of this.getCompositional2CharCandidates(lower, seen, 10)) {
+        if (codeForZh.length === 4) {
+          for (const pair of this.getCompositional2CharCandidates(codeForZh, seen, 10)) {
             pushAlt(pair);
           }
         }
-        dictInfo = this.getVerifiedDictPhraseInfo(lower, text);
+        dictInfo = this.getVerifiedDictPhraseInfo(codeForZh, text);
       }
     }
 
@@ -5543,6 +6814,8 @@ export class JointDecoder {
       spaceBefore,
       patched: true,
       ...dictInfo,
+      ...(opts?.isOneDrop && !isAscii ? { isOneDrop: true } : {}),
+      ...(opts?.canonicalRaw && !isAscii ? { canonicalRaw: opts.canonicalRaw } : {}),
     };
   }
 
@@ -5555,12 +6828,15 @@ export class JointDecoder {
     const seen = new Set<string>();
     let rawOffset = 0;
 
-    // 1. Direct segment matches (covers zh chars/phrases and EN/raw user overrides)
+    // 1. Direct segment matches (covers zh chars/phrases and EN/raw user overrides, skipping 1-drop odd CJK)
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i];
       const rawLower = seg.raw.toLowerCase();
       const prevText = i > 0 ? segments[i - 1].text : undefined;
-      if (this.userLexicon.hasLearnedWord(rawLower, seg.text)) {
+      const isOddOrOneDropZh =
+        seg.lang === 'zh' &&
+        (Boolean(seg.isOneDrop) || rawLower.length % 2 === 1 || hasIllegalXiaohePair(rawLower));
+      if (!isOddOrOneDropZh && this.userLexicon.hasLearnedWord(rawLower, seg.text)) {
         const key = `${rawOffset}:${rawLower}:${seg.text}`;
         if (!seen.has(key)) {
           seen.add(key);
@@ -5873,12 +7149,21 @@ export class JointDecoder {
         rawCursor = segRawEnd;
         idx++;
 
-        if (seg.userLocked && seg.lang !== 'punct') {
+        const isOddOrOneDropZh =
+          seg.lang === 'zh' &&
+          (Boolean(seg.isOneDrop) ||
+            seg.raw.length % 2 === 1 ||
+            hasIllegalXiaohePair(seg.raw.toLowerCase()));
+        if (seg.userLocked && seg.lang !== 'punct' && seg.lang !== 'raw' && !isOddOrOneDropZh) {
           const initText = getInitialTextForRawRange(segRawStart, segRawEnd);
           if (initText !== null && initText !== seg.text) {
             const rawLower = seg.raw.toLowerCase();
             toLearn.push({ raw: rawLower, text: seg.text, prevText: prevTokenText });
-            rejected.push({ raw: rawLower, text: initText, prevText: prevTokenText });
+            if (seg.lang === 'en' && !isPureZhSeg({ ...seg, lang: 'zh' })) {
+              // Do not record rejected odd-raw guesses when reverting 1-drop ASCII
+            } else {
+              rejected.push({ raw: rawLower, text: initText, prevText: prevTokenText });
+            }
           }
         }
         if (seg.lang !== 'punct') {

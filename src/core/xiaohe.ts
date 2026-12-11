@@ -285,3 +285,55 @@ export function hasIllegalXiaohePair(seq: string): boolean {
   }
   return false;
 }
+
+const SINGLE_KEY_EXPANSION_CACHE = new Map<string, string[]>();
+
+/**
+ * Expand a single surviving Xiaohe key `ch` into all canonical 2-key Xiaohe
+ * syllable codes where either the initial (`[ch, *]`) or final (`[*, ch]`)
+ * was dropped, deduplicated in canonical form (e.g. `aj` -> `an`).
+ */
+export function expandSingleXiaoheKey(ch: string): string[] {
+  const lower = ch.toLowerCase();
+  if (!/^[a-z]$/.test(lower)) return [];
+  const cached = SINGLE_KEY_EXPANSION_CACHE.get(lower);
+  if (cached) return cached;
+
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const code of VALID_XIAOHE_CODES) {
+    if (code[0] === lower || code[1] === lower) {
+      const canon = canonicalizeXiaoheCode(code);
+      if (!seen.has(canon)) {
+        seen.add(canon);
+        out.push(canon);
+      }
+    }
+  }
+  SINGLE_KEY_EXPANSION_CACHE.set(lower, out);
+  return out;
+}
+
+/**
+ * Find all syllable indices `k in [0 .. (seq.length + 1) / 2 - 1]` where
+ * deleting one key inside syllable `k` explains odd-length sequence `seq`:
+ * - prefix `seq.slice(0, 2 * k)` is empty or a complete Xiaohe sequence
+ * - suffix `seq.slice(2 * k + 1)` is empty or a complete Xiaohe sequence
+ * - surviving single key `seq[2 * k]` expands to >= 1 valid Xiaohe code.
+ */
+export function findValidOneDropPositions(seq: string): number[] {
+  if (seq.length < 3 || seq.length % 2 !== 1 || !/^[a-z]+$/.test(seq)) {
+    return [];
+  }
+  const L = (seq.length + 1) >> 1;
+  const positions: number[] = [];
+  for (let k = 0; k < L; k++) {
+    const pre = seq.slice(0, 2 * k);
+    if (pre.length > 0 && !isCompleteXiaoheSequence(pre)) continue;
+    const suf = seq.slice(2 * k + 1);
+    if (suf.length > 0 && !isCompleteXiaoheSequence(suf)) continue;
+    if (expandSingleXiaoheKey(seq[2 * k]).length === 0) continue;
+    positions.push(k);
+  }
+  return positions;
+}

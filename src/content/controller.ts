@@ -409,6 +409,8 @@ function persistSingleOptionZhOverrides(
       rightContextLen,
       uncertain: false,
       sourceRevision: targetRevision,
+      ...(seg.canonicalRaw ? { canonicalRaw: seg.canonicalRaw } : {}),
+      ...(seg.isOneDrop ? { isOneDrop: true } : {}),
     });
     updated = true;
   }
@@ -2501,7 +2503,7 @@ export class VoidInputController {
         }
       }
       if (this.activeClause) {
-        this.commitActiveClause();
+        this.commitActiveClause(false, true);
       }
       this.flushPendingLearnings();
       this.syncGoogleDocsNativeKey(target, e);
@@ -2612,15 +2614,25 @@ export class VoidInputController {
         }
       }
 
-      const decision = this.settings.autoPunctuation
-        ? this.classifyPunctuationLayer1(e.key, this.activeClause, beforeCaret)
-        : { useZh: false, uncertain: false, trackInClause: false };
+      const { decision, predecodedSegments, predecodedSpanPriors } = this.settings.autoPunctuation
+        ? this.classifyPunctuationLayer1Internal(e.key, this.activeClause, beforeCaret)
+        : {
+            decision: { useZh: false, uncertain: false, trackInClause: false },
+            predecodedSegments: undefined,
+            predecodedSpanPriors: undefined,
+          };
 
       if (decision.trackInClause) {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation?.();
-        this.handlePunctuationKey(target, e.key, decision);
+        this.handlePunctuationKey(
+          target,
+          e.key,
+          decision,
+          predecodedSegments,
+          predecodedSpanPriors
+        );
         return;
       }
 
@@ -2629,7 +2641,8 @@ export class VoidInputController {
           this.restoreGluedLowercaseIfAutoCased(this.activeClause);
         }
         const keepSpace = e.key === '(' || e.key === '<';
-        this.commitActiveClause(keepSpace);
+        const finalizeOneDrop = PROSE_PUNCT_KEYS.has(e.key) || e.key === '\\';
+        this.commitActiveClause(keepSpace, finalizeOneDrop);
       }
       this.syncGoogleDocsNativeKey(target, e);
       return;
@@ -2882,6 +2895,8 @@ export class VoidInputController {
       hadRightContext: ov.hadRightContext,
       ...(ov.rightContextLen !== undefined ? { rightContextLen: ov.rightContextLen } : {}),
       ...(ov.uncertain !== undefined ? { uncertain: ov.uncertain } : {}),
+      ...(ov.canonicalRaw ? { canonicalRaw: ov.canonicalRaw } : {}),
+      ...(ov.isOneDrop ? { isOneDrop: true } : {}),
     }));
   }
 
@@ -3471,19 +3486,37 @@ export class VoidInputController {
       return;
     }
 
-    // If a ghost key was folded in (without decoding yet), check its decoded segments once
-    let effectiveSegs = hadGhost
-      ? this.decoder.decodeClause(clause.tokens, {
-          autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
-          autoPunctuation: this.settings.autoPunctuation,
-          preferEnglish: this.isClauseContinuingAsciiGlue(clause),
-          preferEnglishAfterSpace: Boolean(clause.preferEnglishAfterSpace),
-          spanPriors: this.getSpanPriorsForClause(clause),
-        })
-      : clause.segments;
+    const shouldTryOneDropFinalize = this.canFinalizeOneDropTrailing(clause);
+    if (hadGhost || shouldTryOneDropFinalize) {
+      this.flushPendingOverridesForClause(clause);
+    }
+    let spanPriors =
+      hadGhost || shouldTryOneDropFinalize ? this.getSpanPriorsForClause(clause) : [];
+    let continueAsciiGlue =
+      hadGhost || shouldTryOneDropFinalize ? this.isClauseContinuingAsciiGlue(clause) : false;
+    let preferAsciiDotSuffix =
+      hadGhost || shouldTryOneDropFinalize ? this.shouldPreferAsciiDotSuffix(clause) : false;
+
+    // If a ghost key was folded in or an odd lowercase trailing word may recover via 1-drop, decode once
+    let effectiveSegs =
+      hadGhost || shouldTryOneDropFinalize
+        ? this.decoder.decodeClause(clause.tokens, {
+            autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
+            autoPunctuation: this.settings.autoPunctuation,
+            preferEnglish: continueAsciiGlue,
+            preferEnglishAfterSpace: Boolean(clause.preferEnglishAfterSpace),
+            preferAsciiDotSuffix,
+            spanPriors,
+            ...(shouldTryOneDropFinalize ? { finalizeTrailing: true } : {}),
+          })
+        : clause.segments;
+    let decodedMatchesFinalize = shouldTryOneDropFinalize;
 
     let lastSeg = effectiveSegs[effectiveSegs.length - 1];
-    let needRenderBeforeCommit = hadGhost;
+    const oneDropTriggered = Boolean(
+      shouldTryOneDropFinalize && lastSeg?.lang === 'zh' && effectiveSegs.some((s) => s.isOneDrop)
+    );
+    let needRenderBeforeCommit = hadGhost || oneDropTriggered;
 
     // Prevent space-after-Chinese fusion: when `preferEnglishAfterSpace` kept a single trailing
     // non-exact-English word (e.g. "这个 da ") in English solely due to live-prefix heuristics,
@@ -3495,17 +3528,25 @@ export class VoidInputController {
       !this.decoder.isExactEnglishWord(lastTok.raw) &&
       lastSeg?.lang === 'en'
     ) {
+      if (!(hadGhost || shouldTryOneDropFinalize)) {
+        this.flushPendingOverridesForClause(clause);
+        spanPriors = this.getSpanPriorsForClause(clause);
+        continueAsciiGlue = this.isClauseContinuingAsciiGlue(clause);
+        preferAsciiDotSuffix = this.shouldPreferAsciiDotSuffix(clause);
+      }
       const neutralSegs = this.decoder.decodeClause(clause.tokens, {
         autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
         autoPunctuation: this.settings.autoPunctuation,
-        preferEnglish: this.isClauseContinuingAsciiGlue(clause),
+        preferEnglish: continueAsciiGlue,
         preferEnglishAfterSpace: false,
-        spanPriors: this.getSpanPriorsForClause(clause),
+        preferAsciiDotSuffix,
+        spanPriors,
       });
       const neutralLast = neutralSegs[neutralSegs.length - 1];
       if (neutralLast?.lang === 'zh') {
         clause.preferEnglishAfterSpace = false;
         effectiveSegs = neutralSegs;
+        decodedMatchesFinalize = false;
         lastSeg = neutralLast;
         needRenderBeforeCommit = true;
       }
@@ -3523,7 +3564,14 @@ export class VoidInputController {
     if (lastSeg?.lang === 'zh' && !isStandaloneBilingualHomograph) {
       if (needRenderBeforeCommit) {
         this.lastZhSyllableLandedAt = 0;
-        const { decoded, spans, finalText } = this.computeRedecodedClause(clause);
+        const canReuseEffective =
+          (hadGhost || shouldTryOneDropFinalize) &&
+          decodedMatchesFinalize === oneDropTriggered;
+        const { decoded, spans, finalText } = this.computeRedecodedClause(
+          clause,
+          oneDropTriggered,
+          canReuseEffective ? { decoded: effectiveSegs, spanPriors } : undefined
+        );
         const spaceCaret = clause.anchorOffset + finalText.length + 1;
         const ok = this.writeClauseToDom(
           clause,
@@ -3579,7 +3627,11 @@ export class VoidInputController {
     // Render visible trailing space immediately in ONE single atomic DOM write (e.g. "I ", "a ", "i think ")
     clause.trailingSpace = true;
 
-    this.redecodeAndRenderClause(clause);
+    this.redecodeAndRenderClause(
+      clause,
+      false,
+      decodedMatchesFinalize ? { decoded: effectiveSegs, spanPriors } : undefined
+    );
     this.applyPendingPatchesIfAny(true);
     this.scheduleLayer2Rescore(clause, 40);
   }
@@ -3594,9 +3646,39 @@ export class VoidInputController {
     activeClause: ActiveClause | null,
     beforeCaret: string
   ): PunctuationLayer1Decision {
+    return this.classifyPunctuationLayer1Internal(key, activeClause, beforeCaret).decision;
+  }
+
+  private canFinalizeOneDropTrailing(clause: ActiveClause): boolean {
+    if (
+      clause.trailingSpace ||
+      clause.preferEnglishAfterSpace ||
+      this.isClauseContinuingAsciiGlue(clause)
+    ) {
+      return false;
+    }
+    const lastTok = clause.tokens[clause.tokens.length - 1];
+    return Boolean(
+      lastTok &&
+        lastTok.kind === 'word' &&
+        lastTok.raw.length >= 5 &&
+        lastTok.raw.length % 2 === 1 &&
+        /^[a-z]+$/.test(lastTok.raw)
+    );
+  }
+
+  private classifyPunctuationLayer1Internal(
+    key: string,
+    activeClause: ActiveClause | null,
+    beforeCaret: string
+  ): {
+    decision: PunctuationLayer1Decision;
+    predecodedSegments?: DecodedSegment[];
+    predecodedSpanPriors?: AiSpanPrior[];
+  } {
     const mapped = CHINESE_PUNCTUATION_MAP[key];
     if (!mapped || mapped === key) {
-      return { useZh: false, uncertain: false, trackInClause: false };
+      return { decision: { useZh: false, uncertain: false, trackInClause: false } };
     }
 
     const normBefore = beforeCaret.replace(/\u00A0/g, ' ');
@@ -3606,17 +3688,17 @@ export class VoidInputController {
 
     // 1. Inside Markdown inline/fenced code: ALWAYS hard ASCII
     if (normBefore && isInsideMarkdownCode(normBefore)) {
-      return { useZh: false, uncertain: false, trackInClause: false };
+      return { decision: { useZh: false, uncertain: false, trackInClause: false } };
     }
 
     // 2. Match closing ')' or '>' with its nearest unclosed opener ('(' vs '（', '<' vs '《')
     if (key === ')' || key === '>') {
       const matched = findUnclosedBracketPair(normBefore, key);
       if (matched === 'ascii') {
-        return { useZh: false, uncertain: false, trackInClause: false };
+        return { decision: { useZh: false, uncertain: false, trackInClause: false } };
       }
       if (matched === 'zh') {
-        return { useZh: true, uncertain: false, trackInClause: true };
+        return { decision: { useZh: true, uncertain: false, trackInClause: true } };
       }
     }
 
@@ -3638,7 +3720,7 @@ export class VoidInputController {
           ((unclosedDelimiter.opener === '(' || unclosedDelimiter.opener === '"') &&
             /[\u4e00-\u9fff]/.test(unclosedDelimiter.contentAfter)));
       if (!allowZhInContainer) {
-        return { useZh: false, uncertain: false, trackInClause: false };
+        return { decision: { useZh: false, uncertain: false, trackInClause: false } };
       }
     }
 
@@ -3649,7 +3731,7 @@ export class VoidInputController {
       (key === ':' && prevChar === ':') ||
       (key === '\\' && prevChar === ':')
     ) {
-      return { useZh: false, uncertain: false, trackInClause: false };
+      return { decision: { useZh: false, uncertain: false, trackInClause: false } };
     }
 
     // 5. URL schemes & single Windows drive letter (`http:`, `localhost:`, `C:`)
@@ -3658,30 +3740,34 @@ export class VoidInputController {
       if (colonTokMatch) {
         const tok = colonTokMatch[2];
         if (tok.length === 1 || URL_SCHEME_TOKENS.has(tok.toLowerCase())) {
-          return { useZh: false, uncertain: false, trackInClause: false };
+          return { decision: { useZh: false, uncertain: false, trackInClause: false } };
         }
       }
     }
 
-    // 6. Digit guard for '.', ':', ',' (keeps `3.14`, `192.168.1.1`, `10:30`, `1,000`, `v0.3.9`)
+    // 6. Digit guard for '.', ':', ',' (keeps `3.14`, `192.168.1.1`, `10:30`, `1,000`, `v0.4.0`)
     if ((key === '.' || key === ':' || key === ',') && /[0-9]/.test(prevChar)) {
-      return { useZh: false, uncertain: false, trackInClause: false };
+      return { decision: { useZh: false, uncertain: false, trackInClause: false } };
     }
 
     // 7. Angle brackets `<` and `>`: only convert directly after Chinese (`看<红楼梦>`);
     //    stay ASCII after `'en'` / `'raw'` / digit / operator / Space (`Array<string>`, `x < 20`).
     if (key === '<' || key === '>') {
-      return directlyAfterZh
-        ? { useZh: true, uncertain: false, trackInClause: true }
-        : { useZh: false, uncertain: false, trackInClause: false };
+      return {
+        decision: directlyAfterZh
+          ? { useZh: true, uncertain: false, trackInClause: true }
+          : { useZh: false, uncertain: false, trackInClause: false },
+      };
     }
 
     // 8. Opening `(`: ASCII when glued after `'en'` / `'raw'` / digit (`foo(bar)`) OR after explicit Space (`"用 (OpenJev)"`);
     //    convert to `（` directly after Chinese with no space (`"用(OpenJev)" -> "用（OpenJev）"`).
     if (key === '(') {
-      return directlyAfterZh
-        ? { useZh: true, uncertain: false, trackInClause: true }
-        : { useZh: false, uncertain: false, trackInClause: false };
+      return {
+        decision: directlyAfterZh
+          ? { useZh: true, uncertain: false, trackInClause: true }
+          : { useZh: false, uncertain: false, trackInClause: false },
+      };
     }
 
     // 9. Code-shaped token guard for `.`: keep tentatively `.` (tracked & uncertain)
@@ -3691,15 +3777,98 @@ export class VoidInputController {
       const asciiTokMatch = lineBefore.match(/([A-Za-z0-9_./\\-]+)$/);
       const lastAsciiTok = asciiTokMatch?.[1] ?? '';
       if (isCodeShapedDotToken(lastAsciiTok)) {
-        return { useZh: false, uncertain: true, trackInClause: true };
+        return { decision: { useZh: false, uncertain: true, trackInClause: true } };
       }
     }
 
     // 10. Sentence-context check (isChineseSentenceContext)
+    //     First, if all CJK before the caret came only from transient in-clause raw-skip prefixes
+    //     of an English/ASCII token that finalizes purely to English with this prose punct, keep ASCII.
+    let trialWithPunct: DecodedSegment[] | undefined;
+    let trialSpanPriors: AiSpanPrior[] | undefined;
+    let trialContinueAsciiGlue = false;
+    let trialPreferEnAfterSpace = false;
+    if (
+      activeClause &&
+      !activeClause.trailingSpace &&
+      PROSE_PUNCT_KEYS.has(key) &&
+      activeClause.anchorOffset >= lineStart
+    ) {
+      const sentenceBeforeActive = extractSentenceBeforeOnLine(
+        lineBefore.slice(0, activeClause.anchorOffset - lineStart)
+      );
+      if (!/[\u4e00-\u9fff]/.test(sentenceBeforeActive)) {
+        this.flushPendingOverridesForClause(activeClause);
+        trialSpanPriors = this.getSpanPriorsForClause(activeClause);
+        trialContinueAsciiGlue = this.isClauseContinuingAsciiGlue(activeClause);
+        trialPreferEnAfterSpace = Boolean(activeClause.preferEnglishAfterSpace);
+        trialWithPunct = this.decoder.decodeClause(
+          [...activeClause.tokens, { kind: 'punct', raw: key }],
+          {
+            autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
+            autoPunctuation: this.settings.autoPunctuation,
+            preferEnglish: trialContinueAsciiGlue,
+            preferEnglishAfterSpace: trialPreferEnAfterSpace,
+            preferAsciiDotSuffix: this.shouldPreferAsciiDotSuffix(activeClause),
+            spanPriors: trialSpanPriors,
+          }
+        );
+        if (!trialWithPunct.some((s) => s.lang === 'zh')) {
+          const track = activeClause.segments.some((s) => s.lang === 'zh');
+          return {
+            decision: {
+              useZh: false,
+              uncertain: false,
+              trackInClause: track,
+            },
+            ...(track
+              ? { predecodedSegments: trialWithPunct, predecodedSpanPriors: trialSpanPriors }
+              : {}),
+          };
+        }
+      }
+    }
+
     const sentenceBefore = extractSentenceBeforeOnLine(lineBefore);
     const lastCjkMatch = [...sentenceBefore.matchAll(/[\u4e00-\u9fff]/g)].pop();
     if (!lastCjkMatch) {
-      return { useZh: false, uncertain: false, trackInClause: false };
+      if (
+        (PROSE_PUNCT_KEYS.has(key) || key === '\\') &&
+        activeClause &&
+        this.canFinalizeOneDropTrailing(activeClause)
+      ) {
+        let trialSegs: DecodedSegment[];
+        if (
+          trialWithPunct &&
+          key !== ':' &&
+          !trialContinueAsciiGlue &&
+          !trialPreferEnAfterSpace
+        ) {
+          trialSegs = trialWithPunct.slice(0, -1);
+        } else {
+          this.flushPendingOverridesForClause(activeClause);
+          const spanPriors = this.getSpanPriorsForClause(activeClause);
+          trialSegs = this.decoder.decodeClause(activeClause.tokens, {
+            autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
+            autoPunctuation: this.settings.autoPunctuation,
+            preferEnglish: false,
+            preferEnglishAfterSpace: false,
+            preferAsciiDotSuffix: this.shouldPreferAsciiDotSuffix(activeClause),
+            spanPriors,
+            finalizeTrailing: true,
+          });
+        }
+        const trialLast = trialSegs[trialSegs.length - 1];
+        if (trialLast?.lang === 'zh' && trialSegs.some((s) => s.isOneDrop)) {
+          return {
+            decision: { useZh: true, uncertain: true, trackInClause: true },
+            ...(trialWithPunct
+              ? { predecodedSegments: trialWithPunct, predecodedSpanPriors: trialSpanPriors }
+              : {}),
+          };
+        }
+      }
+      return { decision: { useZh: false, uncertain: false, trackInClause: false } };
     }
 
     const trailingAfterCjk = sentenceBefore.slice((lastCjkMatch.index ?? 0) + 1);
@@ -3708,27 +3877,41 @@ export class VoidInputController {
       trailingAsciiWords.length >= 3 &&
       trailingAsciiWords.some((w) => EN_CLAUSE_STRUCTURE_WORDS.has(w.toLowerCase()))
     ) {
-      return { useZh: false, uncertain: true, trackInClause: true };
+      return {
+        decision: { useZh: false, uncertain: true, trackInClause: true },
+        ...(trialWithPunct
+          ? { predecodedSegments: trialWithPunct, predecodedSpanPriors: trialSpanPriors }
+          : {}),
+      };
     }
 
     return {
-      useZh: true,
-      uncertain: !directlyAfterZh,
-      trackInClause: true,
+      decision: {
+        useZh: true,
+        uncertain: !directlyAfterZh,
+        trackInClause: true,
+      },
+      ...(trialWithPunct
+        ? { predecodedSegments: trialWithPunct, predecodedSpanPriors: trialSpanPriors }
+        : {}),
     };
   }
 
   private handlePunctuationKey(
     el: HTMLElement,
     key: string,
-    decision: PunctuationLayer1Decision
+    decision: PunctuationLayer1Decision,
+    predecodedSegments?: DecodedSegment[],
+    predecodedSpanPriors?: AiSpanPrior[]
   ): void {
     this.lastKeystrokeAt = Date.now();
     this.lastZhSyllableLandedAt = 0;
 
     if (this.activeClause && this.isCaretAtActiveClauseEnd(el)) {
       this.activeClause.lastKeystrokeAt = this.lastKeystrokeAt;
+      let validPredecoded = predecodedSegments;
       if (this.activeClause.ghostKey) {
+        validPredecoded = undefined;
         this.flushGhostKeyToClause();
       }
       this.activeClause.trailingSpace = false;
@@ -3738,7 +3921,20 @@ export class VoidInputController {
         punctUseZh: decision.useZh,
         punctUncertain: decision.uncertain,
       });
-      this.redecodeAndRenderClause(this.activeClause);
+      let precomputed: { decoded: DecodedSegment[]; spanPriors: AiSpanPrior[] } | undefined;
+      if (validPredecoded && validPredecoded.length > 0 && predecodedSpanPriors) {
+        const tailSeg = validPredecoded[validPredecoded.length - 1];
+        const mapped = CHINESE_PUNCTUATION_MAP[key];
+        if (tailSeg && tailSeg.lang === 'punct' && tailSeg.raw === key && !tailSeg.aiResolved && mapped) {
+          const useZhPunct = this.settings.autoPunctuation && decision.useZh;
+          const nextPunctText = useZhPunct ? mapped : key;
+          tailSeg.text = nextPunctText;
+          tailSeg.uncertain = Boolean(decision.uncertain);
+          tailSeg.alternatives = nextPunctText === mapped ? [mapped, key] : [key, mapped];
+          precomputed = { decoded: validPredecoded, spanPriors: predecodedSpanPriors };
+        }
+      }
+      this.redecodeAndRenderClause(this.activeClause, false, precomputed);
       // Trigger fast independent final rescore on clause boundary (cannot be cancelled by next clause),
       // and persist clause in editor history
       const finished = this.activeClause;
@@ -4164,11 +4360,7 @@ export class VoidInputController {
     return ok;
   }
 
-  private computeRedecodedClause(clause: ActiveClause): {
-    decoded: DecodedSegment[];
-    spans: RenderedSpan[];
-    finalText: string;
-  } {
+  private flushPendingOverridesForClause(clause: ActiveClause): void {
     const pending = this.pendingPatches.get(clause);
     if (
       pending &&
@@ -4190,28 +4382,51 @@ export class VoidInputController {
         true
       );
     }
+  }
 
-    clause.revision += 1;
-    const spanPriors = this.getSpanPriorsForClause(clause);
+  private shouldPreferAsciiDotSuffix(clause: ActiveClause): boolean {
     const beforeClauseText =
       this.getEffectiveTextAndCaret(clause.element)
         ?.text.slice(0, clause.anchorOffset)
         .replace(/\u00A0/g, ' ') ?? '';
     const firstWordRaw = clause.tokens[0]?.kind === 'word' ? clause.tokens[0].raw : '';
     const firstWordLower = firstWordRaw.toLowerCase();
-    const preferAsciiDotSuffix =
+    return (
       /[A-Za-z0-9]\.$/.test(beforeClauseText) &&
       !/^[A-Z][a-z]/.test(firstWordRaw) &&
       firstWordLower.length >= 2 &&
-      ASCII_DOT_SUFFIXES.has(firstWordLower);
-    const decoded = this.decoder.decodeClause(clause.tokens, {
-      autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
-      autoPunctuation: this.settings.autoPunctuation,
-      preferEnglish: this.isClauseContinuingAsciiGlue(clause),
-      preferEnglishAfterSpace: Boolean(clause.preferEnglishAfterSpace),
-      preferAsciiDotSuffix,
-      spanPriors,
-    });
+      ASCII_DOT_SUFFIXES.has(firstWordLower)
+    );
+  }
+
+  private computeRedecodedClause(
+    clause: ActiveClause,
+    finalizeTrailing = false,
+    precomputed?: { decoded: DecodedSegment[]; spanPriors: AiSpanPrior[] }
+  ): {
+    decoded: DecodedSegment[];
+    spans: RenderedSpan[];
+    finalText: string;
+  } {
+    const hadPending = this.pendingPatches.has(clause);
+    this.flushPendingOverridesForClause(clause);
+    const canUsePrecomputed = Boolean(precomputed) && !hadPending;
+
+    clause.revision += 1;
+    const spanPriors = canUsePrecomputed
+      ? precomputed!.spanPriors
+      : this.getSpanPriorsForClause(clause);
+    const decoded = canUsePrecomputed
+      ? precomputed!.decoded
+      : this.decoder.decodeClause(clause.tokens, {
+          autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
+          autoPunctuation: this.settings.autoPunctuation,
+          preferEnglish: this.isClauseContinuingAsciiGlue(clause),
+          preferEnglishAfterSpace: Boolean(clause.preferEnglishAfterSpace),
+          preferAsciiDotSuffix: this.shouldPreferAsciiDotSuffix(clause),
+          spanPriors,
+          ...(finalizeTrailing ? { finalizeTrailing: true } : {}),
+        });
 
     const decodedRanges = computeSegmentStreamRanges(clause.tokens, decoded);
 
@@ -4288,8 +4503,16 @@ export class VoidInputController {
     return { decoded, spans: rendered.spans, finalText };
   }
 
-  private redecodeAndRenderClause(clause: ActiveClause): boolean {
-    const { decoded, spans, finalText } = this.computeRedecodedClause(clause);
+  private redecodeAndRenderClause(
+    clause: ActiveClause,
+    finalizeTrailing = false,
+    precomputed?: { decoded: DecodedSegment[]; spanPriors: AiSpanPrior[] }
+  ): boolean {
+    const { decoded, spans, finalText } = this.computeRedecodedClause(
+      clause,
+      finalizeTrailing,
+      precomputed
+    );
     const nextCaret = clause.anchorOffset + finalText.length;
     const ok = this.writeClauseToDom(clause, decoded, spans, finalText, nextCaret);
     if (!ok) {
@@ -4402,6 +4625,8 @@ export class VoidInputController {
           aiHadRightContext: s.aiHadRightContext,
           aiRightContextLen: s.aiRightContextLen,
           aiPass2Verified: s.aiPass2Verified,
+          ...(s.isOneDrop ? { isOneDrop: true } : {}),
+          ...(s.canonicalRaw ? { canonicalRaw: s.canonicalRaw } : {}),
         })),
         settings: {
           aiBackend: this.settings.aiBackend,
@@ -4457,12 +4682,63 @@ export class VoidInputController {
     );
   }
 
-  private commitActiveClause(preservePendingSpace = false): void {
+  private commitActiveClause(
+    preservePendingSpace = false,
+    finalizeOneDropBeforeCommit = false
+  ): void {
     this.lastZhSyllableLandedAt = 0;
     this.activeClauseJustTyped = false;
     if (!this.activeClause) return;
-    if (this.activeClause.ghostKey) {
-      this.flushGhostKeyToClause();
+    const clause = this.activeClause;
+    const atEnd = !finalizeOneDropBeforeCommit || this.isCaretAtActiveClauseEnd(clause.element);
+    let hadGhost = false;
+    if (clause.ghostKey) {
+      if (finalizeOneDropBeforeCommit) {
+        if (atEnd) {
+          const ch = clause.ghostKey;
+          clause.ghostKey = '';
+          clause.trailingSpace = false;
+          this.caretIndicator.hideGhostKey();
+          this.appendLettersToTokens(clause, ch);
+          hadGhost = true;
+        } else {
+          clause.ghostKey = '';
+          this.caretIndicator.hideGhostKey();
+        }
+      } else {
+        this.flushGhostKeyToClause();
+        if (!this.activeClause) return;
+      }
+    }
+
+    let shouldFinalize = false;
+    let precomputedTrial: { decoded: DecodedSegment[]; spanPriors: AiSpanPrior[] } | undefined;
+    if (finalizeOneDropBeforeCommit && atEnd && this.canFinalizeOneDropTrailing(clause)) {
+      this.flushPendingOverridesForClause(clause);
+      const spanPriors = this.getSpanPriorsForClause(clause);
+      const trialSegs = this.decoder.decodeClause(clause.tokens, {
+        autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
+        autoPunctuation: this.settings.autoPunctuation,
+        preferEnglish: false,
+        preferEnglishAfterSpace: false,
+        preferAsciiDotSuffix: this.shouldPreferAsciiDotSuffix(clause),
+        spanPriors,
+        finalizeTrailing: true,
+      });
+      const trialLast = trialSegs[trialSegs.length - 1];
+      const finalizedToOneDropZh =
+        trialLast?.lang === 'zh' && trialSegs.some((s) => s.isOneDrop);
+      const finalizedToCleanEn =
+        trialLast?.lang === 'en' &&
+        clause.segments.some((s) => s.lang === 'zh') &&
+        !trialSegs.some((s) => s.lang === 'zh');
+      shouldFinalize = Boolean(finalizedToOneDropZh || finalizedToCleanEn);
+      if (shouldFinalize) {
+        precomputedTrial = { decoded: trialSegs, spanPriors };
+      }
+    }
+    if (shouldFinalize || hadGhost) {
+      this.redecodeAndRenderClause(clause, shouldFinalize, precomputedTrial);
       if (!this.activeClause) return;
     }
     const hadUnrenderedSpace =
@@ -4697,6 +4973,8 @@ export class VoidInputController {
           ...(s.aiPass2Verified !== undefined ? { aiPass2Verified: s.aiPass2Verified } : {}),
           ...(s.isDictPhrase !== undefined ? { isDictPhrase: s.isDictPhrase } : {}),
           ...(s.dictPhrases && s.dictPhrases.length > 0 ? { dictPhrases: s.dictPhrases } : {}),
+          ...(s.isOneDrop ? { isOneDrop: true } : {}),
+          ...(s.canonicalRaw ? { canonicalRaw: s.canonicalRaw } : {}),
         };
       }),
       ...(spanCandidates && spanCandidates.length > 0 ? { spanCandidates } : {}),
@@ -5027,20 +5305,27 @@ export class VoidInputController {
             `tmp-${sp.spanId}-${subIdx}`,
             item.raw,
             item.text,
-            false
+            false,
+            {
+              canonicalRaw: item.canonicalRaw,
+              isOneDrop: item.isOneDrop,
+            }
           );
+          const rSegLang: 'en' | 'zh' = /^[\x00-\x7F]+$/.test(item.text) ? 'en' : 'zh';
           upsertAiOverride(clause.aiOverrides, {
             rawStart: subCursor,
             rawEnd: subEnd,
             raw: item.raw,
             text: item.text,
-            lang: /^[\x00-\x7F]+$/.test(item.text) ? 'en' : 'zh',
+            lang: rSegLang,
             confidence: sp.confidence,
             pass2Verified: false,
             hadRightContext: hadRight,
             rightContextLen,
             uncertain: rSeg.alternatives.length > 1,
             sourceRevision: targetRevision,
+            ...(rSegLang === 'zh' && rSeg.canonicalRaw ? { canonicalRaw: rSeg.canonicalRaw } : {}),
+            ...(rSegLang === 'zh' && rSeg.isOneDrop ? { isOneDrop: true } : {}),
           });
           subCursor = subEnd;
         }
@@ -5123,23 +5408,28 @@ export class VoidInputController {
               isOpenJev,
               clearConf
             );
+      const nextPatchLang: 'punct' | 'en' | 'zh' =
+        reqSeg.lang === 'punct'
+          ? 'punct'
+          : /^[\x00-\x7F]+$/.test(patch.newText)
+            ? 'en'
+            : 'zh';
       upsertAiOverride(clause.aiOverrides, {
         rawStart: r.rawStart,
         rawEnd: r.rawEnd,
         raw: r.raw,
         text: patch.newText,
-        lang:
-          reqSeg.lang === 'punct'
-            ? 'punct'
-            : /^[\x00-\x7F]+$/.test(patch.newText)
-              ? 'en'
-              : 'zh',
+        lang: nextPatchLang,
         confidence: patch.confidence,
         pass2Verified: isOpenJev,
         hadRightContext: hadRight,
         rightContextLen,
         uncertain: nextUncertain,
         sourceRevision: targetRevision,
+        ...(nextPatchLang === 'zh' && reqSeg.canonicalRaw
+          ? { canonicalRaw: reqSeg.canonicalRaw }
+          : {}),
+        ...(nextPatchLang === 'zh' && reqSeg.isOneDrop ? { isOneDrop: true } : {}),
       });
       const matchingCur = curSegRanges?.find(
         (cr) => cr.rawStart === r.rawStart && cr.rawEnd === r.rawEnd
@@ -5192,6 +5482,10 @@ export class VoidInputController {
         rightContextLen,
         uncertain: nextUncertain,
         sourceRevision: targetRevision,
+        ...(reqSeg.lang === 'zh' && reqSeg.canonicalRaw
+          ? { canonicalRaw: reqSeg.canonicalRaw }
+          : {}),
+        ...(reqSeg.lang === 'zh' && reqSeg.isOneDrop ? { isOneDrop: true } : {}),
       });
 
       const matchingCur = curSegRanges?.find(
@@ -5251,6 +5545,8 @@ export class VoidInputController {
           rightContextLen,
           uncertain: false,
           sourceRevision: targetRevision,
+          ...(reqSeg.canonicalRaw ? { canonicalRaw: reqSeg.canonicalRaw } : {}),
+          ...(reqSeg.isOneDrop ? { isOneDrop: true } : {}),
         });
 
         if (!skipRefresh) {
@@ -5678,6 +5974,9 @@ export class VoidInputController {
         }
 
         const firstSpaceBefore = nextSegments[sp.startSegIndex].spaceBefore;
+        const srcOneDropWindow = nextSegments
+          .slice(sp.startSegIndex, sp.endSegIndex + 1)
+          .find((s) => s.oneDropWindow)?.oneDropWindow;
         const validBreakdown =
           Array.isArray(sp.newSegments) &&
           sp.newSegments.length > 0 &&
@@ -5707,13 +6006,29 @@ export class VoidInputController {
             idx === 0 ? firstSpaceBefore : false,
             {
               preferredAlts: item.alternatives,
-              leftRaw: leftNeighbor?.raw,
+              leftRaw: leftNeighbor?.canonicalRaw ?? leftNeighbor?.raw,
               leftText: leftNeighbor?.text,
-              rightRaw: rightNeighbor?.raw,
+              rightRaw: rightNeighbor?.canonicalRaw ?? rightNeighbor?.raw,
               rightText: rightNeighbor?.text,
+              canonicalRaw: item.canonicalRaw,
+              isOneDrop: item.isOneDrop,
             }
           );
         });
+
+        if (
+          srcOneDropWindow &&
+          replacementSegs.map((s) => s.raw).join('') === srcOneDropWindow.windowRaw
+        ) {
+          const dropRelIdx = replacementSegs.findIndex((s) => s.isOneDrop);
+          if (dropRelIdx >= 0) {
+            replacementSegs[dropRelIdx].oneDropWindow = {
+              ...srcOneDropWindow,
+              segsBefore: dropRelIdx,
+              segsAfter: replacementSegs.length - 1 - dropRelIdx,
+            };
+          }
+        }
 
         const outerRightLen = countRightNonPunctChars(nextSegments, sp.endSegIndex);
         if (spanStartOffset !== undefined && spanEndOffset !== undefined) {
@@ -5738,18 +6053,21 @@ export class VoidInputController {
           rSeg.uncertain = rSeg.alternatives.length > 1;
           if (subCursor !== undefined) {
             const subEnd = subCursor + rSeg.raw.length;
+            const rSegLang: 'en' | 'zh' = rSeg.lang === 'en' ? 'en' : 'zh';
             upsertAiOverride(nextOverrides, {
               rawStart: subCursor,
               rawEnd: subEnd,
               raw: rSeg.raw,
               text: rSeg.text,
-              lang: rSeg.lang === 'en' ? 'en' : 'zh',
+              lang: rSegLang,
               confidence: sp.confidence,
               pass2Verified: false,
               hadRightContext: rSegHasRight,
               rightContextLen,
               uncertain: rSeg.alternatives.length > 1,
               sourceRevision: targetRevision,
+              ...(rSegLang === 'zh' && rSeg.canonicalRaw ? { canonicalRaw: rSeg.canonicalRaw } : {}),
+              ...(rSegLang === 'zh' && rSeg.isOneDrop ? { isOneDrop: true } : {}),
             });
             subCursor = subEnd;
           }
@@ -5842,6 +6160,11 @@ export class VoidInputController {
           seg.lang === 'punct' ? 'punct' : /^[\x00-\x7F]+$/.test(patch.newText) ? 'en' : 'zh';
         seg.text = patch.newText;
         seg.lang = nextLang;
+        if (nextLang !== 'zh') {
+          seg.isOneDrop = undefined;
+          seg.canonicalRaw = undefined;
+          seg.oneDropWindow = undefined;
+        }
         seg.selectedIndex = seg.alternatives.indexOf(patch.newText);
         seg.patched = true;
         seg.aiResolved = true;
@@ -5860,19 +6183,25 @@ export class VoidInputController {
                 clearConf
               );
 
+        const resolvedPatchLang: 'punct' | 'en' | 'zh' =
+          nextLang === 'punct' ? 'punct' : nextLang === 'en' ? 'en' : 'zh';
         if (segRange) {
           upsertAiOverride(nextOverrides, {
             rawStart: segRange.rawStart,
             rawEnd: segRange.rawEnd,
             raw: seg.raw,
             text: seg.text,
-            lang: nextLang === 'punct' ? 'punct' : nextLang === 'en' ? 'en' : 'zh',
+            lang: resolvedPatchLang,
             confidence: patch.confidence,
             pass2Verified: isOpenJev,
             hadRightContext,
             rightContextLen,
             uncertain: seg.uncertain,
             sourceRevision: targetRevision,
+            ...(resolvedPatchLang === 'zh' && seg.canonicalRaw
+              ? { canonicalRaw: seg.canonicalRaw }
+              : {}),
+            ...(resolvedPatchLang === 'zh' && seg.isOneDrop ? { isOneDrop: true } : {}),
           });
         }
 
@@ -5937,19 +6266,25 @@ export class VoidInputController {
         seg.uncertain = nextUncertain;
         metadataChanged = true;
 
+        const resolvedConfLang: 'punct' | 'en' | 'zh' =
+          seg.lang === 'punct' ? 'punct' : seg.lang === 'en' ? 'en' : 'zh';
         if (segRange) {
           upsertAiOverride(nextOverrides, {
             rawStart: segRange.rawStart,
             rawEnd: segRange.rawEnd,
             raw: seg.raw,
             text: seg.text,
-            lang: seg.lang === 'punct' ? 'punct' : seg.lang === 'en' ? 'en' : 'zh',
+            lang: resolvedConfLang,
             confidence: conf.confidence,
             pass2Verified: true,
             hadRightContext,
             rightContextLen,
             uncertain: nextUncertain,
             sourceRevision: targetRevision,
+            ...(resolvedConfLang === 'zh' && seg.canonicalRaw
+              ? { canonicalRaw: seg.canonicalRaw }
+              : {}),
+            ...(resolvedConfLang === 'zh' && seg.isOneDrop ? { isOneDrop: true } : {}),
           });
         }
       }
@@ -6453,46 +6788,75 @@ export class VoidInputController {
     const opt = session.options[optionIndex];
     if (!opt) return;
 
-    const nextSegments = cloneSegments(session.baseSegments);
-    const firstReplaced = nextSegments[opt.startSegIndex];
-    if (!firstReplaced) return;
-
-    const previewLang: DecodedSegment['lang'] =
-      opt.kind === 'punct'
-        ? 'punct'
-        : opt.kind === 'en'
-          ? 'en'
-          : opt.kind === 'raw'
-            ? 'raw'
-            : 'zh';
     const isInitialCenter = optionIndex === session.centerIndex;
+    let nextSegments: DecodedSegment[];
+    let nextSpans: RenderedSpan[];
+    let finalText: string;
+    let updatedSpan: RenderedSpan | undefined;
 
-    const replacementSeg: DecodedSegment = {
-      ...firstReplaced,
-      raw: opt.raw,
-      text: opt.replacementText,
-      lang: previewLang,
-      alternatives: Array.from(
-        new Set([opt.replacementText, ...firstReplaced.alternatives, opt.raw])
-      ),
-      selectedIndex: 0,
-      uncertain: isInitialCenter ? firstReplaced.uncertain : false,
-      userLocked: isInitialCenter ? firstReplaced.userLocked : true,
-      pinnedChars: isInitialCenter
-        ? firstReplaced.pinnedChars
-          ? { ...firstReplaced.pinnedChars }
-          : undefined
-        : opt.pinnedCharsInReplacement
+    if (isInitialCenter) {
+      nextSegments = cloneSegments(session.baseSegments);
+      nextSpans = cloneSpans(session.baseSpans);
+      finalText = session.baseRenderedText;
+      updatedSpan = nextSpans[opt.startSegIndex];
+    } else {
+      nextSegments = cloneSegments(session.baseSegments);
+      const firstReplaced = nextSegments[opt.startSegIndex];
+      if (!firstReplaced) return;
+
+      const previewLang: DecodedSegment['lang'] =
+        opt.kind === 'punct'
+          ? 'punct'
+          : opt.kind === 'en'
+            ? 'en'
+            : opt.kind === 'raw'
+              ? 'raw'
+              : 'zh';
+
+      const segOneDropWindow = nextSegments
+        .slice(opt.startSegIndex, opt.endSegIndex + 1)
+        .find((s) => s.oneDropWindow)?.oneDropWindow;
+      const replacementSeg: DecodedSegment = {
+        ...firstReplaced,
+        raw: opt.raw,
+        text: opt.replacementText,
+        lang: previewLang,
+        alternatives: Array.from(
+          new Set([opt.replacementText, ...firstReplaced.alternatives, opt.raw])
+        ),
+        selectedIndex: 0,
+        uncertain: false,
+        userLocked: true,
+        isDictPhrase: undefined,
+        dictPhrases: undefined,
+        isOneDrop: previewLang === 'zh' && opt.isOneDrop ? true : undefined,
+        canonicalRaw:
+          previewLang === 'zh' && opt.canonicalRaw ? opt.canonicalRaw : undefined,
+        oneDropWindow:
+          previewLang === 'zh' &&
+          opt.isOneDrop &&
+          segOneDropWindow &&
+          opt.raw === segOneDropWindow.windowRaw
+            ? {
+                ...segOneDropWindow,
+                segsBefore: 0,
+                segsAfter: 0,
+              }
+            : undefined,
+        pinnedChars: opt.pinnedCharsInReplacement
           ? { ...opt.pinnedCharsInReplacement }
           : undefined,
-    };
+      };
 
-    const removeCount = opt.endSegIndex - opt.startSegIndex + 1;
-    nextSegments.splice(opt.startSegIndex, removeCount, replacementSeg);
+      const removeCount = opt.endSegIndex - opt.startSegIndex + 1;
+      nextSegments.splice(opt.startSegIndex, removeCount, replacementSeg);
 
-    const rendered = renderSegmentsWithSpans(nextSegments, this.settings.autoSpaceCjkLatin);
-    const finalText = session.baseTrailingSpace ? `${rendered.text} ` : rendered.text;
-    const updatedSpan = rendered.spans[opt.startSegIndex];
+      const rendered = renderSegmentsWithSpans(nextSegments, this.settings.autoSpaceCjkLatin);
+      nextSpans = rendered.spans;
+      finalText = session.baseTrailingSpace ? `${rendered.text} ` : rendered.text;
+      updatedSpan = nextSpans[opt.startSegIndex];
+    }
+
     const hlStart =
       (updatedSpan?.start ?? 0) + (opt.highlightRangeInReplacement?.start ?? 0);
     const hlEnd =
@@ -6515,7 +6879,7 @@ export class VoidInputController {
     const ok = this.writeClauseToDom(
       session.clause,
       nextSegments,
-      rendered.spans,
+      nextSpans,
       finalText,
       nextCaret
     );
@@ -6523,8 +6887,9 @@ export class VoidInputController {
     if (ok) {
       session.previewIndex = optionIndex;
       session.dirty = !isInitialCenter;
+      const endSpan = isInitialCenter ? nextSpans[opt.endSegIndex] : updatedSpan;
       session.previewRelStart = updatedSpan?.start ?? 0;
-      session.previewRelEnd = updatedSpan?.end ?? finalText.length;
+      session.previewRelEnd = endSpan?.end ?? finalText.length;
       session.highlightRelStart = hlStart;
       session.highlightRelEnd = hlEnd;
 

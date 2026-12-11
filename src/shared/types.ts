@@ -102,6 +102,28 @@ export interface HotwordBundle {
 
 export type SegmentLang = 'zh' | 'en' | 'punct' | 'raw';
 
+export interface OneDropWindowCandidate {
+  text: string;
+  segments: SpanSegmentBreakdownItem[];
+}
+
+export interface OneDropWindowInfo {
+  /** Number of segments inside the window strictly before the 1-drop segment */
+  segsBefore: number;
+  /** Number of segments inside the window strictly after the 1-drop segment */
+  segsAfter: number;
+  /** Physical raw substring covered by this 1-drop span window */
+  windowRaw: string;
+  /** True when the 1-drop span window covers the entire containing ASCII token */
+  coversWholeToken: boolean;
+  /** Original full raw token string (for ASCII revert / `整词原文`) */
+  wholeTokenRaw: string;
+  /** Normalized per-char DP score used for raw-ASCII candidacy & logging */
+  dpAvgPerChar: number;
+  /** Non-slicing code-diverse Top-N candidates (option 0 is current window text) */
+  candidates: OneDropWindowCandidate[];
+}
+
 export interface AiSpanPrior {
   /** Token-stream start offset */
   start: number;
@@ -116,6 +138,8 @@ export interface AiSpanPrior {
   rightContextLen?: number;
   uncertain?: boolean;
   userLocked?: boolean;
+  canonicalRaw?: string;
+  isOneDrop?: boolean;
 }
 
 export interface AiSpanOverride {
@@ -130,6 +154,8 @@ export interface AiSpanOverride {
   rightContextLen?: number;
   uncertain?: boolean;
   sourceRevision: number;
+  canonicalRaw?: string;
+  isOneDrop?: boolean;
 }
 
 export interface DecodedSegment {
@@ -166,6 +192,12 @@ export interface DecodedSegment {
   isDictPhrase?: boolean;
   /** Known verified multi-char phrase alternatives for this segment's raw code */
   dictPhrases?: string[];
+  /** True when this Chinese segment contains a recovered single-dropped-key syllable */
+  isOneDrop?: boolean;
+  /** Canonical even-length Xiaohe code for this segment (populated for 1-drop Chinese segments) */
+  canonicalRaw?: string;
+  /** Top-N non-slicing 1-drop window candidates attached to the 1-drop segment */
+  oneDropWindow?: OneDropWindowInfo;
 }
 
 export interface RescoreSegmentInput {
@@ -184,6 +216,8 @@ export interface RescoreSegmentInput {
   aiPass2Verified?: boolean;
   isDictPhrase?: boolean;
   dictPhrases?: string[];
+  isOneDrop?: boolean;
+  canonicalRaw?: string;
 }
 
 export interface SpanSegmentBreakdownItem {
@@ -192,6 +226,8 @@ export interface SpanSegmentBreakdownItem {
   alternatives?: string[];
   isDictPhrase?: boolean;
   dictPhrases?: string[];
+  canonicalRaw?: string;
+  isOneDrop?: boolean;
 }
 
 export interface RescoreSpanCandidate {
@@ -207,6 +243,8 @@ export interface RescoreSpanCandidate {
   alternatives: string[];
   /** Exact word-boundary segment breakdown for each alternative text */
   alternativeSegments?: Record<string, SpanSegmentBreakdownItem[]>;
+  /** True when this Pass-1 span represents a recovered single-dropped-key window */
+  isOneDropSpan?: boolean;
 }
 
 export interface RescoreRequest {
