@@ -916,3 +916,169 @@ export function extractWebpageContext(
     extractedAt: Date.now(),
   };
 }
+
+/**
+ * Merge plain text obtained asynchronously (e.g. Google Docs `/export?format=txt`,
+ * accessibility DOM text, or active session history) into an existing `HotwordBundle`.
+ * Preserves explicit user `customZhMap` / `customEnMap` priority while enriching
+ * `scrapedZhMap`, `zhMap`, `enMap`, `topHotwords`, and `recentContext`.
+ */
+export function mergePlainTextIntoHotwords(
+  base: HotwordBundle,
+  plainText: string,
+  customHotwords: string[] = [],
+  englishLexicon?: Record<string, unknown>
+): HotwordBundle {
+  const rawLines = plainText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const firstLine = rawLines[0] ?? '';
+
+  const cleanText = normalizeWhitespace(plainText);
+  if (!cleanText) {
+    return base;
+  }
+
+  const scrapedZhStatsMap = new Map<string, ZhTermStats>();
+  const enMap: Record<string, string> = { ...base.enMap };
+  const customEnMap: Record<string, string> = { ...base.customEnMap };
+  const enCountRef = { count: Object.keys(enMap).length };
+
+  if (firstLine && firstLine.length <= 120) {
+    addEnglishCandidates(firstLine, true, enMap, enCountRef, englishLexicon, customEnMap);
+    extractChineseTermsFromText(firstLine, 4, scrapedZhStatsMap, true);
+  }
+
+  // Scan the heading + tail window (most relevant to current writing) for domain terms.
+  const clipped =
+    cleanText.length > MAX_TEXT_BUDGET
+      ? `${cleanText.slice(0, 600)} ${cleanText.slice(-(MAX_TEXT_BUDGET - 600))}`
+      : cleanText;
+
+  addEnglishCandidates(clipped, false, enMap, enCountRef, englishLexicon, customEnMap);
+  extractChineseTermsFromText(clipped, 2, scrapedZhStatsMap, false);
+
+  // Also capture explicit @mentions or CamelCase/UPPER acronyms as strong signals
+  const atMatches = clipped.matchAll(/@([A-Za-z][A-Za-z0-9_-]{1,31}|[\u4e00-\u9fff]{2,4})/g);
+  for (const m of atMatches) {
+    const handle = m[1];
+    if (/^[\u4e00-\u9fff]{2,4}$/.test(handle)) {
+      addChineseCandidateStats(handle, scrapedZhStatsMap, 5, true);
+    } else {
+      addEnglishCandidates(handle, true, enMap, enCountRef, englishLexicon, customEnMap);
+    }
+  }
+
+  const baseCustomZh = base.customZhMap ?? {};
+  const baseScrapedZh = base.scrapedZhMap ?? base.zhMap ?? {};
+  const baseTopHotwords = base.topHotwords ?? [];
+
+  const customTermSet = new Set<string>();
+  for (const list of Object.values(baseCustomZh)) {
+    for (const term of list) customTermSet.add(term);
+  }
+
+  const sortedNewZhTerms = Array.from(scrapedZhStatsMap.entries())
+    .filter(
+      ([term, stats]) => !customTermSet.has(term) && (stats.fromStrongSignal || stats.count >= 2)
+    )
+    .sort((a, b) => b[1].score - a[1].score)
+    .slice(0, MAX_ZH_TERMS);
+
+  const scrapedZhMap: Record<string, string[]> = {};
+  for (const [code, list] of Object.entries(baseScrapedZh)) {
+    scrapedZhMap[code] = [...list];
+  }
+  for (const [term] of sortedNewZhTerms) {
+    const code = chineseTermToXiaohe(term);
+    if (!code) continue;
+    if (!scrapedZhMap[code]) {
+      scrapedZhMap[code] = [term];
+    } else if (!scrapedZhMap[code].includes(term)) {
+      scrapedZhMap[code].push(term);
+    }
+  }
+
+  const zhMap: Record<string, string[]> = {};
+  for (const [code, list] of Object.entries(baseCustomZh)) {
+    zhMap[code] = [...list];
+  }
+  for (const [code, list] of Object.entries(scrapedZhMap)) {
+    if (!zhMap[code]) {
+      zhMap[code] = [...list];
+    } else {
+      for (const term of list) {
+        if (!zhMap[code].includes(term)) {
+          zhMap[code].push(term);
+        }
+      }
+    }
+  }
+
+  for (const [lower, word] of Object.entries(customEnMap)) {
+    enMap[lower] = word;
+  }
+
+  const mergedRecentRaw = normalizeWhitespace(
+    base.recentContext ? `${cleanText} ${base.recentContext}` : cleanText
+  );
+  const recentContext =
+    mergedRecentRaw.length > 480
+      ? mergedRecentRaw.slice(-480).trimStart()
+      : mergedRecentRaw;
+
+  const topHotwords: string[] = [];
+  const seenHw = new Set<string>();
+  const pushHw = (term: string): void => {
+    const clean = term.trim();
+    if (!clean || clean.length < 2 || clean.length > 32) return;
+    const key = clean.toLowerCase();
+    if (seenHw.has(key)) return;
+    seenHw.add(key);
+    topHotwords.push(clean);
+  };
+
+  for (const rawWord of customHotwords) {
+    pushHw(rawWord);
+    if (topHotwords.length >= 24) break;
+  }
+  for (const [term] of sortedNewZhTerms) {
+    if (topHotwords.length >= 16) break;
+    if (term.length < 2 || term.length > 6) continue;
+    if (term.length === 2 && topHotwords.some((w) => w.length > 2 && w.includes(term))) {
+      continue;
+    }
+    pushHw(term);
+  }
+  for (const existing of baseTopHotwords) {
+    if (topHotwords.length >= 20) break;
+    pushHw(existing);
+  }
+
+  const enCorpus = `${base.pageSummary} ${recentContext}`.toLowerCase();
+  const enEntries = Object.values(enMap).sort((a, b) => {
+    const aInRecent = enCorpus.includes(a.toLowerCase()) ? 1 : 0;
+    const bInRecent = enCorpus.includes(b.toLowerCase()) ? 1 : 0;
+    if (aInRecent !== bInRecent) return bInRecent - aInRecent;
+    const aRich = /[A-Z]/.test(a) ? 1 : 0;
+    const bRich = /[A-Z]/.test(b) ? 1 : 0;
+    return bRich - aRich || b.length - a.length;
+  });
+  for (const enTerm of enEntries) {
+    if (topHotwords.length >= 24) break;
+    pushHw(enTerm);
+  }
+
+  return {
+    ...base,
+    zhMap,
+    scrapedZhMap,
+    enMap,
+    customEnMap,
+    recentContext,
+    topHotwords,
+    extractedAt: Date.now(),
+  };
+}
+

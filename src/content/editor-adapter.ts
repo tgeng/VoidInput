@@ -1,3 +1,5 @@
+import { googleDocsAdapter, isGoogleDocsInputElement } from './google-docs-adapter';
+
 export interface TextAndCaret {
   text: string;
   caretOffset: number;
@@ -756,6 +758,9 @@ export class EditorAdapter {
     if (!isElementNode(el)) {
       return false;
     }
+    if (isGoogleDocsInputElement(el)) {
+      return true;
+    }
     const tag = el.tagName.toUpperCase();
     if (tag === 'TEXTAREA') {
       return true;
@@ -774,6 +779,9 @@ export class EditorAdapter {
   }
 
   static isMultiline(el: HTMLElement): boolean {
+    if (isGoogleDocsInputElement(el)) {
+      return true;
+    }
     const tag = el.tagName.toUpperCase();
     if (tag === 'TEXTAREA') {
       return true;
@@ -792,6 +800,9 @@ export class EditorAdapter {
   }
 
   static getHostElement(el: HTMLElement): HTMLElement {
+    if (isGoogleDocsInputElement(el)) {
+      return el;
+    }
     if (isInputOrTextarea(el)) {
       return el;
     }
@@ -799,6 +810,9 @@ export class EditorAdapter {
   }
 
   static getActiveBlock(el: HTMLElement): HTMLElement | null {
+    if (isGoogleDocsInputElement(el)) {
+      return null;
+    }
     if (isInputOrTextarea(el) || !isContentEditableElement(el)) {
       return null;
     }
@@ -823,6 +837,9 @@ export class EditorAdapter {
   static getBlockText(el: HTMLElement, targetBlock?: HTMLElement | null): string | null {
     if (!EditorAdapter.isEditableElement(el)) {
       return null;
+    }
+    if (isGoogleDocsInputElement(el)) {
+      return googleDocsAdapter.getBlockText(el);
     }
     if (isInputOrTextarea(el)) {
       return el.value ?? '';
@@ -850,6 +867,10 @@ export class EditorAdapter {
   static getTextAndCaret(el: HTMLElement): TextAndCaret | null {
     if (!EditorAdapter.isEditableElement(el)) {
       return null;
+    }
+
+    if (isGoogleDocsInputElement(el)) {
+      return googleDocsAdapter.getTextAndCaret(el);
     }
 
     if (isInputOrTextarea(el)) {
@@ -900,6 +921,7 @@ export class EditorAdapter {
   }
 
   static isAsyncFlushPending(el: HTMLElement): boolean {
+    if (isGoogleDocsInputElement(el)) return false;
     const host = isInputOrTextarea(el) ? el : getContentEditableHost(el) ?? el;
     const pendingGen = hostAsyncFlushPending.get(host);
     return pendingGen !== undefined && pendingGen === hostEditGen.get(host);
@@ -912,11 +934,13 @@ export class EditorAdapter {
   }
 
   static isFrameworkMicrotaskPending(el: HTMLElement): boolean {
+    if (isGoogleDocsInputElement(el)) return false;
     const host = isInputOrTextarea(el) ? el : getContentEditableHost(el) ?? el;
     return hostFrameworkMicrotaskPending.has(host);
   }
 
   static restorePendingOutsideSelection(el: HTMLElement): void {
+    if (isGoogleDocsInputElement(el)) return;
     const host = isInputOrTextarea(el) ? el : getContentEditableHost(el) ?? el;
     const restoreFn = hostPendingOutsideRestore.get(host);
     if (restoreFn) {
@@ -933,6 +957,15 @@ export class EditorAdapter {
     targetBlock?: HTMLElement | null,
     onAsyncFlushSettled?: (settledBlock?: HTMLElement) => void
   ): boolean {
+    if (isGoogleDocsInputElement(el)) {
+      return googleDocsAdapter.replaceRange(
+        el,
+        start,
+        end,
+        replacement,
+        newCaretOffset
+      );
+    }
     return EditorAdapter.replaceRangeInternal(
       el,
       start,
@@ -2035,6 +2068,7 @@ export class EditorAdapter {
     if (
       !ranges ||
       ranges.length === 0 ||
+      isGoogleDocsInputElement(el) ||
       isInputOrTextarea(el) ||
       !isContentEditableElement(el)
     ) {

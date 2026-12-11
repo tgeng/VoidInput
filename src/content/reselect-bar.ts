@@ -1,6 +1,10 @@
 import type { ReselectOption } from '../core/decoder';
 import type { DecodedSegment } from '../shared/types';
 import { getCaretClientRect } from './caret-indicator';
+import {
+  getGoogleDocsTopDocument,
+  isGoogleDocsInputElement,
+} from './google-docs-adapter';
 
 export interface ReselectBarOptions {
   /** Number of visible drum rows on each side of the transparent center window (default 2). */
@@ -638,15 +642,26 @@ export class ReselectBar {
 
   private syncTypographyAndTheme(el: Element | null): void {
     if (!this.barEl || !el) return;
-    const win = el.ownerDocument?.defaultView;
-    const cs = win?.getComputedStyle?.(el);
+    const isGdocs = isGoogleDocsInputElement(el);
+    const topDoc = isGdocs ? getGoogleDocsTopDocument(el) ?? el.ownerDocument : el.ownerDocument;
+    const win = topDoc?.defaultView;
+    const styleEl = isGdocs ? topDoc?.body ?? el : el;
+    const cs = win?.getComputedStyle?.(styleEl);
     if (!cs) return;
-    if (cs.fontFamily) this.barEl.style.fontFamily = cs.fontFamily;
-    if (cs.fontSize) this.barEl.style.fontSize = cs.fontSize;
-    const isDark = detectDarkSurfaceFromTextColor(cs.color);
+    if (!isGdocs) {
+      if (cs.fontFamily) this.barEl.style.fontFamily = cs.fontFamily;
+      if (cs.fontSize) this.barEl.style.fontSize = cs.fontSize;
+    } else {
+      this.barEl.style.fontFamily =
+        '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif';
+      this.barEl.style.fontSize = '15px';
+    }
+    const isDark = isGdocs ? false : detectDarkSurfaceFromTextColor(cs.color);
     this.barEl.setAttribute('data-theme', isDark ? 'dark' : 'light');
-    if (cs.color) {
+    if (cs.color && !isGdocs) {
       this.barEl.style.setProperty('--vi-chip-fg', cs.color);
+    } else {
+      this.barEl.style.setProperty('--vi-chip-fg', '#1f2328');
     }
   }
 
@@ -798,7 +813,9 @@ export class ReselectBar {
       return;
     }
 
-    const doc = element.ownerDocument;
+    const doc = isGoogleDocsInputElement(element)
+      ? getGoogleDocsTopDocument(element) ?? element.ownerDocument
+      : element.ownerDocument;
     if (!doc) {
       return;
     }

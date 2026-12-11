@@ -20,7 +20,7 @@ import {
 import { createFallbackLexicon, loadLexiconFromUrl } from '../core/lexicon-loader';
 import { UserLexicon } from '../core/user-lexicon';
 import { isCompleteXiaoheSequence } from '../core/xiaohe';
-import { extractWebpageContext } from '../context/extractor';
+import { extractWebpageContext, mergePlainTextIntoHotwords } from '../context/extractor';
 import {
   AI_SETTLED_CONFIDENCE_THRESHOLD,
   AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD,
@@ -50,11 +50,22 @@ import type {
 } from '../shared/types';
 import { CaretIndicator, getRangeClientRect } from './caret-indicator';
 import { EditorAdapter, isBlockElement, isContentEditableElement } from './editor-adapter';
+import {
+  collectGoogleDocsAccessibilityText,
+  fetchGoogleDocPlainText,
+  findGoogleDocsInputTarget,
+  findGoogleDocsTextEventIframe,
+  googleDocsAdapter,
+  isGoogleDocsInputElement,
+  isGoogleDocsUrl,
+  isSyntheticGoogleDocsEvent,
+} from './google-docs-adapter';
 import { ReselectBar } from './reselect-bar';
 import { AppStateManager, ShiftTapDetector } from './state';
 
 const MAX_HISTORY_CLAUSES_PER_ELEMENT = 300;
 const CONTEXT_REFRESH_COOLDOWN_MS = 4000;
+const GDOCS_EXPORT_COOLDOWN_MS = 30_000;
 const MAX_DEBUG_LOG_EVENTS = 80;
 const ZH_FINAL_BACKSPACE_WINDOW_MS = 1000;
 
@@ -426,6 +437,8 @@ export interface VoidInputControllerOptions {
   learningFlushDelayMs?: number;
   /** Explicit trusted VoidInput UI containers (e.g. virtual touch keyboard) whose focus/pointer events must not dismiss active input */
   uiContainers?: HTMLElement[];
+  /** Optional custom fetch implementation for Google Docs same-origin `/export?format=txt` context fetch */
+  gdocsFetch?: typeof fetch;
 }
 
 function isLetterKey(key: string): boolean {
@@ -676,6 +689,14 @@ export class VoidInputController {
   private readonly debugEvents: string[] = [];
   private mounted = false;
 
+  private readonly gdocsFetch?: typeof fetch;
+  private gdocsIframeEl: HTMLIFrameElement | null = null;
+  private gdocsIframeDoc: Document | null = null;
+  private gdocsObserver: MutationObserver | null = null;
+  private lastGdocsExportFetchAt = 0;
+  private cachedGdocsPlainText = '';
+  private gdocsFetchInFlight = false;
+
   constructor(options: VoidInputControllerOptions = {}) {
     this.doc = options.doc ?? document;
     this.initialSettingsOverride = options.settings;
@@ -683,6 +704,7 @@ export class VoidInputController {
     this.idlePatchWindowMs = options.idlePatchWindowMs ?? 450;
     this.learningFlushDelayMs = options.learningFlushDelayMs ?? 1500;
     this.customTransport = options.rescoreTransport;
+    this.gdocsFetch = options.gdocsFetch;
     if (options.uiContainers) {
       for (const el of options.uiContainers) {
         if (el) {
@@ -818,6 +840,8 @@ export class VoidInputController {
     if (this.editorAdapter.isEditableElement(this.doc.activeElement)) {
       this.handleElementFocused(this.doc.activeElement);
     }
+
+    this.initGoogleDocsBridgeIfNeeded();
   }
 
   destroy(): void {
@@ -826,6 +850,7 @@ export class VoidInputController {
 
     this.flushPendingLearnings(true);
     this.clearTimers();
+    this.detachGoogleDocsIframeBridge();
     this.doc.removeEventListener('focusin', this.onFocusIn, true);
     this.doc.removeEventListener('focusout', this.onFocusOut, true);
     this.doc.removeEventListener('keydown', this.onKeyDown, true);
@@ -843,6 +868,136 @@ export class VoidInputController {
 
     this.caretIndicator.destroy();
     this.reselectBar.destroy();
+  }
+
+  private readonly onGdocsIframeLoad = (): void => {
+    if (!this.mounted) return;
+    this.attachGoogleDocsIframeBridge();
+  };
+
+  private getEffectiveDocUrl(): string {
+    const locHref = this.doc.location?.href || '';
+    const docUrl = this.doc.URL || '';
+    if (isGoogleDocsUrl(locHref)) return locHref;
+    if (isGoogleDocsUrl(docUrl)) return docUrl;
+    return locHref || docUrl;
+  }
+
+  private initGoogleDocsBridgeIfNeeded(): void {
+    const href = this.getEffectiveDocUrl();
+    const existingIframe = findGoogleDocsTextEventIframe(this.doc);
+    if (!isGoogleDocsUrl(href) && !existingIframe) {
+      return;
+    }
+
+    this.attachGoogleDocsIframeBridge();
+
+    const win = this.doc.defaultView;
+    const ObserverCtor = win?.MutationObserver ?? (typeof MutationObserver !== 'undefined' ? MutationObserver : null);
+    if (ObserverCtor && !this.gdocsObserver && (this.doc.body || this.doc.documentElement)) {
+      this.gdocsObserver = new ObserverCtor(() => {
+        if (!this.mounted) return;
+        const iframe = findGoogleDocsTextEventIframe(this.doc);
+        if (iframe && (iframe !== this.gdocsIframeEl || iframe.contentDocument !== this.gdocsIframeDoc)) {
+          this.attachGoogleDocsIframeBridge();
+        }
+      });
+      this.gdocsObserver.observe(this.doc.body ?? this.doc.documentElement, {
+        childList: true,
+        subtree: true,
+      });
+    }
+  }
+
+  private attachGoogleDocsIframeBridge(): void {
+    const iframe = findGoogleDocsTextEventIframe(this.doc);
+    if (!iframe) return;
+
+    if (this.gdocsIframeEl && this.gdocsIframeEl !== iframe) {
+      this.gdocsIframeEl.removeEventListener('load', this.onGdocsIframeLoad);
+    }
+    this.gdocsIframeEl = iframe;
+    iframe.removeEventListener('load', this.onGdocsIframeLoad);
+    iframe.addEventListener('load', this.onGdocsIframeLoad);
+
+    let iframeDoc: Document | null = null;
+    try {
+      iframeDoc = iframe.contentDocument;
+    } catch {
+      iframeDoc = null;
+    }
+    if (!iframeDoc || iframeDoc === this.gdocsIframeDoc) {
+      return;
+    }
+
+    if (this.gdocsIframeDoc) {
+      this.gdocsIframeDoc.removeEventListener('focusin', this.onFocusIn, true);
+      this.gdocsIframeDoc.removeEventListener('focusout', this.onFocusOut, true);
+      this.gdocsIframeDoc.removeEventListener('keydown', this.onKeyDown, true);
+      this.gdocsIframeDoc.removeEventListener('keyup', this.onKeyUp, true);
+    }
+
+    this.gdocsIframeDoc = iframeDoc;
+    const target = findGoogleDocsInputTarget(this.doc);
+
+    iframeDoc.addEventListener('focusin', this.onFocusIn, true);
+    iframeDoc.addEventListener('focusout', this.onFocusOut, true);
+    iframeDoc.addEventListener('keydown', this.onKeyDown, true);
+    iframeDoc.addEventListener('keyup', this.onKeyUp, true);
+
+    if (
+      target &&
+      (iframeDoc.activeElement === target ||
+        (iframeDoc.activeElement && target.contains(iframeDoc.activeElement)) ||
+        this.doc.activeElement === iframe)
+    ) {
+      this.handleElementFocused(target);
+    }
+  }
+
+  private detachGoogleDocsIframeBridge(): void {
+    if (this.gdocsObserver) {
+      this.gdocsObserver.disconnect();
+      this.gdocsObserver = null;
+    }
+    if (this.gdocsIframeEl) {
+      this.gdocsIframeEl.removeEventListener('load', this.onGdocsIframeLoad);
+      this.gdocsIframeEl = null;
+    }
+    if (this.gdocsIframeDoc) {
+      this.gdocsIframeDoc.removeEventListener('focusin', this.onFocusIn, true);
+      this.gdocsIframeDoc.removeEventListener('focusout', this.onFocusOut, true);
+      this.gdocsIframeDoc.removeEventListener('keydown', this.onKeyDown, true);
+      this.gdocsIframeDoc.removeEventListener('keyup', this.onKeyUp, true);
+      this.gdocsIframeDoc = null;
+    }
+  }
+
+  private invalidateGoogleDocsShadowClauses(target: HTMLElement): void {
+    if (this.activeClause?.element === target) {
+      this.activeClause = null;
+      this.activeClauseJustTyped = false;
+    }
+    const history = this.clauseHistory.get(target);
+    if (history) {
+      for (const c of history) {
+        this.pendingPatches.delete(c);
+      }
+      this.clauseHistory.delete(target);
+    }
+  }
+
+  private syncGoogleDocsNativeKey(target: HTMLElement, e: KeyboardEvent): void {
+    if (!isGoogleDocsInputElement(target)) return;
+    const kept = googleDocsAdapter.handleNativeKey(
+      target,
+      e.key,
+      e.metaKey || e.ctrlKey || e.altKey,
+      e.shiftKey
+    );
+    if (!kept) {
+      this.invalidateGoogleDocsShadowClauses(target);
+    }
   }
 
   registerUiContainer(el: HTMLElement | null | undefined): void {
@@ -995,9 +1150,72 @@ export class VoidInputController {
         this.settings.customHotwords,
         this.decoder.getEnglishLexicon()
       );
+      const currentUrl = this.getEffectiveDocUrl();
+      const activeGdocsEl =
+        target && isGoogleDocsInputElement(target)
+          ? (target as HTMLElement)
+          : this.activeElement && isGoogleDocsInputElement(this.activeElement)
+            ? this.activeElement
+            : null;
+      const isGdocs =
+        isGoogleDocsUrl(currentUrl) ||
+        Boolean(activeGdocsEl) ||
+        Boolean(findGoogleDocsTextEventIframe(this.doc));
+
+      if (isGdocs) {
+        const a11yText = collectGoogleDocsAccessibilityText(this.doc);
+        const sessionHistory = activeGdocsEl
+          ? googleDocsAdapter.getSessionHistory(activeGdocsEl)
+          : '';
+        const combined = [this.cachedGdocsPlainText, a11yText, sessionHistory]
+          .filter(Boolean)
+          .join('\n');
+        if (combined) {
+          this.hotwords = mergePlainTextIntoHotwords(
+            this.hotwords,
+            combined,
+            this.settings.customHotwords,
+            this.decoder.getEnglishLexicon()
+          );
+        }
+        if (
+          isGoogleDocsUrl(currentUrl) &&
+          !this.gdocsFetchInFlight &&
+          Date.now() - this.lastGdocsExportFetchAt >= GDOCS_EXPORT_COOLDOWN_MS
+        ) {
+          this.gdocsFetchInFlight = true;
+          this.lastGdocsExportFetchAt = Date.now();
+          void fetchGoogleDocPlainText(currentUrl, this.gdocsFetch)
+            .then((exported) => {
+              if (!this.mounted || !exported) return;
+              this.cachedGdocsPlainText = exported;
+              const liveHistory =
+                this.activeElement && isGoogleDocsInputElement(this.activeElement)
+                  ? googleDocsAdapter.getSessionHistory(this.activeElement)
+                  : '';
+              const nextCombined = [exported, collectGoogleDocsAccessibilityText(this.doc), liveHistory]
+                .filter(Boolean)
+                .join('\n');
+              this.hotwords = mergePlainTextIntoHotwords(
+                this.hotwords,
+                nextCombined,
+                this.settings.customHotwords,
+                this.decoder.getEnglishLexicon()
+              );
+              this.decoder.setHotwords(this.hotwords);
+            })
+            .catch(() => {
+              // Ignore blocked/offline export gracefully; fallback context stays active
+            })
+            .finally(() => {
+              this.gdocsFetchInFlight = false;
+            });
+        }
+      }
+
       this.decoder.setHotwords(this.hotwords);
       this.lastContextRefreshAt = Date.now();
-      this.lastContextUrl = this.doc.location?.href || this.doc.URL || '';
+      this.lastContextUrl = currentUrl;
     } catch {
       // Ignore context extraction errors in partial DOMs
     }
@@ -1508,6 +1726,13 @@ export class VoidInputController {
     if (this.previewSession) {
       this.confirmPreviewSession();
     }
+    if (this.activeElement && isGoogleDocsInputElement(this.activeElement)) {
+      if (this.activeClause) {
+        this.commitActiveClause();
+      }
+      googleDocsAdapter.resetShadowState(this.activeElement, true);
+      this.invalidateGoogleDocsShadowClauses(this.activeElement);
+    }
   }
 
   private readonly onMouseDown = (e: MouseEvent): void => {
@@ -1700,6 +1925,9 @@ export class VoidInputController {
   };
 
   private readonly onKeyUp = (e: KeyboardEvent): void => {
+    if (isSyntheticGoogleDocsEvent(e)) {
+      return;
+    }
     this.reselectShiftDetector.handleKeyUp(e);
     this.shiftDetector.handleKeyUp(e);
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
@@ -1717,6 +1945,9 @@ export class VoidInputController {
   };
 
   private readonly onKeyDown = (e: KeyboardEvent): void => {
+    if (isSyntheticGoogleDocsEvent(e)) {
+      return;
+    }
     // Never fight an active native OS IME composition (e.g. if user forgot to switch OS keyboard to ABC)
     if (e.isComposing || e.keyCode === 229) {
       return;
@@ -1782,6 +2013,16 @@ export class VoidInputController {
     // Respect L1/L2/L3 activation mode (inactive or bypassed password/code field passes straight through!)
     const mode = this.stateManager.getEffectiveMode(target);
     if (mode !== 'active') {
+      if (
+        isGoogleDocsInputElement(target) &&
+        e.key !== 'Control' &&
+        e.key !== 'Meta' &&
+        e.key !== 'Alt' &&
+        e.key !== 'Shift'
+      ) {
+        googleDocsAdapter.resetShadowState(target, true);
+        this.invalidateGoogleDocsShadowClauses(target);
+      }
       return;
     }
 
@@ -1805,6 +2046,7 @@ export class VoidInputController {
       if (this.activeClause) {
         this.commitActiveClause();
       }
+      this.syncGoogleDocsNativeKey(target, e);
       return;
     }
 
@@ -1859,6 +2101,7 @@ export class VoidInputController {
         this.flushGhostKeyToClause();
       }
       this.activeClauseJustTyped = false;
+      this.syncGoogleDocsNativeKey(target, e);
       return;
     }
 
@@ -1877,6 +2120,7 @@ export class VoidInputController {
       }
       this.activeClauseJustTyped = false;
       this.applyPendingPatchesIfAny(true);
+      this.syncGoogleDocsNativeKey(target, e);
       return;
     }
 
@@ -1902,6 +2146,7 @@ export class VoidInputController {
       }
       this.activeClauseJustTyped = false;
       this.applyPendingPatchesIfAny(true);
+      this.syncGoogleDocsNativeKey(target, e);
       return;
     }
 
@@ -1918,6 +2163,7 @@ export class VoidInputController {
         this.flushGhostKeyToClause();
       }
       this.activeClauseJustTyped = false;
+      this.syncGoogleDocsNativeKey(target, e);
       return;
     }
 
@@ -1955,6 +2201,7 @@ export class VoidInputController {
         this.commitActiveClause();
       }
       this.flushPendingLearnings();
+      this.syncGoogleDocsNativeKey(target, e);
       return;
     }
 
@@ -1974,6 +2221,8 @@ export class VoidInputController {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation?.();
+      } else {
+        this.syncGoogleDocsNativeKey(target, e);
       }
       return;
     }
@@ -1988,6 +2237,7 @@ export class VoidInputController {
       if (this.activeClause) {
         this.commitActiveClause();
       }
+      this.syncGoogleDocsNativeKey(target, e);
       return;
     }
 
@@ -2011,6 +2261,7 @@ export class VoidInputController {
         return;
       }
       this.lastZhSyllableLandedAt = 0;
+      this.syncGoogleDocsNativeKey(target, e);
       return;
     }
 
@@ -2034,6 +2285,7 @@ export class VoidInputController {
         const keepSpace = e.key === '(' || e.key === '<';
         this.commitActiveClause(keepSpace);
       }
+      this.syncGoogleDocsNativeKey(target, e);
       return;
     }
 
@@ -2062,6 +2314,7 @@ export class VoidInputController {
         }
         this.commitActiveClause(true);
       }
+      this.syncGoogleDocsNativeKey(target, e);
     }
   };
 
@@ -3320,6 +3573,9 @@ export class VoidInputController {
     const committed = this.activeClause;
     const wasAsyncPending = this.editorAdapter.isAsyncFlushPending(committed.element);
     const host = committed.element;
+    if (isGoogleDocsInputElement(host)) {
+      googleDocsAdapter.commitComposition(host);
+    }
     const prevBlockIndex =
       committed.blockElement &&
       committed.blockElement !== host &&
@@ -5306,6 +5562,10 @@ export class VoidInputController {
         this.activeClause = null;
         this.activeClauseJustTyped = false;
         this.pendingEnglishSwitch = null;
+      }
+
+      if (isGoogleDocsInputElement(session.clause.element)) {
+        googleDocsAdapter.commitComposition(session.clause.element);
       }
 
       this.lastConfirmAt = Date.now();

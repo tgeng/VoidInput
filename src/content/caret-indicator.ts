@@ -3,6 +3,12 @@ import {
   isContentEditableElement,
   resolveContentEditableDomRange,
 } from './editor-adapter';
+import {
+  getGoogleDocsCaretRect,
+  getGoogleDocsRangeRect,
+  getGoogleDocsTopDocument,
+  isGoogleDocsInputElement,
+} from './google-docs-adapter';
 
 export type CaretIndicatorPhase = 'hidden' | 'pulse' | 'dot' | 'caret-tinted';
 
@@ -122,6 +128,10 @@ function getElementPaddedRect(el: Element): DOMRect {
 export function getCaretClientRect(el: Element): DOMRect | null {
   if (!el || !el.ownerDocument) {
     return null;
+  }
+
+  if (isGoogleDocsInputElement(el)) {
+    return getGoogleDocsCaretRect(el);
   }
 
   const doc = el.ownerDocument;
@@ -331,6 +341,9 @@ export function getRangeClientRect(
 ): DOMRect | null {
   if (!el || !el.ownerDocument) {
     return null;
+  }
+  if (isGoogleDocsInputElement(el)) {
+    return getGoogleDocsRangeRect(el, startOffset, endOffset);
   }
   const doc = el.ownerDocument;
   const win = doc.defaultView;
@@ -743,13 +756,21 @@ export class CaretIndicator {
     htmlEl.style.setProperty('caret-color', this.accentColor, 'important');
   }
 
+  private getOverlayDocument(el: Element): Document | null {
+    return isGoogleDocsInputElement(el)
+      ? getGoogleDocsTopDocument(el) ?? el.ownerDocument
+      : el.ownerDocument;
+  }
+
   private positionIndicators(el: Element): void {
     const rect = getCaretClientRect(el);
     if (!rect) {
       return;
     }
 
-    const win = el.ownerDocument?.defaultView;
+    const isGdocs = isGoogleDocsInputElement(el);
+    const overlayDoc = this.getOverlayDocument(el);
+    const win = overlayDoc?.defaultView;
     const vw = win?.innerWidth || 1024;
     const vh = win?.innerHeight || 768;
 
@@ -775,26 +796,36 @@ export class CaretIndicator {
     }
 
     if (this.ghostEl && this.ghostText) {
-      let styleTarget: Element = el;
-      if (el instanceof HTMLElement && el.isContentEditable) {
-        const sel = win?.getSelection?.();
-        const anchorNode = sel?.anchorNode;
-        const anchorEl =
-          anchorNode && anchorNode.nodeType === 1
-            ? (anchorNode as Element)
-            : anchorNode?.parentElement ?? null;
-        if (anchorEl && el.contains(anchorEl)) {
-          styleTarget = anchorEl;
+      if (isGdocs) {
+        this.ghostEl.style.fontFamily =
+          '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+        this.ghostEl.style.fontSize = `${Math.max(12, Math.min(24, Math.round(rect.height * 0.78)))}px`;
+        this.ghostEl.style.fontWeight = '400';
+        this.ghostEl.style.lineHeight = '1.2';
+        this.ghostEl.style.letterSpacing = 'normal';
+        this.ghostEl.style.color = '#1f2328';
+      } else {
+        let styleTarget: Element = el;
+        if (el instanceof HTMLElement && el.isContentEditable) {
+          const sel = win?.getSelection?.();
+          const anchorNode = sel?.anchorNode;
+          const anchorEl =
+            anchorNode && anchorNode.nodeType === 1
+              ? (anchorNode as Element)
+              : anchorNode?.parentElement ?? null;
+          if (anchorEl && el.contains(anchorEl)) {
+            styleTarget = anchorEl;
+          }
         }
-      }
-      const cs = win?.getComputedStyle?.(styleTarget);
-      if (cs) {
-        this.ghostEl.style.fontFamily = cs.fontFamily || 'inherit';
-        this.ghostEl.style.fontSize = cs.fontSize || '14px';
-        this.ghostEl.style.fontWeight = cs.fontWeight || '400';
-        this.ghostEl.style.lineHeight = cs.lineHeight || '1.2';
-        this.ghostEl.style.letterSpacing = cs.letterSpacing || 'normal';
-        this.ghostEl.style.color = cs.color || 'inherit';
+        const cs = win?.getComputedStyle?.(styleTarget);
+        if (cs) {
+          this.ghostEl.style.fontFamily = cs.fontFamily || 'inherit';
+          this.ghostEl.style.fontSize = cs.fontSize || '14px';
+          this.ghostEl.style.fontWeight = cs.fontWeight || '400';
+          this.ghostEl.style.lineHeight = cs.lineHeight || '1.2';
+          this.ghostEl.style.letterSpacing = cs.letterSpacing || 'normal';
+          this.ghostEl.style.color = cs.color || 'inherit';
+        }
       }
       const ghostLeft = Math.max(2, Math.min(rect.left + 1, vw - 24));
       const ghostHeight = this.ghostEl.getBoundingClientRect?.().height || rect.height;
@@ -818,7 +849,7 @@ export class CaretIndicator {
     mode: ActivationMode,
     style: CaretIndicatorStyle = 'pill-dot'
   ): void {
-    const doc = el.ownerDocument;
+    const doc = this.getOverlayDocument(el);
     if (!doc) {
       return;
     }
@@ -901,7 +932,7 @@ export class CaretIndicator {
       this.hideGhostKey();
       return;
     }
-    const doc = el.ownerDocument;
+    const doc = this.getOverlayDocument(el);
     if (!doc) {
       return;
     }

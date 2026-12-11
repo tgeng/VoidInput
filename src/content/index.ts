@@ -1,4 +1,5 @@
 import { VoidInputController } from './controller';
+import { isInsideGoogleDocsEventIframe } from './google-docs-adapter';
 
 declare global {
   interface Window {
@@ -7,7 +8,11 @@ declare global {
 }
 
 function bootstrap(): void {
-  if (typeof window === 'undefined' || window.__VOIDINPUT_CONTROLLER__) {
+  if (
+    typeof window === 'undefined' ||
+    window.__VOIDINPUT_CONTROLLER__ ||
+    isInsideGoogleDocsEventIframe(window)
+  ) {
     return;
   }
 
