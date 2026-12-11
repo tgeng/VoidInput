@@ -36,6 +36,34 @@ export const CHINESE_PUNCTUATION_MAP: Record<string, string> = {
   '\\': '、',
 };
 
+export const ZH_TO_ASCII_PUNCTUATION_MAP: Record<string, string> = Object.fromEntries(
+  Object.entries(CHINESE_PUNCTUATION_MAP).map(([ascii, zh]) => [zh, ascii])
+);
+
+/**
+ * Common file extensions and TLDs immediately glued after `.` (strictly excluding `de`, `me`
+ * which frequently begin Chinese words `的`/`么`). Used for dynamic glued `.` reversal & decoding.
+ */
+export const ASCII_DOT_SUFFIXES: ReadonlySet<string> = new Set([
+  'py', 'ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'mts', 'cts',
+  'json', 'jsonl', 'md', 'mdx', 'rs', 'sh', 'bash', 'zsh',
+  'cpp', 'cc', 'hpp', 'cs', 'kt', 'rb', 'php', 'vue',
+  'css', 'scss', 'html', 'htm', 'xml', 'yaml', 'yml', 'toml',
+  'ini', 'cfg', 'conf', 'env', 'sql', 'csv', 'txt', 'log',
+  'pb', 'proto', 'wasm', 'lock', 'go', 'java',
+  'png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'pdf', 'zip', 'tar', 'gz',
+  'com', 'org', 'net', 'io', 'dev', 'app', 'edu', 'gov',
+]);
+
+/**
+ * Extensions / TLDs recognized at the tail of an existing dotted filename/domain
+ * (e.g. `src/core/decoder.ts.` -> sentence-final period converts to `。`).
+ */
+export const KNOWN_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
+  ...ASCII_DOT_SUFFIXES,
+  'c', 'h', 'hh', 'cxx', 'hxx', 'swift', 'scala', 'r', 'lua', 'pl',
+]);
+
 /**
  * Known high-collision bilingual homographs between English words and Xiaohe Shuangpin codes.
  * Layer 1 marks these uncertain so Layer 2 (context/SLM) resolves them bidirectionally.

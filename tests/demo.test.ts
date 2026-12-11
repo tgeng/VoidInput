@@ -1154,6 +1154,16 @@ describe('TouchKeyboard Xiaohe mapping, synthetic dispatch, and notCanceled fall
       };
     }) as unknown as typeof fetch;
 
+    const capturedReselectShadows: ShadowRoot[] = [];
+    const origAttachShadow = HTMLElement.prototype.attachShadow;
+    HTMLElement.prototype.attachShadow = function (init: ShadowRootInit): ShadowRoot {
+      const root = origAttachShadow.call(this, init);
+      if ((this as HTMLElement).getAttribute?.('data-voidinput-ui') === 'reselect-bar') {
+        capturedReselectShadows.push(root);
+      }
+      return root;
+    };
+
     try {
       const zeroNetProbe = await probeChromeBuiltinAvailability();
       expect(zeroNetProbe.available).toBe(false);
@@ -1220,8 +1230,36 @@ describe('TouchKeyboard Xiaohe mapping, synthetic dispatch, and notCanceled fall
       await new Promise((r) => setTimeout(r, 20));
       expect(fetchCalls).toEqual(['./data/lexicon.json', 'http://127.0.0.1:8765/health']);
 
+      // Finding 4: clicking triggerReselectBtn while caret is on an uncertain word opens ReselectBar ONCE
+      // and does NOT immediately close/reopen via mouse popup trigger
+      textarea.value = '';
+      textarea.setSelectionRange(0, 0);
+      textarea.focus();
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      for (const ch of 'ui') {
+        textarea.dispatchEvent(new KeyboardEvent('keydown', { key: ch, bubbles: true, cancelable: true }));
+        textarea.dispatchEvent(new KeyboardEvent('keyup', { key: ch, bubbles: true, cancelable: true }));
+      }
+      expect(textarea.value).toBe('是');
+      const getBarVisible = () =>
+        capturedReselectShadows[capturedReselectShadows.length - 1]
+          ?.querySelector('.vi-bar')
+          ?.getAttribute('data-visible');
+      const triggerBtn = document.getElementById('triggerReselectBtn') as HTMLButtonElement;
+      triggerBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+      triggerBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
+      expect(getBarVisible()).not.toBe('true');
+      triggerBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      expect(getBarVisible()).toBe('true');
+
+      // Pressing Escape cancels/closes it cleanly
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      textarea.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true, cancelable: true }));
+      expect(getBarVisible()).toBe('false');
+
       window.dispatchEvent(new Event('pagehide'));
     } finally {
+      HTMLElement.prototype.attachShadow = origAttachShadow;
       globalThis.fetch = origFetch;
       if (origChrome !== undefined) {
         (globalThis as { chrome?: unknown }).chrome = origChrome;

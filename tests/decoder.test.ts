@@ -1777,9 +1777,21 @@ describe('Batch 3 (v0.3.4): 2-Letter Scraped Hotword Protection & Stateless DOM 
     expect(codeSynth!.renderedText).toBe('code');
     expect(codeSynth!.segments[0].alternatives).toContain('错的');
 
-    // 6. Non-word positions return null
+    // 6. Whitespace positions return null; punctuation positions synthesize Mode P slot ('，' <-> ',')
     expect(localDecoder.synthesizeClauseFromDom('   ', 2)).toBeNull();
-    expect(localDecoder.synthesizeClauseFromDom('你好，', 3)).toBeNull();
+    const punctSynth = localDecoder.synthesizeClauseFromDom('你好，', 3);
+    expect(punctSynth).not.toBeNull();
+    expect(punctSynth!.renderedText).toBe('，');
+    expect(punctSynth!.segments[0].lang).toBe('punct');
+    const modePSlot = localDecoder.getSlotMachineCandidatesForClause(
+      punctSynth!.segments,
+      0,
+      1,
+      undefined,
+      { preferRight: false }
+    );
+    expect(modePSlot.options.map((o) => o.text)).toEqual([',', '，']);
+    expect(modePSlot.centerIndex).toBe(1);
 
     // 7. Look-Right-First targeting in synthesizeClauseFromDom and getSlotMachineCandidatesForClause
     // '粘贴的|汉子' (offset 3) -> selects '汉' (right!); '粘贴的汉子|' (offset 5) -> selects '子' (left fallback!)

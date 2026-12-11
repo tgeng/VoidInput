@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import lexiconJson from '../src/data/lexicon.generated.json';
+import { buildOpenJevRequest } from '../src/ai/openjev';
 import { VoidInputController } from '../src/content/controller';
 import { EditorAdapter } from '../src/content/editor-adapter';
 import { ReselectBar } from '../src/content/reselect-bar';
@@ -159,10 +160,18 @@ describe('VoidInputController end-to-end integration', () => {
 
     const initialAreaVal = area.value;
 
-    // Moving caret horizontally into the uncertain 'name' token auto-opens vertical candidate drum
+    // Feature 3: Moving caret horizontally via ArrowLeft onto uncertain 'name' must NOT auto-open candidate drum
     area.setSelectionRange(1, 1);
     fireKey(area, 'ArrowLeft');
     document.dispatchEvent(new Event('selectionchange'));
+    expect(controller.getReselectBar().isVisible()).toBe(false);
+
+    // Feature 3: Clicking with the mouse on uncertain 'name' DOES open candidate drum centered on #1
+    area.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+    area.setSelectionRange(1, 1);
+    document.dispatchEvent(new Event('selectionchange'));
+    area.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
+    area.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
     expect(controller.getReselectBar().isVisible()).toBe(true);
     expect(controller.getReselectBar().getState().layout).toBe('vertical');
 
@@ -179,12 +188,10 @@ describe('VoidInputController end-to-end integration', () => {
     expect(area.value).toBe(initialAreaVal);
     expect(controller.getReselectBar().isVisible()).toBe(false);
 
-    // Re-open with single Shift tap (default), preview with ArrowDown, then move caret away with ArrowRight -> auto-confirms & locks!
+    // Re-open with single Shift tap (auto-selects 2nd candidate), step with ArrowDown, then ArrowRight -> auto-confirms & locks!
     area.setSelectionRange(1, 1);
     fireKey(area, 'Shift');
     expect(controller.getReselectBar().isVisible()).toBe(true);
-
-    fireKey(area, 'ArrowDown');
     const confirmedVal = area.value;
     expect(confirmedVal).not.toBe(initialAreaVal);
 
@@ -336,14 +343,15 @@ describe('VoidInputController end-to-end integration', () => {
     expect(bar.isVisible()).toBe(true);
 
     const state = bar.getState();
-    // Upper wing has English/raw options (ui/UI) above the center slot
+    // Upper wing has English/raw options (ui/UI) above the center slot; Shift auto-selects #2 candidate (enCount + 1)
     expect(state.enCount).toBeGreaterThan(0);
-    expect(state.selectedIndex).toBe(state.enCount);
+    expect(state.selectedIndex).toBe(state.enCount + 1);
     // Lower wing has ALL Chinese characters without the old 14/24 truncation cap!
     expect(state.zhCount).toBeGreaterThan(20);
     expect(state.candidates.length).toBeGreaterThan(25);
 
-    // Pressing ↑ moves into Upper Wing (English / raw)
+    // Pressing ↑ twice moves back to center, then into Upper Wing (English / raw)
+    fireKey(input, 'ArrowUp');
     fireKey(input, 'ArrowUp');
     document.dispatchEvent(new Event('selectionchange')); // Chrome async echo must NOT close menu!
     expect(bar.isVisible()).toBe(true);
@@ -451,15 +459,12 @@ describe('VoidInputController end-to-end integration', () => {
     clause.renderedLength = 2;
     input.value = '泰达';
 
-    // Case 1: Caret at |泰达 (offset 0, Look-Right-First) -> Shift opens single-char drum for 泰; ↓ picks 太 -> dynamically turns 泰达 into 太大!
+    // Case 1: Caret at |泰达 (offset 0, Look-Right-First) -> Alt+Space centers on 泰, Shift auto-picks #2 (太) -> dynamically turns 泰达 into 太大!
     input.setSelectionRange(0, 0);
     fireKey(input, 'Shift');
     const bar = controller.getReselectBar();
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().targetMode).toBe('char');
-    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('泰');
-
-    fireKey(input, 'ArrowDown');
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('太');
     expect(input.value).toBe('太大');
     expect(input.selectionStart).toBe(0); // Look-Right-First keeps caret at LEFT of 太 (|太大)!
@@ -469,13 +474,10 @@ describe('VoidInputController end-to-end integration', () => {
     expect(input.value).toBe('泰达');
     expect(input.selectionStart).toBe(0);
 
-    // Case 2: Caret at 泰|达 (offset 1, Look-Right-First) -> Shift opens single-char drum for 达; ↓ picks 大 -> dynamically turns 泰达 into 太大!
+    // Case 2: Caret at 泰|达 (offset 1, Look-Right-First) -> Shift auto-picks #2 (大) -> dynamically turns 泰达 into 太大!
     input.setSelectionRange(1, 1);
     fireKey(input, 'Shift');
     expect(bar.isVisible()).toBe(true);
-    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('达');
-
-    fireKey(input, 'ArrowDown');
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('大');
     expect(input.value).toBe('太大');
     expect(input.selectionStart).toBe(1); // Caret stays at LEFT of 大 (太|大)!
@@ -483,13 +485,10 @@ describe('VoidInputController end-to-end integration', () => {
     expect(input.value).toBe('泰达');
     expect(input.selectionStart).toBe(1);
 
-    // Case 3: Caret at 泰达| (offset 2, end-of-text left fallback) -> Shift opens single-char drum for 达; ↓ picks 大 -> dynamically turns 泰达 into 太大!
+    // Case 3: Caret at 泰达| (offset 2, end-of-text left fallback) -> Shift auto-picks #2 (大) -> dynamically turns 泰达 into 太大!
     input.setSelectionRange(2, 2);
     fireKey(input, 'Shift');
     expect(bar.isVisible()).toBe(true);
-    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('达');
-
-    fireKey(input, 'ArrowDown');
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('大');
     expect(input.value).toBe('太大');
     expect(input.selectionStart).toBe(2);
@@ -725,7 +724,7 @@ describe('VoidInputController end-to-end integration', () => {
     // Even though "太大" is a much higher-frequency phrase than "太打", index 3 MUST remain
     // strictly pinned to "打" and NEVER flip back to "大"!
     input.setSelectionRange(2, 2);
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     let pickedTai = false;
     for (let step = 0; step < 30; step++) {
@@ -743,7 +742,7 @@ describe('VoidInputController end-to-end integration', () => {
     // 3. Now move caret even EARLIER to the 2nd char (index 1, "们": 我|们太打) and manually pick "门":
     // BOTH previously pinned chars ("太" at index 2 and "打" at index 3) MUST remain 100% frozen!
     input.setSelectionRange(1, 1);
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     let pickedMen = false;
     for (let step = 0; step < 30; step++) {
@@ -842,8 +841,8 @@ describe('VoidInputController end-to-end integration', () => {
 
     // Edit #1: Tap Shift on "们" -> pick "门" ("我门"), confirm
     fireKey(input, 'Shift');
-    let pickedFirst = false;
-    for (let step = 0; step < 10; step++) {
+    let pickedFirst = input.value === '我门';
+    for (let step = 0; !pickedFirst && step < 10; step++) {
       fireKey(input, 'ArrowDown');
       if (input.value === '我门') {
         pickedFirst = true;
@@ -860,8 +859,8 @@ describe('VoidInputController end-to-end integration', () => {
 
     // Edit #2: User changes mind on the SAME word -> tap Shift on "门" and pick "闷" ("我闷")
     fireKey(input, 'Shift');
-    let pickedSecond = false;
-    for (let step = 0; step < 12; step++) {
+    let pickedSecond = input.value === '我闷';
+    for (let step = 0; !pickedSecond && step < 12; step++) {
       fireKey(input, 'ArrowDown');
       if (input.value === '我闷') {
         pickedSecond = true;
@@ -897,8 +896,8 @@ describe('VoidInputController end-to-end integration', () => {
 
     // User notices it's wrong, taps Shift on "平" and fixes it back to "屏" ("上屏")
     fireKey(input, 'Shift');
-    let fixedBack = false;
-    for (let step = 0; step < 15; step++) {
+    let fixedBack = input.value === '上屏';
+    for (let step = 0; !fixedBack && step < 15; step++) {
       fireKey(input, 'ArrowDown');
       if (input.value === '上屏') {
         fixedBack = true;
@@ -1264,7 +1263,7 @@ describe('VoidInputController end-to-end integration', () => {
 
     typeString(richEd, 'ui');
     expect(richEd.textContent).toBe('是');
-    fireKey(richEd, 'Shift');
+    fireKey(richEd, ' ', { altKey: true, code: 'Space' });
     const bar = controller.getReselectBar();
     expect(bar.isVisible()).toBe(true);
     const nextCandidate = bar.getState().candidates[bar.getState().selectedIndex + 1];
@@ -1474,16 +1473,15 @@ describe('VoidInputController end-to-end integration', () => {
     input.focus();
     input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
 
-    // 1. "vege da for example." -> "这个 大 for example." with '大' cleanly reselectable
+    // 1. "vege da for example." -> trailing period converts to "。" in Chinese sentence context with '大' cleanly reselectable
     typeString(input, 'vege');
     fireKey(input, ' ');
     typeString(input, 'da');
     fireKey(input, ' ');
     typeString(input, 'for example');
     const dotEv = fireKey(input, '.');
-    expect(dotEv.defaultPrevented).toBe(false);
-    input.value += '.';
-    expect(input.value).toBe('这个 大 for example.');
+    expect(dotEv.defaultPrevented).toBe(true);
+    expect(input.value).toBe('这个 大 for example。');
 
     const daEnd = input.value.indexOf('大') + 1;
     input.setSelectionRange(daEnd, daEnd);
@@ -1500,8 +1498,7 @@ describe('VoidInputController end-to-end integration', () => {
     fireKey(area, 'R', { shiftKey: true });
     typeString(area, 'eact');
     fireKey(area, '.');
-    area.value += '.';
-    expect(area.value).toBe('我 React.');
+    expect(area.value).toBe('我 React。');
 
     // Simulate user prepending 120 chars AND replacing trailing "React." with "Vue!"
     area.value = `${'x'.repeat(120)}我 Vue!`;
@@ -1607,8 +1604,7 @@ describe('VoidInputController end-to-end integration', () => {
     const barOpts = controller.getReselectBar().getState().candidates;
     expect(barOpts).toContain('fgeng');
 
-    // ArrowUp selects whole-token 'fgeng', Enter confirms and learns into UserLexicon
-    fireKey(input, 'ArrowUp');
+    // Single Shift tap already auto-selects whole-token 'fgeng'; Enter confirms and learns into UserLexicon
     expect(input.value).toBe('fgeng');
     fireKey(input, 'Enter');
 
@@ -1781,8 +1777,8 @@ describe('VoidInputController end-to-end integration', () => {
       setCaretInP(4);
       fireKey(richEd, 'Shift');
       expect(controller.getReselectBar().isVisible()).toBe(true);
-      let pickedCuoDe = false;
-      for (let i = 0; i < 10; i++) {
+      let pickedCuoDe = richEd.querySelector('p')!.textContent === '错的 有 bug';
+      for (let i = 0; !pickedCuoDe && i < 10; i++) {
         fireKey(richEd, 'ArrowDown');
         if (richEd.querySelector('p')!.textContent === '错的 有 bug') {
           pickedCuoDe = true;
@@ -1826,7 +1822,7 @@ describe('VoidInputController end-to-end integration', () => {
     }) as unknown as typeof document.execCommand;
 
     try {
-      fireKey(richEd, 'Shift');
+      fireKey(richEd, ' ', { altKey: true, code: 'Space' });
       expect(controller.getReselectBar().isVisible()).toBe(true);
       fireKey(richEd, 'ArrowDown');
       // DOM was mutated to '我们错' (mismatched), so replaceRange returned false:
@@ -1985,7 +1981,7 @@ describe('VoidInputController end-to-end integration', () => {
       fireKey(ce, 'Enter');
       typeString(ce, 'womf');
       expect(ce.querySelector('p')!.textContent).toBe('我们');
-      fireKey(ce, 'Shift');
+      fireKey(ce, ' ', { altKey: true, code: 'Space' });
       expect(controller.getReselectBar().isVisible()).toBe(true);
 
       // Simulate external DOM prefix insertion ("前缀：") before pressing ArrowDown -> anchor shifts 0 -> 3!
@@ -2128,7 +2124,7 @@ describe('VoidInputController end-to-end integration', () => {
     input.value = '你好';
     input.setSelectionRange(2, 2);
 
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(controller.getReselectBar().isVisible()).toBe(true);
     expect(clause2.segments.map((s) => ({ id: s.id, text: s.text }))).toEqual([
       { id: 'seg-0', text: '你好' },
@@ -2384,18 +2380,18 @@ describe('VoidInputController end-to-end integration', () => {
       typeString(input, 'womfysreact');
       expect(input.value).toBe('我们用 React');
 
-      // Caret on "React": Shift + 1 ArrowUp toggles "React" -> "react", NEVER wipes to "womfysreact"
+      // Caret on "React": Shift 1-tap flips "React" -> "react" immediately, NEVER wipes to "womfysreact"
       fireKey(input, 'Shift');
       expect(controller.getReselectBar().isVisible()).toBe(true);
-      fireKey(input, 'ArrowUp');
       expect(input.value).toBe('我们用 react');
       fireKey(input, 'Escape');
       expect(input.value).toBe('我们用 React');
 
-      // Caret on "我们" (我|们用 React): Shift + 1 ArrowUp offers "womf", NEVER wipes to "womfysreact"
+      // Caret on "我们" (我|们用 React): Alt+Space + 1 ArrowUp (or Shift + 2 ArrowUp) offers "womf", NEVER wipes to "womfysreact"
       input.setSelectionRange(1, 1);
       fireKey(input, 'Shift');
       expect(controller.getReselectBar().isVisible()).toBe(true);
+      fireKey(input, 'ArrowUp');
       fireKey(input, 'ArrowUp');
       expect(input.value).not.toBe('womfysreact');
       expect(input.value).toContain('womf');
@@ -2516,20 +2512,20 @@ describe('VoidInputController end-to-end integration', () => {
       await new Promise((r) => setTimeout(r, 40));
       expect(sentReqs.length).toBe(1);
 
-      // 3. "woysbuild" ("我用 build"), "woysReact" ("我用 React"), and "fgeng" 1-ArrowUp behavior
+      // 3. "woysbuild" ("我用 build"), "woysReact" ("我用 React"), and "fgeng" Shift-tap behavior
       fireKey(input, 'Enter');
       input.value = '';
       input.setSelectionRange(0, 0);
       typeString(input, 'woysbuild');
       expect(input.value).toBe('我用 build');
       fireKey(input, 'Shift');
-      fireKey(input, 'ArrowUp');
       expect(input.value).toBe('我用 Build');
       fireKey(input, 'Escape');
       expect(input.value).toBe('我用 build');
 
       input.setSelectionRange(0, 0); // caret on '我' (|我用 build)
       fireKey(input, 'Shift');
+      fireKey(input, 'ArrowUp');
       fireKey(input, 'ArrowUp');
       expect(input.value).not.toBe('woysbuild');
       expect(input.value).toContain('wo');
@@ -2544,7 +2540,6 @@ describe('VoidInputController end-to-end integration', () => {
       }
       expect(input.value).toBe('我用 React');
       fireKey(input, 'Shift');
-      fireKey(input, 'ArrowUp');
       expect(input.value).toBe('我用 react');
       fireKey(input, 'Escape');
 
@@ -2553,7 +2548,6 @@ describe('VoidInputController end-to-end integration', () => {
       input.setSelectionRange(0, 0);
       typeString(input, 'fgeng');
       fireKey(input, 'Shift');
-      fireKey(input, 'ArrowUp');
       expect(input.value).toBe('fgeng');
     } finally {
       (globalThis as unknown as { CSS?: unknown }).CSS = origCSS;
@@ -2719,13 +2713,15 @@ describe('VoidInputController end-to-end integration', () => {
           fireKey(ce, ch);
           await flush();
         }
-        // Simulate Chrome selectionchange auto-opening passive preview on uncertain char
+        // Open mouse-click passive preview (dirty === false) on uncertain char without clearing <1000ms timer
         clock += 100; // exceed suppressSelectionSyncUntil (80ms)
         const internal = controller as unknown as {
           lastProgrammaticCaret: unknown;
+          pendingMouseClickPopup: { element: HTMLElement; expiresAt: number } | null;
           onSelectionChange: () => void;
         };
         internal.lastProgrammaticCaret = null;
+        internal.pendingMouseClickPopup = { element: ce, expiresAt: clock + 800 };
         internal.onSelectionChange();
         expect(controller.getReselectBar().isVisible()).toBe(true);
 
@@ -3051,8 +3047,8 @@ describe('VoidInputController end-to-end integration', () => {
     fireKey(input, 'Shift');
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates).toContain('World');
-    let pickedCap = false;
-    for (let i = 0; i < 6; i++) {
+    let pickedCap = input.value === 'Hello World.';
+    for (let i = 0; !pickedCap && i < 6; i++) {
       fireKey(input, 'ArrowUp');
       if (input.value === 'Hello World.') {
         pickedCap = true;
@@ -3857,7 +3853,7 @@ describe('VoidInputController end-to-end integration', () => {
     expect(area.selectionStart).toBe(2);
     expect(controller.getActiveClause()?.renderedText).toBe('这时');
 
-    fireKey(area, 'Shift');
+    fireKey(area, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('时');
     expect(bar.getState().raw).toBe('ui');
@@ -3880,7 +3876,7 @@ describe('VoidInputController end-to-end integration', () => {
     area.setSelectionRange(0, 0);
     typeString(area, 'womfdaco');
     expect(area.value).toBe('我们打错');
-    fireKey(area, 'Shift');
+    fireKey(area, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('错');
     fireKey(area, 'Escape');
@@ -3895,7 +3891,7 @@ describe('VoidInputController end-to-end integration', () => {
     expect(prefixIdx).toBeGreaterThan(0);
 
     area.setSelectionRange(prefixIdx, prefixIdx);
-    fireKey(area, 'Shift');
+    fireKey(area, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('我');
     expect(bar.getState().raw).toBe('wo');
@@ -3911,7 +3907,7 @@ describe('VoidInputController end-to-end integration', () => {
 
     // Start of text: |我们
     area.setSelectionRange(0, 0);
-    fireKey(area, 'Shift');
+    fireKey(area, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('我');
     const privSession0 = (
@@ -3927,7 +3923,7 @@ describe('VoidInputController end-to-end integration', () => {
 
     // Mid-phrase: 我|们
     area.setSelectionRange(1, 1);
-    fireKey(area, 'Shift');
+    fireKey(area, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('们');
     const privSession1 = (
@@ -3943,21 +3939,27 @@ describe('VoidInputController end-to-end integration', () => {
 
     // 4. Moved caret at end of text ("我们|") -> left fallback selects '们'
     area.setSelectionRange(2, 2);
-    fireKey(area, 'Shift');
+    fireKey(area, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('们');
     fireKey(area, 'Escape');
 
-    // 5. Moved caret before punctuation ("我|。") and before space ("我| hello") -> left fallback selects '我'
+    // 5. Moved caret before punctuation ("我|。") still targets '我' (while "我。|" opens Mode P and flips to '.')
     area.value = '';
     area.setSelectionRange(0, 0);
     typeString(area, 'wo.');
     expect(area.value).toBe('我。');
     area.setSelectionRange(1, 1); // 我|。
-    fireKey(area, 'Shift');
+    fireKey(area, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('我');
     fireKey(area, 'Escape');
+    area.setSelectionRange(2, 2); // 我。| -> Shift flips Mode P '。' -> '.'
+    fireKey(area, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    expect(area.value).toBe('我.');
+    fireKey(area, 'Escape');
+    expect(area.value).toBe('我。');
 
     fireKey(area, 'Enter');
     area.value = '';
@@ -3968,14 +3970,14 @@ describe('VoidInputController end-to-end integration', () => {
     fireKey(area, 'Enter');
     expect(area.value).toBe('我 hello');
     area.setSelectionRange(1, 1); // 我| hello
-    fireKey(area, 'Shift');
+    fireKey(area, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('我');
     fireKey(area, 'Escape');
 
     // Mid-word English right after space ("我 |hello") -> selects 'hello' (RIGHT!)
     area.setSelectionRange(2, 2);
-    fireKey(area, 'Shift');
+    fireKey(area, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('hello');
     fireKey(area, 'Escape');
@@ -3983,20 +3985,20 @@ describe('VoidInputController end-to-end integration', () => {
     // 6. Pasted/untracked text via controller ("粘贴的|汉子" -> '汉', "粘贴的汉子|" -> '子')
     area.value = '粘贴的汉子';
     area.setSelectionRange(3, 3); // 粘贴的|汉子
-    fireKey(area, 'Shift');
+    fireKey(area, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('汉');
     fireKey(area, 'Escape');
 
     area.setSelectionRange(5, 5); // 粘贴的汉子|
-    fireKey(area, 'Shift');
+    fireKey(area, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('子');
     fireKey(area, 'Escape');
 
     // 7. Tracked clause immediately followed by pasted text ("tracked|粘贴")
+    //    - with force: false (no mouse click) -> does NOT auto-popup backward onto tracked!
     //    - with force: true -> targets '粘' (RIGHT!) instead of snapping backward onto tracked clause!
-    //    - with force: false (even if tracked clause is uncertain!) -> does NOT auto-popup backward onto tracked!
     const input = document.getElementById('single-input') as HTMLInputElement;
     input.focus();
     input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
@@ -4006,12 +4008,10 @@ describe('VoidInputController end-to-end integration', () => {
     input.value = `${input.value}粘贴`;
     input.setSelectionRange(trackedLen, trackedLen); // tracked|粘贴
 
-    // force: false auto-sync must NOT snap backward onto uncertain tracked clause
     document.dispatchEvent(new Event('selectionchange'));
     expect(bar.isVisible()).toBe(false);
 
-    // force: true must target '粘' (right!) rather than snapping back onto tracked
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('粘');
     fireKey(input, 'Escape');
@@ -4090,7 +4090,7 @@ describe('VoidInputController end-to-end integration', () => {
     expect(input.value).toBe('这时旧的文字');
     expect(input.selectionStart).toBe(2);
 
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('时');
     fireKey(input, 'Escape');
@@ -4100,43 +4100,42 @@ describe('VoidInputController end-to-end integration', () => {
     expect(controller.getActiveClause()?.ghostKey).toBe('a');
     fireKey(input, 'Backspace');
     expect(controller.getActiveClause()?.ghostKey).toBe('');
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('时');
     fireKey(input, 'Escape');
 
     // 2. ArrowRight then ArrowLeft returning to offset 2 ('这时|旧的文字') ->
-    //    even though '这时' is uncertain, force: false auto-sync must NOT jump backward onto '这时',
-    //    and Shift targets '旧' (look-right!)
+    //    force: false never auto-pops on arrow movement, and Alt+Space targets '旧' (look-right!)
     moveArrow(input, 'ArrowRight', 3);
     moveArrow(input, 'ArrowLeft', 2);
     expect(bar.isVisible()).toBe(false);
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('旧');
     fireKey(input, 'Escape');
 
-    // 3. Re-arm via Backspace ('这|旧的文字'), then ArrowLeft -> ArrowRight back to offset 1 -> Shift targets '旧'
+    // 3. Re-arm via Backspace ('这|旧的文字'), then ArrowLeft -> ArrowRight back to offset 1 -> targets '旧'
     fireKey(input, 'Backspace');
     expect(input.value).toBe('这旧的文字');
     expect(input.selectionStart).toBe(1);
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('这');
     fireKey(input, 'Escape');
 
     moveArrow(input, 'ArrowLeft', 0);
     moveArrow(input, 'ArrowRight', 1);
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('旧');
     fireKey(input, 'Escape');
 
-    // 4. Re-type mid-sentence ('ui' -> '这时|旧的文字'), then click inside editor at offset 2 -> Shift targets '旧'
+    // 4. Re-type mid-sentence ('ui' -> '这时|旧的文字'), then click inside editor at offset 2 -> targets '旧'
     typeString(input, 'ui');
     expect(input.value).toBe('这时旧的文字');
     expect(input.selectionStart).toBe(2);
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('时');
     fireKey(input, 'Escape');
@@ -4145,7 +4144,7 @@ describe('VoidInputController end-to-end integration', () => {
       input.dispatchEvent(new Event(evName, { bubbles: true, cancelable: true }));
       input.setSelectionRange(2, 2);
       document.dispatchEvent(new Event('selectionchange'));
-      fireKey(input, 'Shift');
+      fireKey(input, ' ', { altKey: true, code: 'Space' });
       expect(bar.isVisible()).toBe(true);
       expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('旧');
       fireKey(input, 'Escape');
@@ -4156,10 +4155,9 @@ describe('VoidInputController end-to-end integration', () => {
     }
 
     // 5. Mid-sentence preview cancel after moving caret must NOT re-stick activeClauseJustTyped
-    moveArrow(input, 'ArrowLeft', 1); // 这|时旧的文字 (uncertain '这时' may auto-open via Look-Right-First)
-    if (!bar.isVisible()) {
-      fireKey(input, 'Shift');
-    }
+    moveArrow(input, 'ArrowLeft', 1); // 这|时旧的文字 (keyboard arrow does not auto-open)
+    expect(bar.isVisible()).toBe(false);
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('时');
     fireKey(input, 'ArrowDown');
@@ -4168,7 +4166,7 @@ describe('VoidInputController end-to-end integration', () => {
     expect(input.value).toBe('这时旧的文字');
     expect(input.selectionStart).toBe(1);
     moveArrow(input, 'ArrowRight', 2); // 这时|旧的文字
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('旧');
     fireKey(input, 'ArrowDown');
@@ -4176,13 +4174,13 @@ describe('VoidInputController end-to-end integration', () => {
     fireKey(input, 'Escape');
     expect(input.value).toBe('这时旧的文字');
     expect(input.selectionStart).toBe(2);
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('旧');
     fireKey(input, 'Escape');
 
     // 6. Uncertain activeClause ('name' -> '那么') before '旧的文字': after ArrowRight+ArrowLeft,
-    //    force: false auto-sync must NOT auto-popup backward onto '那么', and Shift targets '旧'
+    //    force: false auto-sync must NOT auto-popup backward onto '那么', and force targets '旧'
     input.value = '旧的文字';
     input.setSelectionRange(0, 0);
     typeString(input, 'name');
@@ -4195,7 +4193,7 @@ describe('VoidInputController end-to-end integration', () => {
     moveArrow(input, 'ArrowLeft', 2);
     expect(bar.isVisible()).toBe(false);
 
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('旧');
     fireKey(input, 'Escape');
@@ -4208,7 +4206,7 @@ describe('VoidInputController end-to-end integration', () => {
     fireKey(input, 'PageDown');
     fireKey(input, 'PageUp');
     input.setSelectionRange(2, 2);
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('旧');
     fireKey(input, 'Escape');
@@ -4233,7 +4231,7 @@ describe('VoidInputController end-to-end integration', () => {
     expect(pEl.textContent).toBe('这时旧的文字');
     expect(EditorAdapter.getTextAndCaret(richEd)?.caretOffset).toBe(2);
 
-    fireKey(richEd, 'Shift');
+    fireKey(richEd, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('时');
     fireKey(richEd, 'Escape');
@@ -4242,7 +4240,7 @@ describe('VoidInputController end-to-end integration', () => {
     setCeCaret(2);
     document.dispatchEvent(new Event('selectionchange'));
     expect(bar.isVisible()).toBe(false);
-    fireKey(richEd, 'Shift');
+    fireKey(richEd, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('旧');
     fireKey(richEd, 'Escape');
@@ -4267,7 +4265,7 @@ describe('VoidInputController end-to-end integration', () => {
     // 1a. Pasted 今天|3点 -> falls back left to '天'
     input.value = '今天3点';
     input.setSelectionRange(2, 2);
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('天');
     fireKey(input, 'Escape');
@@ -4280,7 +4278,7 @@ describe('VoidInputController end-to-end integration', () => {
     typeString(input, 'dm');
     expect(input.value).toBe('今天3点');
     input.setSelectionRange(2, 2);
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('天');
     fireKey(input, 'Escape');
@@ -4289,7 +4287,7 @@ describe('VoidInputController end-to-end integration', () => {
     fireKey(input, 'Enter');
     input.value = '我们2026';
     input.setSelectionRange(2, 2);
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('们');
     fireKey(input, 'Escape');
@@ -4297,7 +4295,7 @@ describe('VoidInputController end-to-end integration', () => {
     // 3a. Pasted hello|123 -> opens ReselectBar (does not silently return null)
     input.value = 'hello123';
     input.setSelectionRange(5, 5);
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates).toContain('Hello123');
     fireKey(input, 'Escape');
@@ -4311,17 +4309,17 @@ describe('VoidInputController end-to-end integration', () => {
     typeNative('3');
     expect(input.value).toBe('hello123');
     input.setSelectionRange(5, 5);
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('hello');
     expect(bar.getState().candidates).toContain('Hello');
     fireKey(input, 'Escape');
 
-    // 4a. Pasted 今天|3d -> targets '3d' on the right (contains [A-Za-z])
+    // 4a. Pasted 今天|3d -> targets '3d' on the right (contains [A-Za-z]); Shift flips directly to '3D'
     fireKey(input, 'Enter');
     input.value = '今天3d';
     input.setSelectionRange(2, 2);
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('3d');
     expect(bar.getState().candidates).toContain('3D');
@@ -4338,7 +4336,7 @@ describe('VoidInputController end-to-end integration', () => {
     fireKey(input, 'Enter'); // flush ghost 'd' -> '今天3d'
     expect(input.value).toBe('今天3d');
     input.setSelectionRange(2, 2);
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('3d');
     fireKey(input, 'Escape');
@@ -4346,14 +4344,14 @@ describe('VoidInputController end-to-end integration', () => {
     // 5. Right-to-left fallback on force: true when right-side ASCII token has only 1 option (e.g. 今天|v, 今天|foo_bar)
     input.value = '今天v';
     input.setSelectionRange(2, 2);
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('天');
     fireKey(input, 'Escape');
 
     input.value = '今天foo_bar';
     input.setSelectionRange(2, 2);
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('天');
     fireKey(input, 'Escape');
@@ -4552,8 +4550,8 @@ describe('VoidInputController end-to-end integration', () => {
       expect(rescoreReqs.some((r) => r.segments.some((s) => s.raw === 'lk'))).toBe(true);
       expect(combo.textContent).toBe('另');
 
-      // Verify ReselectBar opens cleanly on the rebound clause via Shift
-      fireKey(combo, 'Shift');
+      // Verify ReselectBar opens cleanly on the rebound clause via Alt+Space (centered) and Shift (#2)
+      fireKey(combo, ' ', { altKey: true, code: 'Space' });
       expect(controller.getReselectBar().isVisible()).toBe(true);
       expect(controller.getReselectBar().getState().candidates[controller.getReselectBar().getState().selectedIndex]).toBe('另');
       fireKey(combo, 'Escape');
@@ -4696,6 +4694,8 @@ describe('VoidInputController end-to-end integration', () => {
     expect(p2.textContent).toBe('你好世界');
     fireKey(ce, 'Shift');
     expect(p1Clause.blockElement).toBe(p1);
+    expect(p2.textContent).not.toBe('你好世界');
+    fireKey(ce, 'Escape');
     expect(p2.textContent).toBe('你好世界');
   });
 
@@ -5101,7 +5101,7 @@ describe('VoidInputController end-to-end integration', () => {
       rP1End.collapse(true);
       sel.removeAllRanges();
       sel.addRange(rP1End);
-      fireKey(combo, 'Shift');
+      fireKey(combo, ' ', { altKey: true, code: 'Space' });
       expect(controller.getReselectBar().isVisible()).toBe(true);
       expect(
         controller.getReselectBar().getState().candidates[
@@ -5733,14 +5733,13 @@ describe('VoidInputController end-to-end integration', () => {
     input.focus();
     input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
 
-    // 1. Standalone broken OOV word "deqlloc" -> Shift + 1 ArrowUp replaces whole span with "deqlloc"
+    // 1. Standalone broken OOV word "deqlloc" -> single Shift tap immediately recovers whole span "deqlloc"!
     typeString(input, 'deqlloc');
     expect(input.value).not.toBe('deqlloc');
 
     fireKey(input, 'Shift');
     const bar = controller.getReselectBar();
     expect(bar.isVisible()).toBe(true);
-    fireKey(input, 'ArrowUp');
     expect(input.value).toBe('deqlloc');
     fireKey(input, 'Enter');
     expect(bar.isVisible()).toBe(false);
@@ -5754,7 +5753,7 @@ describe('VoidInputController end-to-end integration', () => {
     fireKey(input, 'c');
     expect(input.value).toBe('deqlloc');
 
-    // 2. Leading unspaced Chinese phrase + broken OOV tail ("vegedexyz" -> "这个的寻z" -> 1 ArrowUp -> "这个 dexyz")
+    // 2. Leading unspaced Chinese phrase + broken OOV tail ("vegedexyz" -> "这个的寻z" -> single Shift tap -> "这个 dexyz")
     fireKey(input, 'Enter');
     input.value = '';
     input.setSelectionRange(0, 0);
@@ -5764,7 +5763,6 @@ describe('VoidInputController end-to-end integration', () => {
 
     fireKey(input, 'Shift');
     expect(bar.isVisible()).toBe(true);
-    fireKey(input, 'ArrowUp');
     expect(input.value).toBe('这个 dexyz');
     fireKey(input, 'ArrowRight');
     expect(bar.isVisible()).toBe(false);
@@ -5821,13 +5819,13 @@ describe('VoidInputController end-to-end integration', () => {
       el.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
     };
 
-    // 1a. Same-length Chinese char: 今天|我 -> ArrowDown -> 今天|握 (caret stays at 2), Enter confirms at 2, re-Shift edits 握!
+    // 1a. Same-length Chinese char: 今天|我 -> Alt+Space centers on '我', ArrowDown -> 今天|握 (caret stays at 2), Enter confirms at 2, Shift/Alt+Space re-opens!
     typeString(input, 'jbtmwo');
     expect(input.value).toBe('今天我');
     moveInputLeft(input, 2); // 今天|我
 
     if (!bar.isVisible()) {
-      fireKey(input, 'Shift');
+      fireKey(input, ' ', { altKey: true, code: 'Space' });
     }
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('我');
@@ -5847,14 +5845,14 @@ describe('VoidInputController end-to-end integration', () => {
     expect(input.value).toBe(`今天${pickedSecond}`);
     expect(input.selectionStart).toBe(2);
 
-    // Re-pressing Shift right after confirm opens ReselectBar on the SAME edited character!
-    fireKey(input, 'Shift');
+    // Re-opening right after confirm targets the SAME edited character!
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe(pickedSecond);
     fireKey(input, 'Escape');
     expect(input.selectionStart).toBe(2);
 
-    // 1b. Length-changing Chinese -> Upper-wing raw/EN: 今天|测试 -> ArrowUp -> 今天 |ceui (caret at 3 = LEFT of ceui) -> ArrowDown back -> 今天|测试 (caret at 2)
+    // 1b. Length-changing Chinese -> Upper-wing raw/EN: 今天|测试 -> ArrowUp -> 今天 |ceui (caret at 3 = LEFT of ceui) -> Escape -> 今天|测试 (caret at 2)
     fireKey(input, 'Enter');
     input.value = '';
     input.setSelectionRange(0, 0);
@@ -5863,7 +5861,7 @@ describe('VoidInputController end-to-end integration', () => {
     moveInputLeft(input, 2); // 今天|测试
 
     if (!bar.isVisible()) {
-      fireKey(input, 'Shift');
+      fireKey(input, ' ', { altKey: true, code: 'Space' });
     }
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('测');
@@ -5885,8 +5883,8 @@ describe('VoidInputController end-to-end integration', () => {
     expect(input.value).toBe('今天测试');
     expect(input.selectionStart).toBe(2);
 
-    // Re-open, pick ceui, and confirm with Space -> caret stays at LEFT of ceui, re-Shift targets ceui
-    fireKey(input, 'Shift');
+    // Re-open, pick ceui, and confirm with Space -> caret stays at LEFT of ceui, re-open targets ceui
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     for (let step = 0; step < 6; step++) {
       fireKey(input, 'ArrowUp');
       if (input.value.includes('ceui')) break;
@@ -5895,7 +5893,7 @@ describe('VoidInputController end-to-end integration', () => {
     fireKey(input, ' ');
     expect(bar.isVisible()).toBe(false);
     expect(input.selectionStart).toBe(input.value.indexOf('ceui'));
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('ceui');
     fireKey(input, 'Escape');
@@ -5910,7 +5908,7 @@ describe('VoidInputController end-to-end integration', () => {
     expect(input.value).toBe('今天 de');
     moveInputLeft(input, 3); // 今天 |de
     if (!bar.isVisible()) {
-      fireKey(input, 'Shift');
+      fireKey(input, ' ', { altKey: true, code: 'Space' });
     }
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('de');
@@ -5919,14 +5917,14 @@ describe('VoidInputController end-to-end integration', () => {
     expect(input.selectionStart).toBe(3);
     fireKey(input, 'Enter');
     expect(input.selectionStart).toBe(3);
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('的');
     fireKey(input, 'Escape');
 
     // 1d. Broken OOV whole-word recovery from mid-token left caret:
-    //     - `这个|的寻z` -> ArrowUp -> `这个 |dexyz`, Escape restores caret to 2!
-    //     - `<textarea>` `deqlloc` (caret mid-token at 1) -> ArrowUp -> `|deqlloc` (caret at 0), Escape restores 1!
+    //     - `这个|的寻z` -> Shift -> `这个 |dexyz`, Escape restores caret to 2!
+    //     - `<textarea>` `deqlloc` (caret mid-token at 1) -> Shift -> `|deqlloc` (caret at 0), Escape restores 1!
     fireKey(input, 'Enter');
     input.value = '';
     input.setSelectionRange(0, 0);
@@ -5937,7 +5935,6 @@ describe('VoidInputController end-to-end integration', () => {
       fireKey(input, 'Shift');
     }
     expect(bar.isVisible()).toBe(true);
-    fireKey(input, 'ArrowUp');
     expect(input.value).toBe('这个 dexyz');
     expect(input.selectionStart).toBe(3); // `这个 |dexyz`
     fireKey(input, 'Escape');
@@ -5956,7 +5953,6 @@ describe('VoidInputController end-to-end integration', () => {
       fireKey(area, 'Shift');
     }
     expect(bar.isVisible()).toBe(true);
-    fireKey(area, 'ArrowUp');
     expect(area.value).toBe('deqlloc');
     expect(area.selectionStart).toBe(0);
     fireKey(area, 'Escape');
@@ -5973,7 +5969,7 @@ describe('VoidInputController end-to-end integration', () => {
     typeString(input, 'jbtmwo');
     expect(input.value).toBe('今天我');
     expect(input.selectionStart).toBe(3);
-    fireKey(input, 'Shift');
+    fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('我');
     fireKey(input, 'ArrowDown');
@@ -6041,7 +6037,7 @@ describe('VoidInputController end-to-end integration', () => {
       richEd.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
 
       if (!ceBar.isVisible()) {
-        fireKey(richEd, 'Shift');
+        fireKey(richEd, ' ', { altKey: true, code: 'Space' });
       }
       expect(ceBar.isVisible()).toBe(true);
       expect(ceBar.getState().candidates[ceBar.getState().selectedIndex]).toBe('我');
@@ -6062,8 +6058,8 @@ describe('VoidInputController end-to-end integration', () => {
       expect(pEl.textContent).toBe(`今天${clickedChar}`);
       expect(EditorAdapter.getTextAndCaret(richEd)?.caretOffset).toBe(2);
 
-      // Re-pressing Shift targets the clicked character cleanly
-      fireKey(richEd, 'Shift');
+      // Re-opening targets the clicked character cleanly
+      fireKey(richEd, ' ', { altKey: true, code: 'Space' });
       expect(ceBar.isVisible()).toBe(true);
       expect(ceBar.getState().candidates[ceBar.getState().selectedIndex]).toBe(clickedChar);
       fireKey(richEd, 'Escape');
@@ -6174,7 +6170,7 @@ describe('VoidInputController end-to-end integration', () => {
 
       const lexBar = controller.getReselectBar();
       if (!lexBar.isVisible()) {
-        fireKey(combo, 'Shift');
+        fireKey(combo, ' ', { altKey: true, code: 'Space' });
       }
       expect(lexBar.isVisible()).toBe(true);
       expect(lexBar.getState().candidates[lexBar.getState().selectedIndex]).toBe('我');
@@ -6194,8 +6190,8 @@ describe('VoidInputController end-to-end integration', () => {
       expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '今天我', caretOffset: 2 });
       expect(lexBar.isVisible()).toBe(false);
 
-      // Re-open, step with ArrowDown, confirm with Enter -> caret remains at 2, re-Shift edits same char!
-      fireKey(combo, 'Shift');
+      // Re-open, step with ArrowDown, confirm with Enter -> caret remains at 2, re-open edits same char!
+      fireKey(combo, ' ', { altKey: true, code: 'Space' });
       expect(lexBar.isVisible()).toBe(true);
       fireKey(combo, 'ArrowDown');
       await flushLexMicrotasks();
@@ -6208,7 +6204,7 @@ describe('VoidInputController end-to-end integration', () => {
       expect(lexBar.isVisible()).toBe(false);
       expect(EditorAdapter.getTextAndCaret(combo)?.caretOffset).toBe(2);
 
-      fireKey(combo, 'Shift');
+      fireKey(combo, ' ', { altKey: true, code: 'Space' });
       expect(lexBar.isVisible()).toBe(true);
       expect(lexBar.getState().candidates[lexBar.getState().selectedIndex]).toBe(lexPreviewedChar);
       fireKey(combo, 'Escape');
@@ -6238,7 +6234,7 @@ describe('VoidInputController end-to-end integration', () => {
     input.focus();
     input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
 
-    // Pass 1: type "debug", move caret to 2 (de|bug), Shift -> ArrowUp -> ArrowDown -> Space
+    // Pass 1: type "debug", move caret to 2 (de|bug), Shift 1-tap -> |Debug -> ArrowDown -> de|bug -> Space
     typeString(input, 'debug');
     expect(input.value).toBe('debug');
     input.setSelectionRange(2, 2);
@@ -6247,8 +6243,6 @@ describe('VoidInputController end-to-end integration', () => {
     const bar = controller.getReselectBar();
     fireKey(input, 'Shift');
     expect(bar.isVisible()).toBe(true);
-
-    fireKey(input, 'ArrowUp');
     expect(input.value).toBe('Debug');
     expect(input.selectionStart).toBe(0);
 
@@ -6267,7 +6261,7 @@ describe('VoidInputController end-to-end integration', () => {
     }
     expect(input.value).toBe('de bug');
 
-    // Pass 2: fresh input, type "debug", move caret to 2, Shift -> ArrowUp -> ArrowDown -> Escape
+    // Pass 2: fresh input, type "debug", move caret to 2, Shift 1-tap -> |Debug -> ArrowDown -> de|bug -> Escape
     input.value = '';
     input.setSelectionRange(0, 0);
     input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -6278,8 +6272,6 @@ describe('VoidInputController end-to-end integration', () => {
 
     fireKey(input, 'Shift');
     expect(bar.isVisible()).toBe(true);
-
-    fireKey(input, 'ArrowUp');
     expect(input.value).toBe('Debug');
     expect(input.selectionStart).toBe(0);
 
@@ -6408,7 +6400,7 @@ describe('VoidInputController end-to-end integration', () => {
 
       const lexBar = controller.getReselectBar();
       if (!lexBar.isVisible()) {
-        fireKey(combo, 'Shift');
+        fireKey(combo, ' ', { altKey: true, code: 'Space' });
       }
       expect(lexBar.isVisible()).toBe(true);
       fireKey(combo, 'ArrowUp');
@@ -6418,10 +6410,9 @@ describe('VoidInputController end-to-end integration', () => {
       expect(lexBar.isVisible()).toBe(false);
       expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '今天de', caretOffset: 2 });
 
-      // Re-open on 今天|de, step down to "的" -> flush microtasks -> "今天的", caret 2
+      // Re-open on 今天|de with Shift -> directly selects #2 ("的"), caret stays at 2
       fireKey(combo, 'Shift');
       expect(lexBar.isVisible()).toBe(true);
-      fireKey(combo, 'ArrowDown');
       await flushLexMicrotasks();
       expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '今天的', caretOffset: 2 });
 
@@ -6436,5 +6427,738 @@ describe('VoidInputController end-to-end integration', () => {
       combo.removeEventListener('beforeinput', onLexBeforeInput);
       combo.remove();
     }
+  });
+
+  it('Feature 1: Layer 1 smart fullwidth/halfwidth punctuation, dynamic glued reversal, Mode P ReselectBar, and zero dotted underline on punct', () => {
+    const area = document.getElementById('multi-area') as HTMLTextAreaElement;
+    const origCSS = (globalThis as unknown as { CSS?: unknown }).CSS;
+    const origHighlight = (globalThis as unknown as { Highlight?: unknown }).Highlight;
+    const mockHighlights = new Map<string, unknown>();
+    class MockHighlight {
+      ranges: AbstractRange[];
+      constructor(...ranges: AbstractRange[]) {
+        this.ranges = ranges;
+      }
+    }
+    (globalThis as unknown as { CSS: unknown }).CSS = { highlights: mockHighlights };
+    (globalThis as unknown as { Highlight: unknown }).Highlight = MockHighlight;
+
+    const typeReal = (str: string) => {
+      for (const ch of str) {
+        const ev = fireKey(area, ch, { shiftKey: ch >= 'A' && ch <= 'Z' });
+        if (!ev.defaultPrevented && ch.length === 1) {
+          const s = area.selectionStart ?? area.value.length;
+          const e = area.selectionEnd ?? s;
+          area.value = area.value.slice(0, s) + ch + area.value.slice(e);
+          area.setSelectionRange(s + 1, s + 1);
+        }
+      }
+    };
+    const resetArea = () => {
+      area.value = '';
+      area.setSelectionRange(0, 0);
+      area.focus();
+      area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    };
+
+    try {
+      // 1. Sentence-final English acronyms, units, & nouns inside Chinese prose -> fullwidth '。'
+      resetArea();
+      typeReal('biruwfyixx jev.');
+      expect(area.value).toBe('比如问一下 jev。');
+
+      resetArea();
+      typeReal('uidaigle UI.');
+      expect(area.value).toBe('是达成了 UI。');
+
+      resetArea();
+      typeReal('yjiijldcle 25ms.');
+      expect(area.value).toBe('延迟将到了 25ms。');
+
+      resetArea();
+      typeReal('buhv OOM.');
+      expect(area.value).toBe('不会 OOM。');
+
+      resetArea();
+      typeReal('bhwokjxx cl.');
+      expect(area.value).toBe('帮我看下 cl。');
+
+      // Double quotes remain ASCII half-width by default
+      resetArea();
+      typeReal('tauo "ok" ba.');
+      expect(area.value).toBe('他说 "ok" 把。');
+
+      // 2. Dotted underlines must NEVER render on uncertain punctuation segments
+      expect(mockHighlights.has('voidinput-uncertain')).toBe(false);
+
+      // 3. Embedded English clauses & sentence terminators
+      resetArea();
+      typeReal('wozdkjuu.This is a test.');
+      expect(area.value).toBe('我在看书。This is a test.');
+
+      resetArea();
+      typeReal('tauo let me think about it.');
+      expect(area.value).toBe('他说 let me think about it.');
+
+      // 4. Parentheses, angle brackets, colons, versions, IPs
+      resetArea();
+      typeReal('ys(OpenJev)');
+      expect(area.value).toBe('用（OpenJev）');
+
+      resetArea();
+      typeReal('ys (OpenJev)');
+      expect(area.value).toBe('用 (OpenJev)');
+
+      resetArea();
+      typeReal('kj<hslzmg>');
+      expect(area.value).toBe('看《红楼梦》');
+
+      resetArea();
+      typeReal('v0.3.9 he 127.0.0.1:8765');
+      expect(area.value).toBe('v0.3.9 和 127.0.0.1:8765');
+
+      // 5. Dynamic glued reversal across adjacent clauses:
+      // 5a: File extension '.ts.' -> inner '.' flips '。 -> .', final '.' after known ext -> '。'
+      resetArea();
+      typeReal('jmia decoder.ts.');
+      expect(area.value).toBe('检查 decoder.ts。');
+
+      // 5b: '.tsui' auto-restores '.' -> '。' once C2 breaks out to Chinese ('同时')
+      resetArea();
+      typeReal('jmia decoder.tsui');
+      expect(area.value).toBe('检查 decoder。同时');
+
+      // 5c: Lowercase member 'foo.bar()' & ALL-CAPS 'React.FC' vs TitleCase 'jev.Python'
+      resetArea();
+      typeReal('ys foo.bar() gf React.FC');
+      expect(area.value).toBe('用 foo.bar() 跟 React.FC');
+
+      resetArea();
+      typeReal('wfyixx jev.Python');
+      expect(area.value).toBe('问一下 jev。Python');
+
+      // 5d: 'std::vector', 'custom://foo', 'localhost:8765', vs 'uull:10'
+      resetArea();
+      typeReal('ys std::vector gf custom://foo');
+      expect(area.value).toBe('用 std::vector 跟 custom://foo');
+
+      resetArea();
+      typeReal('uull:10');
+      expect(area.value).toBe('数量：10');
+
+      // 6. Mode P ReselectBar on tracked & pasted punctuation, while '我|。' still targets '我'
+      resetArea();
+      typeReal('wo.');
+      expect(area.value).toBe('我。');
+      area.setSelectionRange(1, 1); // 我|。
+      fireKey(area, ' ', { altKey: true, code: 'Space' });
+      expect(controller.getReselectBar().isVisible()).toBe(true);
+      expect(controller.getReselectBar().getState().raw).toBe('wo');
+      fireKey(area, 'Escape');
+
+      area.setSelectionRange(2, 2); // 我。| -> Shift flips 1-tap to '.'
+      fireKey(area, 'Shift');
+      expect(controller.getReselectBar().isVisible()).toBe(true);
+      expect(area.value).toBe('我.');
+      fireKey(area, 'Escape');
+      expect(area.value).toBe('我。');
+      // Confirm flip via 2nd Shift tap
+      fireKey(area, 'Shift');
+      expect(area.value).toBe('我.');
+      fireKey(area, 'Shift');
+      expect(controller.getReselectBar().isVisible()).toBe(false);
+      expect(area.value).toBe('我.');
+
+      // Pasted punctuation fallback via synthesizeClauseFromDom
+      area.value = '你好，';
+      area.setSelectionRange(3, 3);
+      fireKey(area, 'Shift');
+      expect(area.value).toBe('你好,');
+      fireKey(area, 'Shift');
+      expect(area.value).toBe('你好,');
+    } finally {
+      (globalThis as unknown as { CSS?: unknown }).CSS = origCSS;
+      (globalThis as unknown as { Highlight?: unknown }).Highlight = origHighlight;
+    }
+  });
+
+  it('Feature 2 & 3: Shift auto-selects 2nd candidate without blocking mouse/Esc, and dotted-underline opens ONLY on mouse click (never arrow navigation)', () => {
+    const area = document.getElementById('multi-area') as HTMLTextAreaElement;
+    area.focus();
+    area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    // 1. Shift tap auto-selects 2nd Chinese candidate, 2nd Shift confirms, Esc cancels
+    typeString(area, 'zo');
+    expect(area.value).toBe('作');
+    fireKey(area, 'Shift');
+    const bar = controller.getReselectBar();
+    expect(bar.isVisible()).toBe(true);
+    const secondZh = area.value;
+    expect(secondZh).not.toBe('作');
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe(secondZh);
+    fireKey(area, 'Escape');
+    expect(area.value).toBe('作');
+    expect(bar.isVisible()).toBe(false);
+
+    fireKey(area, 'Shift');
+    expect(area.value).toBe(secondZh);
+    fireKey(area, 'Shift'); // confirms!
+    expect(bar.isVisible()).toBe(false);
+    expect(area.value).toBe(secondZh);
+
+    // 2. Keyboard caret navigation across dotted-underline words MUST NOT auto-open ReselectBar
+    area.value = '';
+    area.setSelectionRange(0, 0);
+    fireKey(area, 'Enter');
+    typeString(area, 'womf');
+    fireKey(area, ' ');
+    typeString(area, 'name');
+    expect(area.value).toBe('我们 name');
+
+    for (const navKey of ['ArrowLeft', 'ArrowRight', 'Home', 'End'] as const) {
+      const targetOff = navKey === 'Home' ? 3 : 4;
+      area.dispatchEvent(new KeyboardEvent('keydown', { key: navKey, bubbles: true, cancelable: true }));
+      area.setSelectionRange(targetOff, targetOff);
+      document.dispatchEvent(new Event('selectionchange'));
+      area.dispatchEvent(new KeyboardEvent('keyup', { key: navKey, bubbles: true, cancelable: true }));
+      expect(bar.isVisible()).toBe(false);
+    }
+
+    // 3. Mouse drag (non-collapsed selection) does NOT auto-open ReselectBar
+    area.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+    area.setSelectionRange(3, 5);
+    document.dispatchEvent(new Event('selectionchange'));
+    area.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
+    area.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+    expect(bar.isVisible()).toBe(false);
+
+    // 4. Collapsed mouse click on dotted-underline word opens ReselectBar centered at #1 (zero text mutation)
+    area.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+    area.setSelectionRange(4, 4);
+    document.dispatchEvent(new Event('selectionchange'));
+    area.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
+    area.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+    expect(bar.isVisible()).toBe(true);
+    expect(area.value).toBe('我们 name');
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('name');
+    fireKey(area, 'Escape');
+  });
+
+  it('v0.3.9 Finding 1: keeps Chinese prose punctuation after comparison `<` and inside CJK `"` / `(`, while preserving pure-ASCII containers', () => {
+    const area = document.getElementById('multi-area') as HTMLTextAreaElement;
+    const typeReal = (str: string) => {
+      for (const ch of str) {
+        const ev = fireKey(area, ch, { shiftKey: ch >= 'A' && ch <= 'Z' });
+        if (!ev.defaultPrevented && ch.length === 1) {
+          const s = area.selectionStart ?? area.value.length;
+          const e = area.selectionEnd ?? s;
+          area.value = area.value.slice(0, s) + ch + area.value.slice(e);
+          area.setSelectionRange(s + 1, s + 1);
+        }
+      }
+    };
+    const resetArea = () => {
+      area.value = '';
+      area.setSelectionRange(0, 0);
+      area.focus();
+      area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    };
+
+    // 当 x < 10 时，我们输出错误。
+    resetArea();
+    typeReal('dh x < 10 ui');
+    fireKey(area, 'Shift'); // select 2nd candidate 时
+    fireKey(area, 'Shift'); // confirm 时
+    typeReal(',womfuuiucowu.');
+    expect(area.value).toBe('当 x < 10 时，我们输出错误。');
+
+    // 他说 "你好，世界。"
+    resetArea();
+    typeReal('tauo "nihc,uijp."');
+    expect(area.value).toBe('他说 "你好，世界。"');
+
+    // 用 (中文，测试)
+    resetArea();
+    typeReal('ys (vswf,ceui)');
+    expect(area.value).toBe('用 (中文，测试)');
+
+    // Pure-ASCII containers remain hard ASCII
+    resetArea();
+    typeReal('foo(a, b)');
+    expect(area.value).toBe('foo(a, b)');
+
+    resetArea();
+    typeReal('Array<string, number>');
+    expect(area.value).toBe('Array<string, number>');
+
+    resetArea();
+    typeReal('const s = "a, b."');
+    expect(area.value).toBe('const s = "a, b."');
+
+    resetArea();
+    typeReal('arr[0, 1]');
+    expect(area.value).toBe('arr[0, 1]');
+  });
+
+  it('v0.3.9 Finding 2: Rule 3(b) records autoFlippedDotClauses so 4th-key Chinese breakouts restore `。` without breaking foo.bar()', () => {
+    const area = document.getElementById('multi-area') as HTMLTextAreaElement;
+    const typeReal = (str: string) => {
+      for (const ch of str) {
+        const ev = fireKey(area, ch, { shiftKey: ch >= 'A' && ch <= 'Z' });
+        if (!ev.defaultPrevented && ch.length === 1) {
+          const s = area.selectionStart ?? area.value.length;
+          const e = area.selectionEnd ?? s;
+          area.value = area.value.slice(0, s) + ch + area.value.slice(e);
+          area.setSelectionRange(s + 1, s + 1);
+        }
+      }
+    };
+    const resetArea = () => {
+      area.value = '';
+      area.setSelectionRange(0, 0);
+      area.focus();
+      area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    };
+
+    // 3rd key 'rug' (EN) flips 。-> . ; 4th key 'rugo' (如果, zh) auto-restores . -> 。
+    resetArea();
+    typeReal('jmia decoder.rug');
+    expect(area.value).toBe('检查 decoder.rug');
+    typeReal('o');
+    expect(area.value).toBe('检查 decoder。如果');
+
+    // 3rd key 'tam' (EN) flips 。-> . ; 4th key 'tamf' (他们, zh) auto-restores . -> 。
+    resetArea();
+    typeReal('jmia decoder.tam');
+    expect(area.value).toBe('检查 decoder.tam');
+    typeReal('f');
+    expect(area.value).toBe('检查 decoder。他们');
+
+    // 3rd key 'may' (EN) flips 。-> . ; 4th key 'mayi' (蚂蚁, zh) auto-restores . -> 。
+    resetArea();
+    typeReal('jmia decoder.may');
+    expect(area.value).toBe('检查 decoder.may');
+    typeReal('i');
+    expect(area.value).toBe('检查 decoder。蚂蚁');
+
+    // foo.bar() still stays ASCII '.'
+    resetArea();
+    typeReal('ys foo.bar()');
+    expect(area.value).toBe('用 foo.bar()');
+  });
+
+  it('v0.3.9 Finding 3: retries cross-clause uncertain punct in BOTH Heuristic & mocked OpenJev and strips space before CJK without burning on single letter', async () => {
+    const typeReal = (target: HTMLTextAreaElement, str: string) => {
+      for (const ch of str) {
+        const ev = fireKey(target, ch, { shiftKey: ch >= 'A' && ch <= 'Z' });
+        if (!ev.defaultPrevented && ch.length === 1) {
+          const s = target.selectionStart ?? target.value.length;
+          const e = target.selectionEnd ?? s;
+          target.value = target.value.slice(0, s) + ch + target.value.slice(e);
+          target.setSelectionRange(s + 1, s + 1);
+        }
+      }
+    };
+
+    // === Part 1: Heuristic backend ===
+    controller.destroy();
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'heuristic',
+        autoPunctuation: true,
+        autoSpaceCjkLatin: true,
+        rescoreDelayMs: 10,
+      },
+    });
+    await controller.init();
+
+    const area = document.getElementById('multi-area') as HTMLTextAreaElement;
+    area.value = '';
+    area.setSelectionRange(0, 0);
+    area.focus();
+    area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeReal(area, 'biruwfyixx my_var. xl');
+    fireKey(area, 'ArrowDown'); // pick 像? Shift+ArrowDown selects 像
+    fireKey(area, 'Shift');
+    fireKey(area, 'ArrowDown');
+    fireKey(area, 'ArrowDown');
+    fireKey(area, 'Enter');
+    typeReal(area, 'xmzd');
+    await new Promise((r) => setTimeout(r, 80));
+    expect(area.value).toBe('比如问一下 my_var。像现在');
+
+    // === Part 2: Mocked OpenJev backend ===
+    const openJevCalls: Array<{ questions: Record<string, { prefix?: string; suffix?: string }>; trailingContext?: string }> = [];
+    controller.destroy();
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      idlePatchWindowMs: 5,
+      settings: {
+        defaultActive: true,
+        aiBackend: 'openjev',
+        openjevUrl: 'http://127.0.0.1:8765',
+        autoPunctuation: true,
+        autoSpaceCjkLatin: true,
+        rescoreDelayMs: 10,
+      },
+      rescoreTransport: async (req) => {
+        const oj = buildOpenJevRequest(req, 'openjev-local', true);
+        if (oj) {
+          openJevCalls.push({
+            questions: Object.fromEntries(
+              Object.entries(oj.questions).map(([k, q]) => [k, { prefix: q.prefix, suffix: q.suffix }])
+            ),
+            trailingContext: req.trailingContext,
+          });
+        }
+        const punctSeg = req.segments.find((s) => s.lang === 'punct' && s.raw === '.');
+        if (punctSeg && !req.trailingContext) {
+          // Initial no-right-context evaluation returns confirmation at conf=0.85
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [],
+            confirmations: [{ segmentId: punctSeg.id, text: '.', confidence: 0.85 }],
+          };
+        }
+        if (punctSeg && req.trailingContext && /[\u4e00-\u9fff]/.test(req.trailingContext)) {
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [{ segmentId: punctSeg.id, newText: '。', confidence: 0.94 }],
+          };
+        }
+        const xlSeg = req.segments.find((s) => s.raw === 'xl' && s.alternatives.includes('像'));
+        return {
+          requestId: req.requestId,
+          backendUsed: 'openjev',
+          latencyMs: 5,
+          patches: xlSeg ? [{ segmentId: xlSeg.id, newText: '像', confidence: 0.91 }] : [],
+        };
+      },
+    });
+    await controller.init();
+
+    const area2 = document.getElementById('multi-area') as HTMLTextAreaElement;
+    area2.value = '';
+    area2.setSelectionRange(0, 0);
+    area2.focus();
+    area2.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    typeReal(area2, 'biruwfyixx my_var.');
+    await new Promise((r) => setTimeout(r, 60));
+    expect(area2.value).toBe('比如问一下 my_var.');
+    const callsBeforeNext = openJevCalls.length;
+    const varClause = controller.getTrackedClauses(area2).find((c) => c.renderedText.endsWith('.'));
+    expect(varClause?.segments[varClause.segments.length - 1]?.uncertain).toBe(true);
+    expect(varClause?.segments[varClause.segments.length - 1]?.aiHadRightContext).toBe(false);
+
+    // Single ASCII letter 'T' MUST NOT burn crossClausePunctRetried; growing to 'Th' triggers retry!
+    typeReal(area2, ' T');
+    await new Promise((r) => setTimeout(r, 50));
+    expect(openJevCalls.length).toBe(callsBeforeNext);
+
+    typeReal(area2, 'his');
+    await new Promise((r) => setTimeout(r, 60));
+    expect(openJevCalls.length).toBeGreaterThan(callsBeforeNext);
+    expect(area2.value).toBe('比如问一下 my_var. This');
+
+    // Fresh sentence: 比如问一下 my_var. 像现在 -> OpenJev upgrades '.' -> '。' and strips redundant space
+    area2.value = '';
+    area2.setSelectionRange(0, 0);
+    area2.focus();
+    area2.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    typeReal(area2, 'biruwfyixx my_var.');
+    await new Promise((r) => setTimeout(r, 60));
+    typeReal(area2, ' xlxmzd');
+    await new Promise((r) => setTimeout(r, 100));
+    expect(area2.value).toBe('比如问一下 my_var。像现在');
+  });
+
+  it('v0.3.9 Finding 4: guards mouse popup strictly to editable event target, requires mousedown intent on click, clears on blur, and supports Shadow DOM', () => {
+    const toolbarBtn = document.createElement('button');
+    toolbarBtn.textContent = 'Toolbar';
+    toolbarBtn.addEventListener('mousedown', (e) => e.preventDefault());
+    document.body.appendChild(toolbarBtn);
+
+    let capturedShadow: ShadowRoot | null = null;
+    const bar = controller.getReselectBar();
+    const origAttach = HTMLElement.prototype.attachShadow;
+    HTMLElement.prototype.attachShadow = function (init: ShadowRootInit): ShadowRoot {
+      const root = origAttach.call(this, init);
+      if ((this as HTMLElement).getAttribute?.('data-voidinput-ui') === 'reselect-bar') {
+        capturedShadow = root;
+      }
+      return root;
+    };
+
+    try {
+      const area = document.getElementById('multi-area') as HTMLTextAreaElement;
+      area.value = '';
+      area.setSelectionRange(0, 0);
+      area.focus();
+      area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      typeString(area, 'uide');
+      area.setSelectionRange(1, 1); // 是|的 (both adjacent segments are uncertain!)
+
+      // 1. Clicking external toolbar button with mousedown.preventDefault() MUST NOT open ReselectBar
+      toolbarBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+      toolbarBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
+      toolbarBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      expect(bar.isVisible()).toBe(false);
+
+      // 2. Bare synthetic click without mousedown/pointerdown MUST NOT open ReselectBar
+      area.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      expect(bar.isVisible()).toBe(false);
+
+      // 3. Open ReselectBar via Shift at 是|的 (Look-Right targets '的'), then click a different char candidate
+      //    -> confirms cleanly & subsequent mouseup/click on document.body OR underlying textarea does NOT
+      //    reopen ReselectBar onto adjacent uncertain '是'!
+      fireKey(area, 'Shift');
+      expect(bar.isVisible()).toBe(true);
+      const clickCand = Array.from(capturedShadow!.querySelectorAll('.vi-cand')).find(
+        (el) =>
+          el.getAttribute('data-kind') === 'char' &&
+          el.getAttribute('data-active') === 'false' &&
+          el.querySelector('.vi-text')?.textContent !== '的'
+      ) as HTMLElement | undefined;
+      expect(clickCand).toBeTruthy();
+      const picked = clickCand!.querySelector('.vi-text')?.textContent ?? '';
+      clickCand!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, composed: true, button: 0 }));
+      expect(bar.isVisible()).toBe(false);
+      expect(area.value).toBe(`是${picked}`);
+
+      // Simulate browser mouseup/click landing either on document.body or underlying textarea
+      document.body.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
+      document.body.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      expect(bar.isVisible()).toBe(false);
+      area.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
+      area.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      expect(bar.isVisible()).toBe(false);
+
+      // 4. Blur clears pendingMouseClickPopup so refocus + bare click/mouseup cannot fire stale intent
+      area.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+      area.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: document.body }));
+      area.focus();
+      area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      area.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
+      area.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      expect(bar.isVisible()).toBe(false);
+
+      // 5. Shadow DOM editor resolves via composedPath() and opens ReselectBar on mouse click
+      const shadowHost = document.createElement('div');
+      const shadowRoot = shadowHost.attachShadow({ mode: 'open' });
+      const shadowTa = document.createElement('textarea');
+      shadowRoot.appendChild(shadowTa);
+      document.body.appendChild(shadowHost);
+
+      shadowTa.focus();
+      shadowTa.dispatchEvent(new FocusEvent('focusin', { bubbles: true, composed: true }));
+      for (const ch of 'name') {
+        fireKey(shadowTa, ch, { composed: true });
+      }
+      expect(shadowTa.value).toBe('那么');
+      shadowTa.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, composed: true, button: 0 }));
+      shadowTa.setSelectionRange(1, 1);
+      document.dispatchEvent(new Event('selectionchange'));
+      shadowTa.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, composed: true, button: 0 }));
+      shadowTa.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, button: 0 }));
+      expect(bar.isVisible()).toBe(true);
+      fireKey(shadowTa, 'Escape', { composed: true });
+      shadowHost.remove();
+    } finally {
+      HTMLElement.prototype.attachShadow = origAttach;
+      toolbarBtn.remove();
+    }
+  });
+
+  it('v0.3.9 Finding 5: handles async Lexical stale pre-flush DOM on decoder.ts, decoder.tsui, decoder.go, and decoder.rugo', async () => {
+    const combo = document.createElement('div');
+    combo.setAttribute('contenteditable', 'true');
+    combo.setAttribute('role', 'combobox');
+    document.body.appendChild(combo);
+
+    let lexModel = '';
+    let lexPendingModel: string | null = null;
+    let lexPendingCaret = 0;
+    let lexScheduled = false;
+    const lexSel = window.getSelection()!;
+
+    const lexRender = (text: string, caret: number) => {
+      combo.innerHTML = '';
+      const p = document.createElement('p');
+      if (text) {
+        const span = document.createElement('span');
+        span.setAttribute('data-lexical-text', 'true');
+        const tn = document.createTextNode(text);
+        span.appendChild(tn);
+        p.appendChild(span);
+        combo.appendChild(p);
+        const r = document.createRange();
+        r.setStart(tn, Math.max(0, Math.min(caret, tn.data.length)));
+        r.collapse(true);
+        lexSel.removeAllRanges();
+        lexSel.addRange(r);
+      } else {
+        p.appendChild(document.createElement('br'));
+        combo.appendChild(p);
+        const r = document.createRange();
+        r.setStart(p, 0);
+        r.collapse(true);
+        lexSel.removeAllRanges();
+        lexSel.addRange(r);
+      }
+    };
+
+    const onLexBeforeInput = (ev: Event) => {
+      const ie = ev as InputEvent;
+      if (ie.inputType !== 'insertText' && ie.inputType !== 'deleteContentBackward') return;
+      ev.preventDefault();
+      const data = ie.inputType === 'deleteContentBackward' ? '' : (ie.data ?? '');
+      const curText = lexPendingModel ?? lexModel;
+      const curPos = EditorAdapter.getTextAndCaret(combo);
+      const r = lexSel.rangeCount > 0 ? lexSel.getRangeAt(0) : null;
+      let start = curPos ? curPos.caretOffset : curText.length;
+      let end = start;
+      if (r && !r.collapsed && r.startContainer.nodeType === 3 && r.endContainer.nodeType === 3) {
+        start = r.startOffset;
+        end = r.endOffset;
+      }
+      start = Math.max(0, Math.min(start, curText.length));
+      end = Math.max(start, Math.min(end, curText.length));
+      lexPendingModel = curText.slice(0, start) + data + curText.slice(end);
+      lexPendingCaret = Math.min(start + data.length, lexPendingModel.length);
+      if (!lexScheduled) {
+        lexScheduled = true;
+        queueMicrotask(() => {
+          lexScheduled = false;
+          if (lexPendingModel !== null) {
+            lexModel = lexPendingModel;
+            lexPendingModel = null;
+            lexRender(lexModel, lexPendingCaret);
+          }
+        });
+      }
+    };
+
+    const flushLex = async () => {
+      for (let i = 0; i < 8; i++) {
+        await Promise.resolve();
+      }
+    };
+
+    combo.addEventListener('beforeinput', onLexBeforeInput);
+    try {
+      const typeLex = async (keys: string) => {
+        lexModel = '';
+        lexPendingModel = null;
+        lexRender('', 0);
+        combo.focus();
+        combo.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+        for (const ch of keys) {
+          fireKey(combo, ch, { shiftKey: ch >= 'A' && ch <= 'Z' });
+          await flushLex();
+        }
+      };
+
+      // 1. jmia decoder.ts -> 检查 decoder.ts (NOT 检查 decoder.同!)
+      await typeLex('jmia decoder.ts');
+      expect(combo.textContent).toBe('检查 decoder.ts');
+      expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '检查 decoder.ts', caretOffset: 13 });
+
+      // 2. Continue typing 'ui' -> 检查 decoder。同时
+      fireKey(combo, 'u');
+      await flushLex();
+      fireKey(combo, 'i');
+      await flushLex();
+      expect(combo.textContent).toBe('检查 decoder。同时');
+      expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '检查 decoder。同时', caretOffset: 13 });
+
+      // 3. jmia decoder.go -> Rule 3(a) flips 。-> . and afterDotGlue keeps Go -> go cleanly under async flush
+      await typeLex('jmia decoder.go');
+      expect(combo.textContent).toBe('检查 decoder.go');
+
+      // 4. jmia decoder.rugo -> Rule 3(b) flips 。-> . on 'rug' and auto-restores . -> 。 on 'rugo' ('如果')
+      await typeLex('jmia decoder.rug');
+      expect(combo.textContent).toBe('检查 decoder.rug');
+      fireKey(combo, 'o');
+      await flushLex();
+      expect(combo.textContent).toBe('检查 decoder。如果');
+
+      // 5. R2 Fix 2: fast same-tick async Lexical typing of '.ts' WITHOUT flushing between '.', 't', and 's'
+      await typeLex('jmia decoder');
+      expect(combo.textContent).toBe('检查 decoder');
+      fireKey(combo, '.');
+      fireKey(combo, 't');
+      fireKey(combo, 's');
+      await flushLex();
+      expect(combo.textContent).toBe('检查 decoder.ts');
+    } finally {
+      combo.removeEventListener('beforeinput', onLexBeforeInput);
+      combo.remove();
+    }
+  });
+
+  it('v0.3.9 R2 Fix 1: Rule 3(a) flipped decoder.ts does not trigger cross-clause Layer 2 retry on dot when typing next Chinese clause', async () => {
+    vi.useFakeTimers();
+    const editor = document.createElement('textarea');
+    document.body.appendChild(editor);
+    editor.value = '';
+    editor.setSelectionRange(0, 0);
+    editor.focus();
+    editor.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    for (const ch of 'jmia decoder.ts') {
+      fireKey(editor, ch);
+    }
+    expect(editor.value).toBe('检查 decoder.ts');
+
+    // Type space + 'de' (new clause with Chinese content after 'decoder.ts ')
+    fireKey(editor, ' ');
+    fireKey(editor, 'd');
+    fireKey(editor, 'e');
+    fireKey(editor, ' ');
+    await vi.advanceTimersByTimeAsync(150);
+
+    // '.' in 'decoder.ts' must remain '.' and NOT be retried/flipped back to '。'
+    expect(editor.value).toBe('检查 decoder.ts 的 ');
+    vi.useRealTimers();
+    editor.remove();
+  });
+
+  it('v0.3.9 R2 Fix 4: resolveEditableTargetFromEvent stops at non-text input inside contenteditable="true"', () => {
+    const host = document.createElement('div');
+    host.setAttribute('contenteditable', 'true');
+    const textSpan = document.createElement('span');
+    textSpan.textContent = '待办事项';
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    host.appendChild(textSpan);
+    host.appendChild(checkbox);
+    document.body.appendChild(host);
+
+    const resolveFn = (controller as unknown as { resolveEditableTargetFromEvent: (e: Event) => HTMLElement | null }).resolveEditableTargetFromEvent.bind(controller);
+    const clickEvent = new MouseEvent('mousedown', { bubbles: true });
+    Object.defineProperty(clickEvent, 'composedPath', {
+      value: () => [checkbox, host, document.body, document, window],
+    });
+    expect(resolveFn(clickEvent)).toBeNull();
+
+    // Clicking the textSpan inside the same contenteditable host still resolves to host
+    const textClickEvent = new MouseEvent('mousedown', { bubbles: true });
+    Object.defineProperty(textClickEvent, 'composedPath', {
+      value: () => [textSpan, host, document.body, document, window],
+    });
+    expect(resolveFn(textClickEvent)).toBe(host);
+
+    host.remove();
   });
 });

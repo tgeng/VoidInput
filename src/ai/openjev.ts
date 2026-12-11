@@ -1,6 +1,8 @@
 import {
   AI_HYSTERESIS_MARGIN,
   AI_HYSTERESIS_MIN_CONFIDENCE,
+  CHINESE_PUNCTUATION_MAP,
+  ZH_TO_ASCII_PUNCTUATION_MAP,
   countRightNonPunctChars,
   isBilingualHomographRaw,
   isSettledAiSegment,
@@ -133,12 +135,28 @@ export function cleanOptionsForSlot(seg: RescoreSegmentInput): string[] {
   return deduped;
 }
 
-function joinSegmentsNatural(parts: string[]): string {
+function joinSegmentsNatural(
+  parts: string[],
+  spaceBeforeFlags?: ReadonlyArray<boolean | undefined>,
+  isPunctFlags?: ReadonlyArray<boolean | undefined>
+): string {
   let out = '';
-  for (const tok of parts) {
+  for (let i = 0; i < parts.length; i++) {
+    const tok = parts[i];
     if (!tok) continue;
     if (!out) {
       out = tok;
+      continue;
+    }
+    const explicitSpace = spaceBeforeFlags?.[i];
+    if (explicitSpace === true) {
+      out += out.endsWith(' ') || tok.startsWith(' ') ? tok : ` ${tok}`;
+      continue;
+    }
+    const curIsPunct = isPunctFlags?.[i] === true;
+    const prevIsPunct = i > 0 && isPunctFlags?.[i - 1] === true;
+    if (explicitSpace === false && (curIsPunct || prevIsPunct)) {
+      out += tok;
       continue;
     }
     const prevLast = out[out.length - 1];
@@ -154,6 +172,25 @@ function joinSegmentsNatural(parts: string[]): string {
     out += needSpace ? ` ${tok}` : tok;
   }
   return out;
+}
+
+function normalizeTrailingContext(trailing?: string): string {
+  if (!trailing) return '';
+  const hasLeadingSpace = /^\s/.test(trailing);
+  const collapsed = trailing.replace(/\s+/g, ' ').trim();
+  if (!collapsed) return '';
+  return hasLeadingSpace ? ` ${collapsed}` : collapsed;
+}
+
+function trailingNonPunctCharCount(trailing?: string): number {
+  if (!trailing) return 0;
+  const cleaned = trailing.replace(/[^\u4e00-\u9fffA-Za-z0-9]/g, '');
+  return [...cleaned].length;
+}
+
+export function hasMeaningfulTrailingContext(trailing?: string): boolean {
+  if (!trailing) return false;
+  return CJK_RE.test(trailing) || trailingNonPunctCharCount(trailing) >= 2;
 }
 
 /**
@@ -177,13 +214,41 @@ export function getOpenJevTargetSlots(
     priority: number;
   }> = [];
 
+  const tailChars = trailingNonPunctCharCount(req.trailingContext);
+  const hasTrailingRight = hasMeaningfulTrailingContext(req.trailingContext);
+
   for (let i = 0; i < req.segments.length; i++) {
     const seg = req.segments[i];
-    if (seg.userLocked || seg.lang === 'punct' || seg.lang === 'raw') continue;
-    if (isSettledAiSegment(seg, i, req.segments.length, req.segments)) continue;
+    if (seg.userLocked || seg.lang === 'raw') continue;
 
     const options = cleanOptionsForSlot(seg);
     if (options.length < 2) continue;
+
+    const hasFollowingContentSeg = req.segments
+      .slice(i + 1)
+      .some((s) => s.lang !== 'punct' && s.lang !== 'raw' && s.text.trim().length > 0);
+    const currentRightChars =
+      countRightNonPunctChars(req.segments, i) + (hasFollowingContentSeg ? 0 : tailChars);
+    const canRetryPunctWithRight =
+      seg.lang === 'punct' &&
+      seg.aiResolved === true &&
+      seg.aiHadRightContext === false &&
+      (hasFollowingContentSeg
+        ? countRightNonPunctChars(req.segments, i) > 0
+        : hasTrailingRight);
+    if (seg.lang === 'punct' && !seg.uncertain && !canRetryPunctWithRight) continue;
+    const settledViaTrailing =
+      !hasFollowingContentSeg &&
+      tailChars >= 2 &&
+      !seg.uncertain &&
+      seg.aiPass2Verified === true &&
+      (seg.aiConfidence ?? 0) >= 0.85 &&
+      seg.aiHadRightContext === true &&
+      (seg.aiRightContextLen ?? tailChars) >= 2 &&
+      currentRightChars <= (seg.aiRightContextLen ?? currentRightChars);
+    if (settledViaTrailing || isSettledAiSegment(seg, i, req.segments.length, req.segments)) {
+      continue;
+    }
 
     const isUncertain = uncertainIds.has(seg.id);
     const isHomograph = isBilingualHomographRaw(seg.raw);
@@ -194,9 +259,15 @@ export function getOpenJevTargetSlots(
       (seg.lang === 'zh' || isHomograph) &&
       options.some((o) => CJK_RE.test(o));
     const isRevisableAiWithRightContext =
-      Boolean(seg.aiResolved) && i < req.segments.length - 1;
+      Boolean(seg.aiResolved) && (i < req.segments.length - 1 || (!hasFollowingContentSeg && tailChars > 0));
 
-    if (isUncertain || isHomograph || isBroadCandidate || isRevisableAiWithRightContext) {
+    if (
+      isUncertain ||
+      isHomograph ||
+      isBroadCandidate ||
+      isRevisableAiWithRightContext ||
+      canRetryPunctWithRight
+    ) {
       // Priority: 0 = uncertain/homograph, 1 = 2-char zh phrase (often compositional), 2 = single-char zh, 3 = other
       // Defer already Pass-2-verified slots with right context behind unverified / newly-contexted slots.
       const basePriority =
@@ -207,7 +278,6 @@ export function getOpenJevTargetSlots(
             : seg.raw.length === 2
               ? 2
               : 3;
-      const currentRightChars = countRightNonPunctChars(req.segments, i);
       const prevRightChars =
         seg.aiRightContextLen ?? (seg.aiHadRightContext ? currentRightChars : 0);
       const hasRightGrowth =
@@ -248,29 +318,91 @@ export function buildOpenJevRequest(
   const renderedStateParts = req.segments.map((seg) =>
     slotIdSet.has(seg.id) ? `[${seg.id}]` : seg.text
   );
-  const sentenceWithPlaceholders = joinSegmentsNatural(renderedStateParts);
+  const allSpaceFlags = req.segments.map((s) => s.spaceBefore);
+  const allPunctFlags = req.segments.map((s) => s.lang === 'punct');
+  const normTrailing = normalizeTrailingContext(req.trailingContext);
+  let sentenceWithPlaceholders = joinSegmentsNatural(
+    renderedStateParts,
+    allSpaceFlags,
+    allPunctFlags
+  );
+  if (normTrailing) {
+    sentenceWithPlaceholders = sentenceWithPlaceholders
+      ? `${sentenceWithPlaceholders}${normTrailing}`
+      : normTrailing.trimStart();
+  }
   const { state, left } = formatOpenJevState(req, sentenceWithPlaceholders);
 
   const questions: Record<string, OpenJevChoiceQuestion> = {};
   for (const { seg, index, options } of slots) {
-    const leftSegTexts = req.segments.slice(0, index).map((s) => s.text);
-    const rightSegTexts = req.segments.slice(index + 1).map((s) => s.text);
-    const clausePrefix = joinSegmentsNatural(leftSegTexts);
+    const leftSegs = req.segments.slice(0, index);
+    const rightSegs = req.segments.slice(index + 1);
+    const clausePrefix = joinSegmentsNatural(
+      leftSegs.map((s) => s.text),
+      leftSegs.map((s) => s.spaceBefore),
+      leftSegs.map((s) => s.lang === 'punct')
+    );
     const fullPrefix = left
       ? joinSegmentsNatural([left, clausePrefix])
       : clausePrefix;
-    const suffix = joinSegmentsNatural(rightSegTexts);
+    const rawSuffix = joinSegmentsNatural(
+      rightSegs.map((s) => s.text),
+      rightSegs.map((s) => s.spaceBefore),
+      rightSegs.map((s) => s.lang === 'punct')
+    );
+
+    if (seg.lang === 'punct') {
+      const prefix =
+        seg.spaceBefore === true &&
+        (seg.text === '(' || seg.raw === '(') &&
+        fullPrefix.length > 0 &&
+        !fullPrefix.endsWith(' ')
+          ? `${fullPrefix} `
+          : fullPrefix;
+      let suffix = '';
+      if (rightSegs.length > 0) {
+        suffix =
+          rightSegs[0]?.spaceBefore === true && rawSuffix && !rawSuffix.startsWith(' ')
+            ? ` ${rawSuffix}`
+            : rawSuffix;
+        if (normTrailing) {
+          suffix = suffix ? `${suffix}${normTrailing}` : normTrailing;
+        }
+      } else if (normTrailing) {
+        suffix = normTrailing;
+      }
+
+      questions[seg.id] = {
+        type: 'choice',
+        instructions: `Pick the most natural Chinese/ASCII punctuation for [${seg.id}] in this input sentence.`,
+        options,
+        prefix,
+        suffix,
+        current: seg.text,
+      };
+      continue;
+    }
 
     // Add natural boundary spacing hints around the slot when joining Latin/CJK
     const prefixHasAsciiTail = fullPrefix.length > 0 && ASCII_WORD_RE.test(fullPrefix[fullPrefix.length - 1]);
-    const suffixHasAsciiHead = suffix.length > 0 && ASCII_WORD_RE.test(suffix[0]);
+    const combinedSuffix = rightSegs.length > 0
+      ? (normTrailing ? `${rawSuffix}${normTrailing}` : rawSuffix)
+      : normTrailing.trimStart();
+    const firstRightIsPunctNoSpace =
+      rightSegs.length > 0 &&
+      rightSegs[0].lang === 'punct' &&
+      rightSegs[0].spaceBefore !== true;
+    const suffixHasAsciiHead =
+      !firstRightIsPunctNoSpace &&
+      combinedSuffix.length > 0 &&
+      /^[A-Za-z0-9_]/.test(combinedSuffix[0]);
 
     questions[seg.id] = {
       type: 'choice',
       instructions: `Pick the most natural Chinese/English option for [${seg.id}] in this input sentence.`,
       options,
       prefix: prefixHasAsciiTail ? `${fullPrefix} ` : fullPrefix,
-      suffix: suffixHasAsciiHead ? ` ${suffix}` : suffix,
+      suffix: suffixHasAsciiHead ? ` ${combinedSuffix}` : combinedSuffix,
       current: seg.text,
     };
   }
@@ -361,7 +493,12 @@ export function parseOpenJevResponse(
       continue;
     }
 
-    const currentRightChars = countRightNonPunctChars(req.segments, segIndex);
+    const tailChars = trailingNonPunctCharCount(req.trailingContext);
+    const hasFollowingContentSeg = req.segments
+      .slice(segIndex + 1)
+      .some((s) => s.lang !== 'punct' && s.lang !== 'raw' && s.text.trim().length > 0);
+    const currentRightChars =
+      countRightNonPunctChars(req.segments, segIndex) + (hasFollowingContentSeg ? 0 : tailChars);
     const prevRightChars =
       seg.aiRightContextLen ?? (seg.aiHadRightContext ? currentRightChars : 0);
     const hasRightGrowth =
@@ -397,16 +534,28 @@ export function parseOpenJevResponse(
     }
 
     const hasRightContext =
-      segIndex < req.segments.length - 1 &&
-      req.segments.slice(segIndex + 1).some((s) => s.lang !== 'raw' && s.text.trim().length > 0);
+      (segIndex < req.segments.length - 1 &&
+        req.segments.slice(segIndex + 1).some((s) => s.lang !== 'raw' && s.text.trim().length > 0)) ||
+      Boolean(req.trailingContext?.trim());
     const effectiveMinConfidence = hasRightContext
       ? minConfidence
       : Math.max(minConfidence, 0.62);
+
+    // Guard against unanchored drift on full-width sentence punctuation when no right-hand text exists yet.
+    const isFullwidthPunctToHalfwidthWithoutRight =
+      seg.lang === 'punct' &&
+      !hasRightContext &&
+      !/^[\x00-\x7F]+$/.test(seg.text) &&
+      /^[\x00-\x7F]+$/.test(chosen);
+    if (isFullwidthPunctToHalfwidthWithoutRight) {
+      if ((confidence ?? 0) < 0.90) continue;
+    }
 
     // Confidence gating: accept if calibrated posterior >= effectiveMinConfidence, OR when choosing
     // among multiple options the winner beats current text by >= 2.5x (>= 0.40 with right context,
     // >= 0.50 without right context).
     const strongRelativeWin =
+      !isFullwidthPunctToHalfwidthWithoutRight &&
       confidence !== undefined &&
       currentProb !== undefined &&
       currentProb > 0 &&
@@ -754,6 +903,11 @@ export function applySpanPatchesToRequest(
         ? Array.from(new Set([item.text, ...item.alternatives!]))
         : [item.text];
       if (alts.length > 1) hasRichAlternatives = true;
+      const isPunctSeg =
+        Boolean(CHINESE_PUNCTUATION_MAP[item.raw] || ZH_TO_ASCII_PUNCTUATION_MAP[item.raw]) ||
+        (items.length === 1 &&
+          sp.startSegIndex === sp.endSegIndex &&
+          nextSegments[sp.startSegIndex]?.lang === 'punct');
       return {
         id: 'tmp',
         raw: item.raw,
@@ -761,7 +915,7 @@ export function applySpanPatchesToRequest(
         alternatives: alts,
         uncertain: alts.length > 1,
         userLocked: false,
-        lang: /^[\x00-\x7F]+$/.test(item.text) ? 'en' : 'zh',
+        lang: isPunctSeg ? 'punct' : /^[\x00-\x7F]+$/.test(item.text) ? 'en' : 'zh',
         aiResolved: true,
         aiPass2Verified: false,
         aiConfidence: sp.confidence,

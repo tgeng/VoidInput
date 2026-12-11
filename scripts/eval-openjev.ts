@@ -53,7 +53,9 @@ function applyPatches(segs: DecodedSegment[], patches: RescorePatch[]): DecodedS
     const seg = cloned.find((s) => s.id === p.segmentId);
     if (!seg || seg.userLocked || !seg.alternatives.includes(p.newText)) continue;
     seg.text = p.newText;
-    seg.lang = /^[\x00-\x7F]+$/.test(p.newText) ? 'en' : 'zh';
+    if (seg.lang !== 'punct') {
+      seg.lang = /^[\x00-\x7F]+$/.test(p.newText) ? 'en' : 'zh';
+    }
   }
   return cloned;
 }

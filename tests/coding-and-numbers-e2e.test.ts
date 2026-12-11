@@ -145,6 +145,9 @@ describe('Markdown code-span & bracket-pair helper unit checks', () => {
     expect(findUnclosedBracketPair('Array<string', '>')).toBe('ascii');
     expect(findUnclosedBracketPair('看《红楼梦', '>')).toBe('zh');
     expect(findUnclosedBracketPair('plain text', ')')).toBeNull();
+    expect(findUnclosedBracketPair('x < 10', '>')).toBeNull();
+    expect(findUnclosedBracketPair('当 x < 10 时', '>')).toBeNull();
+    expect(findUnclosedBracketPair('Array<T> && x < 10', '>')).toBeNull();
   });
 });
 
@@ -420,6 +423,32 @@ describe('Numbers, Decimals, Brackets, Backticks & Coding E2E Suite', () => {
       typeKeysOnTextarea(hotTa, 'zdbiruantvgebmig');
       await new Promise((r) => setTimeout(r, 35));
       expect(hotTa.value).not.toContain('antvge');
+
+      // v0.3.9 Finding 1: comparison `<` and CJK inside ASCII `"` / `(` allow Chinese prose punctuation
+      typeKeysOnTextarea(hotTa, 'dh x < 10 deuihz,womfuuiucowu.');
+      await new Promise((r) => setTimeout(r, 35));
+      expect(hotTa.value).toBe('当 x < 10 的时候，我们输出错误。');
+
+      typeKeysOnTextarea(hotTa, 'tauo "nihc,uijp."');
+      await new Promise((r) => setTimeout(r, 35));
+      expect(hotTa.value).toBe('他说 "你好，世界。"');
+
+      typeKeysOnTextarea(hotTa, 'ys (vswf,ceui)');
+      await new Promise((r) => setTimeout(r, 35));
+      expect(hotTa.value).toBe('用 (中文，测试)');
+
+      // Pure-ASCII content inside (...), foo<...>, [...], {...}, "..." stays hard ASCII
+      typeKeysOnTextarea(hotTa, 'foo(a, b) Array<string, number> arr[0, 1]');
+      await new Promise((r) => setTimeout(r, 35));
+      expect(hotTa.value).toBe('foo(a, b) Array<string, number> arr[0, 1]');
+
+      typeKeysOnTextarea(hotTa, 'const s = "a, b."');
+      await new Promise((r) => setTimeout(r, 35));
+      expect(hotTa.value).toBe('const s = "a, b."');
+
+      typeKeysOnTextarea(hotTa, 'tauo "a, b."');
+      await new Promise((r) => setTimeout(r, 35));
+      expect(hotTa.value).toBe('他说 "a, b."');
     } finally {
       hotCtrl.destroy();
     }

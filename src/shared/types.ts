@@ -109,7 +109,7 @@ export interface AiSpanPrior {
   end: number;
   raw: string;
   text: string;
-  lang: 'zh' | 'en';
+  lang: 'zh' | 'en' | 'punct';
   confidence?: number;
   pass2Verified?: boolean;
   hadRightContext?: boolean;
@@ -123,7 +123,7 @@ export interface AiSpanOverride {
   rawEnd: number;
   raw: string;
   text: string;
-  lang: 'zh' | 'en';
+  lang: 'zh' | 'en' | 'punct';
   confidence?: number;
   pass2Verified: boolean;
   hadRightContext: boolean;
@@ -176,6 +176,7 @@ export interface RescoreSegmentInput {
   uncertain: boolean;
   userLocked: boolean;
   lang: SegmentLang;
+  spaceBefore?: boolean;
   aiResolved?: boolean;
   aiConfidence?: number;
   aiHadRightContext?: boolean;
@@ -215,6 +216,8 @@ export interface RescoreRequest {
   pageSummary: string;
   domainKind: DomainKind;
   leftContext: string;
+  /** Trailing text on the same line immediately after the clause (for cross-clause punct disambiguation) */
+  trailingContext?: string;
   /** Most recent surrounding page/chat text immediately preceding the active input */
   recentContext?: string;
   /** Top ranked Chinese & English proper nouns / entities extracted from the page */

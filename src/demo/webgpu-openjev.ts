@@ -423,27 +423,61 @@ export function buildSharedContextPrefix(state: string): string {
   return '用户输入：';
 }
 
-function joinWithNaturalSpace(left: string, mid: string, right: string): string {
-  const parts = [left, mid, right].filter(Boolean);
-  if (parts.length === 0) return '';
-  let out = parts[0];
-  for (let i = 1; i < parts.length; i++) {
-    const nxt = parts[i];
-    const prevCh = out[out.length - 1];
-    const nxtCh = nxt[0];
-    if (/\s/.test(prevCh) || /\s/.test(nxtCh)) {
-      out += nxt;
-      continue;
+const HALFWIDTH_SPACED_RIGHT_PUNCT = new Set([',', '.', '?', '!', ':', ';', ')']);
+
+function joinWithNaturalSpace(
+  left: string,
+  mid: string,
+  right: string,
+  suffixHadSpace = false,
+  prefixHadSpace = false
+): string {
+  let out = left;
+  if (mid) {
+    if (!out) {
+      out = mid;
+    } else {
+      const prevCh = out[out.length - 1];
+      const nxtCh = mid[0];
+      if (/\s/.test(prevCh) || /\s/.test(nxtCh)) {
+        out += mid;
+      } else if (prefixHadSpace && (mid === '(' || mid === '[' || mid === '{')) {
+        out += ` ${mid}`;
+      } else {
+        const prevAscii = ASCII_WORD_RE.test(prevCh);
+        const nxtAscii = ASCII_WORD_RE.test(nxtCh);
+        const prevZh = CJK_RE.test(prevCh);
+        const nxtZh = CJK_RE.test(nxtCh);
+        const needSpace =
+          (prevAscii && nxtAscii) ||
+          (prevAscii && nxtZh) ||
+          (prevZh && nxtAscii);
+        out += needSpace ? ` ${mid}` : mid;
+      }
     }
-    const prevAscii = ASCII_WORD_RE.test(prevCh);
-    const nxtAscii = ASCII_WORD_RE.test(nxtCh);
-    const prevZh = CJK_RE.test(prevCh);
-    const nxtZh = CJK_RE.test(nxtCh);
-    const needSpace =
-      (prevAscii && nxtAscii) ||
-      (prevAscii && nxtZh) ||
-      (prevZh && nxtAscii);
-    out += needSpace ? ` ${nxt}` : nxt;
+  }
+  if (right) {
+    if (!out) {
+      out = right;
+    } else {
+      const prevCh = out[out.length - 1];
+      const nxtCh = right[0];
+      if (/\s/.test(prevCh) || /\s/.test(nxtCh)) {
+        out += right;
+      } else if (suffixHadSpace && HALFWIDTH_SPACED_RIGHT_PUNCT.has(prevCh)) {
+        out += ` ${right}`;
+      } else {
+        const prevAscii = ASCII_WORD_RE.test(prevCh);
+        const nxtAscii = ASCII_WORD_RE.test(nxtCh);
+        const prevZh = CJK_RE.test(prevCh);
+        const nxtZh = CJK_RE.test(nxtCh);
+        const needSpace =
+          (prevAscii && nxtAscii) ||
+          (prevAscii && nxtZh) ||
+          (prevZh && nxtAscii);
+        out += needSpace ? ` ${right}` : right;
+      }
+    }
   }
   return out;
 }
@@ -806,14 +840,24 @@ export class WebGpuOpenJevEngine {
     options: string[],
     q: OpenJevChoiceQuestion
   ): { tokenizedOpts: number[][]; lcp: number } {
-    const prefix = (q.prefix ?? '').trimEnd();
-    const suffix = (q.suffix ?? '').trimStart();
+    const rawPrefix = q.prefix ?? '';
+    const rawSuffix = q.suffix ?? '';
+    const prefixHadSpace = rawPrefix.length > 0 && /\s/.test(rawPrefix[rawPrefix.length - 1]);
+    const suffixHadSpace = rawSuffix.length > 0 && /\s/.test(rawSuffix[0]);
+    const prefix = rawPrefix.trimEnd();
+    const suffix = rawSuffix.trimStart();
     const basePrefixText = buildSharedContextPrefix(state);
     const maxTokens = Math.max(128, this.nCtx - 8);
 
     const tokenizeAll = (prefixHeader: string): number[][] =>
       options.map((opt) => {
-        const sentence = joinWithNaturalSpace(prefix, opt, suffix);
+        const sentence = joinWithNaturalSpace(
+          prefix,
+          opt,
+          suffix,
+          suffixHadSpace,
+          prefixHadSpace
+        );
         return this.encodeIds(`${prefixHeader}${sentence}`);
       });
 

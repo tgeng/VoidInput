@@ -1,8 +1,10 @@
 import { pinyin, polyphonic } from 'pinyin-pro';
 import {
   AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD,
+  ASCII_DOT_SUFFIXES,
   BILINGUAL_HOMOGRAPHS,
   CHINESE_PUNCTUATION_MAP,
+  ZH_TO_ASCII_PUNCTUATION_MAP,
   countRightNonPunctChars,
   isBilingualHomographRaw,
   isSettledAiSegment,
@@ -31,6 +33,9 @@ import {
 export interface ClauseToken {
   kind: 'word' | 'space' | 'punct';
   raw: string;
+  /** Optional Layer 1 punctuation classification persisted on punct tokens */
+  punctUseZh?: boolean;
+  punctUncertain?: boolean;
 }
 
 export interface DecodeOptions {
@@ -38,6 +43,8 @@ export interface DecodeOptions {
   autoPunctuation?: boolean;
   /** True when continuing immediately after an ASCII glue separator (e.g. we're, baz_qux, src/core/decoder.ts) */
   preferEnglish?: boolean;
+  /** True when a clause immediately follows `.` and its token is a known file/TLD suffix */
+  preferAsciiDotSuffix?: boolean;
   /** True when starting a word immediately after an explicit Space following Chinese (acts as English-switch signal) */
   preferEnglishAfterSpace?: boolean;
   /** Optional persistent Layer 2 span priors in token-stream offsets */
@@ -65,7 +72,7 @@ export interface ReselectOption {
   startSegIndex: number;
   endSegIndex: number;
   raw: string;
-  kind: 'phrase' | 'char' | 'en' | 'raw';
+  kind: 'phrase' | 'char' | 'en' | 'raw' | 'punct';
   /** Raw code and chosen text to record into UserLexicon */
   learnRaw: string;
   learnText: string;
@@ -100,6 +107,8 @@ export interface SlotMachineCandidates {
   targetMode: 'char' | 'word';
   /** Xiaohe syllable (2 chars) or English raw token currently targeted */
   targetRaw: string;
+  /** True when broken raw-skip recovery (`整词原文`) should be 1-tap Shift default */
+  preferWholeTokenOnShift?: boolean;
 }
 
 export interface SynthesizedDomClause {
@@ -281,6 +290,10 @@ interface PunctItem {
   tokenIndex: number;
   raw: string;
   spaceBefore: boolean;
+  streamStart: number;
+  streamEnd: number;
+  punctUseZh?: boolean;
+  punctUncertain?: boolean;
 }
 
 /**
@@ -1863,7 +1876,8 @@ export class JointDecoder {
   private buildEnglishHypothesis(
     word: WordItem,
     preferEnglish = false,
-    preferEnglishAfterSpace = false
+    preferEnglishAfterSpace = false,
+    preferDotSuffix = false
   ): (TokenHypothesis & { strongEn?: boolean }) | null {
     const { raw, lower, spaceBefore, isTrailing, suppressScrapedRecase } = word;
 
@@ -1959,11 +1973,13 @@ export class JointDecoder {
           : 7.5 + learnedBoost;
       const rawScore =
         effectiveFreq - EN_BASELINE + illegalBonus + oddExactBonus + noZhPhraseBonus + capBonus;
-      const score = preferEnglishAfterSpace
-        ? Math.max(rawScore, 2.4)
-        : preferEnglish
-          ? Math.max(rawScore, 1.5)
-          : rawScore;
+      const score = preferDotSuffix && ASCII_DOT_SUFFIXES.has(lower)
+        ? 8.0 + capBonus
+        : preferEnglishAfterSpace
+          ? Math.max(rawScore, 2.4)
+          : preferEnglish
+            ? Math.max(rawScore, 1.5)
+            : rawScore;
 
       const { displayText, extraAlts, secondScore } = this.resolveEnglishCandidatePresentation(
         raw,
@@ -2104,17 +2120,21 @@ export class JointDecoder {
     // 2. Live trailing English prefix while user is mid-word (e.g. "th", "typescri", "gith", "goo", "de" after Chinese+Space)
     const isPrefix =
       this.isValidEnglishPrefix(lower) || this.isMorphologicalEnglishPrefix(lower);
-    if (isTrailing && isPrefix) {
+    const isKnownDotSuffix = preferDotSuffix && ASCII_DOT_SUFFIXES.has(lower);
+    if (isTrailing && (isPrefix || isKnownDotSuffix)) {
       // When the user explicitly pressed Space right after Chinese (English-switch signal),
       // keep live English prefixes like "de" (on the way to "dev"/"default") in English instead of flickering to "的".
-      const score = preferEnglishAfterSpace
-        ? 1.2 + (illegalXiaohe ? 1.5 : 0) + capBonus
-        : !illegalXiaohe && lower.length === 2 && !hasExplicitUpper
-          ? -8.6
-          : LIVE_PREFIX_SCORE + (illegalXiaohe ? 2.0 : 0.8) + capBonus;
+      const score = isKnownDotSuffix
+        ? 8.0 + capBonus
+        : preferEnglishAfterSpace
+          ? 1.2 + (illegalXiaohe ? 1.5 : 0) + capBonus
+          : !illegalXiaohe && lower.length === 2 && !hasExplicitUpper
+            ? -8.6
+            : LIVE_PREFIX_SCORE + (illegalXiaohe ? 2.0 : 0.8) + capBonus;
       return {
         lang: 'en',
         totalScore: score,
+        ...(isKnownDotSuffix ? { strongEn: true } : {}),
         segments: [
           {
             raw,
@@ -2275,8 +2295,9 @@ export class JointDecoder {
 
     // 4. Raw English preservation for completed odd-length words, ASCII-glued tokens (we're, baz_qux, decoder.ts),
     // illegal-Xiaohe identifiers, Space-switched English tokens (会变成 isis), or short unknown trailing fragments.
-    if (preferEnglish || preferEnglishAfterSpace) {
-      const base = preferEnglish ? -3.8 : -5.2;
+    if (preferEnglish || preferEnglishAfterSpace || preferDotSuffix) {
+      const isKnownDotSuffix = preferDotSuffix && ASCII_DOT_SUFFIXES.has(lower);
+      const base = isKnownDotSuffix ? 8.0 : preferEnglish ? -3.8 : -5.2;
       const score = base + illegalBonus + capBonus;
       return {
         lang: 'en',
@@ -2916,7 +2937,8 @@ export class JointDecoder {
     word: WordItem,
     preferEnglish = false,
     preferEnglishAfterSpace = false,
-    wordPriors: AiSpanPrior[] = []
+    wordPriors: AiSpanPrior[] = [],
+    preferDotSuffix = false
   ): TokenHypothesis[] {
     const { raw, lower, spaceBefore } = word;
 
@@ -2969,7 +2991,12 @@ export class JointDecoder {
       ];
     }
 
-    const enHyp = this.buildEnglishHypothesis(word, preferEnglish, preferEnglishAfterSpace);
+    const enHyp = this.buildEnglishHypothesis(
+      word,
+      preferEnglish,
+      preferEnglishAfterSpace,
+      preferDotSuffix
+    );
     const activePriors = this.filterGrowthBypassedPriors(word, wordPriors, enHyp);
 
     const wholePrior =
@@ -3178,6 +3205,7 @@ export class JointDecoder {
     const candidates: AiSpanPrior[] = [];
 
     for (const p of spanPriors) {
+      if (p.lang === 'punct') continue;
       if (!p.text || !p.raw) continue;
       if (p.start < word.streamStart || p.end > word.streamEnd) continue;
       const localStart = p.start - word.streamStart;
@@ -3245,7 +3273,7 @@ export class JointDecoder {
           isTrailing: i === lastTokenIndex,
           streamStart: tokStart,
           streamEnd: tokEnd,
-          suppressScrapedRecase: (gluedToPunct || (preferEnglish && i === 0)) && tok.raw === tok.raw.toLowerCase(),
+          suppressScrapedRecase: (gluedToPunct || ((preferEnglish || Boolean(options.preferAsciiDotSuffix)) && i === 0)) && tok.raw === tok.raw.toLowerCase(),
         });
         pendingSpace = false;
       } else if (tok.kind === 'punct') {
@@ -3253,6 +3281,10 @@ export class JointDecoder {
           tokenIndex: i,
           raw: tok.raw,
           spaceBefore: pendingSpace,
+          streamStart: tokStart,
+          streamEnd: tokEnd,
+          punctUseZh: tok.punctUseZh,
+          punctUncertain: tok.punctUncertain,
         });
         pendingSpace = false;
       }
@@ -3288,6 +3320,7 @@ export class JointDecoder {
         w.spaceBefore &&
         CODE_DECL_KEYWORDS.has(wordItems[0].lower);
       let afterIntraPunctGlue = false;
+      let afterDotGlue = Boolean(idx === 0 && options.preferAsciiDotSuffix);
       if (idx > 0 && !w.spaceBefore && w.tokenIndex >= 2) {
         const prevPunct = tokens[w.tokenIndex - 1];
         const prevWordTok = tokens[w.tokenIndex - 2];
@@ -3310,6 +3343,9 @@ export class JointDecoder {
                     !this.isValidEnglishPrefix(w.lower)
                   )
                 : true;
+            if (afterIntraPunctGlue && prevPunct.raw === '.') {
+              afterDotGlue = true;
+            }
           }
         }
       }
@@ -3319,7 +3355,8 @@ export class JointDecoder {
           w,
           (preferEnglish && idx === 0) || afterCodeDecl || afterIntraPunctGlue,
           preferEnglishAfterSpace && idx === 0,
-          wordPriors
+          wordPriors,
+          afterDotGlue
         )
       );
     }
@@ -3607,31 +3644,56 @@ export class JointDecoder {
         wPtr++;
       } else {
         const pItem = punctItems[pPtr];
+        const punctPrior = options.spanPriors?.find(
+          (p) =>
+            p.lang === 'punct' &&
+            p.start === pItem.streamStart &&
+            p.end === pItem.streamEnd &&
+            p.raw === pItem.raw
+        );
         const mapped = CHINESE_PUNCTUATION_MAP[pItem.raw];
-        // Keep ASCII dot/colon when glued between Latin/numeric tokens (e.g. "Next.js", "v1.0", "12:30")
-        const prevToken = pItem.tokenIndex > 0 ? tokens[pItem.tokenIndex - 1] : null;
-        const nextToken =
-          pItem.tokenIndex + 1 < tokens.length ? tokens[pItem.tokenIndex + 1] : null;
-        const prevDecodedLang = wPtr > 0 ? chosenHypotheses[wPtr - 1]?.lang : null;
-        const nextDecodedLang =
-          wPtr < chosenHypotheses.length ? chosenHypotheses[wPtr]?.lang : null;
-        const isGluedAscii =
-          (pItem.raw === '.' || pItem.raw === ':') &&
-          !pItem.spaceBefore &&
-          prevToken?.kind === 'word' &&
-          nextToken?.kind === 'word' &&
-          prevDecodedLang !== 'zh' &&
-          nextDecodedLang !== 'zh' &&
-          /^[a-z0-9]+$/i.test(prevToken.raw) &&
-          /^[a-z0-9]+$/i.test(nextToken.raw);
+        const revAscii = ZH_TO_ASCII_PUNCTUATION_MAP[pItem.raw];
+        let text: string;
+        let uncertain = false;
 
-        const useZhPunct = autoPunctuation && hasZh && Boolean(mapped) && !isGluedAscii;
-        const text = useZhPunct && mapped ? mapped : pItem.raw;
+        if (punctPrior) {
+          text = punctPrior.text;
+          uncertain = false;
+        } else if (pItem.punctUseZh !== undefined) {
+          const useZhPunct = autoPunctuation && pItem.punctUseZh && Boolean(mapped);
+          text = useZhPunct && mapped ? mapped : pItem.raw;
+          uncertain = Boolean(pItem.punctUncertain) && Boolean(mapped);
+        } else {
+          // Keep ASCII dot/colon when glued between Latin/numeric tokens (e.g. "Next.js", "v1.0", "12:30")
+          const prevToken = pItem.tokenIndex > 0 ? tokens[pItem.tokenIndex - 1] : null;
+          const nextToken =
+            pItem.tokenIndex + 1 < tokens.length ? tokens[pItem.tokenIndex + 1] : null;
+          const prevDecodedLang = wPtr > 0 ? chosenHypotheses[wPtr - 1]?.lang : null;
+          const nextDecodedLang =
+            wPtr < chosenHypotheses.length ? chosenHypotheses[wPtr]?.lang : null;
+          const isGluedAscii =
+            (pItem.raw === '.' || pItem.raw === ':') &&
+            !pItem.spaceBefore &&
+            prevToken?.kind === 'word' &&
+            nextToken?.kind === 'word' &&
+            prevDecodedLang !== 'zh' &&
+            nextDecodedLang !== 'zh' &&
+            /^[a-z0-9]+$/i.test(prevToken.raw) &&
+            /^[a-z0-9]+$/i.test(nextToken.raw);
+
+          const useZhPunct = autoPunctuation && hasZh && Boolean(mapped) && !isGluedAscii;
+          text = useZhPunct && mapped ? mapped : pItem.raw;
+        }
+
         const alts = mapped
           ? text === mapped
             ? [mapped, pItem.raw]
             : [pItem.raw, mapped]
-          : [pItem.raw];
+          : revAscii
+            ? text === revAscii
+              ? [revAscii, pItem.raw]
+              : [pItem.raw, revAscii]
+            : [pItem.raw];
 
         decoded.push({
           id: `seg-${segCounter++}`,
@@ -3641,9 +3703,21 @@ export class JointDecoder {
           alternatives: alts,
           selectedIndex: 0,
           confidence: 0.99,
-          uncertain: false,
+          uncertain,
           userLocked: false,
           spaceBefore: pItem.spaceBefore,
+          ...(punctPrior
+            ? {
+                patched: true,
+                aiResolved: true,
+                aiConfidence: punctPrior.confidence,
+                aiPass2Verified: punctPrior.pass2Verified,
+                aiHadRightContext: punctPrior.hadRightContext,
+                ...(punctPrior.rightContextLen !== undefined
+                  ? { aiRightContextLen: punctPrior.rightContextLen }
+                  : {}),
+              }
+            : {}),
         });
         pPtr++;
       }
@@ -4054,6 +4128,65 @@ export class JointDecoder {
         zhCount: 0,
         targetMode: 'word',
         targetRaw: '',
+      };
+    }
+
+    // Mode P: Punctuation toggle (`。 <-> .`, `， <-> ,`, etc.) — half-width in ↑ upperWing, full-width in ↓ lowerWing
+    if (seg.lang === 'punct') {
+      const asciiForm =
+        ZH_TO_ASCII_PUNCTUATION_MAP[seg.text] ??
+        (CHINESE_PUNCTUATION_MAP[seg.raw] ? seg.raw : seg.alternatives.find((a) => CHINESE_PUNCTUATION_MAP[a]));
+      const zhForm = asciiForm ? CHINESE_PUNCTUATION_MAP[asciiForm] : undefined;
+      if (!asciiForm || !zhForm || asciiForm === zhForm || seg.alternatives.length < 2) {
+        return {
+          options: [],
+          centerIndex: 0,
+          enCount: 0,
+          zhCount: 0,
+          targetMode: 'word',
+          targetRaw: seg.raw,
+        };
+      }
+      const isFullwidth = seg.text === zhForm;
+      const asciiOpt: ReselectOption = {
+        text: asciiForm,
+        replacementText: asciiForm,
+        startSegIndex: segIndex,
+        endSegIndex: segIndex,
+        raw: seg.raw,
+        kind: 'punct',
+        learnRaw: '',
+        learnText: '',
+        caretOffsetInReplacement: asciiForm.length,
+        highlightRangeInReplacement: { start: 0, end: asciiForm.length },
+        detail: '半角',
+      };
+      const zhOpt: ReselectOption = {
+        text: zhForm,
+        replacementText: zhForm,
+        startSegIndex: segIndex,
+        endSegIndex: segIndex,
+        raw: seg.raw,
+        kind: 'punct',
+        learnRaw: '',
+        learnText: '',
+        caretOffsetInReplacement: zhForm.length,
+        highlightRangeInReplacement: { start: 0, end: zhForm.length },
+        detail: '全角',
+      };
+      const centerOpt: ReselectOption = {
+        ...(isFullwidth ? zhOpt : asciiOpt),
+        detail: '当前',
+      };
+      const upperWing = isFullwidth ? [asciiOpt] : [];
+      const lowerWing = isFullwidth ? [] : [zhOpt];
+      return {
+        options: [...upperWing, centerOpt, ...lowerWing],
+        centerIndex: upperWing.length,
+        enCount: upperWing.length,
+        zhCount: lowerWing.length,
+        targetMode: 'word',
+        targetRaw: asciiForm,
       };
     }
 
@@ -4468,6 +4601,7 @@ export class JointDecoder {
         zhCount: lowerWing.length,
         targetMode: 'char',
         targetRaw: targetSyl,
+        preferWholeTokenOnShift: isBrokenRawSkipToken || undefined,
       };
     }
 
@@ -4597,8 +4731,8 @@ export class JointDecoder {
       if (seg.lang === 'en' && seg.raw && seg.raw !== seg.text) {
         pushUpper(seg.raw, rawEnKind, rawDetail);
       }
-      pushWholeTokenModeB();
       pushDirectLocalEnAlts();
+      pushWholeTokenModeB();
       pushSuggestedEnAlts();
     }
     const upperWing = upperFromCenter.reverse();
@@ -4669,6 +4803,7 @@ export class JointDecoder {
       zhCount: lowerWing.length,
       targetMode: 'word',
       targetRaw: seg.raw,
+      preferWholeTokenOnShift: isBrokenRawSkipToken || undefined,
     };
   }
 
@@ -6318,7 +6453,7 @@ export class JointDecoder {
     const safeCaret = Math.max(0, Math.min(caretOffset, norm.length));
     const preferRight = options?.preferRight !== false;
 
-    let targetKind: 'zh' | 'en' | null = null;
+    let targetKind: 'zh' | 'en' | 'punct' | null = null;
     let targetIdx = -1;
 
     // Pass 1 (Look-Right-First): editable word char at caret (ASCII must contain [A-Za-z])
@@ -6331,17 +6466,58 @@ export class JointDecoder {
     }
     // Pass 2 (Fallback Left / preferLeft): character immediately before caret
     if (!targetKind && safeCaret > 0) {
-      if (SYNTH_CJK_CHAR_RE.test(norm[safeCaret - 1])) {
+      const chBefore = norm[safeCaret - 1];
+      if (SYNTH_CJK_CHAR_RE.test(chBefore)) {
         targetKind = 'zh';
         targetIdx = safeCaret - 1;
       } else if (isAsciiWordCharAt(norm, safeCaret - 1)) {
         targetKind = 'en';
+        targetIdx = safeCaret - 1;
+      } else if (CHINESE_PUNCTUATION_MAP[chBefore] || ZH_TO_ASCII_PUNCTUATION_MAP[chBefore]) {
+        targetKind = 'punct';
         targetIdx = safeCaret - 1;
       }
     }
 
     if (!targetKind || targetIdx < 0) {
       return null;
+    }
+
+    if (targetKind === 'punct') {
+      const pText = norm[targetIdx];
+      const asciiForm = ZH_TO_ASCII_PUNCTUATION_MAP[pText] ?? pText;
+      const zhForm = CHINESE_PUNCTUATION_MAP[asciiForm];
+      if (!zhForm) return null;
+      const alts = pText === zhForm ? [zhForm, asciiForm] : [asciiForm, zhForm];
+      const segment: DecodedSegment = {
+        id: 'seg-0',
+        raw: asciiForm,
+        text: pText,
+        lang: 'punct',
+        alternatives: alts,
+        selectedIndex: 0,
+        confidence: 0.99,
+        uncertain: false,
+        userLocked: false,
+        spaceBefore: false,
+      };
+      return {
+        anchorOffset: targetIdx,
+        renderedText: pText,
+        tokens: [
+          {
+            kind: 'punct',
+            raw: asciiForm,
+            punctUseZh: pText === zhForm,
+            punctUncertain: true,
+          },
+        ],
+        segments: [segment],
+        spans: [
+          { segmentId: 'seg-0', index: 0, start: 0, end: pText.length, prefixSpaceLen: 0 },
+        ],
+        relCaret: safeCaret - targetIdx,
+      };
     }
 
     if (targetKind === 'zh') {

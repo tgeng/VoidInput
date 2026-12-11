@@ -2422,4 +2422,191 @@ describe('>=5-char ALL-CAPS stopword exclusion & silent casing-only EN ambiguity
       { segmentId: 's0', newText: '直出', reason: 'openjev-direct-readout', confidence: 0.91 },
     ]);
   });
+
+  it('targets uncertain punct in OpenJev without spurious spaces and enforces >= 0.90 anti-drift guard when unanchored', () => {
+    // Uncertain '.' after filename prefix or at Chinese sentence end participates in OpenJev
+    const reqNoRight = makeRequest(
+      [
+        {
+          id: 's0',
+          raw: 'UI',
+          text: 'UI',
+          alternatives: ['UI'],
+          uncertain: false,
+          userLocked: false,
+          lang: 'en',
+          spaceBefore: false,
+        },
+        {
+          id: 's1',
+          raw: '.',
+          text: '。',
+          alternatives: ['。', '.'],
+          uncertain: true,
+          userLocked: false,
+          lang: 'punct',
+          spaceBefore: false,
+        },
+      ],
+      { leftContext: '是打成了 ' }
+    );
+
+    const slots = getOpenJevTargetSlots(reqNoRight, true);
+    expect(slots.map((s) => s.seg.id)).toEqual(['s1']);
+
+    const ojNoRight = buildOpenJevRequest(reqNoRight, 'openjev-local', true)!;
+    // CRITICAL: prefix before punct must NOT inject a space after ASCII 'UI'!
+    expect(ojNoRight.questions.s1.prefix).toBe('是打成了 UI');
+    expect(ojNoRight.questions.s1.suffix).toBe('');
+    expect(ojNoRight.questions.s1.options).toEqual(['。', '.']);
+
+    // Without right context, confidence 0.85 (< 0.90) MUST NOT drift '。' -> '.'
+    expect(
+      parseOpenJevResponse(
+        {
+          answers: {
+            s1: { type: 'choice', answer: '.', confidence: 0.85, probabilities: { '。': 0.15, '.': 0.85 } },
+          },
+        },
+        reqNoRight,
+        0.55
+      )
+    ).toEqual([]);
+
+    // Strong >= 0.90 overrides even without right context
+    expect(
+      parseOpenJevResponse(
+        {
+          answers: {
+            s1: { type: 'choice', answer: '.', confidence: 0.93, probabilities: { '。': 0.07, '.': 0.93 } },
+          },
+        },
+        reqNoRight,
+        0.55
+      )
+    ).toEqual([
+      { segmentId: 's1', newText: '.', reason: 'openjev-direct-readout', confidence: 0.93 },
+    ]);
+
+    // When trailingContext supplies right text, leading space is preserved and standard confidence threshold applies
+    const reqWithRight = makeRequest(
+      reqNoRight.segments,
+      { leftContext: '检查 decoder', trailingContext: ' And run tests' }
+    );
+    const ojWithRight = buildOpenJevRequest(reqWithRight, 'openjev-local', true)!;
+    expect(ojWithRight.questions.s1.suffix).toBe(' And run tests');
+    expect(
+      parseOpenJevResponse(
+        {
+          answers: {
+            s1: { type: 'choice', answer: '.', confidence: 0.72, probabilities: { '。': 0.28, '.': 0.72 } },
+          },
+        },
+        reqWithRight,
+        0.55
+      )
+    ).toEqual([
+      { segmentId: 's1', newText: '.', reason: 'openjev-direct-readout', confidence: 0.72 },
+    ]);
+
+    // Heuristic rescorer resolves uncertain punct cleanly with trailingContext and code-shaped tokens
+    const heuristicZh = rescoreHeuristically(
+      makeRequest(
+        [
+          { id: 's0', raw: 'UI', text: 'UI', alternatives: ['UI'], uncertain: false, userLocked: false, lang: 'en' },
+          { id: 's1', raw: '.', text: '.', alternatives: ['.', '。'], uncertain: true, userLocked: false, lang: 'punct' },
+        ],
+        { leftContext: '是打成了 ', trailingContext: '同时看看效果' }
+      )
+    );
+    expect(heuristicZh).toEqual([
+      { segmentId: 's1', newText: '。', reason: 'heuristic-context' },
+    ]);
+  });
+
+  it('v0.3.9 Finding 3: upgrades code-shaped punct on spaced CJK trailingContext while keeping glued/ASCII right half-width and retries OpenJev punct slots when meaningful right context arrives', () => {
+    // 1. Heuristic rescorer: spaced CJK right (' 像现在') upgrades my_var. -> 。,
+    //    while glued CJK (strongRelativeWin.想你之前), empty right, and spaced ASCII (' foo') stay '.'
+    const makeMyVarReq = (trailingContext?: string) =>
+      makeRequest(
+        [
+          { id: 's0', raw: 'var', text: 'var', alternatives: ['var'], uncertain: false, userLocked: false, lang: 'en' },
+          { id: 's1', raw: '.', text: '.', alternatives: ['.', '。'], uncertain: true, userLocked: false, lang: 'punct' },
+        ],
+        { leftContext: '比如问一下 my_', ...(trailingContext !== undefined ? { trailingContext } : {}) }
+      );
+    expect(rescoreHeuristically(makeMyVarReq(' 像现在'))).toEqual([
+      { segmentId: 's1', newText: '。', reason: 'heuristic-context' },
+    ]);
+    expect(rescoreHeuristically(makeMyVarReq(''))).toEqual([]);
+    expect(rescoreHeuristically(makeMyVarReq(' foo'))).toEqual([]);
+    expect(
+      rescoreHeuristically(
+        makeRequest(
+          [
+            { id: 's0', raw: 'strongRelativeWin', text: 'strongRelativeWin', alternatives: ['strongRelativeWin'], uncertain: false, userLocked: false, lang: 'en' },
+            { id: 's1', raw: '.', text: '.', alternatives: ['.', '。'], uncertain: true, userLocked: false, lang: 'punct' },
+          ],
+          { leftContext: '关掉 ', trailingContext: '想你之前' }
+        )
+      )
+    ).toEqual([]);
+
+    // 2. getOpenJevTargetSlots: unlocked punct with !aiHadRightContext is eligible once trailingContext
+    //    supplies >= 1 CJK char or >= 2 non-punct chars (even if uncertain was cleared), NOT on single 'T'
+    const settledNoRightPunct: RescoreSegmentInput = {
+      id: 's1',
+      raw: '.',
+      text: '.',
+      alternatives: ['.', '。'],
+      uncertain: false,
+      userLocked: false,
+      lang: 'punct',
+      aiResolved: true,
+      aiPass2Verified: true,
+      aiConfidence: 0.85,
+      aiHadRightContext: false,
+      aiRightContextLen: 0,
+    };
+    const baseSegs: RescoreSegmentInput[] = [
+      { id: 's0', raw: 'var', text: 'var', alternatives: ['var'], uncertain: false, userLocked: false, lang: 'en', aiPass2Verified: true, aiConfidence: 0.99, aiHadRightContext: true },
+      settledNoRightPunct,
+    ];
+    expect(getOpenJevTargetSlots(makeRequest(baseSegs, { leftContext: '比如问一下 my_', trailingContext: ' T' }), true)).toEqual([]);
+    expect(
+      getOpenJevTargetSlots(makeRequest(baseSegs, { leftContext: '比如问一下 my_', trailingContext: ' 像现在' }), true).map(
+        (s) => s.seg.id
+      )
+    ).toEqual(['s1']);
+    expect(
+      getOpenJevTargetSlots(makeRequest(baseSegs, { leftContext: '比如问一下 my_', trailingContext: ' This' }), true).map(
+        (s) => s.seg.id
+      )
+    ).toEqual(['s1']);
+
+    // 3. R2 Fix 1: Certain punct with aiResolved: undefined & aiHadRightContext: undefined
+    //    must NOT be retried by OpenJev or heuristic rescorer even with trailingContext
+    const certainNonAiPunct: RescoreSegmentInput[] = [
+      { id: 's0', raw: 'womfzjkj', text: '我们在看', alternatives: ['我们在看'], uncertain: false, userLocked: false, lang: 'zh' },
+      { id: 's1', raw: '.', text: '.', alternatives: ['.', '。'], uncertain: false, userLocked: false, lang: 'punct' },
+    ];
+    expect(
+      getOpenJevTargetSlots(makeRequest(certainNonAiPunct, { trailingContext: ' Hello' }), true)
+    ).toEqual([]);
+    expect(
+      rescoreHeuristically(makeRequest(certainNonAiPunct, { trailingContext: ' Hello' }))
+    ).toEqual([]);
+
+    // 4. R2 Fix 3: rescoreUncertainPunctCandidate preserves spaceBefore so '比如 use React。'
+    //    is not misclassified as camelCase 'useReact'
+    const spacedEnPunct: RescoreSegmentInput[] = [
+      { id: 's0', raw: 'biru', text: '比如', alternatives: ['比如'], uncertain: false, userLocked: false, lang: 'zh' },
+      { id: 's1', raw: 'use', text: 'use', alternatives: ['use'], uncertain: false, userLocked: false, lang: 'en', spaceBefore: true },
+      { id: 's2', raw: 'React', text: 'React', alternatives: ['React'], uncertain: false, userLocked: false, lang: 'en', spaceBefore: true },
+      { id: 's3', raw: '.', text: '.', alternatives: ['.', '。'], uncertain: true, userLocked: false, lang: 'punct' },
+    ];
+    expect(rescoreHeuristically(makeRequest(spacedEnPunct))).toEqual([
+      { segmentId: 's3', newText: '。', reason: 'heuristic-context' },
+    ]);
+  });
 });

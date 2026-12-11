@@ -3,6 +3,7 @@ import {
   applySpanPatchesToRequest,
   cleanOptionsForSlot,
   getOpenJevTargetSlots,
+  hasMeaningfulTrailingContext,
   normalizeSpanPatchItems,
 } from '../ai/openjev';
 import {
@@ -24,8 +25,11 @@ import { extractWebpageContext, mergePlainTextIntoHotwords } from '../context/ex
 import {
   AI_SETTLED_CONFIDENCE_THRESHOLD,
   AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD,
+  ASCII_DOT_SUFFIXES,
   CHINESE_PUNCTUATION_MAP,
   DEFAULT_SETTINGS,
+  KNOWN_FILE_EXTENSIONS,
+  ZH_TO_ASCII_PUNCTUATION_MAP,
   countRightNonPunctChars,
   isBilingualHomographRaw,
   isCasingOnlyEnSegment,
@@ -49,7 +53,12 @@ import type {
   VoidInputSettings,
 } from '../shared/types';
 import { CaretIndicator, getRangeClientRect } from './caret-indicator';
-import { EditorAdapter, isBlockElement, isContentEditableElement } from './editor-adapter';
+import {
+  EditorAdapter,
+  isBlockElement,
+  isContentEditableElement,
+  type TextAndCaret,
+} from './editor-adapter';
 import {
   collectGoogleDocsAccessibilityText,
   fetchGoogleDocPlainText,
@@ -186,13 +195,17 @@ function computeSegmentStreamRanges(
 function isRangeInsideSingleWordToken(
   rawStart: number,
   rawEnd: number,
-  tokens: ClauseToken[]
+  tokens: ClauseToken[],
+  allowPunct = false
 ): boolean {
   let cursor = 0;
   for (const tok of tokens) {
     if (!tok.raw) continue;
     const tokEnd = cursor + tok.raw.length;
     if (tok.kind === 'word' && rawStart >= cursor && rawEnd <= tokEnd) {
+      return true;
+    }
+    if (allowPunct && tok.kind === 'punct' && rawStart === cursor && rawEnd === tokEnd) {
       return true;
     }
     cursor = tokEnd;
@@ -253,7 +266,7 @@ function isOverrideValidForTokens(
   if (streamText.slice(ov.rawStart, ov.rawEnd).toLowerCase() !== ov.raw.toLowerCase()) {
     return false;
   }
-  return isRangeInsideSingleWordToken(ov.rawStart, ov.rawEnd, tokens);
+  return isRangeInsideSingleWordToken(ov.rawStart, ov.rawEnd, tokens, true);
 }
 
 function upsertAiOverride(overrides: AiSpanOverride[], next: AiSpanOverride): void {
@@ -449,7 +462,83 @@ function isLetterKey(key: string): boolean {
   return key.length === 1 && /^[a-zA-Z]$/.test(key);
 }
 
-const CODING_ASCII_AFTER_LATIN = new Set(['.', ':', '(', ')', '<', '>', ';', '\\']);
+const CODING_PREV_OPERATOR_CHARS = new Set([
+  '/', '\\', '=', '+', '*', '&', '|', '~', '^', '%', '$', '@', '#',
+]);
+
+const URL_SCHEME_TOKENS = new Set([
+  'http', 'https', 'ftp', 'ftps', 'file', 'ws', 'wss',
+  'mailto', 'data', 'chrome', 'about', 'localhost',
+]);
+
+const EN_CLAUSE_STRUCTURE_WORDS = new Set([
+  'am', 'is', 'are', 'was', 'were', 'have', 'has', 'had', 'do', 'did',
+  'will', 'would', 'can', 'could', 'should', 'the', 'a', 'an',
+  'i', 'you', 'we', 'they', 'he', 'she', 'it', "don't", "it's",
+  'that', 'this', 'please', 'right',
+]);
+
+const DOT_RAW_SET = new Set(['.']);
+const DOT_OR_COLON_RAW_SET = new Set(['.', ':']);
+
+export interface PunctuationLayer1Decision {
+  useZh: boolean;
+  uncertain: boolean;
+  trackInClause: boolean;
+}
+
+/**
+ * Scan backwards from caret up to 200 chars on the current line, stopping at
+ * `\n`, unmatched opening `(`, `[`, `{`, or sentence terminators (`。！？；` / `[.!?;]\s+`).
+ */
+function extractSentenceBeforeOnLine(lineBefore: string): string {
+  const startBound = Math.max(0, lineBefore.length - 200);
+  const window = lineBefore.slice(startBound);
+  let parenDepth = 0;
+  let squareDepth = 0;
+  let curlyDepth = 0;
+
+  for (let i = window.length - 1; i >= 0; i--) {
+    const ch = window[i];
+    if (ch === ')') {
+      parenDepth++;
+    } else if (ch === '(') {
+      if (parenDepth === 0) return window.slice(i + 1);
+      parenDepth--;
+    } else if (ch === ']') {
+      squareDepth++;
+    } else if (ch === '[') {
+      if (squareDepth === 0) return window.slice(i + 1);
+      squareDepth--;
+    } else if (ch === '}') {
+      curlyDepth++;
+    } else if (ch === '{') {
+      if (curlyDepth === 0) return window.slice(i + 1);
+      curlyDepth--;
+    } else if (ch === '。' || ch === '！' || ch === '？' || ch === '；') {
+      return window.slice(i + 1);
+    } else if (
+      (ch === '.' || ch === '!' || ch === '?' || ch === ';') &&
+      i + 1 < window.length &&
+      /\s/.test(window[i + 1])
+    ) {
+      return window.slice(i + 2);
+    }
+  }
+  return window;
+}
+
+function isCodeShapedDotToken(tok: string): boolean {
+  if (!tok) return false;
+  const extMatch = tok.match(/\.([A-Za-z0-9]+)$/);
+  if (extMatch && KNOWN_FILE_EXTENSIONS.has(extMatch[1].toLowerCase())) {
+    return false;
+  }
+  if (/[\/\\._]/.test(tok)) return true;
+  if (/^[a-z].*[A-Z]/.test(tok)) return true;
+  if (/^[a-z0-9]+(-[a-z0-9]+)+$/.test(tok)) return true;
+  return false;
+}
 
 function isBoundaryPunctuation(key: string): boolean {
   return key.length === 1 && Object.prototype.hasOwnProperty.call(CHINESE_PUNCTUATION_MAP, key);
@@ -499,8 +588,18 @@ export function findUnclosedBracketPair(
   for (let i = line.length - 1; i >= 0; i--) {
     const ch = line[i];
     if (ch === asciiClose) {
+      if (asciiClose === '>' && i > 0 && line[i - 1] === '=') {
+        continue;
+      }
       asciiDepth++;
     } else if (ch === asciiOpen) {
+      if (
+        asciiOpen === '<' &&
+        i + 1 < line.length &&
+        (/\s/.test(line[i + 1]) || line[i + 1] === '=')
+      ) {
+        continue;
+      }
       if (asciiDepth === 0) return 'ascii';
       asciiDepth--;
     } else if (ch === zhClose) {
@@ -513,19 +612,63 @@ export function findUnclosedBracketPair(
   return null;
 }
 
-function hasUnclosedSquareOrCurlyOrQuote(lineBeforeCaret: string): boolean {
-  let squareDepth = 0;
-  let curlyDepth = 0;
-  let doubleQuotes = 0;
+type AsciiContainerOpener = '(' | '[' | '{' | '<' | '"';
+
+const PROSE_PUNCT_KEYS = new Set([',', '.', '?', '!', ';', ':']);
+
+function findInnermostUnclosedAsciiDelimiter(
+  lineBeforeCaret: string
+): { opener: AsciiContainerOpener; contentAfter: string } | null {
+  const stack: Array<{ opener: AsciiContainerOpener; pos: number }> = [];
   for (let i = 0; i < lineBeforeCaret.length; i++) {
     const ch = lineBeforeCaret[i];
-    if (ch === '[') squareDepth++;
-    else if (ch === ']' && squareDepth > 0) squareDepth--;
-    else if (ch === '{') curlyDepth++;
-    else if (ch === '}' && curlyDepth > 0) curlyDepth--;
-    else if (ch === '"') doubleQuotes++;
+    if (ch === '"') {
+      let backslashes = 0;
+      for (let b = i - 1; b >= 0 && lineBeforeCaret[b] === '\\'; b--) {
+        backslashes++;
+      }
+      if (backslashes % 2 === 1) continue;
+      let quoteIdx = -1;
+      for (let s = stack.length - 1; s >= 0; s--) {
+        if (stack[s].opener === '"') {
+          quoteIdx = s;
+          break;
+        }
+      }
+      if (quoteIdx >= 0) {
+        stack.length = quoteIdx;
+      } else {
+        stack.push({ opener: '"', pos: i });
+      }
+    } else if (ch === '(' || ch === '[' || ch === '{') {
+      stack.push({ opener: ch, pos: i });
+    } else if (ch === '<') {
+      const nextCh = i + 1 < lineBeforeCaret.length ? lineBeforeCaret[i + 1] : '';
+      if (!nextCh || (!/\s/.test(nextCh) && nextCh !== '=')) {
+        stack.push({ opener: '<', pos: i });
+      }
+    } else if (ch === ')' || ch === ']' || ch === '}' || ch === '>') {
+      if (ch === '>' && i > 0 && lineBeforeCaret[i - 1] === '=') continue;
+      const targetOpener: AsciiContainerOpener =
+        ch === ')' ? '(' : ch === ']' ? '[' : ch === '}' ? '{' : '<';
+      let quoteFloor = -1;
+      for (let s = stack.length - 1; s >= 0; s--) {
+        if (stack[s].opener === '"') {
+          quoteFloor = s;
+          break;
+        }
+      }
+      for (let s = stack.length - 1; s > quoteFloor; s--) {
+        if (stack[s].opener === targetOpener) {
+          stack.splice(s, 1);
+          break;
+        }
+      }
+    }
   }
-  return squareDepth > 0 || curlyDepth > 0 || doubleQuotes % 2 === 1;
+  if (stack.length === 0) return null;
+  const top = stack[stack.length - 1];
+  return { opener: top.opener, contentAfter: lineBeforeCaret.slice(top.pos + 1) };
 }
 
 function isDropdownExpanded(el: HTMLElement): boolean {
@@ -558,7 +701,12 @@ function rebuildTokensFromSegments(segments: DecodedSegment[]): ClauseToken[] {
       tokens.push({ kind: 'space', raw: ' ' });
     }
     if (seg.lang === 'punct') {
-      tokens.push({ kind: 'punct', raw: seg.raw });
+      tokens.push({
+        kind: 'punct',
+        raw: seg.raw,
+        punctUseZh: !/^[\x00-\x7F]+$/.test(seg.text),
+        punctUncertain: seg.uncertain,
+      });
     } else {
       const last = tokens[tokens.length - 1];
       if (last && last.kind === 'word') {
@@ -689,6 +837,9 @@ export class VoidInputController {
   private lastLatencyMs?: number;
   private lastConfirmAt = 0;
   private lastFocusedAt = 0;
+  private pendingMouseClickPopup: { element: HTMLElement; expiresAt: number } | null = null;
+  private readonly autoFlippedDotClauses = new WeakSet<ActiveClause>();
+  private readonly crossClausePunctRetried = new WeakSet<ActiveClause>();
   private lastEditorMeta: { tag: string; isContentEditable: boolean } | null = null;
   private readonly debugEvents: string[] = [];
   private mounted = false;
@@ -799,7 +950,8 @@ export class VoidInputController {
     if (this.reselectBar.isVisible()) {
       this.confirmPreviewSession();
     } else {
-      this.syncReselectBarWithCaret({ force: true });
+      this.pendingMouseClickPopup = null;
+      this.syncReselectBarWithCaret({ force: true, autoSelectSecond: true });
     }
   }
 
@@ -832,6 +984,8 @@ export class VoidInputController {
     this.doc.addEventListener('keyup', this.onKeyUp, true);
     this.doc.addEventListener('selectionchange', this.onSelectionChange, true);
     this.doc.addEventListener('mousedown', this.onMouseDown, true);
+    this.doc.addEventListener('mouseup', this.onMouseUp, true);
+    this.doc.addEventListener('click', this.onClick, true);
     this.doc.addEventListener('pointerdown', this.onPointerDown, { capture: true, passive: true });
     this.doc.addEventListener('touchstart', this.onTouchStart, { capture: true, passive: true });
     this.doc.defaultView?.addEventListener('scroll', this.onViewportChange, true);
@@ -861,6 +1015,8 @@ export class VoidInputController {
     this.doc.removeEventListener('keyup', this.onKeyUp, true);
     this.doc.removeEventListener('selectionchange', this.onSelectionChange, true);
     this.doc.removeEventListener('mousedown', this.onMouseDown, true);
+    this.doc.removeEventListener('mouseup', this.onMouseUp, true);
+    this.doc.removeEventListener('click', this.onClick, true);
     this.doc.removeEventListener('pointerdown', this.onPointerDown, true);
     this.doc.removeEventListener('touchstart', this.onTouchStart, true);
     this.doc.defaultView?.removeEventListener('scroll', this.onViewportChange, true);
@@ -1620,15 +1776,16 @@ export class VoidInputController {
   }
 
   private readonly onFocusIn = (e: FocusEvent): void => {
-    const target = e.target;
-    if (this.editorAdapter.isEditableElement(target)) {
-      this.handleElementFocused(this.editorAdapter.getHostElement(target));
+    const target = this.resolveEditableTargetFromEvent(e);
+    if (target) {
+      this.handleElementFocused(target);
     }
   };
 
   private clearActiveFocusSession(): void {
     this.lastZhSyllableLandedAt = 0;
     this.activeClauseJustTyped = false;
+    this.pendingMouseClickPopup = null;
     if (this.previewSession) {
       this.confirmPreviewSession();
     }
@@ -1642,12 +1799,11 @@ export class VoidInputController {
 
   private readonly onFocusOut = (e: FocusEvent): void => {
     const rawTarget = e.target;
-    const targetHost = this.editorAdapter.isEditableElement(rawTarget)
-      ? this.editorAdapter.getHostElement(rawTarget)
-      : rawTarget;
+    const targetHost = this.resolveEditableTargetFromEvent(e) ?? rawTarget;
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : undefined;
     const leavingActiveOrUi =
       targetHost === this.activeElement ||
-      (this.activeElement !== null && this.isEventInsideVoidInputUi(rawTarget));
+      (this.activeElement !== null && this.isEventInsideVoidInputUi(rawTarget, path));
     if (!leavingActiveOrUi) {
       return;
     }
@@ -1739,16 +1895,150 @@ export class VoidInputController {
     }
   }
 
+  private isSelectionCollapsed(host: HTMLElement): boolean {
+    if (host instanceof HTMLInputElement || host instanceof HTMLTextAreaElement) {
+      return (host.selectionStart ?? 0) === (host.selectionEnd ?? 0);
+    }
+    const sel = this.doc.getSelection?.();
+    return !sel || sel.rangeCount === 0 || sel.isCollapsed;
+  }
+
+  private resolveEditableTargetFromEvent(e: Event): HTMLElement | null {
+    const checkCandidate = (candidate: EventTarget | null): HTMLElement | null => {
+      if (this.editorAdapter.isEditableElement(candidate)) {
+        return this.editorAdapter.getHostElement(candidate);
+      }
+      if (
+        candidate &&
+        typeof candidate === 'object' &&
+        'nodeType' in candidate &&
+        (candidate as Node).nodeType === 3
+      ) {
+        const parent = (candidate as Node).parentElement;
+        if (this.editorAdapter.isEditableElement(parent)) {
+          return this.editorAdapter.getHostElement(parent);
+        }
+      }
+      return null;
+    };
+
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : null;
+    if (path && path.length > 0) {
+      for (const item of path) {
+        const resolved = checkCandidate(item);
+        if (resolved) {
+          return resolved;
+        }
+        if (
+          item &&
+          typeof item === 'object' &&
+          'nodeType' in item &&
+          (item as Node).nodeType === 1
+        ) {
+          const el = item as Element;
+          const tag = el.tagName?.toUpperCase();
+          if (
+            el.getAttribute?.('contenteditable')?.toLowerCase() === 'false' ||
+            tag === 'INPUT' ||
+            tag === 'BUTTON' ||
+            tag === 'SELECT'
+          ) {
+            return null;
+          }
+        }
+      }
+    }
+
+    return checkCandidate(e.target);
+  }
+
+  private markMouseClickPopupIntent(e: Event): void {
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : undefined;
+    if (this.isEventInsideVoidInputUi(e.target, path)) {
+      this.pendingMouseClickPopup = null;
+      return;
+    }
+    if ('button' in e && typeof (e as MouseEvent).button === 'number' && (e as MouseEvent).button !== 0) {
+      this.pendingMouseClickPopup = null;
+      return;
+    }
+    const host = this.resolveEditableTargetFromEvent(e);
+    if (!host) {
+      this.pendingMouseClickPopup = null;
+      return;
+    }
+    if (this.stateManager.getEffectiveMode(host) === 'active') {
+      this.pendingMouseClickPopup = { element: host, expiresAt: Date.now() + 800 };
+    } else {
+      this.pendingMouseClickPopup = null;
+    }
+  }
+
+  private handleMousePopupTrigger(e: MouseEvent, clearIntentOnMiss: boolean): void {
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : undefined;
+    if (this.isEventInsideVoidInputUi(e.target, path)) {
+      this.pendingMouseClickPopup = null;
+      return;
+    }
+    if (typeof e.button === 'number' && e.button !== 0) {
+      this.pendingMouseClickPopup = null;
+      return;
+    }
+    const host = this.resolveEditableTargetFromEvent(e);
+    if (!host) {
+      this.pendingMouseClickPopup = null;
+      return;
+    }
+    if (!this.isSelectionCollapsed(host)) {
+      this.pendingMouseClickPopup = null;
+      return;
+    }
+    if (this.activeElement !== host) {
+      if (clearIntentOnMiss) this.pendingMouseClickPopup = null;
+      return;
+    }
+    if (this.stateManager.getEffectiveMode(host) !== 'active') {
+      this.pendingMouseClickPopup = null;
+      return;
+    }
+    const hasPendingIntent =
+      this.pendingMouseClickPopup !== null &&
+      this.pendingMouseClickPopup.element === host &&
+      Date.now() <= this.pendingMouseClickPopup.expiresAt;
+    if (!hasPendingIntent) {
+      if (clearIntentOnMiss) this.pendingMouseClickPopup = null;
+      return;
+    }
+    this.lastNavWasVertical = false;
+    if (!this.previewSession && !this.editorAdapter.isAsyncFlushPending(host)) {
+      this.syncReselectBarWithCaret({ force: false });
+    }
+    if (clearIntentOnMiss) {
+      this.pendingMouseClickPopup = null;
+    }
+  }
+
   private readonly onMouseDown = (e: MouseEvent): void => {
     this.dismissPendingPreviewOnOutsidePointer(e);
+    this.markMouseClickPopupIntent(e);
+  };
+
+  private readonly onMouseUp = (e: MouseEvent): void => {
+    this.handleMousePopupTrigger(e, false);
+  };
+
+  private readonly onClick = (e: MouseEvent): void => {
+    this.handleMousePopupTrigger(e, true);
   };
 
   private readonly onPointerDown = (e: PointerEvent): void => {
     this.dismissPendingPreviewOnOutsidePointer(e);
+    this.markMouseClickPopupIntent(e);
   };
 
   private readonly onTouchStart = (e: TouchEvent): void => {
     this.dismissPendingPreviewOnOutsidePointer(e);
+    this.markMouseClickPopupIntent(e);
   };
 
   private readonly onViewportChange = (): void => {
@@ -1828,8 +2118,16 @@ export class VoidInputController {
       this.activeClauseJustTyped = false;
     }
 
-    if (!this.lastNavWasVertical) {
-      this.syncReselectBarWithCaret({ force: false });
+    const hasMousePopupIntent =
+      this.pendingMouseClickPopup !== null &&
+      this.pendingMouseClickPopup.element === host &&
+      Date.now() <= this.pendingMouseClickPopup.expiresAt &&
+      this.stateManager.getEffectiveMode(host) === 'active' &&
+      this.isSelectionCollapsed(host);
+    if (hasMousePopupIntent && !this.lastNavWasVertical) {
+      if (this.syncReselectBarWithCaret({ force: false })) {
+        this.pendingMouseClickPopup = null;
+      }
     }
   };
 
@@ -1938,7 +2236,6 @@ export class VoidInputController {
       this.lastNavWasVertical = false;
       if (this.activeElement) {
         this.caretIndicator.updatePosition(this.activeElement);
-        this.syncReselectBarWithCaret({ force: false });
       }
     } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
       if (this.activeElement) {
@@ -1957,10 +2254,9 @@ export class VoidInputController {
       return;
     }
 
-    const rawTarget = this.editorAdapter.isEditableElement(e.target)
-      ? e.target
-      : this.activeElement;
-    const target = rawTarget ? this.editorAdapter.getHostElement(rawTarget) : null;
+    const target =
+      this.resolveEditableTargetFromEvent(e) ??
+      (this.activeElement ? this.editorAdapter.getHostElement(this.activeElement) : null);
     if (target && isContentEditableElement(target)) {
       this.editorAdapter.restorePendingOutsideSelection(target);
     }
@@ -2040,6 +2336,9 @@ export class VoidInputController {
     ) {
       return;
     }
+
+    // Any real non-modifier keystroke supersedes any pending mouse-click popup intent.
+    this.pendingMouseClickPopup = null;
 
     // Never intercept OS/browser shortcut chords (Cmd/Ctrl + key)
     if (e.metaKey || e.ctrlKey) {
@@ -2269,19 +2568,62 @@ export class VoidInputController {
       return;
     }
 
-    // 7. Punctuation commits/extends active clause with Chinese punctuation when in Chinese context
+    // 7. Punctuation commits/extends active clause with smart Layer 1 classification & dynamic glued reversal
     if (isBoundaryPunctuation(e.key)) {
       this.lastZhSyllableLandedAt = 0;
       if (this.previewSession) {
         this.confirmPreviewSession();
       }
-      if (this.settings.autoPunctuation && this.shouldConvertPunctuation(e.key)) {
+      if (this.activeClause?.ghostKey && this.isCaretAtActiveClauseEnd(target)) {
+        this.flushGhostKeyToClause();
+      }
+
+      // Dynamic Glued Reversal Rule 3(c): immediate '(' or '.' after an English/raw post-dot clause (`foo.bar()`, `a.b.c`)
+      if (
+        (e.key === '(' || e.key === '.') &&
+        this.activeClause &&
+        this.isCaretAtActiveClauseEnd(target)
+      ) {
+        this.maybeFlipGluedDotBeforeOperatorOrSuffixClause(this.activeClause, e.key);
+      }
+
+      const posNow = this.editorAdapter.getTextAndCaret(target);
+      const beforeCaret = posNow ? posNow.text.slice(0, posNow.caretOffset) : '';
+
+      // Dynamic Glued Reversal Rule 2a: immediate '.' after '。' (`..`) or ':' after '：' (`std::vector`)
+      if (
+        (e.key === '.' || e.key === ':') &&
+        posNow &&
+        (!this.activeClause || this.activeClause.renderedLength === 0)
+      ) {
+        const adj = this.findAdjacentTrailingPunctClause(
+          target,
+          posNow.caretOffset,
+          e.key === '.' ? DOT_RAW_SET : DOT_OR_COLON_RAW_SET
+        );
+        const adjLast = adj?.segments[adj.segments.length - 1];
+        if (adj && adjLast && adjLast.raw === e.key && adjLast.text !== e.key) {
+          this.flipTrailingPunctInClause(adj, 'ascii', posNow.caretOffset, 'glued-repeat-punct');
+          if (e.key === ':') {
+            this.restoreGluedLowercaseBeforePunctInClause(adj);
+          }
+          this.syncGoogleDocsNativeKey(target, e);
+          return;
+        }
+      }
+
+      const decision = this.settings.autoPunctuation
+        ? this.classifyPunctuationLayer1(e.key, this.activeClause, beforeCaret)
+        : { useZh: false, uncertain: false, trackInClause: false };
+
+      if (decision.trackInClause) {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation?.();
-        this.handlePunctuationKey(target, e.key);
+        this.handlePunctuationKey(target, e.key, decision);
         return;
       }
+
       if (this.activeClause) {
         if (e.key === ':') {
           this.restoreGluedLowercaseIfAutoCased(this.activeClause);
@@ -2311,6 +2653,39 @@ export class VoidInputController {
       this.lastZhSyllableLandedAt = 0;
       if (this.previewSession) {
         this.confirmPreviewSession();
+      }
+      if (this.activeClause?.ghostKey && this.isCaretAtActiveClauseEnd(target)) {
+        this.flushGhostKeyToClause();
+      }
+      if ((e.key === '[' || e.key === '=') && this.activeClause && this.isCaretAtActiveClauseEnd(target)) {
+        this.maybeFlipGluedDotBeforeOperatorOrSuffixClause(this.activeClause, e.key);
+      }
+      const posNow = this.editorAdapter.getTextAndCaret(target);
+      // Dynamic Glued Reversal Rules 1 & 2b: `[0-9]` after `。`/`：` or `/` after `：` preceded by `'en'`/`'raw'`
+      if (
+        posNow &&
+        (!this.activeClause || this.activeClause.renderedLength === 0) &&
+        (/^[0-9]$/.test(e.key) || e.key === '/')
+      ) {
+        const expectedSet = e.key === '/' ? new Set([':']) : DOT_OR_COLON_RAW_SET;
+        const adj = this.findAdjacentTrailingPunctClause(target, posNow.caretOffset, expectedSet);
+        const adjLast = adj?.segments[adj.segments.length - 1];
+        if (
+          adj &&
+          adjLast &&
+          adjLast.text !== adjLast.raw &&
+          this.isPunctClausePrecededByLatinOrDigit(adj, posNow.text)
+        ) {
+          this.flipTrailingPunctInClause(
+            adj,
+            'ascii',
+            posNow.caretOffset,
+            e.key === '/' ? 'glued-slash' : 'glued-digit'
+          );
+          if (e.key === '/') {
+            this.restoreGluedLowercaseBeforePunctInClause(adj);
+          }
+        }
       }
       if (this.activeClause) {
         if (/^[0-9/\-_]$/.test(e.key)) {
@@ -2353,6 +2728,30 @@ export class VoidInputController {
     return isInsideMarkdownCode(pos.text.slice(0, pos.caretOffset));
   }
 
+  private getEffectiveTextAndCaret(el: HTMLElement): TextAndCaret | null {
+    const pos = this.editorAdapter.getTextAndCaret(el);
+    if (!pos) return null;
+    const pending = this.editorAdapter.getPendingAsyncFlush(el);
+    if (!pending) return pos;
+    const activeBlock = this.editorAdapter.getActiveBlock(el);
+    if (
+      activeBlock &&
+      activeBlock !== pending.block &&
+      !(activeBlock === el && el.contains(pending.block))
+    ) {
+      return pos;
+    }
+    const normDom = pos.text.replace(/\u00A0/g, ' ');
+    const normBefore = pending.beforeText.replace(/\u00A0/g, ' ');
+    if (normDom !== normBefore) {
+      return pos;
+    }
+    return {
+      text: pending.latestExpectedText,
+      caretOffset: pending.latestExpectedCaret,
+    };
+  }
+
   private isClauseSyncedWithPendingAsync(clause: ActiveClause, domText: string): boolean {
     const pending = this.editorAdapter.getPendingAsyncFlush(clause.element);
     if (!pending) return false;
@@ -2367,18 +2766,26 @@ export class VoidInputController {
     const normBefore = pending.beforeText.replace(/\u00A0/g, ' ');
     const normExpected = pending.latestExpectedText.replace(/\u00A0/g, ' ');
     const normClause = clause.renderedText.replace(/\u00A0/g, ' ');
-    if (
-      normDom !== normBefore ||
-      clause.anchorOffset !== pending.replaceStart ||
-      pending.replaceEnd > normDom.length
-    ) {
+    if (normDom !== normBefore) {
       return false;
     }
-    const expectedFromClause =
-      normDom.slice(0, pending.replaceStart) +
-      normClause +
-      normDom.slice(pending.replaceEnd);
-    return normExpected === expectedFromClause;
+    if (
+      clause.anchorOffset === pending.replaceStart &&
+      pending.replaceEnd <= normDom.length
+    ) {
+      const expectedFromClause =
+        normDom.slice(0, pending.replaceStart) +
+        normClause +
+        normDom.slice(pending.replaceEnd);
+      if (normExpected === expectedFromClause) {
+        return true;
+      }
+    }
+    return (
+      clause.anchorOffset >= 0 &&
+      clause.anchorOffset + normClause.length <= normExpected.length &&
+      normExpected.slice(clause.anchorOffset, clause.anchorOffset + normClause.length) === normClause
+    );
   }
 
   private ensureClauseAtCaret(el: HTMLElement): ActiveClause | null {
@@ -2399,11 +2806,12 @@ export class VoidInputController {
         pendingAsync && this.isClauseSyncedWithPendingAsync(this.activeClause, pos.text)
       );
       if (syncedPending && pendingAsync) {
+        const effectiveCaret = pendingAsync.latestExpectedCaret;
         if (
           this.activeClauseJustTyped &&
           (this.activeClause.renderedLength > 0 || Boolean(this.activeClause.ghostKey)) &&
-          pos.caretOffset >= this.activeClause.anchorOffset &&
-          pos.caretOffset <=
+          effectiveCaret >= this.activeClause.anchorOffset &&
+          effectiveCaret <=
             Math.max(
               this.activeClause.anchorOffset + this.activeClause.renderedLength,
               pendingAsync.replaceEnd
@@ -2426,11 +2834,12 @@ export class VoidInputController {
     // arriving without blur immediately feed hotwords & recentContext to Layer 1 & Layer 2.
     this.commitActiveClause();
     this.scheduleWebpageContextRefresh(host);
-    const normBefore = pos.text.slice(0, pos.caretOffset).replace(/\u00A0/g, ' ');
+    const effectivePos = this.getEffectiveTextAndCaret(host) ?? pos;
+    const normBefore = effectivePos.text.slice(0, effectivePos.caretOffset).replace(/\u00A0/g, ' ');
     const matchedPendingSwitch =
       this.pendingEnglishSwitch !== null &&
       this.pendingEnglishSwitch.element === host &&
-      this.pendingEnglishSwitch.offset === pos.caretOffset;
+      this.pendingEnglishSwitch.offset === effectivePos.caretOffset;
     const afterChineseSpace = /[\u4e00-\u9fff] $/.test(normBefore);
     this.pendingEnglishSwitch = null;
 
@@ -2438,7 +2847,7 @@ export class VoidInputController {
       id: `clause_${this.instanceId}_${++this.nextClauseSeq}`,
       element: host,
       blockElement: activeBlock,
-      anchorOffset: pos.caretOffset,
+      anchorOffset: effectivePos.caretOffset,
       renderedLength: 0,
       renderedText: '',
       trailingSpace: false,
@@ -2520,7 +2929,7 @@ export class VoidInputController {
 
   private isClauseContinuingAsciiGlue(clause: ActiveClause): boolean {
     if (clause.anchorOffset <= 0) return false;
-    const pos = this.editorAdapter.getTextAndCaret(clause.element);
+    const pos = this.getEffectiveTextAndCaret(clause.element);
     if (!pos) return false;
     const beforeAll = pos.text.slice(0, clause.anchorOffset).replace(/\u00A0/g, ' ');
     const before = beforeAll.slice(Math.max(0, beforeAll.length - 16));
@@ -2579,6 +2988,341 @@ export class VoidInputController {
     }
   }
 
+  private findAdjacentTrailingPunctClause(
+    el: HTMLElement,
+    caretOffset: number,
+    expectedRawSet?: ReadonlySet<string>
+  ): ActiveClause | null {
+    const host = this.editorAdapter.getHostElement(el);
+    const activeBlock = this.editorAdapter.getActiveBlock(host);
+    const pos = this.getEffectiveTextAndCaret(host);
+    const fullText = pos?.text ?? null;
+    const history = this.clauseHistory.get(host) ?? [];
+    for (let i = history.length - 1; i >= 0; i--) {
+      const c = history[i];
+      if (c === this.activeClause) continue;
+      if (
+        (c.blockElement ?? null) !== activeBlock &&
+        !this.tryRebindDetachedBlock(c, activeBlock, fullText)
+      ) {
+        continue;
+      }
+      if (fullText !== null && !this.ensureClauseSyncedWithDom(c, fullText, false)) continue;
+      if (c.trailingSpace) continue;
+      if (c.anchorOffset + c.renderedLength !== caretOffset) continue;
+      const lastSeg = c.segments[c.segments.length - 1];
+      if (!lastSeg || lastSeg.lang !== 'punct' || lastSeg.userLocked) continue;
+      if (expectedRawSet && !expectedRawSet.has(lastSeg.raw)) continue;
+      return c;
+    }
+    return null;
+  }
+
+  private isPunctClausePrecededByLatinOrDigit(
+    clause: ActiveClause,
+    fullText: string
+  ): boolean {
+    if (clause.segments.length >= 2) {
+      const prevSeg = clause.segments[clause.segments.length - 2];
+      if (prevSeg && !clause.segments[clause.segments.length - 1]?.spaceBefore) {
+        return prevSeg.lang === 'en' || prevSeg.lang === 'raw';
+      }
+    }
+    const lastSpan = clause.spans[clause.spans.length - 1];
+    const punctStart = clause.anchorOffset + (lastSpan?.start ?? 0);
+    if (punctStart <= 0) return false;
+    const prevCh = fullText[punctStart - 1] ?? '';
+    return /[A-Za-z0-9_)\]}]/.test(prevCh);
+  }
+
+  private flipTrailingPunctInClause(
+    clause: ActiveClause,
+    targetForm: 'ascii' | 'zh',
+    preserveCaretOffset: number,
+    reason: string,
+    markUncertain = false
+  ): boolean {
+    if (clause.segments.length === 0) return false;
+    const lastIdx = clause.segments.length - 1;
+    const lastSeg = clause.segments[lastIdx];
+    if (!lastSeg || lastSeg.lang !== 'punct' || lastSeg.userLocked) return false;
+
+    const asciiForm =
+      ZH_TO_ASCII_PUNCTUATION_MAP[lastSeg.text] ??
+      (CHINESE_PUNCTUATION_MAP[lastSeg.raw] ? lastSeg.raw : lastSeg.text);
+    const zhForm = CHINESE_PUNCTUATION_MAP[asciiForm];
+    if (!zhForm || asciiForm === zhForm) return false;
+
+    const nextText = targetForm === 'ascii' ? asciiForm : zhForm;
+    if (lastSeg.text === nextText) return false;
+    const counterpart = targetForm === 'ascii' ? zhForm : asciiForm;
+
+    const nextSegs = cloneSegments(clause.segments);
+    const targetSeg = nextSegs[lastIdx];
+    targetSeg.text = nextText;
+    targetSeg.lang = 'punct';
+    targetSeg.alternatives = [nextText, counterpart];
+    targetSeg.selectedIndex = 0;
+    targetSeg.uncertain = markUncertain;
+    targetSeg.aiResolved = false;
+    targetSeg.aiPass2Verified = false;
+    targetSeg.aiConfidence = undefined;
+    targetSeg.aiHadRightContext = undefined;
+    targetSeg.aiRightContextLen = undefined;
+
+    const ranges = computeSegmentStreamRanges(clause.tokens, nextSegs);
+    const tailRange = ranges?.[lastIdx];
+    if (tailRange && clause.aiOverrides.length > 0) {
+      clause.aiOverrides = removeOverlappingAiOverrides(
+        clause.aiOverrides,
+        tailRange.rawStart,
+        tailRange.rawEnd
+      );
+    }
+    clause.revision += 1;
+    const tokIdx = clause.tokens.length - 1;
+    if (tokIdx >= 0 && clause.tokens[tokIdx]?.kind === 'punct') {
+      clause.tokens[tokIdx].punctUseZh = targetForm === 'zh';
+      clause.tokens[tokIdx].punctUncertain = markUncertain;
+    }
+
+    const rendered = renderSegmentsWithSpans(nextSegs, this.settings.autoSpaceCjkLatin);
+    const finalText = clause.trailingSpace ? `${rendered.text} ` : rendered.text;
+    const nextCaret =
+      preserveCaretOffset >= clause.anchorOffset + clause.renderedLength
+        ? clause.anchorOffset + finalText.length + (preserveCaretOffset - (clause.anchorOffset + clause.renderedLength))
+        : preserveCaretOffset;
+    const ok = this.writeClauseToDom(clause, nextSegs, rendered.spans, finalText, nextCaret);
+    if (ok) {
+      this.logDebug('gluedPunctFlip', `${reason} ${lastSeg.text}->${nextText}`);
+    }
+    return ok;
+  }
+
+  private restoreGluedLowercaseBeforePunctInClause(clause: ActiveClause): void {
+    if (clause.segments.length < 2) return;
+    const targetIdx = clause.segments.length - 2;
+    const targetSeg = clause.segments[targetIdx];
+    if (!targetSeg || targetSeg.lang !== 'en') return;
+    if (targetSeg.raw === targetSeg.raw.toLowerCase() && targetSeg.text !== targetSeg.raw) {
+      const nextSegs = cloneSegments(clause.segments);
+      const upd = nextSegs[targetIdx];
+      upd.text = targetSeg.raw;
+      upd.alternatives = [targetSeg.raw];
+      upd.uncertain = false;
+      upd.userLocked = true;
+      const rendered = renderSegmentsWithSpans(nextSegs, this.settings.autoSpaceCjkLatin);
+      const finalText = clause.trailingSpace ? `${rendered.text} ` : rendered.text;
+      const nextCaret = clause.anchorOffset + finalText.length;
+      this.writeClauseToDom(clause, nextSegs, rendered.spans, finalText, nextCaret);
+    }
+  }
+
+  private maybeFlipGluedDotBeforeOperatorOrSuffixClause(
+    clause: ActiveClause,
+    triggerKey: string
+  ): void {
+    if (clause.ghostKey || clause.trailingSpace || clause.segments.length === 0) return;
+    if (triggerKey !== '(' && triggerKey !== '.' && triggerKey !== '[' && triggerKey !== '=') {
+      return;
+    }
+    const pos = this.editorAdapter.getTextAndCaret(clause.element);
+    if (!pos) return;
+    const adj = this.findAdjacentTrailingPunctClause(
+      clause.element,
+      clause.anchorOffset,
+      DOT_RAW_SET
+    );
+    const adjLast = adj?.segments[adj.segments.length - 1];
+    if (!adj || !adjLast || adjLast.text !== '。' || adjLast.userLocked) return;
+    if (!this.isPunctClausePrecededByLatinOrDigit(adj, pos.text)) return;
+    if (!clause.segments.every((s) => s.lang === 'en' || s.lang === 'raw')) return;
+    this.flipTrailingPunctInClause(
+      adj,
+      'ascii',
+      pos.caretOffset,
+      `glued-member-${triggerKey}`
+    );
+    this.autoFlippedDotClauses.delete(adj);
+  }
+
+  private maybeRetryPrecedingUncertainPunctClause(laterClause: ActiveClause): void {
+    const host = laterClause.element;
+    const history = this.clauseHistory.get(host);
+    if (!history || history.length === 0) return;
+    const hasContent = laterClause.segments.some(
+      (s) => s.lang !== 'punct' && s.lang !== 'raw' && s.text.trim().length > 0
+    );
+    if (!hasContent || laterClause.renderedLength === 0) return;
+
+    const pos = this.getEffectiveTextAndCaret(host);
+    const blockText = pos?.text ?? this.editorAdapter.getBlockText(host, laterClause.blockElement);
+
+    for (let i = history.length - 1; i >= 0; i--) {
+      const c1 = history[i];
+      if (c1 === laterClause || this.crossClausePunctRetried.has(c1)) continue;
+      const laterBlock = laterClause.blockElement ?? null;
+      if (
+        (c1.blockElement ?? null) !== laterBlock &&
+        !this.tryRebindDetachedBlock(c1, laterBlock, blockText)
+      ) {
+        continue;
+      }
+      const c1End = c1.anchorOffset + c1.renderedLength;
+      if (laterClause.anchorOffset < c1End || laterClause.anchorOffset - c1End > 3) continue;
+      const c1Last = c1.segments[c1.segments.length - 1];
+      if (
+        !c1Last ||
+        c1Last.lang !== 'punct' ||
+        c1Last.userLocked ||
+        (!c1Last.uncertain &&
+          !(c1Last.aiResolved === true && c1Last.aiHadRightContext === false)) ||
+        c1Last.aiHadRightContext
+      ) {
+        continue;
+      }
+
+      const tailRaw =
+        blockText !== null
+          ? blockText
+              .slice(c1End, c1End + 160)
+              .replace(/\u00A0/g, ' ')
+              .split('\n')[0] ?? ''
+          : laterClause.renderedText;
+      const trailingContext = tailRaw.trim().length > 0 ? tailRaw : '';
+      if (!hasMeaningfulTrailingContext(trailingContext)) {
+        continue;
+      }
+
+      if (this.clauseHasLayer2Targets(c1, trailingContext)) {
+        this.crossClausePunctRetried.add(c1);
+        const c1Ranges = computeSegmentStreamRanges(c1.tokens, c1.segments);
+        const tailRange = c1Ranges?.[c1.segments.length - 1];
+        if (tailRange && c1.aiOverrides.length > 0) {
+          for (const ov of c1.aiOverrides) {
+            if (
+              ov.rawStart < tailRange.rawEnd &&
+              ov.rawEnd > tailRange.rawStart &&
+              !ov.hadRightContext
+            ) {
+              ov.pass2Verified = false;
+              ov.rightContextLen = undefined;
+            }
+          }
+        }
+        c1.revision += 1;
+        const rev = c1.revision;
+        setTimeout(() => {
+          if (this.mounted && c1.revision === rev) {
+            void this.executeLayer2Rescore(c1, rev, true, false);
+          }
+        }, Math.min(40, this.settings.rescoreDelayMs));
+      }
+      break;
+    }
+  }
+
+  private finishLetterDecodeOnClause(clause: ActiveClause): void {
+    const firstWordTok = clause.tokens.length >= 1 && clause.tokens[0]?.kind === 'word'
+      ? clause.tokens[0]
+      : null;
+    const singleUnspacedWord = clause.tokens.length === 1 && firstWordTok !== null;
+    const adjDotClause = singleUnspacedWord
+      ? this.findAdjacentTrailingPunctClause(clause.element, clause.anchorOffset, DOT_RAW_SET)
+      : null;
+    const adjLast = adjDotClause?.segments[adjDotClause.segments.length - 1];
+    const firstLower = firstWordTok ? firstWordTok.raw.toLowerCase() : '';
+    const firstRaw = firstWordTok ? firstWordTok.raw : '';
+
+    // Rule 3(a): Immediately flip '。' -> '.' when starting token matches ASCII_DOT_SUFFIXES (`decoder.ts`)
+    // Exclude TitleCase prefixes (`Py`, `App`, `Go`) so `jev.Python` stays `jev。Python`.
+    if (
+      adjDotClause &&
+      adjLast &&
+      adjLast.text === '。' &&
+      !adjLast.userLocked &&
+      !/^[A-Z][a-z]/.test(firstRaw) &&
+      ASCII_DOT_SUFFIXES.has(firstLower)
+    ) {
+      const posBefore = this.getEffectiveTextAndCaret(clause.element);
+      if (posBefore && this.isPunctClausePrecededByLatinOrDigit(adjDotClause, posBefore.text)) {
+        if (
+          this.flipTrailingPunctInClause(
+            adjDotClause,
+            'ascii',
+            posBefore.caretOffset,
+            'dot-suffix',
+            false
+          )
+        ) {
+          this.autoFlippedDotClauses.add(adjDotClause);
+        }
+        const ok = this.redecodeAndRenderClause(clause);
+        this.activeClauseJustTyped = ok && this.activeClause === clause;
+        this.markZhSyllableLandedIfApplicable(clause);
+        this.scheduleLayer2Rescore(clause);
+        return;
+      }
+    }
+
+    const ok = this.redecodeAndRenderClause(clause);
+
+    // Rule 3(b) & Rule 3 Auto-Restore: inspect post-decode language of C2
+    if (ok && adjDotClause && adjLast && !adjLast.userLocked) {
+      const firstSeg = clause.segments[0];
+      const posAfter = this.getEffectiveTextAndCaret(clause.element);
+      if (adjLast.text === '。' && firstSeg?.lang === 'en' && singleUnspacedWord && posAfter) {
+        const isTitleCaseWord = /^[A-Z][a-z]+$/.test(firstRaw);
+        const isAllowedDotMemberShape =
+          firstRaw === firstLower ||
+          /^[a-z].*[A-Z]/.test(firstRaw) ||
+          /^[A-Z]{2,3}$/.test(firstRaw);
+        if (
+          !isTitleCaseWord &&
+          isAllowedDotMemberShape &&
+          this.isPunctClausePrecededByLatinOrDigit(adjDotClause, posAfter.text)
+        ) {
+          if (
+            this.flipTrailingPunctInClause(
+              adjDotClause,
+              'ascii',
+              posAfter.caretOffset,
+              'glued-en-member',
+              false
+            )
+          ) {
+            this.autoFlippedDotClauses.add(adjDotClause);
+          }
+          if (firstRaw === firstLower && firstSeg.text !== firstRaw) {
+            this.redecodeAndRenderClause(clause);
+          }
+        }
+      } else if (
+        adjLast.text === '.' &&
+        this.autoFlippedDotClauses.has(adjDotClause) &&
+        !ASCII_DOT_SUFFIXES.has(firstLower) &&
+        firstSeg?.lang === 'zh' &&
+        posAfter
+      ) {
+        this.flipTrailingPunctInClause(
+          adjDotClause,
+          'zh',
+          posAfter.caretOffset,
+          'dot-suffix-zh-restore',
+          true
+        );
+        this.autoFlippedDotClauses.delete(adjDotClause);
+      }
+    }
+
+    this.activeClauseJustTyped = ok && this.activeClause === clause;
+    this.markZhSyllableLandedIfApplicable(clause);
+    if (ok) {
+      this.maybeRetryPrecedingUncertainPunctClause(clause);
+    }
+    this.scheduleLayer2Rescore(clause);
+  }
+
   private handleLetterKey(el: HTMLElement, key: string): void {
     this.lastKeystrokeAt = Date.now();
     this.lastNavWasVertical = false;
@@ -2599,10 +3343,7 @@ export class VoidInputController {
       clause.trailingSpace = false;
       this.caretIndicator.hideGhostKey();
       this.appendLettersToTokens(clause, combined);
-      const ok = this.redecodeAndRenderClause(clause);
-      this.activeClauseJustTyped = ok && this.activeClause === clause;
-      this.markZhSyllableLandedIfApplicable(clause);
-      this.scheduleLayer2Rescore(clause);
+      this.finishLetterDecodeOnClause(clause);
       return;
     }
 
@@ -2662,10 +3403,7 @@ export class VoidInputController {
 
     clause.trailingSpace = false;
     this.appendLettersToTokens(clause, ch);
-    const ok = this.redecodeAndRenderClause(clause);
-    this.activeClauseJustTyped = ok && this.activeClause === clause;
-    this.markZhSyllableLandedIfApplicable(clause);
-    this.scheduleLayer2Rescore(clause);
+    this.finishLetterDecodeOnClause(clause);
   }
 
   private appendLettersToTokens(clause: ActiveClause, letters: string): void {
@@ -2846,71 +3584,147 @@ export class VoidInputController {
     this.scheduleLayer2Rescore(clause, 40);
   }
 
-  private shouldConvertPunctuation(key: string): boolean {
-    const pos = this.activeElement ? this.editorAdapter.getTextAndCaret(this.activeElement) : null;
-    const beforeCaret = pos ? pos.text.slice(0, pos.caretOffset) : '';
-
-    // 1. Inside Markdown code spans/blocks, punctuation is ALWAYS ASCII
-    if (beforeCaret && isInsideMarkdownCode(beforeCaret)) {
-      return false;
+  /**
+   * Layer 1 sentence-context punctuation classifier replacing blind English-token suppression.
+   * Returns whether to convert to full-width, whether Layer 2 may verify/override it,
+   * and whether to track the punctuation inside `clause.segments` with ASCII `raw`.
+   */
+  classifyPunctuationLayer1(
+    key: string,
+    activeClause: ActiveClause | null,
+    beforeCaret: string
+  ): PunctuationLayer1Decision {
+    const mapped = CHINESE_PUNCTUATION_MAP[key];
+    if (!mapped || mapped === key) {
+      return { useZh: false, uncertain: false, trackInClause: false };
     }
 
-    // 2. Match closing `)` or `>` with its nearest unclosed opener (`(` vs `（`, `<` vs `《`)
+    const normBefore = beforeCaret.replace(/\u00A0/g, ' ');
+    const lineStart = normBefore.lastIndexOf('\n') + 1;
+    const lineBefore = normBefore.slice(lineStart);
+    const prevChar = normBefore.length > 0 ? normBefore[normBefore.length - 1] : '';
+
+    // 1. Inside Markdown inline/fenced code: ALWAYS hard ASCII
+    if (normBefore && isInsideMarkdownCode(normBefore)) {
+      return { useZh: false, uncertain: false, trackInClause: false };
+    }
+
+    // 2. Match closing ')' or '>' with its nearest unclosed opener ('(' vs '（', '<' vs '《')
     if (key === ')' || key === '>') {
-      const matched = findUnclosedBracketPair(beforeCaret, key);
-      if (matched === 'ascii') return false;
-      if (matched === 'zh') return true;
+      const matched = findUnclosedBracketPair(normBefore, key);
+      if (matched === 'ascii') {
+        return { useZh: false, uncertain: false, trackInClause: false };
+      }
+      if (matched === 'zh') {
+        return { useZh: true, uncertain: false, trackInClause: true };
+      }
     }
 
-    // 3. Outside an active clause (e.g. right after digits "3", symbols "]", or caret jump):
-    //    only convert if immediately preceded by a CJK character -> keeps "3.14", "10:30", "1,000" pure ASCII!
-    if (!this.activeClause) {
-      if (!beforeCaret) return false;
-      const prevCh = beforeCaret[beforeCaret.length - 1] ?? '';
-      return /[\u4e00-\u9fff]/.test(prevCh);
+    const activeLastSeg =
+      activeClause && !activeClause.trailingSpace && activeClause.segments.length > 0
+        ? activeClause.segments[activeClause.segments.length - 1]
+        : null;
+    const directlyAfterZh =
+      Boolean(activeLastSeg && activeLastSeg.lang === 'zh') ||
+      /[\u4e00-\u9fff]$/.test(normBefore);
+
+    // 3. Inside unclosed ASCII brackets or double quote -> hard ASCII, EXCEPT prose punctuation
+    //    directly after Chinese or inside an unclosed `(` / `"` whose local content already has CJK.
+    const unclosedDelimiter = findInnermostUnclosedAsciiDelimiter(lineBefore);
+    if (unclosedDelimiter) {
+      const allowZhInContainer =
+        PROSE_PUNCT_KEYS.has(key) &&
+        (directlyAfterZh ||
+          ((unclosedDelimiter.opener === '(' || unclosedDelimiter.opener === '"') &&
+            /[\u4e00-\u9fff]/.test(unclosedDelimiter.contentAfter)));
+      if (!allowZhInContainer) {
+        return { useZh: false, uncertain: false, trackInClause: false };
+      }
     }
 
-    const lastSeg = this.activeClause.segments[this.activeClause.segments.length - 1];
-    // 4. Immediately after an English/Latin/raw token, coding punctuation (`. : ( ) < > ; \`) stays ASCII
-    //    so `foo(bar)`, `Array<string>`, `http://localhost:8765`, `config.json`, `const x = 1;` work seamlessly.
-    if (CODING_ASCII_AFTER_LATIN.has(key) && lastSeg && (lastSeg.lang === 'en' || lastSeg.lang === 'raw')) {
-      return false;
-    }
-    if (this.activeClause.segments.some((s) => s.lang === 'zh')) {
-      return true;
-    }
-    // 5. After a standalone English/unit token inside a Chinese prose sentence (e.g. "停顿 150ms,", "没做 abort,"),
-    //    convert sentence `,` / `?` / `!` to Chinese punctuation unless inside ASCII brackets or quotes.
+    // 4. Operators / path separators / ellipsis / '::' / Windows drive colon
     if (
-      (key === ',' || key === '?' || key === '!') &&
-      this.activeClause.segments.length === 1 &&
-      lastSeg?.lang === 'en' &&
-      beforeCaret
+      CODING_PREV_OPERATOR_CHARS.has(prevChar) ||
+      (key === '.' && normBefore.endsWith('..')) ||
+      (key === ':' && prevChar === ':') ||
+      (key === '\\' && prevChar === ':')
     ) {
-      if (
-        findUnclosedBracketPair(beforeCaret, ')') === 'ascii' ||
-        findUnclosedBracketPair(beforeCaret, '>') === 'ascii'
-      ) {
-        return false;
-      }
-      const lineStart = beforeCaret.lastIndexOf('\n') + 1;
-      const lineBefore = beforeCaret.slice(lineStart);
-      if (hasUnclosedSquareOrCurlyOrQuote(lineBefore)) {
-        return false;
-      }
-      const beforeAnchor = beforeCaret.slice(
-        lineStart,
-        Math.max(lineStart, Math.min(this.activeClause.anchorOffset, beforeCaret.length))
-      );
-      return /[\u4e00-\u9fff](?:\s+[0-9]*|\s*[0-9]+)?$/.test(beforeAnchor);
+      return { useZh: false, uncertain: false, trackInClause: false };
     }
-    return false;
+
+    // 5. URL schemes & single Windows drive letter (`http:`, `localhost:`, `C:`)
+    if (key === ':') {
+      const colonTokMatch = lineBefore.match(/(^|[\s(\[{<"'])([A-Za-z][A-Za-z0-9+.-]*)$/);
+      if (colonTokMatch) {
+        const tok = colonTokMatch[2];
+        if (tok.length === 1 || URL_SCHEME_TOKENS.has(tok.toLowerCase())) {
+          return { useZh: false, uncertain: false, trackInClause: false };
+        }
+      }
+    }
+
+    // 6. Digit guard for '.', ':', ',' (keeps `3.14`, `192.168.1.1`, `10:30`, `1,000`, `v0.3.9`)
+    if ((key === '.' || key === ':' || key === ',') && /[0-9]/.test(prevChar)) {
+      return { useZh: false, uncertain: false, trackInClause: false };
+    }
+
+    // 7. Angle brackets `<` and `>`: only convert directly after Chinese (`看<红楼梦>`);
+    //    stay ASCII after `'en'` / `'raw'` / digit / operator / Space (`Array<string>`, `x < 20`).
+    if (key === '<' || key === '>') {
+      return directlyAfterZh
+        ? { useZh: true, uncertain: false, trackInClause: true }
+        : { useZh: false, uncertain: false, trackInClause: false };
+    }
+
+    // 8. Opening `(`: ASCII when glued after `'en'` / `'raw'` / digit (`foo(bar)`) OR after explicit Space (`"用 (OpenJev)"`);
+    //    convert to `（` directly after Chinese with no space (`"用(OpenJev)" -> "用（OpenJev）"`).
+    if (key === '(') {
+      return directlyAfterZh
+        ? { useZh: true, uncertain: false, trackInClause: true }
+        : { useZh: false, uncertain: false, trackInClause: false };
+    }
+
+    // 9. Code-shaped token guard for `.`: keep tentatively `.` (tracked & uncertain)
+    //    for paths, dotfiles/dotted chains, snake_case, lowercase camelCase, or kebab-case,
+    //    EXCEPT when `lastAsciiTok` already ends with `.<knownExt>` (`src/core/decoder.ts.`).
+    if (key === '.') {
+      const asciiTokMatch = lineBefore.match(/([A-Za-z0-9_./\\-]+)$/);
+      const lastAsciiTok = asciiTokMatch?.[1] ?? '';
+      if (isCodeShapedDotToken(lastAsciiTok)) {
+        return { useZh: false, uncertain: true, trackInClause: true };
+      }
+    }
+
+    // 10. Sentence-context check (isChineseSentenceContext)
+    const sentenceBefore = extractSentenceBeforeOnLine(lineBefore);
+    const lastCjkMatch = [...sentenceBefore.matchAll(/[\u4e00-\u9fff]/g)].pop();
+    if (!lastCjkMatch) {
+      return { useZh: false, uncertain: false, trackInClause: false };
+    }
+
+    const trailingAfterCjk = sentenceBefore.slice((lastCjkMatch.index ?? 0) + 1);
+    const trailingAsciiWords = trailingAfterCjk.match(/[A-Za-z0-9'-]+/g) ?? [];
+    if (
+      trailingAsciiWords.length >= 3 &&
+      trailingAsciiWords.some((w) => EN_CLAUSE_STRUCTURE_WORDS.has(w.toLowerCase()))
+    ) {
+      return { useZh: false, uncertain: true, trackInClause: true };
+    }
+
+    return {
+      useZh: true,
+      uncertain: !directlyAfterZh,
+      trackInClause: true,
+    };
   }
 
-  private handlePunctuationKey(el: HTMLElement, key: string): void {
+  private handlePunctuationKey(
+    el: HTMLElement,
+    key: string,
+    decision: PunctuationLayer1Decision
+  ): void {
     this.lastKeystrokeAt = Date.now();
     this.lastZhSyllableLandedAt = 0;
-    const mapped = CHINESE_PUNCTUATION_MAP[key] ?? key;
 
     if (this.activeClause && this.isCaretAtActiveClauseEnd(el)) {
       this.activeClause.lastKeystrokeAt = this.lastKeystrokeAt;
@@ -2918,7 +3732,12 @@ export class VoidInputController {
         this.flushGhostKeyToClause();
       }
       this.activeClause.trailingSpace = false;
-      this.activeClause.tokens.push({ kind: 'punct', raw: mapped });
+      this.activeClause.tokens.push({
+        kind: 'punct',
+        raw: key,
+        punctUseZh: decision.useZh,
+        punctUncertain: decision.uncertain,
+      });
       this.redecodeAndRenderClause(this.activeClause);
       // Trigger fast independent final rescore on clause boundary (cannot be cancelled by next clause),
       // and persist clause in editor history
@@ -2942,18 +3761,56 @@ export class VoidInputController {
       return;
     }
 
+    if (this.activeClause) {
+      this.commitActiveClause();
+    }
     this.flushPendingLearnings();
-    const pos = this.editorAdapter.getTextAndCaret(el);
-    if (pos) {
-      this.replaceRangeSuppressed(
-        el,
-        pos.caretOffset,
-        pos.caretOffset,
-        mapped,
-        pos.caretOffset + mapped.length,
-        this.editorAdapter.getActiveBlock(el)
-      );
-      this.caretIndicator.updatePosition(el);
+    const host = this.editorAdapter.getHostElement(el);
+    const pos = this.editorAdapter.getTextAndCaret(host);
+    if (!pos) return;
+    const activeBlock = this.editorAdapter.getActiveBlock(host);
+    const punctTokens: ClauseToken[] = [
+      {
+        kind: 'punct',
+        raw: key,
+        punctUseZh: decision.useZh,
+        punctUncertain: decision.uncertain,
+      },
+    ];
+    const decoded = this.decoder.decodeClause(punctTokens, {
+      autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
+      autoPunctuation: this.settings.autoPunctuation,
+    });
+    const rendered = renderSegmentsWithSpans(decoded, this.settings.autoSpaceCjkLatin);
+    const clause: ActiveClause = {
+      id: `clause_${this.instanceId}_${++this.nextClauseSeq}`,
+      element: host,
+      blockElement: activeBlock,
+      anchorOffset: pos.caretOffset,
+      renderedLength: 0,
+      renderedText: '',
+      trailingSpace: false,
+      tokens: punctTokens,
+      segments: decoded,
+      spans: rendered.spans,
+      lockedChoices: new Map(),
+      ghostKey: '',
+      revision: 1,
+      aiOverrides: [],
+      lastKeystrokeAt: this.lastKeystrokeAt,
+    };
+    const nextCaret = pos.caretOffset + rendered.text.length;
+    const ok = this.writeClauseToDom(clause, decoded, rendered.spans, rendered.text, nextCaret);
+    if (ok) {
+      this.recordClauseInHistory(clause);
+      if (this.clauseHasLayer2Targets(clause)) {
+        const finishedRev = clause.revision;
+        setTimeout(() => {
+          if (this.mounted) {
+            void this.executeLayer2Rescore(clause, finishedRev);
+          }
+        }, Math.min(20, this.settings.rescoreDelayMs));
+      }
     }
   }
 
@@ -3232,6 +4089,14 @@ export class VoidInputController {
             ? this.editorAdapter.getBlockText(clause.element, settledBlock)
             : posNow?.text ?? null;
         this.tryRebindDetachedBlock(clause, activeBlock, blockTextNow);
+        const history = this.clauseHistory.get(clause.element);
+        if (history) {
+          for (const hc of history) {
+            if (hc !== clause && hc.blockElement && !hc.blockElement.isConnected) {
+              this.tryRebindDetachedBlock(hc, activeBlock, blockTextNow);
+            }
+          }
+        }
       }
       this.updateHighlightsForElement(clause.element);
       if (this.activeElement === clause.element) {
@@ -3328,11 +4193,23 @@ export class VoidInputController {
 
     clause.revision += 1;
     const spanPriors = this.getSpanPriorsForClause(clause);
+    const beforeClauseText =
+      this.getEffectiveTextAndCaret(clause.element)
+        ?.text.slice(0, clause.anchorOffset)
+        .replace(/\u00A0/g, ' ') ?? '';
+    const firstWordRaw = clause.tokens[0]?.kind === 'word' ? clause.tokens[0].raw : '';
+    const firstWordLower = firstWordRaw.toLowerCase();
+    const preferAsciiDotSuffix =
+      /[A-Za-z0-9]\.$/.test(beforeClauseText) &&
+      !/^[A-Z][a-z]/.test(firstWordRaw) &&
+      firstWordLower.length >= 2 &&
+      ASCII_DOT_SUFFIXES.has(firstWordLower);
     const decoded = this.decoder.decodeClause(clause.tokens, {
       autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
       autoPunctuation: this.settings.autoPunctuation,
       preferEnglish: this.isClauseContinuingAsciiGlue(clause),
       preferEnglishAfterSpace: Boolean(clause.preferEnglishAfterSpace),
+      preferAsciiDotSuffix,
       spanPriors,
     });
 
@@ -3455,6 +4332,7 @@ export class VoidInputController {
     for (const clause of clauses) {
       const hasUncertain = clause.segments.some(
         (seg) =>
+          seg.lang !== 'punct' &&
           seg.uncertain &&
           !seg.userLocked &&
           seg.alternatives.length > 1 &&
@@ -3476,6 +4354,7 @@ export class VoidInputController {
         const seg = clause.segments[sp.index];
         if (
           seg &&
+          seg.lang !== 'punct' &&
           seg.uncertain &&
           !seg.userLocked &&
           seg.alternatives.length > 1 &&
@@ -3497,7 +4376,7 @@ export class VoidInputController {
     return Boolean(this.clauseHistory.get(clause.element)?.includes(clause));
   }
 
-  private clauseHasLayer2Targets(clause: ActiveClause): boolean {
+  private clauseHasLayer2Targets(clause: ActiveClause, trailingContext = ''): boolean {
     const openjevLikelyActive =
       this.settings.aiBackend === 'openjev' ||
       this.lastBackendUsed === 'openjev' ||
@@ -3509,6 +4388,7 @@ export class VoidInputController {
         pageSummary: '',
         domainKind: this.hotwords.domainKind,
         leftContext: '',
+        ...(trailingContext ? { trailingContext } : {}),
         segments: segs.map((s) => ({
           id: s.id,
           raw: s.raw,
@@ -3536,9 +4416,16 @@ export class VoidInputController {
           other.lang !== 'punct' &&
           other.lang !== 'raw'
       );
+      const trailingNonPunctLen = trailingContext
+        ? [...trailingContext.replace(/[^\u4e00-\u9fffA-Za-z0-9]/g, '')].length
+        : 0;
       const needsSlotEval = slots.some(({ seg, index }) => {
         if (!seg.aiPass2Verified) return true;
-        const curRightLen = countRightNonPunctChars(segs, index);
+        const hasFollowingContent = segs
+          .slice(index + 1)
+          .some((other) => other.lang !== 'punct' && other.lang !== 'raw' && other.text.trim().length > 0);
+        const curRightLen =
+          countRightNonPunctChars(segs, index) + (hasFollowingContent ? 0 : trailingNonPunctLen);
         const prevRightLen = seg.aiRightContextLen;
         if (prevRightLen !== undefined) {
           if (curRightLen > prevRightLen) return true;
@@ -3556,8 +4443,17 @@ export class VoidInputController {
       if (needsSlotEval) return true;
       return this.decoder.buildChineseSpanCandidates(segs).length > 0;
     }
+    const hasTrailingRight = hasMeaningfulTrailingContext(trailingContext);
     return segs.some(
-      (s) => !s.userLocked && s.alternatives.length > 1 && s.uncertain && !isCasingOnlyEnSegment(s)
+      (s) =>
+        !s.userLocked &&
+        s.alternatives.length > 1 &&
+        (s.uncertain ||
+          (s.lang === 'punct' &&
+            s.aiResolved === true &&
+            s.aiHadRightContext === false &&
+            hasTrailingRight)) &&
+        !isCasingOnlyEnSegment(s)
     );
   }
 
@@ -3714,6 +4610,28 @@ export class VoidInputController {
         ? blockText.slice(Math.max(0, clause.anchorOffset - 220), clause.anchorOffset)
         : '';
 
+    const hasUncertainTailSlot = clause.segments.some(
+      (s, idx) =>
+        !s.userLocked &&
+        (s.uncertain ||
+          (s.lang === 'punct' && s.aiResolved === true && s.aiHadRightContext === false)) &&
+        !clause.segments
+          .slice(idx + 1)
+          .some((other) => other.lang !== 'punct' && other.lang !== 'raw' && other.text.trim().length > 0)
+    );
+    let trailingContext = '';
+    if (hasUncertainTailSlot && blockText !== null) {
+      const clauseEnd = clause.anchorOffset + clause.renderedLength;
+      const afterRaw = blockText
+        .slice(clauseEnd, clauseEnd + 160)
+        .replace(/\u00A0/g, ' ');
+      const nlIdx = afterRaw.indexOf('\n');
+      const sameLineAfter = nlIdx >= 0 ? afterRaw.slice(0, nlIdx) : afterRaw;
+      if (sameLineAfter.trim().length > 0) {
+        trailingContext = sameLineAfter;
+      }
+    }
+
     const openjevLikelyActive =
       this.settings.aiBackend === 'openjev' ||
       this.lastBackendUsed === 'openjev' ||
@@ -3735,6 +4653,7 @@ export class VoidInputController {
       pageSummary: this.hotwords.pageSummary,
       domainKind: this.hotwords.domainKind,
       leftContext,
+      ...(trailingContext ? { trailingContext } : {}),
       ...(this.hotwords.recentContext ? { recentContext: this.hotwords.recentContext } : {}),
       ...(this.hotwords.topHotwords && this.hotwords.topHotwords.length > 0
         ? { hotwords: this.hotwords.topHotwords }
@@ -3759,6 +4678,7 @@ export class VoidInputController {
             uncertain: false,
             userLocked: true,
             lang: s.lang,
+            spaceBefore: s.spaceBefore,
           };
         }
         return {
@@ -3769,6 +4689,7 @@ export class VoidInputController {
           uncertain: s.uncertain,
           userLocked: s.userLocked,
           lang: s.lang,
+          spaceBefore: s.spaceBefore,
           ...(s.aiResolved !== undefined ? { aiResolved: s.aiResolved } : {}),
           ...(s.aiConfidence !== undefined ? { aiConfidence: s.aiConfidence } : {}),
           ...(s.aiHadRightContext !== undefined ? { aiHadRightContext: s.aiHadRightContext } : {}),
@@ -4193,18 +5114,26 @@ export class VoidInputController {
       const evalRightChars = countRightNonPunctChars(evalReqSegments, idx);
       const hadRight = evalRightChars > 0 && curStream.slice(r.rawEnd).trim().length > 0;
       const rightContextLen = hadRight ? evalRightChars : 0;
-      const nextUncertain = resolvePatchedUncertain(
-        reqSeg.uncertain,
-        patch.confidence,
-        isOpenJev,
-        clearConf
-      );
+      const nextUncertain =
+        reqSeg.lang === 'punct' && !hadRight
+          ? reqSeg.uncertain
+          : resolvePatchedUncertain(
+              reqSeg.uncertain,
+              patch.confidence,
+              isOpenJev,
+              clearConf
+            );
       upsertAiOverride(clause.aiOverrides, {
         rawStart: r.rawStart,
         rawEnd: r.rawEnd,
         raw: r.raw,
         text: patch.newText,
-        lang: /^[\x00-\x7F]+$/.test(patch.newText) ? 'en' : 'zh',
+        lang:
+          reqSeg.lang === 'punct'
+            ? 'punct'
+            : /^[\x00-\x7F]+$/.test(patch.newText)
+              ? 'en'
+              : 'zh',
         confidence: patch.confidence,
         pass2Verified: isOpenJev,
         hadRightContext: hadRight,
@@ -4228,7 +5157,7 @@ export class VoidInputController {
       const reqSeg = evalReqSegments[idx];
       if (!r || !reqSeg || reqSeg.userLocked) continue;
       if (overlapsRejectedSpan(r.rawStart, r.rawEnd)) continue;
-      if (reqSeg.lang !== 'zh' && reqSeg.lang !== 'en') continue;
+      if (reqSeg.lang !== 'zh' && reqSeg.lang !== 'en' && reqSeg.lang !== 'punct') continue;
       if (!isSafeInflightRange(r.rawStart, r.rawEnd, r.raw)) continue;
       if (
         hasOverlappingOverrideWithRevision(
@@ -4248,7 +5177,9 @@ export class VoidInputController {
       const hadRight = evalRightChars > 0 && curStream.slice(r.rawEnd).trim().length > 0;
       const rightContextLen = hadRight ? evalRightChars : 0;
       const nextUncertain =
-        reqSeg.uncertain && conf.confidence < AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD;
+        reqSeg.lang === 'punct' && !hadRight
+          ? reqSeg.uncertain
+          : reqSeg.uncertain && conf.confidence < AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD;
       upsertAiOverride(clause.aiOverrides, {
         rawStart: r.rawStart,
         rawEnd: r.rawEnd,
@@ -4273,7 +5204,10 @@ export class VoidInputController {
         curSeg.aiConfidence = conf.confidence;
         curSeg.aiHadRightContext = hadRight;
         curSeg.aiRightContextLen = rightContextLen;
-        curSeg.uncertain = curSeg.uncertain && conf.confidence < AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD;
+        curSeg.uncertain =
+          curSeg.lang === 'punct' && !hadRight
+            ? curSeg.uncertain
+            : curSeg.uncertain && conf.confidence < AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD;
         retainedMetadataUpdate = true;
       } else if (!curSeg || curSeg.text !== conf.text) {
         retainedTextMismatch = true;
@@ -4890,9 +5824,22 @@ export class VoidInputController {
           continue;
         }
 
-        const rightContextLen = countRightNonPunctChars(nextSegments, segIdx);
+        const innerRightLen = countRightNonPunctChars(nextSegments, segIdx);
+        let extraTrailingLen = 0;
+        if (
+          currentBlockText !== null &&
+          !nextSegments
+            .slice(segIdx + 1)
+            .some((s) => s.lang !== 'punct' && s.lang !== 'raw' && s.text.trim().length > 0)
+        ) {
+          const clauseEndNow = clause.anchorOffset + clause.renderedLength;
+          const tailLine = currentBlockText.slice(clauseEndNow, clauseEndNow + 160).split('\n')[0] ?? '';
+          extraTrailingLen = [...tailLine.replace(/[^\u4e00-\u9fffA-Za-z0-9]/g, '')].length;
+        }
+        const rightContextLen = innerRightLen + extraTrailingLen;
         const hadRightContext = rightContextLen > 0;
-        const nextLang: DecodedSegment['lang'] = /^[\x00-\x7F]+$/.test(patch.newText) ? 'en' : 'zh';
+        const nextLang: DecodedSegment['lang'] =
+          seg.lang === 'punct' ? 'punct' : /^[\x00-\x7F]+$/.test(patch.newText) ? 'en' : 'zh';
         seg.text = patch.newText;
         seg.lang = nextLang;
         seg.selectedIndex = seg.alternatives.indexOf(patch.newText);
@@ -4903,12 +5850,15 @@ export class VoidInputController {
         seg.aiHadRightContext = hadRightContext;
         seg.aiRightContextLen = rightContextLen;
         const clearConf = Math.max(minConfidence, AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD);
-        seg.uncertain = resolvePatchedUncertain(
-          seg.uncertain,
-          patch.confidence,
-          isOpenJev,
-          clearConf
-        );
+        seg.uncertain =
+          seg.lang === 'punct' && !hadRightContext
+            ? seg.uncertain
+            : resolvePatchedUncertain(
+                seg.uncertain,
+                patch.confidence,
+                isOpenJev,
+                clearConf
+              );
 
         if (segRange) {
           upsertAiOverride(nextOverrides, {
@@ -4916,7 +5866,7 @@ export class VoidInputController {
             rawEnd: segRange.rawEnd,
             raw: seg.raw,
             text: seg.text,
-            lang: nextLang === 'en' ? 'en' : 'zh',
+            lang: nextLang === 'punct' ? 'punct' : nextLang === 'en' ? 'en' : 'zh',
             confidence: patch.confidence,
             pass2Verified: isOpenJev,
             hadRightContext,
@@ -4938,7 +5888,7 @@ export class VoidInputController {
         const segIdx = nextSegments.findIndex((s) => s.id === conf.segmentId);
         const seg = segIdx >= 0 ? nextSegments[segIdx] : undefined;
         if (!seg || seg.userLocked) continue;
-        if (seg.lang !== 'zh' && seg.lang !== 'en') continue;
+        if (seg.lang !== 'zh' && seg.lang !== 'en' && seg.lang !== 'punct') continue;
         if (seg.text !== conf.text) continue;
 
         const segRange = activeRanges?.[segIdx];
@@ -4961,10 +5911,24 @@ export class VoidInputController {
           continue;
         }
 
-        const rightContextLen = countRightNonPunctChars(nextSegments, segIdx);
+        const innerRightLen = countRightNonPunctChars(nextSegments, segIdx);
+        let extraTrailingLen = 0;
+        if (
+          currentBlockText !== null &&
+          !nextSegments
+            .slice(segIdx + 1)
+            .some((s) => s.lang !== 'punct' && s.lang !== 'raw' && s.text.trim().length > 0)
+        ) {
+          const clauseEndNow = clause.anchorOffset + clause.renderedLength;
+          const tailLine = currentBlockText.slice(clauseEndNow, clauseEndNow + 160).split('\n')[0] ?? '';
+          extraTrailingLen = [...tailLine.replace(/[^\u4e00-\u9fffA-Za-z0-9]/g, '')].length;
+        }
+        const rightContextLen = innerRightLen + extraTrailingLen;
         const hadRightContext = rightContextLen > 0;
         const nextUncertain =
-          seg.uncertain && conf.confidence < AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD;
+          seg.lang === 'punct' && !hadRightContext
+            ? seg.uncertain
+            : seg.uncertain && conf.confidence < AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD;
         seg.aiResolved = true;
         seg.aiPass2Verified = true;
         seg.aiConfidence = conf.confidence;
@@ -4979,7 +5943,7 @@ export class VoidInputController {
             rawEnd: segRange.rawEnd,
             raw: seg.raw,
             text: seg.text,
-            lang: seg.lang === 'en' ? 'en' : 'zh',
+            lang: seg.lang === 'punct' ? 'punct' : seg.lang === 'en' ? 'en' : 'zh',
             confidence: conf.confidence,
             pass2Verified: true,
             hadRightContext,
@@ -5044,9 +6008,42 @@ export class VoidInputController {
       'layer2Patch',
       `active=${clause === this.activeClause} ids=${patchedIds.join(',')} caret=${currentCaret}->${nextCaret} delta=${delta}`
     );
+    const prevLastSeg = clause.segments[clause.segments.length - 1];
+    const nextLastSeg = nextSegments[nextSegments.length - 1];
+    const flippedTrailingAsciiToFullwidth = Boolean(
+      prevLastSeg?.lang === 'punct' &&
+        nextLastSeg?.lang === 'punct' &&
+        /^[\x00-\x7F]+$/.test(prevLastSeg.text) &&
+        !/^[\x00-\x7F]+$/.test(nextLastSeg.text)
+    );
     const ok = this.writeClauseToDom(clause, nextSegments, rendered.spans, finalText, nextCaret);
     if (ok) {
       clause.aiOverrides = nextOverrides;
+      if (
+        flippedTrailingAsciiToFullwidth &&
+        isInClauseBlock &&
+        currentBlockText !== null &&
+        !this.editorAdapter.isAsyncFlushPending(clause.element) &&
+        !this.editorAdapter.isFrameworkMicrotaskPending(clause.element)
+      ) {
+        const afterPrev = currentBlockText.slice(prevEnd, prevEnd + 4).replace(/\u00A0/g, ' ');
+        if (/^ [\u4e00-\u9fff]/.test(afterPrev)) {
+          const newEnd = clause.anchorOffset + finalText.length;
+          const postCaret = nextCaret >= newEnd + 1 ? nextCaret - 1 : nextCaret;
+          if (
+            this.replaceRangeSuppressed(
+              clause.element,
+              newEnd,
+              newEnd + 1,
+              '',
+              postCaret,
+              clause.blockElement
+            )
+          ) {
+            this.shiftSubsequentClauses(clause, -1);
+          }
+        }
+      }
     }
 
     // After Pass 1 fixes cross-boundary segmentation (e.g. 为人物理 -> 为|任务|里),
@@ -5169,7 +6166,7 @@ export class VoidInputController {
     relCaret: number,
     caretOffset: number,
     el: HTMLElement,
-    opts: { force: boolean },
+    opts: { force: boolean; autoSelectSecond?: boolean },
     preferRight: boolean
   ): boolean {
     let matchedSpan: RenderedSpan | null = null;
@@ -5187,7 +6184,10 @@ export class VoidInputController {
 
     if (!matchedSpan) return false;
     const seg = clause.segments[matchedSpan.index];
-    if (!seg || seg.lang === 'punct') return false;
+    if (!seg) return false;
+    if (seg.lang === 'punct' && (!opts.force || seg.alternatives.length < 2)) {
+      return false;
+    }
 
     // Confidence gating: auto-popup ONLY for uncertain, unlocked words (never casing-only EN);
     // high-confidence, locked, or casing-only EN words require explicit `force` (`Shift`).
@@ -5290,6 +6290,26 @@ export class VoidInputController {
       'previewOpen',
       `mode=${slot.targetMode} raw=${slot.targetRaw} caret=${caretOffset} hl=${hlRelStart}..${hlRelEnd} opts=${slot.options.length}`
     );
+    if (opts.autoSelectSecond && this.previewSession && slot.options.length > 1) {
+      const { options, centerIndex } = slot;
+      let secondIndex: number;
+      if (seg.lang === 'punct') {
+        secondIndex = centerIndex + 1 < options.length ? centerIndex + 1 : centerIndex - 1;
+      } else if (
+        slot.preferWholeTokenOnShift &&
+        centerIndex > 0 &&
+        options[centerIndex - 1]?.detail === '整词原文'
+      ) {
+        secondIndex = centerIndex - 1;
+      } else if (centerIndex + 1 < options.length) {
+        secondIndex = centerIndex + 1;
+      } else {
+        secondIndex = centerIndex - 1;
+      }
+      if (secondIndex >= 0 && secondIndex < options.length && secondIndex !== centerIndex) {
+        this.applyPreviewOption(this.previewSession, secondIndex);
+      }
+    }
     return true;
   }
 
@@ -5300,7 +6320,7 @@ export class VoidInputController {
    * - When `force === true` (user pressed `reselectHotkey`, default `Ctrl+Space`):
    *   opens for ANY tracked word (including high-confidence or previously locked words).
    */
-  private syncReselectBarWithCaret(opts: { force: boolean }): boolean {
+  private syncReselectBarWithCaret(opts: { force: boolean; autoSelectSecond?: boolean }): boolean {
     const el = this.activeElement;
     if (!el) return false;
 
@@ -5438,7 +6458,13 @@ export class VoidInputController {
     if (!firstReplaced) return;
 
     const previewLang: DecodedSegment['lang'] =
-      opt.kind === 'en' ? 'en' : opt.kind === 'raw' ? 'raw' : 'zh';
+      opt.kind === 'punct'
+        ? 'punct'
+        : opt.kind === 'en'
+          ? 'en'
+          : opt.kind === 'raw'
+            ? 'raw'
+            : 'zh';
     const isInitialCenter = optionIndex === session.centerIndex;
 
     const replacementSeg: DecodedSegment = {
@@ -5527,6 +6553,7 @@ export class VoidInputController {
 
   private confirmPreviewSession(): void {
     this.lastZhSyllableLandedAt = 0;
+    this.pendingMouseClickPopup = null;
     const session = this.previewSession;
     this.previewSession = null;
     this.reselectBar.hide();
@@ -5587,7 +6614,7 @@ export class VoidInputController {
         `dirty=true kind=${opt.kind} raw=${opt.raw} caret=${postPos?.caretOffset ?? -1}`
       );
       this.updateHighlightsForElement(session.clause.element);
-      if (session.clause.segments.length > 1) {
+      if (session.clause.segments.length > 1 && chosenSeg?.lang !== 'punct') {
         const changedIds = new Set<string>(chosenSeg ? [chosenSeg.id] : []);
         this.scheduleBoundedFollowUpPass2(session.clause, changedIds);
       }

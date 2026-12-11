@@ -1,4 +1,10 @@
-import { BILINGUAL_HOMOGRAPHS, isBilingualHomographRaw } from '../shared/constants';
+import {
+  BILINGUAL_HOMOGRAPHS,
+  CHINESE_PUNCTUATION_MAP,
+  KNOWN_FILE_EXTENSIONS,
+  ZH_TO_ASCII_PUNCTUATION_MAP,
+  isBilingualHomographRaw,
+} from '../shared/constants';
 import type {
   DomainKind,
   RescorePatch,
@@ -906,6 +912,84 @@ function isBilingualCandidateSet(seg: RescoreSegmentInput, uniqueAlts: string[])
   return false;
 }
 
+function rescoreUncertainPunctCandidate(
+  req: RescoreRequest,
+  workingTexts: string[],
+  segIndex: number,
+  seg: RescoreSegmentInput,
+  uniqueAlts: string[]
+): string {
+  const current = workingTexts[segIndex];
+  const asciiForm =
+    ZH_TO_ASCII_PUNCTUATION_MAP[current] ??
+    (CHINESE_PUNCTUATION_MAP[seg.raw] ? seg.raw : uniqueAlts.find((a) => CHINESE_PUNCTUATION_MAP[a]));
+  const zhForm = asciiForm ? CHINESE_PUNCTUATION_MAP[asciiForm] : undefined;
+  if (!asciiForm || !zhForm || !uniqueAlts.includes(asciiForm) || !uniqueAlts.includes(zhForm)) {
+    return current;
+  }
+
+  let rawBefore = req.leftContext || '';
+  for (let j = 0; j < segIndex; j++) {
+    const t = workingTexts[j] ?? '';
+    if (!t) continue;
+    if (req.segments[j]?.spaceBefore && rawBefore.length > 0 && !/\s$/.test(rawBefore)) {
+      rawBefore += ' ';
+    }
+    rawBefore += t;
+  }
+  const lastNewline = rawBefore.lastIndexOf('\n');
+  let sentenceBefore = lastNewline >= 0 ? rawBefore.slice(lastNewline + 1) : rawBefore;
+  // Scan after last sentence terminator on the same line
+  const termMatches = [...sentenceBefore.matchAll(/[。！？；]|[.!?;]\s+/g)];
+  if (termMatches.length > 0) {
+    const last = termMatches[termMatches.length - 1];
+    sentenceBefore = sentenceBefore.slice((last.index ?? 0) + last[0].length);
+  }
+  const hasCjkInSentence = CHINESE_RE.test(sentenceBefore);
+
+  const rightSeg = req.segments[segIndex + 1];
+  const rightText = rightSeg ? workingTexts[segIndex + 1] : '';
+  const spacedRightText =
+    rightSeg?.spaceBefore && rightText && !/^\s/.test(rightText) ? ` ${rightText}` : rightText;
+  const trailingText = req.trailingContext ?? '';
+  const immediateRight = spacedRightText || trailingText;
+
+  // Immediate right ASCII glued without space after '.' or ':' stays half-width
+  if (asciiForm === '.' || asciiForm === ':') {
+    const isGluedRight = rightSeg
+      ? rightSeg.spaceBefore !== true && rightText.length > 0
+      : trailingText.length > 0 && !/^\s/.test(trailingText);
+    if (isGluedRight && /^[A-Za-z0-9_/:.-]/.test(immediateRight)) {
+      return asciiForm;
+    }
+  }
+
+  // Code-shaped left token (not ending in a known filename extension) stays '.' when unspaced/tentative
+  const leftAsciiTok = sentenceBefore.match(/([A-Za-z0-9_./\\-]+)$/)?.[1] ?? '';
+  const extMatch = leftAsciiTok.match(/\.([A-Za-z0-9]+)$/);
+  const endsWithKnownExt = Boolean(extMatch && KNOWN_FILE_EXTENSIONS.has(extMatch[1].toLowerCase()));
+  const isCodeShaped =
+    asciiForm === '.' &&
+    !endsWithKnownExt &&
+    (/[\/\\._]/.test(leftAsciiTok) ||
+      /^[a-z].*[A-Z]/.test(leftAsciiTok) ||
+      /^[a-z0-9]+(-[a-z0-9]+)+$/.test(leftAsciiTok));
+  if (isCodeShaped && !/^\s/.test(immediateRight)) {
+    return asciiForm;
+  }
+
+  // Immediate right Chinese text makes full-width punctuation preferred
+  if (/^[\u4e00-\u9fff]/.test(immediateRight.trimStart())) {
+    return zhForm;
+  }
+
+  if (isCodeShaped) {
+    return asciiForm;
+  }
+
+  return hasCjkInSentence ? zhForm : asciiForm;
+}
+
 /**
  * Zero-dependency instant bidirectional context rescorer.
  * Resolves bilingual homographs and contextual Chinese homophones using
@@ -924,10 +1008,30 @@ export function rescoreHeuristically(req: RescoreRequest): RescorePatch[] {
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i];
       if (seg.userLocked) continue;
-      if (seg.lang === 'punct' || isWhitespaceOnly(seg.text)) continue;
+      if (isWhitespaceOnly(seg.text)) continue;
 
       const uniqueAlts = Array.from(new Set(seg.alternatives)).filter((a) => a.length > 0);
       if (uniqueAlts.length <= 1) continue;
+
+      if (seg.lang === 'punct') {
+        if (
+          !seg.uncertain &&
+          !(seg.aiResolved === true && seg.aiHadRightContext === false && req.trailingContext)
+        ) {
+          continue;
+        }
+        const chosenPunct = rescoreUncertainPunctCandidate(
+          req,
+          workingTexts,
+          i,
+          seg,
+          uniqueAlts
+        );
+        if (chosenPunct !== workingTexts[i]) {
+          workingTexts[i] = chosenPunct;
+        }
+        continue;
+      }
 
       const bilingual = isBilingualCandidateSet(seg, uniqueAlts);
       const isExplicitHomograph = isBilingualHomographRaw(seg.raw);

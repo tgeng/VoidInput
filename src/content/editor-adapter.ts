@@ -233,6 +233,7 @@ export interface PendingAsyncFlushInfo {
   replaceEnd: number;
   expectedText: string;
   latestExpectedText: string;
+  latestExpectedCaret: number;
 }
 
 const hostEditGen = new WeakMap<HTMLElement, number>();
@@ -1193,10 +1194,16 @@ export class EditorAdapter {
           const prevLatest = pendingAsyncInfo.latestExpectedText;
           const qStart = Math.max(0, Math.min(start, prevLatest.length));
           const qEnd = Math.max(qStart, Math.min(end, prevLatest.length));
-          pendingAsyncInfo.latestExpectedText =
+          const qRepl = normalizeNbsp(replacement);
+          const nextLatest =
             prevLatest.slice(0, qStart) +
-            normalizeNbsp(replacement) +
+            qRepl +
             prevLatest.slice(qEnd);
+          pendingAsyncInfo.latestExpectedText = nextLatest;
+          pendingAsyncInfo.latestExpectedCaret =
+            newCaretOffset !== undefined
+              ? Math.max(0, Math.min(newCaretOffset, nextLatest.length))
+              : qStart + qRepl.length;
         }
         const nextTargetMeta = queuedTargetMeta ?? {
           targetBlockIndex:
@@ -1740,6 +1747,7 @@ export class EditorAdapter {
         replaceEnd: safeEnd,
         expectedText,
         latestExpectedText: expectedText,
+        latestExpectedCaret: targetCaret,
       });
     }
 

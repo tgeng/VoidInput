@@ -155,24 +155,61 @@ def log_softmax_at_index(logits_row: Any, token_id: int) -> float:
     return float(row[token_id]) - lse
 
 
-def join_with_natural_space(left: str, mid: str, right: str) -> str:
-    """Assemble prefix + candidate + suffix with natural CJK/Latin boundary spacing."""
-    parts = [p for p in (left, mid, right) if p]
-    if not parts:
-        return ""
-    out = parts[0]
-    for nxt in parts[1:]:
-        prev_ch = out[-1]
-        nxt_ch = nxt[0]
-        if prev_ch.isspace() or nxt_ch.isspace():
-            out += nxt
-            continue
-        prev_ascii = bool(ASCII_WORD_RE.match(prev_ch))
-        nxt_ascii = bool(ASCII_WORD_RE.match(nxt_ch))
-        prev_zh = bool(CJK_RE.match(prev_ch))
-        nxt_zh = bool(CJK_RE.match(nxt_ch))
-        need_space = (prev_ascii and nxt_ascii) or (prev_ascii and nxt_zh) or (prev_zh and nxt_ascii)
-        out += (" " + nxt) if need_space else nxt
+HALFWIDTH_SPACED_RIGHT_PUNCT = {",", ".", "?", "!", ":", ";", ")"}
+
+
+def join_with_natural_space(
+    left: str,
+    mid: str,
+    right: str,
+    suffix_had_space: bool = False,
+    prefix_had_space: bool = False,
+) -> str:
+    """Assemble prefix + candidate + suffix with natural CJK/Latin/punctuation spacing."""
+    out = left
+    if mid:
+        if not out:
+            out = mid
+        else:
+            prev_ch = out[-1]
+            nxt_ch = mid[0]
+            if prev_ch.isspace() or nxt_ch.isspace():
+                out += mid
+            elif prefix_had_space and mid in ("(", "[", "{"):
+                out += " " + mid
+            else:
+                prev_ascii = bool(ASCII_WORD_RE.match(prev_ch))
+                nxt_ascii = bool(ASCII_WORD_RE.match(nxt_ch))
+                prev_zh = bool(CJK_RE.match(prev_ch))
+                nxt_zh = bool(CJK_RE.match(nxt_ch))
+                need_space = (
+                    (prev_ascii and nxt_ascii)
+                    or (prev_ascii and nxt_zh)
+                    or (prev_zh and nxt_ascii)
+                )
+                out += (" " + mid) if need_space else mid
+
+    if right:
+        if not out:
+            out = right
+        else:
+            prev_ch = out[-1]
+            nxt_ch = right[0]
+            if prev_ch.isspace() or nxt_ch.isspace():
+                out += right
+            elif suffix_had_space and prev_ch in HALFWIDTH_SPACED_RIGHT_PUNCT:
+                out += " " + right
+            else:
+                prev_ascii = bool(ASCII_WORD_RE.match(prev_ch))
+                nxt_ascii = bool(ASCII_WORD_RE.match(nxt_ch))
+                prev_zh = bool(CJK_RE.match(prev_ch))
+                nxt_zh = bool(CJK_RE.match(nxt_ch))
+                need_space = (
+                    (prev_ascii and nxt_ascii)
+                    or (prev_ascii and nxt_zh)
+                    or (prev_zh and nxt_ascii)
+                )
+                out += (" " + right) if need_space else right
     return out
 
 
@@ -264,15 +301,25 @@ class BaseOpenJevEngine:
         options: List[str],
         q: QuestionSpec,
     ) -> tuple[List[List[int]], int]:
-        prefix = (q.prefix or "").rstrip()
-        suffix = (q.suffix or "").lstrip()
+        raw_prefix = q.prefix or ""
+        raw_suffix = q.suffix or ""
+        prefix_had_space = bool(raw_prefix) and raw_prefix[-1].isspace()
+        suffix_had_space = bool(raw_suffix) and raw_suffix[0].isspace()
+        prefix = raw_prefix.rstrip()
+        suffix = raw_suffix.lstrip()
         base_prefix_text = self._build_shared_context_prefix(state)
         max_tokens = max(128, self.n_ctx - 8)
 
         def tokenize_all(prefix_header: str) -> List[List[int]]:
             out: List[List[int]] = []
             for opt in options:
-                sentence = join_with_natural_space(prefix, opt, suffix)
+                sentence = join_with_natural_space(
+                    prefix,
+                    opt,
+                    suffix,
+                    suffix_had_space=suffix_had_space,
+                    prefix_had_space=prefix_had_space,
+                )
                 full_text = f"{prefix_header}{sentence}"
                 out.append(self._tokenize(full_text, add_bos=True))
             return out

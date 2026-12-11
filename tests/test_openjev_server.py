@@ -1098,5 +1098,39 @@ class TestFastApiCancellation(unittest.TestCase):
         asyncio.run(run_scenario())
 
 
+class JoinWithNaturalSpacePunctTests(unittest.TestCase):
+    """Ensure join_with_natural_space and _prepare_logprob_candidates preserve boundary spaces properly."""
+
+    def test_punct_right_spacing_with_suffix_had_space(self) -> None:
+        self.assertEqual(
+            OJ.join_with_natural_space("检查 decoder", ".", "And", suffix_had_space=True),
+            "检查 decoder. And",
+        )
+        self.assertEqual(
+            OJ.join_with_natural_space("openjev-server", ".", "py", suffix_had_space=False),
+            "openjev-server.py",
+        )
+        self.assertEqual(
+            OJ.join_with_natural_space("localhost", ":", "8765", suffix_had_space=False),
+            "localhost:8765",
+        )
+        self.assertEqual(
+            OJ.join_with_natural_space("检查 decoder", "。", "像现在", suffix_had_space=False),
+            "检查 decoder。像现在",
+        )
+        self.assertEqual(
+            OJ.join_with_natural_space("检查 decoder", "。", "And", suffix_had_space=True),
+            "检查 decoder。And",
+        )
+        self.assertEqual(
+            OJ.join_with_natural_space("用", "(", "OpenJev", prefix_had_space=True),
+            "用 (OpenJev",
+        )
+        self.assertEqual(
+            OJ.join_with_natural_space("用", "（", "OpenJev", prefix_had_space=True),
+            "用（OpenJev",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
