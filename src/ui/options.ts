@@ -28,6 +28,7 @@ function byId<T extends HTMLElement>(id: string): T {
 const saveBadgeEl = byId<HTMLSpanElement>('saveBadge');
 const pinyinSchemeEl = byId<HTMLSelectElement>('pinyinScheme');
 const defaultActiveEl = byId<HTMLInputElement>('defaultActive');
+const enableGoogleDocsEl = byId<HTMLInputElement>('enableGoogleDocs');
 const toggleHotkeyEl = byId<HTMLSelectElement>('toggleHotkey');
 const secondaryHotkeyEl = byId<HTMLSelectElement>('secondaryHotkey');
 const reselectHotkeyEl = byId<HTMLInputElement>('reselectHotkey');
@@ -98,6 +99,7 @@ function populateSettingsForm(settings: VoidInputSettings): void {
     ? settings.pinyinScheme
     : 'xiaohe';
   defaultActiveEl.checked = settings.defaultActive;
+  enableGoogleDocsEl.checked = settings.enableGoogleDocs;
   toggleHotkeyEl.value = settings.toggleHotkey;
   secondaryHotkeyEl.value = settings.secondaryHotkey;
   reselectHotkeyEl.value = settings.reselectHotkey || 'Shift';
@@ -293,6 +295,10 @@ function bindEvents(): void {
 
   defaultActiveEl.addEventListener('change', () => {
     void persistPatch({ defaultActive: defaultActiveEl.checked });
+  });
+
+  enableGoogleDocsEl.addEventListener('change', () => {
+    void persistPatch({ enableGoogleDocs: enableGoogleDocsEl.checked });
   });
 
   toggleHotkeyEl.addEventListener('change', () => {

@@ -57,8 +57,10 @@ import type {
 import { CaretIndicator, getRangeClientRect } from './caret-indicator';
 import {
   EditorAdapter,
+  isBareModifierKey,
   isBlockElement,
   isContentEditableElement,
+  type SelectionRangeInfo,
   type TextAndCaret,
 } from './editor-adapter';
 import {
@@ -820,6 +822,8 @@ export class VoidInputController {
   private retainedRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private learningFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly followUpTimers = new Set<ReturnType<typeof setTimeout>>();
+  private readonly hostEditSeq = new WeakMap<HTMLElement, number>();
+  private readonly nativeDeleteReconcilers = new Map<HTMLElement, () => void>();
   private readonly instanceId = Math.random().toString(36).slice(2, 8);
   private nextClauseSeq = 0;
   private readonly pendingPatches = new Map<
@@ -851,6 +855,7 @@ export class VoidInputController {
   private lastEditorMeta: { tag: string; isContentEditable: boolean } | null = null;
   private readonly debugEvents: string[] = [];
   private mounted = false;
+  private listenersAttached = false;
 
   private readonly gdocsFetch?: typeof fetch;
   private gdocsIframeEl: HTMLIFrameElement | null = null;
@@ -859,6 +864,7 @@ export class VoidInputController {
   private lastGdocsExportFetchAt = 0;
   private cachedGdocsPlainText = '';
   private gdocsFetchInFlight = false;
+  private gdocsSessionGen = 0;
 
   constructor(options: VoidInputControllerOptions = {}) {
     this.doc = options.doc ?? document;
@@ -956,6 +962,9 @@ export class VoidInputController {
     if (!target || this.stateManager.getEffectiveMode(target) !== 'active') {
       return;
     }
+    if (this.editorAdapter.hasSelection(target)) {
+      return;
+    }
     if (this.activeClause?.ghostKey) {
       this.flushGhostKeyToClause();
     }
@@ -991,6 +1000,7 @@ export class VoidInputController {
         loadSettings(),
         loadUserLexicon(),
       ]);
+      if (!this.mounted) return;
       this.userLexicon.load(storedUserLexicon);
       this.decoder.setUserLexicon(this.userLexicon);
       this.applySettings({
@@ -1002,6 +1012,7 @@ export class VoidInputController {
     }
 
     await this.stateManager.init(this.settings.defaultActive);
+    if (!this.mounted) return;
     this.refreshWebpageContextNow(this.doc.activeElement);
 
     // Attach DOM listeners in capture phase so we intercept cleanly before host frameworks
@@ -1024,8 +1035,9 @@ export class VoidInputController {
     if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
       chrome.storage.onChanged.addListener(this.onStorageChanged);
     }
+    this.listenersAttached = true;
 
-    if (this.editorAdapter.isEditableElement(this.doc.activeElement)) {
+    if (this.editorAdapter.isEditableElement(this.doc.activeElement) && !this.isGoogleDocsBlocked(this.doc.activeElement)) {
       this.handleElementFocused(this.doc.activeElement);
     }
 
@@ -1035,6 +1047,9 @@ export class VoidInputController {
   destroy(): void {
     if (!this.mounted) return;
     this.mounted = false;
+    this.listenersAttached = false;
+    this.gdocsSessionGen += 1;
+    this.gdocsFetchInFlight = false;
 
     this.flushPendingLearnings(true);
     this.clearTimers();
@@ -1064,7 +1079,7 @@ export class VoidInputController {
   }
 
   private readonly onGdocsIframeLoad = (): void => {
-    if (!this.mounted) return;
+    if (!this.mounted || !this.settings.enableGoogleDocs) return;
     this.attachGoogleDocsIframeBridge();
   };
 
@@ -1076,7 +1091,26 @@ export class VoidInputController {
     return locHref || docUrl;
   }
 
+  private isGoogleDocsBlocked(target?: EventTarget | null): boolean {
+    if (this.settings.enableGoogleDocs) {
+      return false;
+    }
+    if (isGoogleDocsUrl(this.getEffectiveDocUrl())) {
+      return true;
+    }
+    if (target && isGoogleDocsInputElement(target)) {
+      return true;
+    }
+    if (this.activeElement && isGoogleDocsInputElement(this.activeElement)) {
+      return true;
+    }
+    return false;
+  }
+
   private initGoogleDocsBridgeIfNeeded(): void {
+    if (!this.settings.enableGoogleDocs) {
+      return;
+    }
     const href = this.getEffectiveDocUrl();
     const existingIframe = findGoogleDocsTextEventIframe(this.doc);
     if (!isGoogleDocsUrl(href) && !existingIframe) {
@@ -1089,7 +1123,7 @@ export class VoidInputController {
     const ObserverCtor = win?.MutationObserver ?? (typeof MutationObserver !== 'undefined' ? MutationObserver : null);
     if (ObserverCtor && !this.gdocsObserver && (this.doc.body || this.doc.documentElement)) {
       this.gdocsObserver = new ObserverCtor(() => {
-        if (!this.mounted) return;
+        if (!this.mounted || !this.settings.enableGoogleDocs) return;
         const iframe = findGoogleDocsTextEventIframe(this.doc);
         if (iframe && (iframe !== this.gdocsIframeEl || iframe.contentDocument !== this.gdocsIframeDoc)) {
           this.attachGoogleDocsIframeBridge();
@@ -1103,6 +1137,7 @@ export class VoidInputController {
   }
 
   private attachGoogleDocsIframeBridge(): void {
+    if (!this.settings.enableGoogleDocs) return;
     const iframe = findGoogleDocsTextEventIframe(this.doc);
     if (!iframe) return;
 
@@ -1168,13 +1203,14 @@ export class VoidInputController {
 
   private invalidateGoogleDocsShadowClauses(target: HTMLElement): void {
     if (this.activeClause?.element === target) {
+      this.pruneTrackedClause(this.activeClause);
       this.activeClause = null;
       this.activeClauseJustTyped = false;
     }
     const history = this.clauseHistory.get(target);
     if (history) {
       for (const c of history) {
-        this.pendingPatches.delete(c);
+        this.pruneTrackedClause(c);
       }
       this.clauseHistory.delete(target);
     }
@@ -1219,8 +1255,132 @@ export class VoidInputController {
   }
 
   applySettings(next: VoidInputSettings): void {
+    const prevEnableGoogleDocs = this.settings.enableGoogleDocs;
     const prevScheme = this.decoder.getPinyinScheme();
-    this.settings = { ...DEFAULT_SETTINGS, ...next };
+    this.settings = {
+      ...DEFAULT_SETTINGS,
+      ...next,
+      enableGoogleDocs: Boolean(next.enableGoogleDocs),
+    };
+    if (prevEnableGoogleDocs && !this.settings.enableGoogleDocs) {
+      this.gdocsSessionGen += 1;
+      const gdocsIframeTarget = this.gdocsIframeDoc
+        ? ((this.gdocsIframeDoc.querySelector('[contenteditable="true"]') as HTMLElement | null) ??
+            (this.gdocsIframeDoc.querySelector('[contenteditable]') as HTMLElement | null) ??
+            this.gdocsIframeDoc.body ??
+            findGoogleDocsInputTarget(this.gdocsIframeDoc))
+        : null;
+      const candidateGdocsTargets = [
+        this.activeElement,
+        this.activeClause?.element ?? null,
+        this.previewSession?.clause.element ?? null,
+        findGoogleDocsInputTarget(this.doc),
+        gdocsIframeTarget,
+      ];
+      const gdocsTargets: HTMLElement[] = [];
+      const seenGdocsTargets = new Set<HTMLElement>();
+      for (const cand of candidateGdocsTargets) {
+        if (
+          cand &&
+          !seenGdocsTargets.has(cand) &&
+          (isGoogleDocsInputElement(cand) || cand === gdocsIframeTarget)
+        ) {
+          seenGdocsTargets.add(cand);
+          gdocsTargets.push(cand);
+        }
+      }
+
+      const onGdocsSession =
+        isGoogleDocsUrl(this.getEffectiveDocUrl()) ||
+        gdocsTargets.length > 0 ||
+        this.gdocsIframeDoc !== null ||
+        this.gdocsIframeEl !== null ||
+        this.gdocsObserver !== null ||
+        Boolean(this.cachedGdocsPlainText) ||
+        this.gdocsFetchInFlight;
+
+      if (onGdocsSession) {
+        if (this.rescoreTimer !== null) {
+          clearTimeout(this.rescoreTimer);
+          this.rescoreTimer = null;
+        }
+        if (this.idlePatchTimer !== null) {
+          clearTimeout(this.idlePatchTimer);
+          this.idlePatchTimer = null;
+        }
+        if (this.retainedRefreshTimer !== null) {
+          clearTimeout(this.retainedRefreshTimer);
+          this.retainedRefreshTimer = null;
+        }
+        if (this.learningFlushTimer !== null) {
+          clearTimeout(this.learningFlushTimer);
+          this.learningFlushTimer = null;
+        }
+        for (const timer of this.followUpTimers) {
+          clearTimeout(timer);
+        }
+        this.followUpTimers.clear();
+        this.cancelAllNativeDeleteReconciles();
+        this.pendingMouseClickPopup = null;
+        this.shiftDetector.cancel();
+        this.reselectShiftDetector.cancel();
+
+        // Clear pending patches/learnings before tearing down activeClause/previewSession
+        // so disable never dispatches synthetic writes into Google Docs.
+        this.pendingPatches.clear();
+        this.pendingLearningClauses.clear();
+
+        if (this.previewSession) {
+          if (isGoogleDocsInputElement(this.previewSession.clause.element)) {
+            this.previewSession = null;
+            this.reselectBar.hide();
+          } else {
+            this.cancelPreviewSession();
+          }
+        } else {
+          this.reselectBar.hide();
+        }
+        if (this.activeClause?.ghostKey) {
+          this.clearPendingGhostKey();
+        }
+        if (this.activeClause) {
+          if (isGoogleDocsInputElement(this.activeClause.element)) {
+            this.pruneTrackedClause(this.activeClause);
+            this.activeClause = null;
+            this.activeClauseJustTyped = false;
+          } else {
+            this.commitActiveClause();
+          }
+        }
+        for (const gdocsTarget of gdocsTargets) {
+          googleDocsAdapter.resetShadowState(gdocsTarget, true);
+          this.invalidateGoogleDocsShadowClauses(gdocsTarget);
+        }
+        this.activeClause = null;
+        this.activeClauseJustTyped = false;
+        this.pendingEnglishSwitch = null;
+        this.activeElement = null;
+        this.caretIndicator.hide();
+        this.reselectBar.hide();
+        this.hotwords = {
+          zhMap: {},
+          enMap: {},
+          customEnMap: {},
+          pageSummary: '',
+          domainKind: 'generic',
+          extractedAt: 0,
+        };
+        this.decoder.setHotwords(this.hotwords);
+      }
+      this.detachGoogleDocsIframeBridge();
+      this.cachedGdocsPlainText = '';
+      this.lastGdocsExportFetchAt = 0;
+      this.gdocsFetchInFlight = false;
+    } else if (!prevEnableGoogleDocs && this.settings.enableGoogleDocs) {
+      if (this.mounted && this.listenersAttached) {
+        this.initGoogleDocsBridgeIfNeeded();
+      }
+    }
     if (this.settings.pinyinScheme !== prevScheme) {
       if (this.rescoreTimer !== null) {
         clearTimeout(this.rescoreTimer);
@@ -1238,6 +1398,7 @@ export class VoidInputController {
         clearTimeout(timer);
       }
       this.followUpTimers.clear();
+      this.cancelAllNativeDeleteReconciles();
       if (this.previewSession) {
         this.cancelPreviewSession();
       } else {
@@ -1366,7 +1527,7 @@ export class VoidInputController {
       title: this.doc.title || undefined,
     });
 
-    if (this.activeElement) {
+    if (this.activeElement && !this.isGoogleDocsBlocked(this.activeElement)) {
       const mode = this.stateManager.getEffectiveMode(this.activeElement);
       this.caretIndicator.showPulse(this.activeElement, mode, this.settings.caretIndicatorStyle);
     }
@@ -1375,6 +1536,12 @@ export class VoidInputController {
 
   private refreshWebpageContextNow(target: Element | null): void {
     try {
+      const currentUrl = this.getEffectiveDocUrl();
+      if (!this.settings.enableGoogleDocs && isGoogleDocsUrl(currentUrl)) {
+        this.lastContextRefreshAt = Date.now();
+        this.lastContextUrl = currentUrl;
+        return;
+      }
       this.hotwords = extractWebpageContext(
         this.doc,
         target,
@@ -1382,7 +1549,6 @@ export class VoidInputController {
         this.decoder.getEnglishLexicon(),
         this.settings.pinyinScheme
       );
-      const currentUrl = this.getEffectiveDocUrl();
       const activeGdocsEl =
         target && isGoogleDocsInputElement(target)
           ? (target as HTMLElement)
@@ -1394,7 +1560,7 @@ export class VoidInputController {
         Boolean(activeGdocsEl) ||
         Boolean(findGoogleDocsTextEventIframe(this.doc));
 
-      if (isGdocs) {
+      if (this.settings.enableGoogleDocs && isGdocs) {
         const a11yText = collectGoogleDocsAccessibilityText(this.doc);
         const sessionHistory = activeGdocsEl
           ? googleDocsAdapter.getSessionHistory(activeGdocsEl)
@@ -1418,9 +1584,17 @@ export class VoidInputController {
         ) {
           this.gdocsFetchInFlight = true;
           this.lastGdocsExportFetchAt = Date.now();
+          const fetchGen = this.gdocsSessionGen;
           void fetchGoogleDocPlainText(currentUrl, this.gdocsFetch)
             .then((exported) => {
-              if (!this.mounted || !exported) return;
+              if (
+                !this.mounted ||
+                !this.settings.enableGoogleDocs ||
+                fetchGen !== this.gdocsSessionGen ||
+                !exported
+              ) {
+                return;
+              }
               this.cachedGdocsPlainText = exported;
               const liveHistory =
                 this.activeElement && isGoogleDocsInputElement(this.activeElement)
@@ -1442,7 +1616,9 @@ export class VoidInputController {
               // Ignore blocked/offline export gracefully; fallback context stays active
             })
             .finally(() => {
-              this.gdocsFetchInFlight = false;
+              if (fetchGen === this.gdocsSessionGen) {
+                this.gdocsFetchInFlight = false;
+              }
             });
         }
       }
@@ -1519,6 +1695,7 @@ export class VoidInputController {
       clearTimeout(timer);
     }
     this.followUpTimers.clear();
+    this.cancelAllNativeDeleteReconciles();
     if (this.contextIdleHandle !== null) {
       const win = this.doc.defaultView as
         | (Window & { cancelIdleCallback?: (id: number) => void })
@@ -1557,7 +1734,11 @@ export class VoidInputController {
   }
 
   /** Shift anchorOffset of all tracked clauses in the same block after `editedClause` when its length changes */
-  private shiftSubsequentClauses(editedClause: ActiveClause, delta: number): void {
+  private shiftSubsequentClauses(
+    editedClause: ActiveClause,
+    delta: number,
+    isInitialInsert = false
+  ): void {
     if (delta === 0) return;
     const editedBlock = editedClause.blockElement ?? null;
     const all = this.getTrackedClauses(editedClause.element);
@@ -1572,12 +1753,566 @@ export class VoidInputController {
       } else if (c.anchorOffset === editedClause.anchorOffset) {
         const cIdx = hist.indexOf(c);
         const cChron = c === this.activeClause ? hist.length : cIdx;
-        const isSubsequentAtSameAnchor = editedChron >= 0 && cChron > editedChron;
+        const isSubsequentAtSameAnchor =
+          (isInitialInsert && c.renderedLength > 0) ||
+          (editedChron >= 0 && cChron > editedChron);
         if (isSubsequentAtSameAnchor) {
           c.anchorOffset = Math.max(0, c.anchorOffset + delta);
         }
       }
     }
+  }
+
+  private isNodeStrictlyBetween(a: Node, b: Node, candidate: Node): boolean {
+    if (a.contains(candidate) || b.contains(candidate)) return false;
+    const afterA = (a.compareDocumentPosition(candidate) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+    const beforeB = (candidate.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+    return afterA && beforeB;
+  }
+
+  private pruneTrackedClause(clause: ActiveClause): void {
+    clause.revision += 1;
+    this.pendingPatches.delete(clause);
+    this.pendingLearningClauses.delete(clause);
+    clause.learningDirty = false;
+  }
+
+  private buildPreSelectionClausePlan(
+    host: HTMLElement,
+    selInfo: SelectionRangeInfo
+  ): Array<{ clause: ActiveClause; action: 'prune' | 'after-single' | 'after-merged-tail' }> {
+    const hist = this.clauseHistory.get(host);
+    if (!hist || hist.length === 0) return [];
+    const plan: Array<{
+      clause: ActiveClause;
+      action: 'prune' | 'after-single' | 'after-merged-tail';
+    }> = [];
+
+    if (selInfo.kind === 'input' || !selInfo.multiBlock) {
+      const selBlock = selInfo.kind === 'contenteditable' ? selInfo.block : null;
+      for (const c of hist) {
+        if ((c.blockElement ?? null) !== selBlock) continue;
+        const cStart = c.anchorOffset;
+        const cEnd = c.anchorOffset + c.renderedLength;
+        if (cEnd > selInfo.start && cStart < selInfo.end) {
+          plan.push({ clause: c, action: 'prune' });
+        } else if (cStart >= selInfo.end) {
+          plan.push({ clause: c, action: 'after-single' });
+        }
+      }
+      return plan;
+    }
+
+    const selStartBlock = selInfo.block;
+    const selEndBlock = selInfo.endBlock;
+    for (const c of hist) {
+      if (!c.blockElement || c.blockElement === host) {
+        if (selStartBlock === host || selEndBlock === host) {
+          plan.push({ clause: c, action: 'prune' });
+        }
+      } else if (c.blockElement === selStartBlock) {
+        if (c.anchorOffset + c.renderedLength > selInfo.start) {
+          plan.push({ clause: c, action: 'prune' });
+        }
+      } else if (c.blockElement === selEndBlock) {
+        if (c.anchorOffset < selInfo.endInEndBlock) {
+          plan.push({ clause: c, action: 'prune' });
+        } else {
+          plan.push({ clause: c, action: 'after-merged-tail' });
+        }
+      } else if (this.isNodeStrictlyBetween(selStartBlock, selEndBlock, c.blockElement)) {
+        plan.push({ clause: c, action: 'prune' });
+      }
+    }
+    return plan;
+  }
+
+  private applySelectionClausePlan(
+    host: HTMLElement,
+    plan: Array<{ clause: ActiveClause; action: 'prune' | 'after-single' | 'after-merged-tail' }>,
+    selInfo: SelectionRangeInfo,
+    replacementLen: number,
+    survivingStartBlock: HTMLElement | null
+  ): void {
+    if (plan.length === 0) return;
+    const hist = this.clauseHistory.get(host);
+    if (!hist) return;
+
+    const toPrune = new Set<ActiveClause>();
+    const singleDelta = replacementLen - (selInfo.end - selInfo.start);
+    const tailShiftAnchor =
+      selInfo.kind === 'contenteditable' && selInfo.multiBlock
+        ? selInfo.start + replacementLen - selInfo.endInEndBlock
+        : 0;
+
+    for (const item of plan) {
+      if (item.action === 'prune') {
+        this.pruneTrackedClause(item.clause);
+        toPrune.add(item.clause);
+      } else if (item.action === 'after-single') {
+        item.clause.anchorOffset = Math.max(0, item.clause.anchorOffset + singleDelta);
+      } else if (
+        item.action === 'after-merged-tail' &&
+        selInfo.kind === 'contenteditable' &&
+        selInfo.multiBlock
+      ) {
+        item.clause.blockElement = survivingStartBlock ?? selInfo.block;
+        item.clause.anchorOffset = Math.max(0, item.clause.anchorOffset + tailShiftAnchor);
+      }
+    }
+
+    if (toPrune.size > 0) {
+      const nextHist = hist.filter((c) => !toPrune.has(c));
+      if (nextHist.length > 0) {
+        this.clauseHistory.set(host, nextHist);
+      } else {
+        this.clauseHistory.delete(host);
+      }
+    }
+  }
+
+  private retireActiveClauseBeforeSelectionEdit(): void {
+    this.lastZhSyllableLandedAt = 0;
+    this.pendingMouseClickPopup = null;
+    this.suppressPreviewCloseUntil = 0;
+    this.lastProgrammaticCaret = null;
+    this.pendingEnglishSwitch = null;
+    if (this.rescoreTimer !== null) {
+      clearTimeout(this.rescoreTimer);
+      this.rescoreTimer = null;
+    }
+    if (this.previewSession) {
+      this.confirmPreviewSession();
+    } else {
+      this.reselectBar.hide();
+    }
+    const prev = this.activeClause;
+    if (prev) {
+      if (prev.ghostKey) {
+        prev.ghostKey = '';
+        this.caretIndicator.hideGhostKey();
+      }
+      this.pendingPatches.delete(prev);
+      if (prev.tokens.length > 0 && prev.renderedLength > 0) {
+        this.recordClauseInHistory(prev);
+      }
+      this.activeClause = null;
+    }
+    this.activeClauseJustTyped = false;
+  }
+
+  private clearPendingGhostKey(): boolean {
+    const clause = this.activeClause;
+    if (!clause || !clause.ghostKey) return false;
+    clause.ghostKey = '';
+    this.caretIndicator.hideGhostKey();
+    if (clause.tokens.length === 0) {
+      if (this.rescoreTimer !== null) {
+        clearTimeout(this.rescoreTimer);
+        this.rescoreTimer = null;
+      }
+      this.pendingPatches.delete(clause);
+      this.activeClause = null;
+      this.activeClauseJustTyped = false;
+    } else {
+      this.activeClauseJustTyped = true;
+    }
+    return true;
+  }
+
+  private bumpHostEditSeq(host: HTMLElement): number {
+    const next = (this.hostEditSeq.get(host) ?? 0) + 1;
+    this.hostEditSeq.set(host, next);
+    return next;
+  }
+
+  private cancelNativeDeleteReconcile(el: HTMLElement): void {
+    const host = this.editorAdapter.getHostElement(el);
+    this.bumpHostEditSeq(host);
+    const cleanup = this.nativeDeleteReconcilers.get(host);
+    if (cleanup) {
+      cleanup();
+    }
+  }
+
+  private cancelAllNativeDeleteReconciles(): void {
+    for (const [host, cleanup] of Array.from(this.nativeDeleteReconcilers.entries())) {
+      this.bumpHostEditSeq(host);
+      cleanup();
+    }
+    this.nativeDeleteReconcilers.clear();
+  }
+
+  private handleNativeNonCollapsedSelectionDelete(el: HTMLElement): boolean {
+    const host = this.editorAdapter.getHostElement(el);
+    const selInfo = this.editorAdapter.getSelectionInfo(host);
+    if (!selInfo || selInfo.isCollapsed) {
+      return false;
+    }
+
+    this.cancelNativeDeleteReconcile(host);
+    const prevClause = this.activeClause;
+    this.retireActiveClauseBeforeSelectionEdit();
+    const plan = this.buildPreSelectionClausePlan(host, selInfo);
+    const pruneOnly = plan.filter((item) => item.action === 'prune');
+    const shiftItems = plan
+      .filter((item) => item.action !== 'prune')
+      .map((item) => ({
+        clause: item.clause,
+        action: item.action,
+        origAnchor: item.clause.anchorOffset,
+        origBlock: item.clause.blockElement,
+      }));
+    if (pruneOnly.length > 0) {
+      this.applySelectionClausePlan(host, pruneOnly, selInfo, 0, null);
+    }
+    if (pruneOnly.length > 0 || (prevClause && prevClause.element === host)) {
+      this.updateHighlightsForElement(host);
+    }
+
+    const needPostDeleteSync =
+      shiftItems.length > 0 ||
+      pruneOnly.length > 0 ||
+      (prevClause !== null && prevClause.element === host);
+    if (!needPostDeleteSync) {
+      return true;
+    }
+
+    const expectedEditSeq = this.bumpHostEditSeq(host);
+    const beforeBlockText = selInfo.text.replace(/\u00A0/g, ' ');
+    const beforeHostText =
+      selInfo.kind === 'contenteditable'
+        ? (host.textContent ?? '').replace(/\u00A0/g, ' ')
+        : beforeBlockText;
+    const expectedShrink = selInfo.end - selInfo.start;
+    let reconciled = false;
+    let cancelled = false;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let inputAttached = false;
+
+    const isStale = (): boolean =>
+      reconciled ||
+      cancelled ||
+      !this.mounted ||
+      !host.isConnected ||
+      (this.hostEditSeq.get(host) ?? 0) !== expectedEditSeq;
+
+    const cleanup = (): void => {
+      cancelled = true;
+      if (inputAttached) {
+        inputAttached = false;
+        host.removeEventListener('input', onHostInput, true);
+      }
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+        this.followUpTimers.delete(fallbackTimer);
+        fallbackTimer = null;
+      }
+      if (this.nativeDeleteReconcilers.get(host) === cleanup) {
+        this.nativeDeleteReconcilers.delete(host);
+      }
+    };
+
+    const runPostDeleteReconcile = (): boolean => {
+      if (reconciled) return true;
+      if (isStale()) {
+        cleanup();
+        return true;
+      }
+
+      if (selInfo.kind === 'input') {
+        const afterText = (selInfo.host.value ?? '').replace(/\u00A0/g, ' ');
+        if (afterText === beforeBlockText) {
+          return false;
+        }
+        reconciled = true;
+        const actualShrink = beforeBlockText.length - afterText.length;
+        const shiftDelta =
+          actualShrink === expectedShrink
+            ? expectedShrink
+            : actualShrink > 0 &&
+                afterText ===
+                  beforeBlockText.slice(0, selInfo.start) + beforeBlockText.slice(selInfo.end)
+              ? expectedShrink
+              : actualShrink > 0
+                ? actualShrink
+                : 0;
+        if (shiftDelta > 0) {
+          for (const item of shiftItems) {
+            if (
+              item.action === 'after-single' &&
+              item.clause.anchorOffset === item.origAnchor &&
+              item.clause.blockElement === item.origBlock
+            ) {
+              item.clause.anchorOffset = Math.max(0, item.origAnchor - shiftDelta);
+            }
+          }
+        }
+        const hist = this.clauseHistory.get(host);
+        if (hist && hist.length > 0) {
+          const invalid = new Set<ActiveClause>();
+          for (const c of hist) {
+            if (!this.ensureClauseSyncedWithDom(c, afterText, false)) {
+              this.pruneTrackedClause(c);
+              invalid.add(c);
+            }
+          }
+          if (invalid.size > 0) {
+            const nextHist = hist.filter((c) => !invalid.has(c));
+            if (nextHist.length > 0) {
+              this.clauseHistory.set(host, nextHist);
+            } else {
+              this.clauseHistory.delete(host);
+            }
+          }
+        }
+        this.updateHighlightsForElement(host);
+        cleanup();
+        return true;
+      }
+
+      const afterHostText = (host.textContent ?? '').replace(/\u00A0/g, ' ');
+      const activeBlockNow = this.editorAdapter.getActiveBlock(host);
+      if (!selInfo.multiBlock) {
+        const liveBlock = selInfo.block.isConnected
+          ? selInfo.block
+          : activeBlockNow && activeBlockNow.isConnected
+            ? activeBlockNow
+            : null;
+        const afterBlockText = liveBlock
+          ? (this.editorAdapter.getBlockText(host, liveBlock) ?? '').replace(/\u00A0/g, ' ')
+          : null;
+        const domMutated =
+          !selInfo.block.isConnected ||
+          afterHostText !== beforeHostText ||
+          (afterBlockText !== null && afterBlockText !== beforeBlockText);
+        if (!domMutated) {
+          return false;
+        }
+        reconciled = true;
+        const actualShrink =
+          afterBlockText !== null ? beforeBlockText.length - afterBlockText.length : 0;
+        const shiftDelta =
+          actualShrink === expectedShrink
+            ? expectedShrink
+            : actualShrink > 0
+              ? actualShrink
+              : 0;
+        if (shiftDelta > 0) {
+          for (const item of shiftItems) {
+            if (
+              item.action === 'after-single' &&
+              item.clause.anchorOffset === item.origAnchor &&
+              item.clause.blockElement === item.origBlock
+            ) {
+              if (liveBlock && item.clause.blockElement === selInfo.block) {
+                item.clause.blockElement = liveBlock;
+              }
+              item.clause.anchorOffset = Math.max(0, item.origAnchor - shiftDelta);
+            }
+          }
+        }
+      } else {
+        const domMutated =
+          afterHostText !== beforeHostText ||
+          !selInfo.block.isConnected ||
+          !selInfo.endBlock.isConnected;
+        if (!domMutated) {
+          return false;
+        }
+        reconciled = true;
+        const survivingStartBlock = selInfo.block.isConnected
+          ? selInfo.block
+          : activeBlockNow && activeBlockNow.isConnected
+            ? activeBlockNow
+            : selInfo.block;
+        const endBlockMerged =
+          !selInfo.endBlock.isConnected || selInfo.endBlock === survivingStartBlock;
+        for (const item of shiftItems) {
+          if (
+            item.action !== 'after-merged-tail' ||
+            item.clause.anchorOffset !== item.origAnchor ||
+            item.clause.blockElement !== item.origBlock
+          ) {
+            continue;
+          }
+          if (endBlockMerged) {
+            item.clause.blockElement = survivingStartBlock;
+            item.clause.anchorOffset = Math.max(
+              0,
+              item.origAnchor + selInfo.start - selInfo.endInEndBlock
+            );
+          } else {
+            item.clause.anchorOffset = Math.max(
+              0,
+              item.origAnchor - selInfo.endInEndBlock
+            );
+          }
+        }
+      }
+
+      const hist = this.clauseHistory.get(host);
+      if (hist && hist.length > 0) {
+        const invalid = new Set<ActiveClause>();
+        for (const c of hist) {
+          if (
+            c.blockElement &&
+            !c.blockElement.isConnected &&
+            activeBlockNow &&
+            activeBlockNow.isConnected
+          ) {
+            const activeText = this.editorAdapter.getBlockText(host, activeBlockNow);
+            this.tryRebindDetachedBlock(c, activeBlockNow, activeText);
+          }
+          if (c.blockElement && !c.blockElement.isConnected) {
+            this.pruneTrackedClause(c);
+            invalid.add(c);
+            continue;
+          }
+          const cBlockText = c.blockElement
+            ? this.editorAdapter.getBlockText(host, c.blockElement)
+            : afterHostText;
+          if (cBlockText === null || !this.ensureClauseSyncedWithDom(c, cBlockText, false)) {
+            this.pruneTrackedClause(c);
+            invalid.add(c);
+          }
+        }
+        if (invalid.size > 0) {
+          const nextHist = hist.filter((c) => !invalid.has(c));
+          if (nextHist.length > 0) {
+            this.clauseHistory.set(host, nextHist);
+          } else {
+            this.clauseHistory.delete(host);
+          }
+        }
+      }
+      this.updateHighlightsForElement(host);
+      cleanup();
+      return true;
+    };
+
+    const onHostInput = (): void => {
+      if (inputAttached) {
+        inputAttached = false;
+        host.removeEventListener('input', onHostInput, true);
+      }
+      if (isStale()) {
+        cleanup();
+        return;
+      }
+      if (runPostDeleteReconcile()) {
+        cleanup();
+      }
+    };
+
+    inputAttached = true;
+    host.addEventListener('input', onHostInput, true);
+    this.nativeDeleteReconcilers.set(host, cleanup);
+
+    if (typeof queueMicrotask === 'function') {
+      queueMicrotask(() => {
+        if (isStale() || runPostDeleteReconcile()) {
+          cleanup();
+        }
+      });
+    }
+    fallbackTimer = setTimeout(() => {
+      if (fallbackTimer !== null) {
+        this.followUpTimers.delete(fallbackTimer);
+        fallbackTimer = null;
+      }
+      if (!isStale()) {
+        runPostDeleteReconcile();
+      }
+      cleanup();
+    }, 0);
+    this.followUpTimers.add(fallbackTimer);
+
+    return true;
+  }
+
+  private executeSelectionReplacement(
+    el: HTMLElement,
+    selInfo: SelectionRangeInfo,
+    replacement: string,
+    newCaretOffset: number,
+    clauseForCallback?: ActiveClause
+  ): { ok: boolean; settledBlock: HTMLElement | null } {
+    const host = selInfo.host;
+    this.cancelNativeDeleteReconcile(host);
+    const plan = this.buildPreSelectionClausePlan(host, selInfo);
+    const targetBlockPre =
+      selInfo.kind === 'contenteditable' ? selInfo.block : null;
+
+    const onAsyncSettled = (settledBlock?: HTMLElement): void => {
+      if (!this.mounted || !host.isConnected) return;
+      const activeBlock =
+        settledBlock && settledBlock.isConnected
+          ? settledBlock
+          : this.editorAdapter.getActiveBlock(host);
+      if (clauseForCallback && clauseForCallback.blockElement) {
+        if ((clauseForCallback.blockElement ?? null) !== activeBlock) {
+          const posNow = this.editorAdapter.getTextAndCaret(host);
+          const blockTextNow =
+            settledBlock && settledBlock.isConnected
+              ? this.editorAdapter.getBlockText(host, settledBlock)
+              : posNow?.text ?? null;
+          this.tryRebindDetachedBlock(clauseForCallback, activeBlock, blockTextNow);
+        }
+      }
+      const history = this.clauseHistory.get(host);
+      if (history && activeBlock && activeBlock.isConnected) {
+        const blockTextNow = this.editorAdapter.getBlockText(host, activeBlock);
+        for (const hc of history) {
+          if (hc !== clauseForCallback && hc.blockElement && !hc.blockElement.isConnected) {
+            this.tryRebindDetachedBlock(hc, activeBlock, blockTextNow);
+          }
+        }
+      }
+      this.updateHighlightsForElement(host);
+      if (this.activeElement === host) {
+        this.caretIndicator.updatePosition(host);
+        this.repositionReselectDrum(host);
+      }
+    };
+
+    this.suppressSelectionSyncUntil = Math.max(this.suppressSelectionSyncUntil, Date.now() + 80);
+    const prevSuppress = this.suppressSelectionSync;
+    this.suppressSelectionSync = true;
+    this.lastProgrammaticCaret = { element: host, offset: newCaretOffset };
+    let ok = false;
+    try {
+      ok = this.editorAdapter.replaceSelection(
+        el,
+        replacement,
+        newCaretOffset,
+        onAsyncSettled,
+        selInfo
+      );
+    } finally {
+      this.suppressSelectionSync = prevSuppress;
+    }
+    if (!ok) {
+      return { ok: false, settledBlock: targetBlockPre };
+    }
+
+    let resolvedBlock = targetBlockPre;
+    if (selInfo.kind === 'contenteditable') {
+      if (
+        resolvedBlock &&
+        (!resolvedBlock.isConnected ||
+          (resolvedBlock === host && this.editorAdapter.getBlockText(host, host) === ''))
+      ) {
+        const refreshed = this.editorAdapter.getActiveBlock(host);
+        if (refreshed && refreshed.isConnected) {
+          resolvedBlock = refreshed;
+        }
+      }
+    }
+    this.applySelectionClausePlan(host, plan, selInfo, replacement.length, resolvedBlock);
+    this.updateHighlightsForElement(host);
+    this.caretIndicator.updatePosition(host);
+    return { ok: true, settledBlock: resolvedBlock };
   }
 
   private shouldTryRebindBlock(
@@ -1825,6 +2560,9 @@ export class VoidInputController {
   }
 
   private handleElementFocused(el: HTMLElement): void {
+    if (this.isGoogleDocsBlocked(el)) {
+      return;
+    }
     const host = this.editorAdapter.getHostElement(el);
     const role = host.getAttribute('role');
     this.lastFocusedAt = Date.now();
@@ -1970,17 +2708,14 @@ export class VoidInputController {
   }
 
   private isSelectionCollapsed(host: HTMLElement): boolean {
-    if (host instanceof HTMLInputElement || host instanceof HTMLTextAreaElement) {
-      return (host.selectionStart ?? 0) === (host.selectionEnd ?? 0);
-    }
-    const sel = this.doc.getSelection?.();
-    return !sel || sel.rangeCount === 0 || sel.isCollapsed;
+    return !this.editorAdapter.hasSelection(host);
   }
 
   private resolveEditableTargetFromEvent(e: Event): HTMLElement | null {
     const checkCandidate = (candidate: EventTarget | null): HTMLElement | null => {
       if (this.editorAdapter.isEditableElement(candidate)) {
-        return this.editorAdapter.getHostElement(candidate);
+        const host = this.editorAdapter.getHostElement(candidate);
+        return this.isGoogleDocsBlocked(host) ? null : host;
       }
       if (
         candidate &&
@@ -1990,7 +2725,8 @@ export class VoidInputController {
       ) {
         const parent = (candidate as Node).parentElement;
         if (this.editorAdapter.isEditableElement(parent)) {
-          return this.editorAdapter.getHostElement(parent);
+          const host = this.editorAdapter.getHostElement(parent);
+          return this.isGoogleDocsBlocked(host) ? null : host;
         }
       }
       return null;
@@ -2085,7 +2821,10 @@ export class VoidInputController {
     }
     this.lastNavWasVertical = false;
     if (!this.previewSession && !this.editorAdapter.isAsyncFlushPending(host)) {
-      this.syncReselectBarWithCaret({ force: false });
+      if (this.syncReselectBarWithCaret({ force: false, autoSelectSecond: true })) {
+        this.pendingMouseClickPopup = null;
+        return;
+      }
     }
     if (clearIntentOnMiss) {
       this.pendingMouseClickPopup = null;
@@ -2123,9 +2862,13 @@ export class VoidInputController {
 
   private readonly onSelectionChange = (): void => {
     if (this.suppressSelectionSync || !this.activeElement) return;
+    if (this.isGoogleDocsBlocked(this.activeElement)) return;
     if (Date.now() < this.suppressSelectionSyncUntil) {
       this.caretIndicator.updatePosition(this.activeElement);
       return;
+    }
+    if (isContentEditableElement(this.activeElement)) {
+      this.editorAdapter.clearAsyncSelectionTracking(this.activeElement);
     }
     this.caretIndicator.updatePosition(this.activeElement);
 
@@ -2141,23 +2884,26 @@ export class VoidInputController {
     // If user moved caret outside the active preview target, auto-confirm the previewed choice!
     // Ignore Chrome's async selectionchange echo during programmatic ↑/↓ preview replacement.
     if (this.previewSession) {
-      if (Date.now() < this.suppressPreviewCloseUntil) {
+      if (!this.isSelectionCollapsed(host)) {
+        this.confirmPreviewSession();
+      } else if (Date.now() < this.suppressPreviewCloseUntil) {
         this.repositionReselectDrum(this.activeElement);
         return;
-      }
-      const pos = this.editorAdapter.getTextAndCaret(this.activeElement);
-      if (pos) {
-        const { clause, highlightRelStart, highlightRelEnd } = this.previewSession;
-        const rel = pos.caretOffset - clause.anchorOffset;
-        if (rel < highlightRelStart || rel > highlightRelEnd) {
-          this.logDebug(
-            'selChange',
-            `exitPreview caret=${pos.caretOffset} rel=${rel} hl=${highlightRelStart}..${highlightRelEnd}`
-          );
-          this.confirmPreviewSession();
-        } else {
-          this.repositionReselectDrum(this.activeElement);
-          return;
+      } else {
+        const pos = this.editorAdapter.getTextAndCaret(this.activeElement);
+        if (pos) {
+          const { clause, highlightRelStart, highlightRelEnd } = this.previewSession;
+          const rel = pos.caretOffset - clause.anchorOffset;
+          if (rel < highlightRelStart || rel > highlightRelEnd) {
+            this.logDebug(
+              'selChange',
+              `exitPreview caret=${pos.caretOffset} rel=${rel} hl=${highlightRelStart}..${highlightRelEnd}`
+            );
+            this.confirmPreviewSession();
+          } else {
+            this.repositionReselectDrum(this.activeElement);
+            return;
+          }
         }
       }
     } else {
@@ -2199,7 +2945,7 @@ export class VoidInputController {
       this.stateManager.getEffectiveMode(host) === 'active' &&
       this.isSelectionCollapsed(host);
     if (hasMousePopupIntent && !this.lastNavWasVertical) {
-      if (this.syncReselectBarWithCaret({ force: false })) {
+      if (this.syncReselectBarWithCaret({ force: false, autoSelectSecond: true })) {
         this.pendingMouseClickPopup = null;
       }
     }
@@ -2301,7 +3047,7 @@ export class VoidInputController {
   };
 
   private readonly onKeyUp = (e: KeyboardEvent): void => {
-    if (isSyntheticGoogleDocsEvent(e)) {
+    if (isSyntheticGoogleDocsEvent(e) || this.isGoogleDocsBlocked(e.target)) {
       return;
     }
     this.reselectShiftDetector.handleKeyUp(e);
@@ -2327,12 +3073,18 @@ export class VoidInputController {
     if (e.isComposing || e.keyCode === 229) {
       return;
     }
+    if (this.isGoogleDocsBlocked(e.target)) {
+      return;
+    }
 
     const target =
       this.resolveEditableTargetFromEvent(e) ??
       (this.activeElement ? this.editorAdapter.getHostElement(this.activeElement) : null);
     if (target && isContentEditableElement(target)) {
-      this.editorAdapter.restorePendingOutsideSelection(target);
+      this.editorAdapter.restorePendingOutsideSelection(target, e);
+    }
+    if (target && !isBareModifierKey(e)) {
+      this.cancelNativeDeleteReconcile(target);
     }
 
     // Track single-tap Shift force-reselect (fires cleanly on keyup when no other key was pressed)
@@ -2353,7 +3105,7 @@ export class VoidInputController {
       if (this.activeElement !== target) {
         this.handleElementFocused(target);
       }
-      if (this.activeClause?.ghostKey) {
+      if (this.activeClause?.ghostKey && !this.editorAdapter.hasSelection(target)) {
         this.flushGhostKeyToClause();
       }
       const opened = this.reselectBar.isVisible()
@@ -2387,27 +3139,16 @@ export class VoidInputController {
     // Respect L1/L2/L3 activation mode (inactive or bypassed password/code field passes straight through!)
     const mode = this.stateManager.getEffectiveMode(target);
     if (mode !== 'active') {
-      if (
-        isGoogleDocsInputElement(target) &&
-        e.key !== 'Control' &&
-        e.key !== 'Meta' &&
-        e.key !== 'Alt' &&
-        e.key !== 'Shift'
-      ) {
+      if (isGoogleDocsInputElement(target) && !isBareModifierKey(e)) {
         googleDocsAdapter.resetShadowState(target, true);
         this.invalidateGoogleDocsShadowClauses(target);
       }
       return;
     }
 
-    // Ignore bare modifier presses (Ctrl/Meta/Alt/Shift alone) so resting a finger on Ctrl
+    // Ignore bare modifier presses (Ctrl/Meta/Alt/Shift/CapsLock/AltGraph alone) so resting a finger on Ctrl
     // or starting a shortcut chord NEVER dismisses an open candidate menu or commits the clause!
-    if (
-      e.key === 'Control' ||
-      e.key === 'Meta' ||
-      e.key === 'Alt' ||
-      e.key === 'Shift'
-    ) {
+    if (isBareModifierKey(e)) {
       return;
     }
 
@@ -2417,6 +3158,10 @@ export class VoidInputController {
     // Never intercept OS/browser shortcut chords (Cmd/Ctrl + key)
     if (e.metaKey || e.ctrlKey) {
       this.lastZhSyllableLandedAt = 0;
+      this.suppressSelectionSyncUntil = 0;
+      if (isContentEditableElement(target)) {
+        this.editorAdapter.clearAsyncSelectionTracking(target);
+      }
       if (this.previewSession) {
         this.confirmPreviewSession();
       }
@@ -2432,6 +3177,9 @@ export class VoidInputController {
     // so normal multiline line-by-line scrolling never triggers popups.
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       this.lastZhSyllableLandedAt = 0;
+      if (this.previewSession && this.editorAdapter.hasSelection(target)) {
+        this.confirmPreviewSession();
+      }
       if (this.previewSession && this.reselectBar.isVisible() && !isDropdownExpanded(target)) {
         const opts = this.previewSession.options;
         if (opts.length > 1) {
@@ -2533,6 +3281,10 @@ export class VoidInputController {
 
     if (e.key === 'Delete') {
       this.lastZhSyllableLandedAt = 0;
+      if (this.handleNativeNonCollapsedSelectionDelete(target)) {
+        this.syncGoogleDocsNativeKey(target, e);
+        return;
+      }
       if (this.previewSession) {
         this.confirmPreviewSession();
       }
@@ -2544,7 +3296,7 @@ export class VoidInputController {
       return;
     }
 
-    // 3. Escape cancels live candidate preview & hides menu, or flushes raw ghost key
+    // 3. Escape cancels live candidate preview & hides menu, or clears pending ghost key
     if (e.key === 'Escape') {
       this.lastZhSyllableLandedAt = 0;
       if (this.previewSession || this.reselectBar.isVisible()) {
@@ -2554,8 +3306,11 @@ export class VoidInputController {
         this.cancelPreviewSession();
         return;
       }
-      if (this.activeClause?.ghostKey) {
-        this.flushGhostKeyToClause();
+      if (this.activeClause?.ghostKey && this.clearPendingGhostKey()) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        return;
       }
       return;
     }
@@ -2608,6 +3363,15 @@ export class VoidInputController {
     // pass printable keys straight through as verbatim ASCII code (zero Chinese hijack / zero punctuation conversion).
     if (e.key.length === 1 && this.isCaretInsideMarkdownCode(target)) {
       this.lastZhSyllableLandedAt = 0;
+      const selInfo = this.editorAdapter.getSelectionInfo(target);
+      if (selInfo && !selInfo.isCollapsed) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        this.retireActiveClauseBeforeSelectionEdit();
+        this.executeSelectionReplacement(target, selInfo, e.key, selInfo.start + e.key.length);
+        return;
+      }
       if (this.previewSession) {
         this.confirmPreviewSession();
       }
@@ -2618,8 +3382,18 @@ export class VoidInputController {
       return;
     }
 
-    // 6. Space separates tokens inside active clause (or confirms preview)
+    // 6. Space replaces any non-collapsed selection, or separates tokens inside active clause
     if (e.key === ' ') {
+      const selInfo = this.editorAdapter.getSelectionInfo(target);
+      if (selInfo && !selInfo.isCollapsed) {
+        this.lastZhSyllableLandedAt = 0;
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        this.retireActiveClauseBeforeSelectionEdit();
+        this.executeSelectionReplacement(target, selInfo, ' ', selInfo.start + 1);
+        return;
+      }
       if (this.previewSession) {
         const wasDirty = this.previewSession.dirty;
         this.confirmPreviewSession();
@@ -2665,6 +3439,24 @@ export class VoidInputController {
 
     if (isBoundaryPunctuation(e.key)) {
       this.lastZhSyllableLandedAt = 0;
+      const selInfo = this.editorAdapter.getSelectionInfo(target);
+      if (selInfo && !selInfo.isCollapsed) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        this.retireActiveClauseBeforeSelectionEdit();
+        const beforeCaret = selInfo.text.slice(0, selInfo.start);
+        const { decision } = this.settings.autoPunctuation
+          ? this.classifyPunctuationLayer1Internal(e.key, null, beforeCaret)
+          : { decision: { useZh: false, uncertain: false, trackInClause: false } };
+        if (decision.trackInClause) {
+          this.handlePunctuationSelectionReplacement(selInfo, e.key, decision);
+        } else {
+          this.executeSelectionReplacement(target, selInfo, e.key, selInfo.start + e.key.length);
+        }
+        return;
+      }
+
       if (this.previewSession) {
         this.confirmPreviewSession();
       }
@@ -2681,7 +3473,7 @@ export class VoidInputController {
         this.maybeFlipGluedDotBeforeOperatorOrSuffixClause(this.activeClause, e.key);
       }
 
-      const posNow = this.editorAdapter.getTextAndCaret(target);
+      const posNow = this.getEffectiveTextAndCaret(target);
       const beforeCaret = posNow ? posNow.text.slice(0, posNow.caretOffset) : '';
 
       // Dynamic Glued Reversal Rule 2a: immediate '.' after '。' (`..`) or ':' after '：' (`std::vector`)
@@ -2756,6 +3548,15 @@ export class VoidInputController {
     //    while preserving any explicit Space the user typed before the digit/symbol (e.g. "圆周率是 3.14", "用 `name`").
     if (e.key.length === 1) {
       this.lastZhSyllableLandedAt = 0;
+      const selInfo = this.editorAdapter.getSelectionInfo(target);
+      if (selInfo && !selInfo.isCollapsed) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        this.retireActiveClauseBeforeSelectionEdit();
+        this.executeSelectionReplacement(target, selInfo, e.key, selInfo.start + e.key.length);
+        return;
+      }
       if (this.previewSession) {
         this.confirmPreviewSession();
       }
@@ -2765,7 +3566,7 @@ export class VoidInputController {
       if ((e.key === '[' || e.key === '=') && this.activeClause && this.isCaretAtActiveClauseEnd(target)) {
         this.maybeFlipGluedDotBeforeOperatorOrSuffixClause(this.activeClause, e.key);
       }
-      const posNow = this.editorAdapter.getTextAndCaret(target);
+      const posNow = this.getEffectiveTextAndCaret(target);
       // Dynamic Glued Reversal Rules 1 & 2b: `[0-9]` after `。`/`：` or `/` after `：` preceded by `'en'`/`'raw'`
       if (
         posNow &&
@@ -2828,7 +3629,12 @@ export class VoidInputController {
   }
 
   private isCaretInsideMarkdownCode(el: HTMLElement): boolean {
-    const pos = this.editorAdapter.getTextAndCaret(el);
+    const selInfo = this.editorAdapter.getSelectionInfo(el);
+    if (selInfo && !selInfo.isCollapsed) {
+      if (selInfo.start === 0) return false;
+      return isInsideMarkdownCode(selInfo.text.slice(0, selInfo.start));
+    }
+    const pos = this.getEffectiveTextAndCaret(el);
     if (!pos || pos.caretOffset === 0) return false;
     return isInsideMarkdownCode(pos.text.slice(0, pos.caretOffset));
   }
@@ -2838,6 +3644,21 @@ export class VoidInputController {
     if (!pos) return null;
     const pending = this.editorAdapter.getPendingAsyncFlush(el);
     if (!pending) return pos;
+    const host = this.editorAdapter.getHostElement(el);
+    if (pending.isMultiBlock && pending.beforeHostText !== undefined) {
+      const normHostDom = (host.textContent ?? '').replace(/\u00A0/g, ' ');
+      if (
+        normHostDom === pending.beforeHostText.replace(/\u00A0/g, ' ') &&
+        pending.block.isConnected &&
+        (!pending.endBlock || pending.endBlock.isConnected)
+      ) {
+        return {
+          text: pending.latestExpectedText,
+          caretOffset: pending.latestExpectedCaret,
+        };
+      }
+      return pos;
+    }
     const activeBlock = this.editorAdapter.getActiveBlock(el);
     if (
       activeBlock &&
@@ -2860,6 +3681,24 @@ export class VoidInputController {
   private isClauseSyncedWithPendingAsync(clause: ActiveClause, domText: string): boolean {
     const pending = this.editorAdapter.getPendingAsyncFlush(clause.element);
     if (!pending) return false;
+    const normExpected = pending.latestExpectedText.replace(/\u00A0/g, ' ');
+    const normClause = clause.renderedText.replace(/\u00A0/g, ' ');
+    if (pending.isMultiBlock && pending.beforeHostText !== undefined) {
+      const normHostDom = (clause.element.textContent ?? '').replace(/\u00A0/g, ' ');
+      if (
+        normHostDom !== pending.beforeHostText.replace(/\u00A0/g, ' ') ||
+        !pending.block.isConnected ||
+        (pending.endBlock && !pending.endBlock.isConnected)
+      ) {
+        return false;
+      }
+      return (
+        clause.anchorOffset >= 0 &&
+        clause.anchorOffset + normClause.length <= normExpected.length &&
+        normExpected.slice(clause.anchorOffset, clause.anchorOffset + normClause.length) ===
+          normClause
+      );
+    }
     if (
       clause.blockElement &&
       clause.blockElement !== pending.block &&
@@ -2869,8 +3708,6 @@ export class VoidInputController {
     }
     const normDom = domText.replace(/\u00A0/g, ' ');
     const normBefore = pending.beforeText.replace(/\u00A0/g, ' ');
-    const normExpected = pending.latestExpectedText.replace(/\u00A0/g, ' ');
-    const normClause = clause.renderedText.replace(/\u00A0/g, ' ');
     if (normDom !== normBefore) {
       return false;
     }
@@ -2994,6 +3831,7 @@ export class VoidInputController {
 
   private isCaretAtActiveClauseEnd(el: HTMLElement): boolean {
     const host = this.editorAdapter.getHostElement(el);
+    if (this.editorAdapter.hasSelection(host)) return false;
     if (!this.activeClause || this.activeClause.element !== host) return false;
     const activeBlock = this.editorAdapter.getActiveBlock(host);
     const pos = this.editorAdapter.getTextAndCaret(host);
@@ -3003,6 +3841,13 @@ export class VoidInputController {
       !this.tryRebindDetachedBlock(this.activeClause, activeBlock, pos.text)
     ) {
       return false;
+    }
+    const pendingAsync = this.editorAdapter.getPendingAsyncFlush(host);
+    if (pendingAsync && this.isClauseSyncedWithPendingAsync(this.activeClause, pos.text)) {
+      return (
+        pendingAsync.latestExpectedCaret ===
+        this.activeClause.anchorOffset + this.activeClause.renderedLength
+      );
     }
     if (!this.ensureClauseSyncedWithDom(this.activeClause, pos.text)) return false;
     return pos.caretOffset === this.activeClause.anchorOffset + this.activeClause.renderedLength;
@@ -3234,7 +4079,7 @@ export class VoidInputController {
     if (triggerKey !== '(' && triggerKey !== '.' && triggerKey !== '[' && triggerKey !== '=') {
       return;
     }
-    const pos = this.editorAdapter.getTextAndCaret(clause.element);
+    const pos = this.getEffectiveTextAndCaret(clause.element);
     if (!pos) return;
     const adj = this.findAdjacentTrailingPunctClause(
       clause.element,
@@ -3436,12 +4281,102 @@ export class VoidInputController {
     this.lastNavWasVertical = false;
     this.reselectBar.hide();
 
+    const ch = key;
+    const selInfo = this.editorAdapter.getSelectionInfo(el);
+    if (selInfo && !selInfo.isCollapsed) {
+      this.retireActiveClauseBeforeSelectionEdit();
+      const isUpperChar = ch >= 'A' && ch <= 'Z';
+      const normBefore = selInfo.text
+        .slice(0, selInfo.start)
+        .replace(/\u00A0/g, ' ');
+      const preferEn = /[\u4e00-\u9fff] $/.test(normBefore);
+      const initialBlock =
+        selInfo.kind === 'contenteditable' ? selInfo.block : null;
+
+      if (!isUpperChar) {
+        const res = this.executeSelectionReplacement(
+          el,
+          selInfo,
+          '',
+          selInfo.start
+        );
+        if (!res.ok) return;
+        const clause: ActiveClause = {
+          id: `clause_${this.instanceId}_${++this.nextClauseSeq}`,
+          element: selInfo.host,
+          blockElement: res.settledBlock ?? initialBlock,
+          anchorOffset: selInfo.start,
+          renderedLength: 0,
+          renderedText: '',
+          trailingSpace: false,
+          tokens: [],
+          segments: [],
+          spans: [],
+          lockedChoices: new Map(),
+          ghostKey: ch,
+          preferEnglishAfterSpace: preferEn,
+          revision: 0,
+          aiOverrides: [],
+          lastKeystrokeAt: this.lastKeystrokeAt,
+        };
+        this.activeClause = clause;
+        this.activeClauseJustTyped = true;
+        this.lastZhSyllableLandedAt = 0;
+        if (this.rescoreTimer !== null) {
+          clearTimeout(this.rescoreTimer);
+          this.rescoreTimer = null;
+        }
+        this.caretIndicator.showGhostKey(el, ch);
+        return;
+      }
+
+      const tokens: ClauseToken[] = [{ kind: 'word', raw: ch }];
+      const clause: ActiveClause = {
+        id: `clause_${this.instanceId}_${++this.nextClauseSeq}`,
+        element: selInfo.host,
+        blockElement: initialBlock,
+        anchorOffset: selInfo.start,
+        renderedLength: 0,
+        renderedText: '',
+        trailingSpace: false,
+        tokens,
+        segments: [],
+        spans: [],
+        lockedChoices: new Map(),
+        ghostKey: '',
+        preferEnglishAfterSpace: preferEn,
+        revision: 0,
+        aiOverrides: [],
+        lastKeystrokeAt: this.lastKeystrokeAt,
+      };
+      const { decoded, spans, finalText } = this.computeRedecodedClause(clause, false);
+      const nextCaret = selInfo.start + finalText.length;
+      const res = this.executeSelectionReplacement(
+        el,
+        selInfo,
+        finalText,
+        nextCaret,
+        clause
+      );
+      if (res.ok) {
+        clause.segments = decoded;
+        clause.spans = spans;
+        clause.renderedLength = finalText.length;
+        clause.renderedText = finalText;
+        clause.blockElement = res.settledBlock;
+        this.activeClause = clause;
+        this.activeClauseJustTyped = true;
+        this.markZhSyllableLandedIfApplicable(clause);
+        this.scheduleLayer2Rescore(clause);
+      }
+      return;
+    }
+
     const clause = this.ensureClauseAtCaret(el);
     if (!clause) return;
     clause.lastKeystrokeAt = this.lastKeystrokeAt;
 
     // Preserve capitalization for English words (e.g. "I", "Hello", "React") while Xiaohe uses lowercase internally
-    const ch = key;
     const lower = key.toLowerCase();
 
     // If there was a pending ghost key, combine it with the new letter and decode immediately
@@ -3743,6 +4678,7 @@ export class VoidInputController {
   }
 
   private shouldRouteSemicolonAsShuangpinKey(target: HTMLElement): boolean {
+    if (this.editorAdapter.hasSelection(target)) return false;
     const adapter = this.decoder.getShuangpinAdapter();
     if (!adapter.usesSemicolon) return false;
     const clause = this.activeClause;
@@ -4046,6 +4982,71 @@ export class VoidInputController {
     };
   }
 
+  private handlePunctuationSelectionReplacement(
+    selInfo: SelectionRangeInfo,
+    key: string,
+    decision: PunctuationLayer1Decision
+  ): void {
+    this.lastKeystrokeAt = Date.now();
+    this.lastZhSyllableLandedAt = 0;
+    this.flushPendingLearnings();
+    const punctTokens: ClauseToken[] = [
+      {
+        kind: 'punct',
+        raw: key,
+        punctUseZh: decision.useZh,
+        punctUncertain: decision.uncertain,
+      },
+    ];
+    const decoded = this.decoder.decodeClause(punctTokens, {
+      autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
+      autoPunctuation: this.settings.autoPunctuation,
+    });
+    const rendered = renderSegmentsWithSpans(decoded, this.settings.autoSpaceCjkLatin);
+    const clause: ActiveClause = {
+      id: `clause_${this.instanceId}_${++this.nextClauseSeq}`,
+      element: selInfo.host,
+      blockElement: selInfo.kind === 'contenteditable' ? selInfo.block : null,
+      anchorOffset: selInfo.start,
+      renderedLength: 0,
+      renderedText: '',
+      trailingSpace: false,
+      tokens: punctTokens,
+      segments: decoded,
+      spans: rendered.spans,
+      lockedChoices: new Map(),
+      ghostKey: '',
+      revision: 1,
+      aiOverrides: [],
+      lastKeystrokeAt: this.lastKeystrokeAt,
+    };
+    const nextCaret = selInfo.start + rendered.text.length;
+    const res = this.executeSelectionReplacement(
+      selInfo.host,
+      selInfo,
+      rendered.text,
+      nextCaret,
+      clause
+    );
+    if (res.ok) {
+      clause.segments = decoded;
+      clause.spans = rendered.spans;
+      clause.renderedLength = rendered.text.length;
+      clause.renderedText = rendered.text;
+      clause.blockElement = res.settledBlock;
+      this.recordClauseInHistory(clause);
+      this.updateHighlightsForElement(selInfo.host);
+      if (this.clauseHasLayer2Targets(clause)) {
+        const finishedRev = clause.revision;
+        setTimeout(() => {
+          if (this.mounted) {
+            void this.executeLayer2Rescore(clause, finishedRev);
+          }
+        }, Math.min(20, this.settings.rescoreDelayMs));
+      }
+    }
+  }
+
   private handlePunctuationKey(
     el: HTMLElement,
     key: string,
@@ -4111,7 +5112,7 @@ export class VoidInputController {
     }
     this.flushPendingLearnings();
     const host = this.editorAdapter.getHostElement(el);
-    const pos = this.editorAdapter.getTextAndCaret(host);
+    const pos = this.getEffectiveTextAndCaret(host);
     if (!pos) return;
     const activeBlock = this.editorAdapter.getActiveBlock(host);
     const punctTokens: ClauseToken[] = [
@@ -4163,24 +5164,16 @@ export class VoidInputController {
     const prevZhLandedAt = this.lastZhSyllableLandedAt;
     this.lastZhSyllableLandedAt = 0;
 
+    const host = this.editorAdapter.getHostElement(el);
+    if (this.handleNativeNonCollapsedSelectionDelete(host)) {
+      return false;
+    }
+
     const clause = this.activeClause;
-    if (!clause || clause.element !== el) return false;
+    if (!clause || clause.element !== host) return false;
 
     if (clause.ghostKey) {
-      clause.ghostKey = '';
-      this.caretIndicator.hideGhostKey();
-      if (clause.tokens.length === 0) {
-        if (this.rescoreTimer !== null) {
-          clearTimeout(this.rescoreTimer);
-          this.rescoreTimer = null;
-        }
-        this.pendingPatches.delete(clause);
-        this.activeClause = null;
-        this.activeClauseJustTyped = false;
-      } else {
-        this.activeClauseJustTyped = true;
-      }
-      return true;
+      return this.clearPendingGhostKey();
     }
 
     if (!this.isCaretAtActiveClauseEnd(el) || clause.tokens.length === 0) {
@@ -4342,6 +5335,7 @@ export class VoidInputController {
     targetBlock?: HTMLElement | null,
     onAsyncFlushSettled?: (settledBlock?: HTMLElement) => void
   ): boolean {
+    this.cancelNativeDeleteReconcile(el);
     const prevSuppress = this.suppressSelectionSync;
     this.suppressSelectionSync = true;
     if (newCaretOffset !== undefined) {
@@ -4485,7 +5479,7 @@ export class VoidInputController {
       clause.spans = nextSpans;
       clause.renderedLength = nextText.length;
       clause.renderedText = nextText;
-      this.shiftSubsequentClauses(clause, delta);
+      this.shiftSubsequentClauses(clause, delta, prevLen === 0);
 
       const postBlockText = isInClauseBlock
         ? afterPos?.text ?? null
@@ -5004,7 +5998,8 @@ export class VoidInputController {
     skipSpanResegment = false,
     allowFollowUp = true
   ): Promise<void> {
-    if (clause.revision !== targetRevision) return;
+    if (!this.mounted || clause.revision !== targetRevision) return;
+    if (!this.isClauseTracked(clause) || this.isGoogleDocsBlocked(clause.element)) return;
     if (this.previewSession?.clause === clause) return; // Don't interfere while user is previewing candidates
 
     const currentBlock = this.editorAdapter.getActiveBlock(clause.element);
@@ -6825,6 +7820,14 @@ export class VoidInputController {
     if (!el) return false;
 
     const host = this.editorAdapter.getHostElement(el);
+    if (this.editorAdapter.hasSelection(host)) {
+      if (this.previewSession) {
+        this.confirmPreviewSession();
+      } else {
+        this.reselectBar.hide();
+      }
+      return false;
+    }
     const asyncPending = this.editorAdapter.isAsyncFlushPending(host);
     if (!opts.force && (this.activeClause?.ghostKey || asyncPending)) {
       if (this.activeClause?.ghostKey) {

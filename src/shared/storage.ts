@@ -24,6 +24,7 @@ export async function loadSettings(): Promise<VoidInputSettings> {
   const result = await chrome.storage.local.get(STORAGE_KEY_SETTINGS);
   const raw = result[STORAGE_KEY_SETTINGS] as Partial<VoidInputSettings> | undefined;
   const merged: VoidInputSettings = { ...DEFAULT_SETTINGS, ...(raw ?? {}) };
+  merged.enableGoogleDocs = Boolean(merged.enableGoogleDocs);
   if (!isShuangpinSchemeId(merged.pinyinScheme)) {
     merged.pinyinScheme = DEFAULT_SETTINGS.pinyinScheme;
   }
@@ -46,6 +47,7 @@ export async function saveSettings(
 ): Promise<VoidInputSettings> {
   const current = await loadSettings();
   const next: VoidInputSettings = { ...current, ...patch };
+  next.enableGoogleDocs = Boolean(next.enableGoogleDocs);
   if (hasChromeStorage()) {
     await chrome.storage.local.set({ [STORAGE_KEY_SETTINGS]: next });
   }

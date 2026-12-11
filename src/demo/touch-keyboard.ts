@@ -137,10 +137,8 @@ export function applyNativeKeyFallback(target: HTMLElement, key: string): void {
     }
 
     if (isContentEditableElement(target)) {
-      const sel = doc.getSelection?.() ?? doc.defaultView?.getSelection?.() ?? null;
-      if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
-        sel.deleteFromDocument();
-        target.dispatchEvent(new Event('input', { bubbles: true }));
+      if (EditorAdapter.hasSelection(target)) {
+        EditorAdapter.deleteSelection(target);
         return;
       }
       const pos = EditorAdapter.getTextAndCaret(target);
@@ -176,6 +174,10 @@ export function applyNativeKeyFallback(target: HTMLElement, key: string): void {
         }
       }
       if (!inserted) {
+        if (EditorAdapter.hasSelection(target)) {
+          EditorAdapter.replaceSelection(target, '\n');
+          return;
+        }
         const pos = EditorAdapter.getTextAndCaret(target);
         const block = EditorAdapter.getActiveBlock(target);
         if (pos) {
@@ -202,9 +204,9 @@ export function applyNativeKeyFallback(target: HTMLElement, key: string): void {
       return;
     }
     if (isContentEditableElement(target)) {
-      const sel = doc.getSelection?.() ?? doc.defaultView?.getSelection?.() ?? null;
-      if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
-        sel.deleteFromDocument();
+      if (EditorAdapter.hasSelection(target)) {
+        EditorAdapter.replaceSelection(target, key);
+        return;
       }
       const pos = EditorAdapter.getTextAndCaret(target);
       const block = EditorAdapter.getActiveBlock(target);

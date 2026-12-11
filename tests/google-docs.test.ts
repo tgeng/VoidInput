@@ -14,6 +14,13 @@ import {
   isGoogleDocsUrl,
   isInsideGoogleDocsEventIframe,
 } from '../src/content/google-docs-adapter';
+import {
+  DEFAULT_SETTINGS,
+  STORAGE_KEY_SETTINGS,
+  STORAGE_KEY_SITE_STATES,
+  STORAGE_KEY_USER_LEXICON,
+} from '../src/shared/constants';
+import { loadSettings, saveSettings } from '../src/shared/storage';
 import type { LexiconData, RescoreRequest, RescoreResponse } from '../src/shared/types';
 
 function loadTestLexicon(): LexiconData {
@@ -320,7 +327,7 @@ describe('Google Docs Canvas Native Support (v0.3.7)', () => {
     controller = new VoidInputController({
       doc: document,
       lexicon,
-      settings: { defaultActive: true, rescoreDelayMs: 30 },
+      settings: { defaultActive: true, enableGoogleDocs: true, rescoreDelayMs: 30 },
       idlePatchWindowMs: 10,
       gdocsFetch: async () => new Response('', { status: 403 }),
     });
@@ -360,7 +367,7 @@ describe('Google Docs Canvas Native Support (v0.3.7)', () => {
     controller = new VoidInputController({
       doc: document,
       lexicon,
-      settings: { defaultActive: true, rescoreDelayMs: 60 },
+      settings: { defaultActive: true, enableGoogleDocs: true, rescoreDelayMs: 60 },
       idlePatchWindowMs: 10,
       gdocsFetch: async () => new Response('', { status: 403 }),
     });
@@ -388,7 +395,7 @@ describe('Google Docs Canvas Native Support (v0.3.7)', () => {
     controller = new VoidInputController({
       doc: document,
       lexicon,
-      settings: { defaultActive: true, rescoreDelayMs: 200 },
+      settings: { defaultActive: true, enableGoogleDocs: true, rescoreDelayMs: 200 },
       idlePatchWindowMs: 10,
       gdocsFetch: async () => new Response('', { status: 403 }),
     });
@@ -478,7 +485,7 @@ describe('Google Docs Canvas Native Support (v0.3.7)', () => {
     controller = new VoidInputController({
       doc: document,
       lexicon,
-      settings: { defaultActive: true, rescoreDelayMs: 20, aiBackend: 'auto' },
+      settings: { defaultActive: true, enableGoogleDocs: true, rescoreDelayMs: 20, aiBackend: 'auto' },
       idlePatchWindowMs: 10,
       gdocsFetch: async () => new Response('', { status: 403 }),
       rescoreTransport: async (req): Promise<RescoreResponse> => {
@@ -534,7 +541,7 @@ describe('Google Docs Canvas Native Support (v0.3.7)', () => {
     controller = new VoidInputController({
       doc: document,
       lexicon,
-      settings: { defaultActive: true, rescoreDelayMs: 100 },
+      settings: { defaultActive: true, enableGoogleDocs: true, rescoreDelayMs: 100 },
       idlePatchWindowMs: 10,
       gdocsFetch: async () => new Response('', { status: 403 }),
     });
@@ -624,7 +631,7 @@ describe('Google Docs Canvas Native Support (v0.3.7)', () => {
     controller = new VoidInputController({
       doc: document,
       lexicon,
-      settings: { defaultActive: true, rescoreDelayMs: 20 },
+      settings: { defaultActive: true, enableGoogleDocs: true, rescoreDelayMs: 20 },
       idlePatchWindowMs: 10,
       gdocsFetch: mockFetch,
       rescoreTransport: async (req) => {
@@ -667,7 +674,7 @@ describe('Google Docs Canvas Native Support (v0.3.7)', () => {
     controller = new VoidInputController({
       doc: document,
       lexicon,
-      settings: { defaultActive: true, rescoreDelayMs: 50 },
+      settings: { defaultActive: true, enableGoogleDocs: true, rescoreDelayMs: 50 },
       idlePatchWindowMs: 10,
       gdocsFetch: async () => new Response('', { status: 403 }),
     });
@@ -680,5 +687,375 @@ describe('Google Docs Canvas Native Support (v0.3.7)', () => {
     harness.target.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
     harness.typeUserString('nihc');
     expect(harness.kix.text).toBe('你好');
+  });
+
+  it('defaults enableGoogleDocs to false across DEFAULT_SETTINGS and storage helpers', async () => {
+    expect(DEFAULT_SETTINGS.enableGoogleDocs).toBe(false);
+    expect((await loadSettings()).enableGoogleDocs).toBe(false);
+
+    const store: Record<string, unknown> = {};
+    const prevChrome = (globalThis as { chrome?: unknown }).chrome;
+    (globalThis as { chrome?: unknown }).chrome = {
+      storage: {
+        local: {
+          get: async (key: string) => ({ [key]: store[key] }),
+          set: async (items: Record<string, unknown>) => {
+            Object.assign(store, items);
+          },
+        },
+      },
+    };
+    try {
+      const initial = await loadSettings();
+      expect(initial.enableGoogleDocs).toBe(false);
+
+      const enabled = await saveSettings({ enableGoogleDocs: true });
+      expect(enabled.enableGoogleDocs).toBe(true);
+      expect((await loadSettings()).enableGoogleDocs).toBe(true);
+
+      const disabled = await saveSettings({ enableGoogleDocs: false });
+      expect(disabled.enableGoogleDocs).toBe(false);
+      expect((await loadSettings()).enableGoogleDocs).toBe(false);
+    } finally {
+      (globalThis as { chrome?: unknown }).chrome = prevChrome;
+    }
+  });
+
+  it('does not attach iframe bridge, fetch export, or intercept typing/shortcuts when enableGoogleDocs is false', async () => {
+    const harness = createGoogleDocsHarness();
+    const gdocsFetch = vi.fn(async () => new Response('RemoteDocTitle', { status: 200 }));
+
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      settings: { defaultActive: true, rescoreDelayMs: 30 },
+      idlePatchWindowMs: 10,
+      gdocsFetch: gdocsFetch as unknown as typeof fetch,
+    });
+    await controller.init();
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(gdocsFetch).not.toHaveBeenCalled();
+    expect(harness.target.hasAttribute('data-voidinput-gdocs-target')).toBe(false);
+
+    harness.target.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    expect(document.querySelectorAll('[data-voidinput-ui="caret-indicator"]').length).toBe(0);
+
+    const nEv = harness.fireUserKey('n');
+    const iEv = harness.fireUserKey('i');
+    const spaceEv = harness.fireUserKey(' ', { code: 'Space' });
+    const toggleEv = harness.fireUserKey(' ', { ctrlKey: true, code: 'Space' });
+
+    expect(nEv.defaultPrevented).toBe(false);
+    expect(iEv.defaultPrevented).toBe(false);
+    expect(spaceEv.defaultPrevented).toBe(false);
+    expect(toggleEv.defaultPrevented).toBe(false);
+    expect(harness.kix.text).toBe('ni ');
+    expect(controller.getActiveClause()).toBeNull();
+    expect(controller.getReselectBar().isVisible()).toBe(false);
+    expect(document.querySelectorAll('[data-voidinput-ui="caret-indicator"]').length).toBe(0);
+  });
+
+  it('dynamically attaches and detaches the Google Docs bridge when toggling enableGoogleDocs false -> true -> false', async () => {
+    const harness = createGoogleDocsHarness();
+    const gdocsFetch = vi.fn(async () => new Response('QuantumKernel\nQuantumKernel', { status: 200 }));
+
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      settings: { defaultActive: true, rescoreDelayMs: 50 },
+      idlePatchWindowMs: 10,
+      gdocsFetch: gdocsFetch as unknown as typeof fetch,
+    });
+    await controller.init();
+
+    // 1. Disabled initially -> passes natively without bridge attachment
+    harness.target.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    expect(harness.fireUserKey('a').defaultPrevented).toBe(false);
+    expect(harness.kix.text).toBe('a');
+    expect(gdocsFetch).not.toHaveBeenCalled();
+
+    // 2. Toggle enableGoogleDocs: false -> true live
+    controller.applySettings({
+      ...DEFAULT_SETTINGS,
+      defaultActive: true,
+      enableGoogleDocs: true,
+    });
+    harness.target.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    expect(isGoogleDocsInputElement(harness.target)).toBe(true);
+
+    // Type "nihc" -> intercepts cleanly and streams "你好"
+    const wEv = harness.fireUserKey('n');
+    expect(wEv.defaultPrevented).toBe(true);
+    harness.typeUserString('ihc');
+    expect(harness.kix.text).toBe('a你好');
+
+    // Open live preview bar + pending ghost key before disabling
+    harness.fireUserKey(' ', { altKey: true });
+    expect(controller.getReselectBar().isVisible()).toBe(true);
+    harness.fireUserKey('Escape');
+    harness.fireUserKey('w');
+    expect(controller.getCaretIndicator().getState().ghostText).toBe('w');
+
+    // 3. Toggle enableGoogleDocs: true -> false live -> clears overlays/clauses and detaches bridge
+    controller.applySettings({
+      ...DEFAULT_SETTINGS,
+      defaultActive: true,
+      enableGoogleDocs: false,
+    });
+    expect(controller.getReselectBar().isVisible()).toBe(false);
+    expect(controller.getActiveClause()).toBeNull();
+    expect(controller.getCaretIndicator().getState().ghostText).toBe('');
+    expect(controller.getCaretIndicator().getState().phase).toBe('hidden');
+
+    // Typing afterward passes natively untouched again (including focusin + Ctrl+Space)
+    harness.target.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    const bEv = harness.fireUserKey('b');
+    const cEv = harness.fireUserKey('c');
+    const shortcutEv = harness.fireUserKey(' ', { ctrlKey: true, code: 'Space' });
+    expect(bEv.defaultPrevented).toBe(false);
+    expect(cEv.defaultPrevented).toBe(false);
+    expect(shortcutEv.defaultPrevented).toBe(false);
+    expect(harness.kix.text).toBe('a你好bc');
+  });
+
+  it('tears down shadow state, clauseHistory, hotwords, pendingPatches, and in-flight export fetch on enableGoogleDocs true -> false even when activeElement is null, without interrupting non-Docs tabs', async () => {
+    const harness = createGoogleDocsHarness({
+      title: 'QuantumKernel Architecture RFC - Google Docs',
+    });
+
+    let resolveFetch!: (resp: Response) => void;
+    const deferredFetch = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        })
+    ) as unknown as typeof fetch;
+
+    let rescoreCallCount = 0;
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      settings: { defaultActive: true, enableGoogleDocs: true, rescoreDelayMs: 5 },
+      idlePatchWindowMs: 200,
+      gdocsFetch: deferredFetch,
+      rescoreTransport: async (req) => {
+        rescoreCallCount++;
+        const zhSeg = req.segments.find((s) => s.lang === 'zh' && s.alternatives.length > 1);
+        return {
+          requestId: req.requestId,
+          patches: zhSeg
+            ? [
+                {
+                  segmentId: zhSeg.id,
+                  newText: zhSeg.alternatives[1],
+                  confidence: 0.98,
+                },
+              ]
+            : [],
+          backendUsed: 'openjev',
+          latencyMs: 5,
+        };
+      },
+    });
+    await controller.init();
+
+    // 1. Focus target, type "nihc", verify shadow state, clauseHistory, and Docs hotwords exist
+    harness.target.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    harness.typeUserString('nihc');
+    expect(harness.kix.text).toBe('你好');
+    expect(controller.getTrackedClauses(harness.target).length).toBeGreaterThan(0);
+    expect(controller.getStateSnapshot().hotwordCount).toBeGreaterThan(0);
+
+    // 2. Simulate user switching to Options tab (focusout sets activeElement === null)
+    harness.target.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+    expect((controller as unknown as { activeElement: unknown }).activeElement).toBeNull();
+
+    // Toggle enableGoogleDocs: true -> false while activeElement is null
+    controller.applySettings({
+      ...DEFAULT_SETTINGS,
+      defaultActive: true,
+      enableGoogleDocs: false,
+    });
+    expect(googleDocsAdapter.getTextAndCaret(harness.target)).toEqual({
+      text: '',
+      caretOffset: 0,
+    });
+    expect(controller.getTrackedClauses(harness.target)).toEqual([]);
+    expect(controller.getStateSnapshot().hotwordCount).toBe(0);
+
+    // In-flight export fetch resolving AFTER disable must be discarded cleanly
+    resolveFetch(
+      new Response('SuperUniqueGdocHotword\nSuperUniqueGdocHotword', {
+        status: 200,
+        headers: { 'content-type': 'text/plain; charset=utf-8' },
+      })
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(controller.getStateSnapshot().hotwordCount).toBe(0);
+
+    // 3. Queued pendingPatches must NOT dispatch synthetic Backspace/composition writes on disable
+    controller.applySettings({
+      ...DEFAULT_SETTINGS,
+      defaultActive: true,
+      enableGoogleDocs: true,
+      rescoreDelayMs: 5,
+    });
+    harness.target.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    harness.typeUserString('qrlide');
+    await new Promise((r) => setTimeout(r, 30));
+    expect(rescoreCallCount).toBeGreaterThan(0);
+    expect(
+      (controller as unknown as { pendingPatches: Map<unknown, unknown> }).pendingPatches.size
+    ).toBeGreaterThan(0);
+
+    const kixTextBeforeDisable = harness.kix.text;
+    const backspacesBeforeDisable = harness.kix.syntheticBackspaces;
+    controller.applySettings({
+      ...DEFAULT_SETTINGS,
+      defaultActive: true,
+      enableGoogleDocs: false,
+    });
+    await new Promise((r) => setTimeout(r, 240));
+    expect(harness.kix.text).toBe(kixTextBeforeDisable);
+    expect(harness.kix.syntheticBackspaces).toBe(backspacesBeforeDisable);
+    controller.destroy();
+
+    // 4. Unrelated non-Google-Docs tab is NOT interrupted when toggling enableGoogleDocs off
+    window.history.replaceState({}, '', '/chat');
+    Object.defineProperty(document, 'URL', {
+      configurable: true,
+      value: 'https://example.com/chat',
+    });
+    document.title = 'Example Chat';
+    document.body.innerHTML = '<textarea id="non-docs-area"></textarea>';
+    const area = document.getElementById('non-docs-area') as HTMLTextAreaElement;
+
+    let nonDocsRescored = false;
+    controller = new VoidInputController({
+      doc: document,
+      lexicon,
+      settings: {
+        defaultActive: true,
+        enableGoogleDocs: true,
+        toggleHotkey: 'shift-tap',
+        reselectHotkey: 'Ctrl+Space',
+        rescoreDelayMs: 35,
+      },
+      idlePatchWindowMs: 5,
+      rescoreTransport: async (req) => {
+        nonDocsRescored = true;
+        return { requestId: req.requestId, patches: [], backendUsed: 'openjev', latencyMs: 2 };
+      },
+    });
+    await controller.init();
+    area.focus();
+    area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+    for (const ch of 'qrlide') {
+      area.dispatchEvent(new KeyboardEvent('keydown', { key: ch, bubbles: true, cancelable: true }));
+      area.dispatchEvent(new KeyboardEvent('keyup', { key: ch, bubbles: true, cancelable: true }));
+    }
+    expect(controller.getActiveClause()).not.toBeNull();
+
+    // Prime Shift tap on keydown, toggle enableGoogleDocs off, then release Shift!
+    // Because non-Docs tab timers & shiftDetectors are NOT cancelled, activeClause + rescore + Shift toggle all survive!
+    area.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift', bubbles: true }));
+    controller.applySettings({
+      ...DEFAULT_SETTINGS,
+      defaultActive: true,
+      enableGoogleDocs: false,
+      toggleHotkey: 'shift-tap',
+      reselectHotkey: 'Ctrl+Space',
+      rescoreDelayMs: 35,
+    });
+
+    // Active clause and rescore timer on non-Docs tab must remain intact!
+    expect(controller.getActiveClause()).not.toBeNull();
+    await new Promise((r) => setTimeout(r, 60));
+    expect(nonDocsRescored).toBe(true);
+    area.dispatchEvent(new KeyboardEvent('keyup', { key: 'Shift', bubbles: true }));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(controller.getStateSnapshot().active).toBe(false);
+  });
+
+  it('does not attach Google Docs bridge during init() before stateManager.init() resolves persisted site disabled state', async () => {
+    const harness = createGoogleDocsHarness();
+    let resolveSiteStates!: (val: Record<string, unknown>) => void;
+    const siteStatesPromise = new Promise<Record<string, unknown>>((resolve) => {
+      resolveSiteStates = resolve;
+    });
+
+    const prevChrome = (globalThis as { chrome?: unknown }).chrome;
+    (globalThis as { chrome?: unknown }).chrome = {
+      storage: {
+        local: {
+          get: vi.fn((key: string) => {
+            if (key === STORAGE_KEY_SETTINGS) {
+              return Promise.resolve({
+                [STORAGE_KEY_SETTINGS]: {
+                  ...DEFAULT_SETTINGS,
+                  defaultActive: true,
+                  enableGoogleDocs: true,
+                },
+              });
+            }
+            if (key === STORAGE_KEY_USER_LEXICON) {
+              return Promise.resolve({});
+            }
+            if (key === STORAGE_KEY_SITE_STATES) {
+              return siteStatesPromise;
+            }
+            return Promise.resolve({});
+          }),
+          set: vi.fn(async () => undefined),
+        },
+      },
+    };
+
+    try {
+      // Simulate iframe target already active before VoidInputController.init() runs
+      Object.defineProperty(document, 'activeElement', {
+        configurable: true,
+        value: harness.iframe,
+      });
+
+      controller = new VoidInputController({
+        doc: document,
+        lexicon,
+        gdocsFetch: async () => new Response('', { status: 403 }),
+      });
+
+      const initPromise = controller.init();
+      // Wait for loadSettings() + applySettings() to complete while stateManager.init() is still pending
+      for (let i = 0; i < 6; i++) {
+        await Promise.resolve();
+      }
+
+      // Bridge must NOT be attached before stateManager.init() resolves!
+      expect(harness.target.hasAttribute('data-voidinput-gdocs-target')).toBe(false);
+      expect(document.querySelectorAll('[data-voidinput-ui="caret-indicator"]').length).toBe(0);
+
+      // Now resolve site state as DISABLED for this scope
+      const scopeKey = controller.getStateManager().getScopeKey();
+      resolveSiteStates({
+        [STORAGE_KEY_SITE_STATES]: {
+          [scopeKey]: {
+            active: false,
+            updatedAt: Date.now(),
+          },
+        },
+      });
+      await initPromise;
+
+      expect(controller.getStateSnapshot().active).toBe(false);
+      expect(isGoogleDocsInputElement(harness.target)).toBe(true);
+      const ev = harness.fireUserKey('n');
+      expect(ev.defaultPrevented).toBe(false);
+      expect(harness.kix.text).toBe('n');
+    } finally {
+      delete (document as { activeElement?: unknown }).activeElement;
+      (globalThis as { chrome?: unknown }).chrome = prevChrome;
+    }
   });
 });

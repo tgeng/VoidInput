@@ -41,6 +41,7 @@ export function isTrailingAsciiCodeClauseBoundary(
 
 export const DEFAULT_SETTINGS: VoidInputSettings = {
   defaultActive: true,
+  enableGoogleDocs: false,
   pinyinScheme: 'xiaohe',
   toggleHotkey: 'ctrl-space',
   secondaryHotkey: 'alt-shift-v',

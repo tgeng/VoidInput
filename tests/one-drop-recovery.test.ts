@@ -694,6 +694,7 @@ describe('Single Dropped-Key (1-Drop) Regressions (v0.4.0 Audit Fixes #1-#7)', (
     controller.applySettings({
       pinyinScheme: 'xiaohe',
       defaultActive: true,
+      enableGoogleDocs: false,
       toggleHotkey: 'ctrl-space',
       secondaryHotkey: 'alt-shift-v',
       reselectHotkey: 'Shift',

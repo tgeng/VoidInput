@@ -6,7 +6,11 @@ import { probeChromeBuiltinAvailability } from '../src/ai/rescorer';
 import { createFallbackLexicon } from '../src/core/lexicon-loader';
 import { XIAOHE_FINAL_TO_PINYIN, XIAOHE_INITIAL_TO_PINYIN } from '../src/core/xiaohe';
 import { initDemo } from '../src/demo/demo';
-import { TouchKeyboard, XIAOHE_KEY_HINTS } from '../src/demo/touch-keyboard';
+import {
+  TouchKeyboard,
+  XIAOHE_KEY_HINTS,
+  applyNativeKeyFallback,
+} from '../src/demo/touch-keyboard';
 import {
   WebGpuOpenJevEngine,
   extractLogitsRowFloat32,
@@ -1265,5 +1269,34 @@ describe('TouchKeyboard Xiaohe mapping, synthetic dispatch, and notCanceled fall
         (globalThis as { chrome?: unknown }).chrome = origChrome;
       }
     }
+  });
+
+  it('replaces selected text cleanly in applyNativeKeyFallback for both textarea and contentEditable', () => {
+    const ta = document.createElement('textarea');
+    ta.value = 'abcdef';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.setSelectionRange(1, 4);
+    applyNativeKeyFallback(ta, 'X');
+    expect(ta.value).toBe('aXef');
+    ta.setSelectionRange(0, 2);
+    applyNativeKeyFallback(ta, 'Backspace');
+    expect(ta.value).toBe('ef');
+    ta.remove();
+
+    const ce = document.createElement('div');
+    ce.setAttribute('contenteditable', 'true');
+    ce.innerHTML = 'hello <b>world</b>!';
+    document.body.appendChild(ce);
+    ce.focus();
+    const sel = window.getSelection()!;
+    const r = document.createRange();
+    r.setStart(ce.querySelector('b')!.firstChild as Text, 0);
+    r.setEnd(ce.lastChild as Text, 1);
+    sel.removeAllRanges();
+    sel.addRange(r);
+    applyNativeKeyFallback(ce, '!');
+    expect(ce.textContent).toBe('hello !');
+    ce.remove();
   });
 });

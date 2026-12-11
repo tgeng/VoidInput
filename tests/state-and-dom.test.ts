@@ -3016,4 +3016,164 @@ describe('Async contenteditable framework microtask & off-caret replacement safe
       vi.unstubAllGlobals();
     }
   });
+
+  it('detects and atomically deletes/replaces selections across backward inputs, cross-node contentEditable, and multi-block selections', () => {
+    const ta = document.createElement('textarea');
+    ta.value = 'hello world!';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.setSelectionRange(6, 11, 'backward');
+    expect(EditorAdapter.hasSelection(ta)).toBe(true);
+    expect(EditorAdapter.getSelectionInfo(ta)).toMatchObject({
+      kind: 'input',
+      isCollapsed: false,
+      start: 6,
+      end: 11,
+    });
+    expect(EditorAdapter.deleteSelection(ta)).toBe(true);
+    expect(ta.value).toBe('hello !');
+    expect(ta.selectionStart).toBe(6);
+    expect(EditorAdapter.hasSelection(ta)).toBe(false);
+    ta.remove();
+
+    const ce = document.createElement('div');
+    ce.setAttribute('contenteditable', 'true');
+    ce.innerHTML = '<p>alpha</p><p>beta</p><p>gamma</p>';
+    document.body.appendChild(ce);
+    ce.focus();
+    const [p1, , p3] = Array.from(ce.querySelectorAll('p'));
+    const sel = window.getSelection()!;
+    const r = document.createRange();
+    r.setStart(p1.firstChild as Text, 2);
+    r.setEnd(p3.firstChild as Text, 3);
+    sel.removeAllRanges();
+    sel.addRange(r);
+    expect(EditorAdapter.hasSelection(ce)).toBe(true);
+    expect(EditorAdapter.getSelectionInfo(ce)).toMatchObject({
+      kind: 'contenteditable',
+      isCollapsed: false,
+      multiBlock: true,
+      start: 2,
+      endInEndBlock: 3,
+    });
+    expect(EditorAdapter.replaceSelection(ce, 'X')).toBe(true);
+    expect(ce.textContent).toBe('alXma');
+    expect(EditorAdapter.hasSelection(ce)).toBe(false);
+    expect(EditorAdapter.getTextAndCaret(ce)).toEqual({ text: 'alXma', caretOffset: 3 });
+    ce.remove();
+  });
+
+  it('preserves leading empty <p> when startBlock === host and merges nested <ul>/<li> and wrapped <div>/<p> blocks in raw DOM fallback', () => {
+    // 1. Leading <p></p> before direct-child text in host must NOT be removed
+    const ce1 = document.createElement('div');
+    ce1.setAttribute('contenteditable', 'true');
+    ce1.innerHTML = '<p></p>hello<p>mid</p><p>world</p>';
+    document.body.appendChild(ce1);
+    ce1.focus();
+
+    const sel = window.getSelection()!;
+    const helloNode = Array.from(ce1.childNodes).find((n) => n.nodeType === 3) as Text;
+    const pWorld = ce1.querySelectorAll('p')[2];
+    const r1 = document.createRange();
+    r1.setStart(helloNode, 2);
+    r1.setEnd(pWorld.firstChild as Text, 3);
+    sel.removeAllRanges();
+    sel.addRange(r1);
+
+    expect(EditorAdapter.replaceSelection(ce1, 'X')).toBe(true);
+    expect(ce1.querySelectorAll('p').length).toBe(1);
+    expect(ce1.firstElementChild?.tagName).toBe('P');
+    expect(ce1.textContent).toBe('heXld');
+    ce1.remove();
+
+    // 2. Nested <ul><li>alpha</li><li>beta</li></ul> merges <li> cleanly
+    const ce2 = document.createElement('div');
+    ce2.setAttribute('contenteditable', 'true');
+    ce2.innerHTML = '<ul><li>alpha</li><li>mid</li><li>beta</li></ul>';
+    document.body.appendChild(ce2);
+    ce2.focus();
+
+    const [li1, , li3] = Array.from(ce2.querySelectorAll('li'));
+    const r2 = document.createRange();
+    r2.setStart(li1.firstChild as Text, 2);
+    r2.setEnd(li3.firstChild as Text, 2);
+    sel.removeAllRanges();
+    sel.addRange(r2);
+
+    expect(EditorAdapter.replaceSelection(ce2, 'X')).toBe(true);
+    expect(ce2.querySelectorAll('li').length).toBe(1);
+    expect(ce2.querySelector('li')?.textContent).toBe('alXta');
+    ce2.remove();
+
+    // 3. Wrapped <div><p>alpha</p></div><div><p>beta</p></div> merges <p> and cleans empty wrapper
+    const ce3 = document.createElement('div');
+    ce3.setAttribute('contenteditable', 'true');
+    ce3.innerHTML = '<div><p>alpha</p></div><div><p>beta</p></div>';
+    document.body.appendChild(ce3);
+    ce3.focus();
+
+    const [wp1, wp2] = Array.from(ce3.querySelectorAll('p'));
+    const r3 = document.createRange();
+    r3.setStart(wp1.firstChild as Text, 2);
+    r3.setEnd(wp2.firstChild as Text, 2);
+    sel.removeAllRanges();
+    sel.addRange(r3);
+
+    expect(EditorAdapter.replaceSelection(ce3, 'X')).toBe(true);
+    expect(ce3.children.length).toBe(1);
+    expect(ce3.querySelector('p')?.textContent).toBe('alXta');
+    ce3.remove();
+  });
+
+  it('detects boundary-only multi-block async merge flush via endBlock.isConnected === false even when host.textContent is unchanged', async () => {
+    const ce = document.createElement('div');
+    ce.setAttribute('contenteditable', 'true');
+    ce.innerHTML = '<p>Hello</p><p>World</p>';
+    document.body.appendChild(ce);
+    ce.focus();
+
+    const [p1, p2] = Array.from(ce.querySelectorAll('p'));
+    const sel = window.getSelection()!;
+    const r = document.createRange();
+    r.setStart(p1.firstChild as Text, 5);
+    r.setEnd(p2.firstChild as Text, 0);
+    sel.removeAllRanges();
+    sel.addRange(r);
+
+    let pendingMerge = false;
+    const onBeforeInput = (ev: Event) => {
+      const ie = ev as InputEvent;
+      if (ie.inputType === 'deleteContentBackward') {
+        ev.preventDefault();
+        pendingMerge = true;
+      }
+    };
+    ce.addEventListener('beforeinput', onBeforeInput);
+
+    try {
+      // 1. Delete boundary selection [p1:5 .. p2:0] asynchronously -> host.textContent stays "HelloWorld"!
+      expect(EditorAdapter.deleteSelection(ce)).toBe(true);
+      expect(pendingMerge).toBe(true);
+      expect(EditorAdapter.isAsyncFlushPending(ce)).toBe(true);
+      expect(EditorAdapter.getPendingAsyncFlush(ce)?.endBlock).toBe(p2);
+
+      // 2. Async framework merges <p>Hello</p><p>World</p> -> <p>HelloWorld</p> (detaching p2 while host.textContent stays "HelloWorld")
+      p1.textContent = 'HelloWorld';
+      p2.remove();
+      const mergedCaret = document.createRange();
+      mergedCaret.setStart(p1.firstChild as Text, 5);
+      mergedCaret.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(mergedCaret);
+
+      // 3. Queued edit at offset 5 must NOT see domStillUnflushed === true (because endBlock.isConnected is false),
+      //    so it applies directly onto merged <p>HelloWorld</p> without deferring or losing text!
+      expect(EditorAdapter.replaceRange(ce, 5, 5, '!', 6, p1)).toBe(true);
+      expect(p1.textContent).toBe('Hello!World');
+      expect(EditorAdapter.getTextAndCaret(ce)).toEqual({ text: 'Hello!World', caretOffset: 6 });
+    } finally {
+      ce.removeEventListener('beforeinput', onBeforeInput);
+      ce.remove();
+    }
+  });
 });

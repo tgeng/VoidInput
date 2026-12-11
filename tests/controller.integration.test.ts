@@ -5,6 +5,7 @@ import { buildOpenJevRequest } from '../src/ai/openjev';
 import { VoidInputController } from '../src/content/controller';
 import { EditorAdapter } from '../src/content/editor-adapter';
 import { ReselectBar } from '../src/content/reselect-bar';
+import { DEFAULT_SETTINGS } from '../src/shared/constants';
 import type { LexiconData, RescoreRequest } from '../src/shared/types';
 
 function loadTestLexicon(): LexiconData {
@@ -166,7 +167,7 @@ describe('VoidInputController end-to-end integration', () => {
     document.dispatchEvent(new Event('selectionchange'));
     expect(controller.getReselectBar().isVisible()).toBe(false);
 
-    // Feature 3: Clicking with the mouse on uncertain 'name' DOES open candidate drum centered on #1
+    // Feature 3: Clicking with the mouse on uncertain 'name' DOES open candidate drum and auto-selects #2
     area.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
     area.setSelectionRange(1, 1);
     document.dispatchEvent(new Event('selectionchange'));
@@ -2713,17 +2714,11 @@ describe('VoidInputController end-to-end integration', () => {
           fireKey(ce, ch);
           await flush();
         }
-        // Open mouse-click passive preview (dirty === false) on uncertain char without clearing <1000ms timer
+        // Open Alt+Space passive preview (dirty === false) on uncertain char without clearing <1000ms timer
         clock += 100; // exceed suppressSelectionSyncUntil (80ms)
-        const internal = controller as unknown as {
-          lastProgrammaticCaret: unknown;
-          pendingMouseClickPopup: { element: HTMLElement; expiresAt: number } | null;
-          onSelectionChange: () => void;
-        };
-        internal.lastProgrammaticCaret = null;
-        internal.pendingMouseClickPopup = { element: ce, expiresAt: clock + 800 };
-        internal.onSelectionChange();
+        fireKey(ce, ' ', { altKey: true, code: 'Space' });
         expect(controller.getReselectBar().isVisible()).toBe(true);
+        expect((controller as unknown as { previewSession: { dirty: boolean } | null }).previewSession?.dirty).toBe(false);
 
         clock += 50; // total < 1000ms since landing
         fireKey(ce, 'Backspace');
@@ -6632,16 +6627,17 @@ describe('VoidInputController end-to-end integration', () => {
     area.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
     expect(bar.isVisible()).toBe(false);
 
-    // 4. Collapsed mouse click on dotted-underline word opens ReselectBar centered at #1 (zero text mutation)
+    // 4. Collapsed mouse click on dotted-underline word opens ReselectBar and auto-selects 2nd candidate (Esc restores)
     area.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
     area.setSelectionRange(4, 4);
     document.dispatchEvent(new Event('selectionchange'));
     area.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
     area.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
     expect(bar.isVisible()).toBe(true);
-    expect(area.value).toBe('我们 name');
-    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('name');
+    expect(area.value).toBe('我们 那么');
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('那么');
     fireKey(area, 'Escape');
+    expect(area.value).toBe('我们 name');
   });
 
   it('v0.3.9 Finding 1: keeps Chinese prose punctuation after comparison `<` and inside CJK `"` / `(`, while preserving pure-ASCII containers', () => {
@@ -7160,5 +7156,1361 @@ describe('VoidInputController end-to-end integration', () => {
     expect(resolveFn(textClickEvent)).toBe(host);
 
     host.remove();
+  });
+
+  describe('Selected-text replacement regression suite (v0.5.1)', () => {
+    it('replaces selected substring (forward, backward, and Cmd+A) in <textarea> and <input>', () => {
+      const area = document.getElementById('multi-area') as HTMLTextAreaElement;
+      area.focus();
+      area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      // 1. Middle selection in <textarea>: "你好世界再见" selecting "世界" -> type "womf" -> "你好我们再见"
+      area.value = '你好世界再见';
+      area.setSelectionRange(2, 4);
+      typeString(area, 'womf');
+      expect(area.value).toBe('你好我们再见');
+      expect(area.selectionStart).toBe(4);
+      expect(area.selectionEnd).toBe(4);
+
+      // 2. Backward selection in <textarea>: select "我们" backward -> type "nihc" -> "你好你好再见"
+      area.setSelectionRange(2, 4, 'backward');
+      typeString(area, 'nihc');
+      expect(area.value).toBe('你好你好再见');
+      expect(area.selectionStart).toBe(4);
+      expect(area.selectionEnd).toBe(4);
+
+      // 3. Cmd+A (select all) on <textarea> -> type "womf" -> "我们"
+      area.setSelectionRange(0, area.value.length);
+      typeString(area, 'womf');
+      expect(area.value).toBe('我们');
+      expect(area.selectionStart).toBe(2);
+
+      // 4. <input type="text"> select all -> type uppercase "Hello" -> "Hello"
+      const input = document.getElementById('single-input') as HTMLInputElement;
+      input.focus();
+      input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      input.value = '你好世界';
+      input.setSelectionRange(0, input.value.length);
+      typeString(input, 'Hello');
+      expect(input.value).toBe('Hello');
+      expect(input.selectionStart).toBe(5);
+    });
+
+    it('deletes selection immediately on 1st ghostKey and leaves it deleted on Backspace or Escape', () => {
+      const area = document.getElementById('multi-area') as HTMLTextAreaElement;
+      area.focus();
+      area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      // Case A: select middle text, type 'n' (ghostKey) -> deletes selection, Backspace clears ghostKey
+      area.value = '你好世界再见';
+      area.setSelectionRange(2, 4);
+      fireKey(area, 'n');
+      expect(area.value).toBe('你好再见');
+      expect(area.selectionStart).toBe(2);
+      expect(controller.getCaretIndicator().getState().ghostText).toBe('n');
+
+      const bsEv = fireKey(area, 'Backspace');
+      expect(bsEv.defaultPrevented).toBe(true);
+      expect(area.value).toBe('你好再见');
+      expect(area.selectionStart).toBe(2);
+      expect(controller.getCaretIndicator().getState().ghostText).toBe('');
+      expect(controller.getActiveClause()).toBeNull();
+
+      // Case B: select range, type 'n' -> Escape cancels ghostKey cleanly without writing 'n'
+      area.value = '你好世界再见';
+      area.setSelectionRange(2, 4);
+      fireKey(area, 'n');
+      expect(area.value).toBe('你好再见');
+      expect(controller.getCaretIndicator().getState().ghostText).toBe('n');
+
+      const escEv = fireKey(area, 'Escape');
+      expect(escEv.defaultPrevented).toBe(true);
+      expect(area.value).toBe('你好再见');
+      expect(area.selectionStart).toBe(2);
+      expect(controller.getCaretIndicator().getState().ghostText).toBe('');
+      expect(controller.getActiveClause()).toBeNull();
+
+      // Case C: select range, type 'n', then 'i', 'h', 'c' -> replaces with '你好' at selStart
+      area.value = '今天世界再见';
+      area.setSelectionRange(2, 4);
+      fireKey(area, 'n');
+      expect(area.value).toBe('今天再见');
+      fireKey(area, 'i');
+      expect(area.value).toBe('今天你再见');
+      expect(area.selectionStart).toBe(3);
+      fireKey(area, 'h');
+      fireKey(area, 'c');
+      expect(area.value).toBe('今天你好再见');
+      expect(area.selectionStart).toBe(4);
+    });
+
+    it('replaces cross-node and multi-line selections cleanly in contentEditable', () => {
+      const rich = document.getElementById('rich-ed') as HTMLDivElement;
+      const sel = window.getSelection()!;
+      rich.focus();
+      rich.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      // Cross-node inline selection: <div>hello <b>world</b>!</div> selecting "world!" -> "nihc"
+      rich.innerHTML = 'hello <b>world</b>!';
+      const bText = rich.querySelector('b')!.firstChild as Text;
+      const bangText = rich.lastChild as Text;
+      const r1 = document.createRange();
+      r1.setStart(bText, 0);
+      r1.setEnd(bangText, 1);
+      sel.removeAllRanges();
+      sel.addRange(r1);
+      document.dispatchEvent(new Event('selectionchange'));
+
+      typeString(rich, 'nihc');
+      expect(EditorAdapter.getTextAndCaret(rich)).toEqual({
+        text: 'hello 你好',
+        caretOffset: 8,
+      });
+
+      // Multi-block selection across <p>第一行</p><p>第二行</p>
+      fireKey(rich, 'Enter');
+      rich.innerHTML = '<p>第一行</p><p>第二行</p>';
+      const [p1, p2] = Array.from(rich.querySelectorAll('p'));
+      const r2 = document.createRange();
+      r2.setStart(p1.firstChild as Text, 1);
+      r2.setEnd(p2.firstChild as Text, 2);
+      sel.removeAllRanges();
+      sel.addRange(r2);
+      document.dispatchEvent(new Event('selectionchange'));
+
+      typeString(rich, 'nihc');
+      expect(rich.textContent).toBe('第你好行');
+      expect(EditorAdapter.getTextAndCaret(rich)).toEqual({
+        text: '第你好行',
+        caretOffset: 3,
+      });
+
+      // Cmd+A select all across multiple <p> blocks -> replace with "womf" -> "我们"
+      fireKey(rich, 'Enter');
+      rich.innerHTML = '<p>第一段</p><p>第二段</p>';
+      const [b1, b2] = Array.from(rich.querySelectorAll('p'));
+      const rAll = document.createRange();
+      rAll.setStart(b1.firstChild as Text, 0);
+      rAll.setEnd(b2.firstChild as Text, 3);
+      sel.removeAllRanges();
+      sel.addRange(rAll);
+      document.dispatchEvent(new Event('selectionchange'));
+
+      typeString(rich, 'womf');
+      expect(rich.textContent).toBe('我们');
+      expect(EditorAdapter.getTextAndCaret(rich)).toEqual({
+        text: '我们',
+        caretOffset: 2,
+      });
+    });
+
+    it('replaces selected text cleanly during rapid typing in async Lexical-style contentEditable', async () => {
+      const combo = document.createElement('div');
+      combo.setAttribute('contenteditable', 'true');
+      combo.setAttribute('role', 'combobox');
+      document.body.appendChild(combo);
+
+      const sel = window.getSelection()!;
+      const flushMicrotasks = async () => {
+        for (let i = 0; i < 8; i++) await Promise.resolve();
+      };
+
+      let blocks = ['你好世界再见'];
+      let pendingBlocks: string[] | null = null;
+      let pendingCarets: { blockIdx: number; offset: number } | null = null;
+      let scheduled = false;
+
+      const renderLexDom = (lines: string[], caretBlock: number, caretOff: number) => {
+        combo.innerHTML = '';
+        if (lines.length === 1 && lines[0] === '') {
+          const ph = document.createElement('span');
+          ph.setAttribute('aria-hidden', 'true');
+          combo.appendChild(ph);
+          const r = document.createRange();
+          r.setStart(combo, 0);
+          r.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r);
+          return;
+        }
+        const pEls: HTMLElement[] = [];
+        for (const line of lines) {
+          const p = document.createElement('p');
+          const span = document.createElement('span');
+          span.setAttribute('data-lexical-text', 'true');
+          span.appendChild(document.createTextNode(line));
+          p.appendChild(span);
+          combo.appendChild(p);
+          pEls.push(p);
+        }
+        const targetP = pEls[Math.max(0, Math.min(caretBlock, pEls.length - 1))];
+        const tn = targetP.querySelector('span')!.firstChild as Text;
+        const r = document.createRange();
+        r.setStart(tn, Math.max(0, Math.min(caretOff, tn.length)));
+        r.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(r);
+      };
+
+      const scheduleFlush = () => {
+        if (scheduled) return;
+        scheduled = true;
+        queueMicrotask(() => {
+          scheduled = false;
+          if (pendingBlocks !== null && pendingCarets !== null) {
+            blocks = pendingBlocks;
+            pendingBlocks = null;
+            const c = pendingCarets;
+            pendingCarets = null;
+            renderLexDom(blocks, c.blockIdx, c.offset);
+          }
+        });
+      };
+
+      const getLexBlockAndOff = (node: Node, off: number): { bIdx: number; textOff: number } => {
+        const ps = Array.from(combo.querySelectorAll('p'));
+        for (let i = 0; i < ps.length; i++) {
+          if (ps[i] === node || ps[i].contains(node)) {
+            const tn = ps[i].querySelector('span')?.firstChild as Text | undefined;
+            const clamped = tn && node === tn ? off : off === 0 ? 0 : tn?.length ?? 0;
+            return { bIdx: i, textOff: clamped };
+          }
+        }
+        return { bIdx: 0, textOff: 0 };
+      };
+
+      const onBeforeInput = (ev: Event) => {
+        const ie = ev as InputEvent;
+        if (ie.inputType !== 'insertText' && ie.inputType !== 'deleteContentBackward') return;
+        ev.preventDefault();
+        const data = ie.inputType === 'deleteContentBackward' ? '' : (ie.data ?? '');
+        const cur = [...(pendingBlocks ?? blocks)];
+        const r = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+        if (r && !r.collapsed) {
+          const sLoc = getLexBlockAndOff(r.startContainer, r.startOffset);
+          const eLoc = getLexBlockAndOff(r.endContainer, r.endOffset);
+          const prefix = (cur[sLoc.bIdx] ?? '').slice(0, sLoc.textOff);
+          const suffix = (cur[eLoc.bIdx] ?? '').slice(eLoc.textOff);
+          cur.splice(sLoc.bIdx, eLoc.bIdx - sLoc.bIdx + 1, prefix + data + suffix);
+          pendingBlocks = cur;
+          pendingCarets = { blockIdx: sLoc.bIdx, offset: prefix.length + data.length };
+        } else {
+          const domPos =
+            r && r.collapsed
+              ? getLexBlockAndOff(r.startContainer, r.startOffset)
+              : null;
+          const caret = pendingCarets ?? {
+            blockIdx: domPos ? domPos.bIdx : 0,
+            offset: domPos ? domPos.textOff : (cur[0] ?? '').length,
+          };
+          const bIdx = caret.blockIdx;
+          const off = caret.offset;
+          const line = cur[bIdx] ?? '';
+          cur[bIdx] = line.slice(0, off) + data + line.slice(off);
+          pendingBlocks = cur;
+          pendingCarets = { blockIdx: bIdx, offset: off + data.length };
+        }
+        scheduleFlush();
+      };
+
+      combo.addEventListener('beforeinput', onBeforeInput);
+      try {
+        combo.focus();
+        combo.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+        // Scenario A: Select all ("你好世界再见") -> rapidly type n, i, h, c in same tick BEFORE flush
+        renderLexDom(['你好世界再见'], 0, 6);
+        const tnA = combo.querySelector('p span')!.firstChild as Text;
+        const rA = document.createRange();
+        rA.setStart(tnA, 0);
+        rA.setEnd(tnA, 6);
+        sel.removeAllRanges();
+        sel.addRange(rA);
+        document.dispatchEvent(new Event('selectionchange'));
+
+        fireKey(combo, 'n');
+        fireKey(combo, 'i');
+        fireKey(combo, 'h');
+        fireKey(combo, 'c');
+        await flushMicrotasks();
+        expect(combo.textContent).toBe('你好');
+        expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '你好', caretOffset: 2 });
+
+        // Scenario B: Select middle "世界" in "今天世界再见" -> type w, o, m, f rapidly before flush
+        fireKey(combo, 'Enter');
+        blocks = ['今天世界再见'];
+        pendingBlocks = null;
+        pendingCarets = null;
+        renderLexDom(['今天世界再见'], 0, 6);
+        const tnB = combo.querySelector('p span')!.firstChild as Text;
+        const rB = document.createRange();
+        rB.setStart(tnB, 2);
+        rB.setEnd(tnB, 4);
+        sel.removeAllRanges();
+        sel.addRange(rB);
+        document.dispatchEvent(new Event('selectionchange'));
+
+        fireKey(combo, 'w');
+        fireKey(combo, 'o');
+        fireKey(combo, 'm');
+        fireKey(combo, 'f');
+        await flushMicrotasks();
+        expect(combo.textContent).toBe('今天我们再见');
+        expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '今天我们再见', caretOffset: 4 });
+
+        // Scenario C: Multi-block Cmd+A across two <p> nodes -> rapidly type n, i, h, c before flush
+        fireKey(combo, 'Enter');
+        blocks = ['第一段', '第二段'];
+        pendingBlocks = null;
+        pendingCarets = null;
+        renderLexDom(['第一段', '第二段'], 0, 3);
+        const [p1, p2] = Array.from(combo.querySelectorAll('p'));
+        const rMulti = document.createRange();
+        rMulti.setStart(p1.querySelector('span')!.firstChild as Text, 0);
+        rMulti.setEnd(p2.querySelector('span')!.firstChild as Text, 3);
+        sel.removeAllRanges();
+        sel.addRange(rMulti);
+        document.dispatchEvent(new Event('selectionchange'));
+
+        fireKey(combo, 'n');
+        fireKey(combo, 'i');
+        fireKey(combo, 'h');
+        fireKey(combo, 'c');
+        await flushMicrotasks();
+        expect(combo.textContent).toBe('你好');
+        expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '你好', caretOffset: 2 });
+      } finally {
+        combo.removeEventListener('beforeinput', onBeforeInput);
+        combo.remove();
+      }
+    });
+
+    it('prevents activeClause corruption when selecting part or all of activeClause before typing', () => {
+      const rich = document.getElementById('rich-ed') as HTMLDivElement;
+      const sel = window.getSelection()!;
+      rich.focus();
+      rich.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      // 1. Type "nihc" -> "你好" (activeClause = [0, 2)), forward-select "好" [1, 2) -> type "womf" -> "你我们"
+      typeString(rich, 'nihc');
+      expect(rich.textContent).toBe('你好');
+      expect(controller.getActiveClause()?.renderedText).toBe('你好');
+
+      const tn1 = rich.firstChild as Text;
+      const rTail = document.createRange();
+      rTail.setStart(tn1, 1);
+      rTail.setEnd(tn1, 2);
+      sel.removeAllRanges();
+      sel.addRange(rTail);
+      document.dispatchEvent(new Event('selectionchange'));
+
+      typeString(rich, 'womf');
+      expect(rich.textContent).toBe('你我们');
+      expect(controller.getActiveClause()?.renderedText).toBe('我们');
+
+      // ReselectBar works cleanly on newly typed "我们"
+      fireKey(rich, 'Shift');
+      expect(controller.getReselectBar().isVisible()).toBe(true);
+      expect(controller.getReselectBar().getState().candidates).toContain('们');
+      fireKey(rich, 'Escape');
+
+      // 2. Active clause "我们", forward-select all [1, 3) -> type uppercase "Hello" in one atomic replacement -> "你Hello"
+      const rWord = document.createRange();
+      const unitsNode = rich.firstChild as Text;
+      rWord.setStart(unitsNode, 1);
+      rWord.setEnd(unitsNode, 3);
+      sel.removeAllRanges();
+      sel.addRange(rWord);
+      document.dispatchEvent(new Event('selectionchange'));
+
+      typeString(rich, 'Hello');
+      expect(rich.textContent).toBe('你Hello');
+      expect(controller.getActiveClause()?.renderedText).toBe('Hello');
+
+      // 3. Active clause holds pending ghostKey 'n', user selects "Hello" -> types 'A' -> ghostKey 'n' must NOT leak into DOM
+      fireKey(rich, 'Enter');
+      fireKey(rich, 'n');
+      expect(controller.getCaretIndicator().getState().ghostText).toBe('n');
+      const rEn = document.createRange();
+      const tnEn = rich.firstChild as Text;
+      rEn.setStart(tnEn, 1);
+      rEn.setEnd(tnEn, 6);
+      sel.removeAllRanges();
+      sel.addRange(rEn);
+      document.dispatchEvent(new Event('selectionchange'));
+
+      fireKey(rich, 'A');
+      expect(rich.textContent).toBe('你A');
+      expect(controller.getCaretIndicator().getState().ghostText).toBe('');
+    });
+
+    it('replaces selection cleanly on Space, punctuation (., , and ; in microsoft scheme), uppercase A, digit, and markdown code', () => {
+      const area = document.getElementById('multi-area') as HTMLTextAreaElement;
+      area.focus();
+      area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      // 1. Chinese sentence + '.' replaces selected substring with '。'
+      area.value = '今天你好再见';
+      area.setSelectionRange(2, 4);
+      fireKey(area, '.');
+      expect(area.value).toBe('今天。再见');
+      expect(area.selectionStart).toBe(3);
+
+      // 2. Leading range + ',' -> replaces cleanly with ASCII ','
+      area.value = '今天你好再见';
+      area.setSelectionRange(0, 4);
+      fireKey(area, ',');
+      expect(area.value).toBe(',再见');
+      expect(area.selectionStart).toBe(1);
+
+      // 3. Space replaces selected text (both when no activeClause and when forward-selecting inside activeClause)
+      area.value = '你好世界再见';
+      area.setSelectionRange(2, 4);
+      fireKey(area, ' ', { code: 'Space' });
+      expect(area.value).toBe('你好 再见');
+      expect(area.selectionStart).toBe(3);
+
+      area.value = '';
+      area.setSelectionRange(0, 0);
+      typeString(area, 'nihc');
+      expect(area.value).toBe('你好');
+      area.setSelectionRange(1, 2);
+      fireKey(area, ' ', { code: 'Space' });
+      expect(area.value).toBe('你 ');
+      expect(area.selectionStart).toBe(2);
+
+      // 4. Uppercase 'A' and digit '5' replace selection cleanly
+      area.value = '你好世界再见';
+      area.setSelectionRange(2, 4);
+      fireKey(area, 'A');
+      expect(area.value).toBe('你好A再见');
+      expect(area.selectionStart).toBe(3);
+
+      area.value = '你好世界再见';
+      area.setSelectionRange(2, 4);
+      fireKey(area, '5');
+      expect(area.value).toBe('你好5再见');
+      expect(area.selectionStart).toBe(3);
+
+      // 5. Inline Markdown code selection replaces selected text cleanly
+      area.value = '`foo bar`';
+      area.setSelectionRange(5, 8);
+      fireKey(area, 'b');
+      expect(area.value).toBe('`foo b`');
+      expect(area.selectionStart).toBe(6);
+
+      // 6. Microsoft scheme: selecting text while activeClause exists + pressing ';' must NOT route ';' as `ing`, must replace selection with punctuation!
+      controller.applySettings({
+        ...DEFAULT_SETTINGS,
+        defaultActive: true,
+        pinyinScheme: 'microsoft',
+      });
+      area.value = '';
+      area.setSelectionRange(0, 0);
+      typeString(area, 'nihk');
+      expect(area.value).toBe('你好');
+      area.setSelectionRange(1, 2);
+      fireKey(area, ';');
+      expect(area.value).toBe('你；');
+      expect(area.selectionStart).toBe(2);
+    });
+
+    it('invalidates overwritten clauseHistory entries and shifts subsequent clauses so ReselectBar never uses stale offsets', () => {
+      const area = document.getElementById('multi-area') as HTMLTextAreaElement;
+      area.focus();
+      area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      // Create 3 committed clauses: [0,2)="你好", [2,4)="我们", [4,6)="你好"
+      typeString(area, 'nihc');
+      fireKey(area, 'Enter');
+      typeString(area, 'womf');
+      fireKey(area, 'Enter');
+      typeString(area, 'nihc');
+      fireKey(area, 'Enter');
+      expect(area.value).toBe('你好我们你好');
+
+      // Replace middle clause "我们" [2, 4) with 'A' (length 1, delta = -1 -> trailing "你好" shifts from [4,6) to [3,5)!)
+      area.setSelectionRange(2, 4);
+      fireKey(area, 'A');
+      fireKey(area, 'Enter');
+      expect(area.value).toBe('你好A你好');
+
+      // Moving caret into trailing "你好" (offset 4 -> right after "你", before "好") and pressing Shift targets "好" at shifted offset [3,5)!
+      area.setSelectionRange(4, 4);
+      fireKey(area, 'Shift');
+      expect(controller.getReselectBar().isVisible()).toBe(true);
+      expect(controller.getReselectBar().getState().candidates).toContain('好');
+      fireKey(area, 'Escape');
+
+      // Partially overwrite first clause [1, 3) ("好A") with "womf" ("我们", delta = 0)
+      area.setSelectionRange(1, 3);
+      typeString(area, 'womf');
+      expect(area.value).toBe('你我们你好');
+
+      // Old overwritten clause "你好" at [0, 2) must be pruned, so tapping Shift on '你' at offset 1 must NOT open stale "你好" candidates!
+      area.setSelectionRange(1, 1);
+      fireKey(area, 'Shift');
+      expect(controller.getReselectBar().isVisible()).toBe(true);
+      // Look-Right-First targets "我" of the valid new clause "我们" [1, 3), NEVER stale "好" from pruned [0, 2)!
+      const postOverwriteState = controller.getReselectBar().getState();
+      expect(postOverwriteState.candidates).toContain('我');
+      expect(postOverwriteState.candidates).not.toContain('好');
+      fireKey(area, 'Escape');
+    });
+
+    it('handles rapid async Lexical Cmd+A follow-ups before DOM flush (; in Microsoft, Space, Backspace, Enter, unclosed backtick, and bare Shift)', async () => {
+      const combo = document.createElement('div');
+      combo.setAttribute('contenteditable', 'true');
+      combo.setAttribute('role', 'combobox');
+      document.body.appendChild(combo);
+
+      const sel = window.getSelection()!;
+      const flushMicrotasks = async () => {
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+      };
+
+      let blocks = ['Hello'];
+      let pendingBlocks: string[] | null = null;
+      let pendingCarets: { blockIdx: number; offset: number } | null = null;
+      let scheduled = false;
+
+      const renderLexDom = (lines: string[], caretBlock: number, caretOff: number) => {
+        combo.innerHTML = '';
+        if (lines.length === 1 && lines[0] === '') {
+          const ph = document.createElement('span');
+          ph.setAttribute('aria-hidden', 'true');
+          combo.appendChild(ph);
+          const r = document.createRange();
+          r.setStart(combo, 0);
+          r.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r);
+          return;
+        }
+        const pEls: HTMLElement[] = [];
+        for (const line of lines) {
+          const p = document.createElement('p');
+          const span = document.createElement('span');
+          span.setAttribute('data-lexical-text', 'true');
+          span.appendChild(document.createTextNode(line));
+          p.appendChild(span);
+          combo.appendChild(p);
+          pEls.push(p);
+        }
+        const targetP = pEls[Math.max(0, Math.min(caretBlock, pEls.length - 1))];
+        const tn = targetP.querySelector('span')!.firstChild as Text;
+        const r = document.createRange();
+        r.setStart(tn, Math.max(0, Math.min(caretOff, tn.length)));
+        r.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(r);
+      };
+
+      const scheduleFlush = () => {
+        if (scheduled) return;
+        scheduled = true;
+        queueMicrotask(() => {
+          scheduled = false;
+          if (pendingBlocks !== null && pendingCarets !== null) {
+            blocks = pendingBlocks;
+            pendingBlocks = null;
+            const c = pendingCarets;
+            pendingCarets = null;
+            renderLexDom(blocks, c.blockIdx, c.offset);
+          }
+        });
+      };
+
+      const getLexBlockAndOff = (node: Node, off: number): { bIdx: number; textOff: number } => {
+        const ps = Array.from(combo.querySelectorAll('p'));
+        for (let i = 0; i < ps.length; i++) {
+          if (ps[i] === node || ps[i].contains(node)) {
+            const tn = ps[i].querySelector('span')?.firstChild as Text | undefined;
+            const clamped = tn && node === tn ? off : off === 0 ? 0 : tn?.length ?? 0;
+            return { bIdx: i, textOff: clamped };
+          }
+        }
+        return { bIdx: 0, textOff: 0 };
+      };
+
+      const onBeforeInput = (ev: Event) => {
+        const ie = ev as InputEvent;
+        if (ie.inputType !== 'insertText' && ie.inputType !== 'deleteContentBackward') return;
+        ev.preventDefault();
+        const data = ie.inputType === 'deleteContentBackward' ? '' : (ie.data ?? '');
+        const cur = [...(pendingBlocks ?? blocks)];
+        const r = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+        if (r && !r.collapsed) {
+          const sLoc = getLexBlockAndOff(r.startContainer, r.startOffset);
+          const eLoc = getLexBlockAndOff(r.endContainer, r.endOffset);
+          const prefix = (cur[sLoc.bIdx] ?? '').slice(0, sLoc.textOff);
+          const suffix = (cur[eLoc.bIdx] ?? '').slice(eLoc.textOff);
+          cur.splice(sLoc.bIdx, eLoc.bIdx - sLoc.bIdx + 1, prefix + data + suffix);
+          pendingBlocks = cur;
+          pendingCarets = { blockIdx: sLoc.bIdx, offset: prefix.length + data.length };
+        } else {
+          const domPos =
+            r && r.collapsed ? getLexBlockAndOff(r.startContainer, r.startOffset) : null;
+          const caret = pendingCarets ?? {
+            blockIdx: domPos ? domPos.bIdx : 0,
+            offset: domPos ? domPos.textOff : (cur[0] ?? '').length,
+          };
+          const bIdx = caret.blockIdx;
+          const off = caret.offset;
+          const line = cur[bIdx] ?? '';
+          cur[bIdx] = line.slice(0, off) + data + line.slice(off);
+          pendingBlocks = cur;
+          pendingCarets = { blockIdx: bIdx, offset: off + data.length };
+        }
+        scheduleFlush();
+      };
+
+      const selectAllFirstBlock = (text: string) => {
+        blocks = [text];
+        pendingBlocks = null;
+        pendingCarets = null;
+        renderLexDom([text], 0, text.length);
+        const tn = combo.querySelector('p span')!.firstChild as Text;
+        const r = document.createRange();
+        r.setStart(tn, 0);
+        r.setEnd(tn, text.length);
+        sel.removeAllRanges();
+        sel.addRange(r);
+        document.dispatchEvent(new Event('selectionchange'));
+      };
+
+      combo.addEventListener('beforeinput', onBeforeInput);
+      try {
+        combo.focus();
+        combo.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+        // 1a. Microsoft scheme: Cmd+A on "Hello" -> rapid 'b' -> ';' before flush -> "并"
+        controller.applySettings({
+          ...DEFAULT_SETTINGS,
+          defaultActive: true,
+          pinyinScheme: 'microsoft',
+        });
+        selectAllFirstBlock('Hello');
+        fireKey(combo, 'b');
+        fireKey(combo, ';');
+        await flushMicrotasks();
+        expect(combo.textContent).toBe('并');
+        expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '并', caretOffset: 1 });
+        fireKey(combo, 'Enter');
+
+        // Restore Xiaohe scheme
+        controller.applySettings({
+          ...DEFAULT_SETTINGS,
+          defaultActive: true,
+          pinyinScheme: 'xiaohe',
+        });
+
+        // 1b. Cmd+A on "Hello" -> rapid 'n' -> ' ' before flush -> "n "
+        selectAllFirstBlock('Hello');
+        fireKey(combo, 'n');
+        fireKey(combo, ' ', { code: 'Space' });
+        await flushMicrotasks();
+        expect(combo.textContent).toBe('n ');
+        expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: 'n ', caretOffset: 2 });
+        fireKey(combo, 'Enter');
+
+        // 1c. Cmd+A on "Hello" -> rapid 'A' -> Backspace before flush -> ""
+        selectAllFirstBlock('Hello');
+        fireKey(combo, 'A');
+        fireKey(combo, 'Backspace');
+        await flushMicrotasks();
+        expect(combo.textContent).toBe('');
+        expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '', caretOffset: 0 });
+        expect(controller.getActiveClause()).toBeNull();
+
+        // 1d. Cmd+A on "Hello" -> rapid 'n' -> Enter before flush -> "n"
+        selectAllFirstBlock('Hello');
+        fireKey(combo, 'n');
+        fireKey(combo, 'Enter');
+        await flushMicrotasks();
+        expect(combo.textContent).toBe('n');
+        expect(controller.getActiveClause()).toBeNull();
+
+        // 1e. Unclosed backtick code: <p>text `unclosed</p> -> Cmd+A -> 'n' -> 'i' before flush -> "你"
+        selectAllFirstBlock('text `unclosed');
+        fireKey(combo, 'n');
+        fireKey(combo, 'i');
+        await flushMicrotasks();
+        expect(combo.textContent).toBe('你');
+        expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '你', caretOffset: 1 });
+        fireKey(combo, 'Enter');
+
+        // 2. Bare Shift mid-word: Cmd+A on "Hello world" -> 'i' -> Shift -> 'O' before flush -> "iO"
+        selectAllFirstBlock('Hello world');
+        fireKey(combo, 'i');
+        fireKey(combo, 'Shift');
+        fireKey(combo, 'O', { shiftKey: true });
+        await flushMicrotasks();
+        expect(combo.textContent).toBe('iO');
+        expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: 'iO', caretOffset: 2 });
+        fireKey(combo, 'Enter');
+      } finally {
+        combo.removeEventListener('beforeinput', onBeforeInput);
+        combo.remove();
+      }
+    });
+
+    it('clears highlights and shifts subsequent clauseHistory clauses on native Backspace/Delete when activeClause is null, and clears preview on selection', async () => {
+      const mockHighlights = new Map<string, { ranges: AbstractRange[] }>();
+      class MockHighlight {
+        ranges: AbstractRange[];
+        constructor(...ranges: AbstractRange[]) {
+          this.ranges = ranges;
+        }
+      }
+      const origHighlight = (globalThis as unknown as { Highlight?: unknown }).Highlight;
+      const origCss = (globalThis as unknown as { CSS?: unknown }).CSS;
+      (globalThis as unknown as { CSS: unknown }).CSS = { highlights: mockHighlights };
+      (globalThis as unknown as { Highlight: unknown }).Highlight = MockHighlight;
+
+      const rich = document.getElementById('rich-ed') as HTMLDivElement;
+      const sel = window.getSelection()!;
+      const setRangeInP = (p: HTMLElement, start: number, end: number) => {
+        const tn = p.firstChild as Text;
+        const r = document.createRange();
+        r.setStart(tn, start);
+        r.setEnd(tn, end);
+        sel.removeAllRanges();
+        sel.addRange(r);
+        document.dispatchEvent(new Event('selectionchange'));
+      };
+      const simulateNativeRangeDelete = (p: HTMLElement, start: number, end: number) => {
+        const txt = p.textContent ?? '';
+        p.textContent = txt.slice(0, start) + txt.slice(end);
+        const tn = p.firstChild;
+        const r = document.createRange();
+        if (tn) {
+          r.setStart(tn, start);
+        } else {
+          r.setStart(p, 0);
+        }
+        r.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(r);
+      };
+
+      try {
+        // 1. Committed uncertain clause "是" [0,1) + committed uncertain clause "时" [1,2), activeClause === null
+        //    Wait: use 2 separate clauses with uncertain segments: "uhkl" ("双拼", uncertain) + "uhkl" ("双拼", uncertain)
+        rich.innerHTML = '<p><br></p>';
+        const p1 = rich.querySelector('p') as HTMLElement;
+        setRangeInP(p1, 0, 0);
+        rich.focus();
+        rich.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+        typeString(rich, 'qrlide'); // uncertain clause 1
+        fireKey(rich, 'Enter');
+        typeString(rich, 'womf');
+        fireKey(rich, 'Enter');
+        expect(controller.getActiveClause()).toBeNull();
+        expect(mockHighlights.has('voidinput-uncertain')).toBe(true);
+        const fullText1 = p1.textContent ?? '';
+        const clause1Len = fullText1.length - '我们'.length;
+        expect(clause1Len).toBeGreaterThan(0);
+
+        // Native Backspace deletes clause 1 [0, clause1Len) -> activeClause === null!
+        // Must clear stale underline highlight immediately AND shift "我们" to offset 0!
+        setRangeInP(p1, 0, clause1Len);
+        const bsEv = fireKey(rich, 'Backspace');
+        expect(bsEv.defaultPrevented).toBe(false);
+        expect(mockHighlights.has('voidinput-uncertain')).toBe(false);
+        simulateNativeRangeDelete(p1, 0, clause1Len);
+        await new Promise((r) => setTimeout(r, 10));
+        expect(p1.textContent).toBe('我们');
+
+        // Verify "我们" shifted from clause1Len -> 0 so tapping Shift at offset 1 opens "们" candidates!
+        setRangeInP(p1, 1, 1);
+        fireKey(rich, 'Shift');
+        expect(controller.getReselectBar().isVisible()).toBe(true);
+        expect(controller.getReselectBar().getState().candidates).toContain('们');
+
+        // While previewSession is open, a non-collapsed selection + Alt+↑ must cleanly clear previewSession!
+        setRangeInP(p1, 0, 2);
+        fireKey(rich, 'ArrowUp', { altKey: true });
+        expect(controller.getReselectBar().isVisible()).toBe(false);
+        expect((controller as unknown as { previewSession: unknown }).previewSession).toBeNull();
+
+        // 2. Native Delete on uncertain clause [0, clause2Len) when activeClause === null clears highlight and shifts trailing clause!
+        rich.innerHTML = '<p><br></p>';
+        const p2 = rich.querySelector('p') as HTMLElement;
+        setRangeInP(p2, 0, 0);
+        typeString(rich, 'nihc'); // "你好" [0, 2)
+        fireKey(rich, 'Enter');
+        typeString(rich, 'qrlide'); // uncertain clause 2 at [2, ...)
+        fireKey(rich, 'Enter');
+        expect(controller.getActiveClause()).toBeNull();
+        expect(mockHighlights.has('voidinput-uncertain')).toBe(true);
+
+        // Delete "你好" [0, 2) via native Delete -> uncertain clause shifts to [0, ...) and highlight shifts cleanly!
+        setRangeInP(p2, 0, 2);
+        const delEv = fireKey(rich, 'Delete');
+        expect(delEv.defaultPrevented).toBe(false);
+        simulateNativeRangeDelete(p2, 0, 2);
+        await new Promise((r) => setTimeout(r, 10));
+
+        const hlAfterShift = mockHighlights.get('voidinput-uncertain');
+        expect(hlAfterShift).toBeDefined();
+        expect(hlAfterShift!.ranges[0].startOffset).toBe(0);
+
+        // Now Delete the uncertain clause itself [0, p2.textContent.length) -> highlight clears!
+        setRangeInP(p2, 0, (p2.textContent ?? '').length);
+        fireKey(rich, 'Delete');
+        expect(mockHighlights.has('voidinput-uncertain')).toBe(false);
+        simulateNativeRangeDelete(p2, 0, (p2.textContent ?? '').length);
+        await new Promise((r) => setTimeout(r, 10));
+        expect(mockHighlights.has('voidinput-uncertain')).toBe(false);
+
+        // 3. Punctuation selection replacement updates highlights cleanly after recording clause
+        p2.textContent = '你好世界';
+        setRangeInP(p2, 2, 4);
+        fireKey(rich, '.');
+        expect(p2.textContent).toBe('你好。');
+        const tracked = controller.getTrackedClauses(rich);
+        expect(tracked.some((c) => c.renderedText === '。' && c.renderedLength === 1)).toBe(true);
+      } finally {
+        (globalThis as unknown as { CSS?: unknown }).CSS = origCss;
+        (globalThis as unknown as { Highlight?: unknown }).Highlight = origHighlight;
+      }
+    });
+
+    it('[R2-1]: multi-block native Backspace avoids double-shift when selectionchange fires before setTimeout(0) and cancels pending reconcile on non-modifier keydown', async () => {
+      const rich = document.getElementById('rich-ed') as HTMLDivElement;
+      const sel = window.getSelection()!;
+      const setCollapsed = (node: Node, off: number) => {
+        const r = document.createRange();
+        r.setStart(node, off);
+        r.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(r);
+      };
+
+      const runMultiBlockScenario = async (withNativeInput: boolean) => {
+        rich.innerHTML = '<p><br></p><p><br></p>';
+        const [p1, p2] = Array.from(rich.querySelectorAll('p')) as HTMLParagraphElement[];
+        rich.focus();
+        setCollapsed(p1, 0);
+        rich.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+        // p1: "世界" [0,2) + "你好" [2,4)
+        typeString(rich, 'uijp');
+        fireKey(rich, 'Enter');
+        typeString(rich, 'nihc');
+        fireKey(rich, 'Enter');
+        expect(p1.textContent).toBe('世界你好');
+
+        // p2: "大家" + "啊啊" [0,p2PrefixLen) + Clause 2 "世界" [p2PrefixLen, p2PrefixLen+2)
+        setCollapsed(p2, 0);
+        document.dispatchEvent(new Event('selectionchange'));
+        typeString(rich, 'dajx');
+        fireKey(rich, 'Enter');
+        typeString(rich, 'nihc');
+        fireKey(rich, 'Enter');
+        const p2PrefixLen = (p2.textContent ?? '').length;
+        expect(p2PrefixLen).toBeGreaterThan(0);
+
+        typeString(rich, 'uijp');
+        fireKey(rich, 'Enter');
+        const clause2 = controller
+          .getTrackedClauses(rich)
+          .find((c) => c.blockElement === p2 && c.renderedText === '世界' && c.anchorOffset === p2PrefixLen);
+        expect(clause2).toBeDefined();
+        // Force selectionchange in p2 so controller.lastHighlightBlock === p2 before merging into p1
+        setCollapsed(p2.firstChild!, p2PrefixLen + 2);
+        document.dispatchEvent(new Event('selectionchange'));
+
+        // Select <p>世界[你好</p><p>大家...]世界</p> across p1..p2 and fire native Backspace
+        const range = document.createRange();
+        range.setStart(p1.firstChild as Text, 2);
+        range.setEnd(p2.firstChild as Text, p2PrefixLen);
+        sel.removeAllRanges();
+        sel.addRange(range);
+
+        const bsEv = fireKey(rich, 'Backspace');
+        expect(bsEv.defaultPrevented).toBe(false);
+
+        // Native merge into p1: p2 detaches, p1 becomes "世界世界"
+        p1.textContent = '世界世界';
+        p2.remove();
+        setCollapsed(p1.firstChild as Text, 2);
+
+        if (withNativeInput) {
+          rich.dispatchEvent(
+            new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' })
+          );
+          expect(clause2!.blockElement).toBe(p1);
+          expect(clause2!.anchorOffset).toBe(2);
+          document.dispatchEvent(new Event('selectionchange'));
+        } else {
+          // selectionchange triggers updateHighlightsForElement -> tryRebindDetachedBlock BEFORE setTimeout(0)
+          document.dispatchEvent(new Event('selectionchange'));
+        }
+
+        await new Promise((r) => setTimeout(r, 15));
+        expect(clause2!.blockElement).toBe(p1);
+        expect(clause2!.anchorOffset).toBe(2);
+
+        // Reset Shift detector / verify Shift at offset 3 opens Clause 2 ("世界"), NOT Clause 1 at offset 0
+        setCollapsed(p1.firstChild as Text, 3);
+        document.dispatchEvent(new Event('selectionchange'));
+        fireKey(rich, 'Shift');
+        expect(controller.getReselectBar().isVisible()).toBe(true);
+        expect(controller.getReselectBar().getState().candidates).toContain('界');
+        fireKey(rich, 'Escape');
+      };
+
+      await runMultiBlockScenario(false);
+      await runMultiBlockScenario(true);
+
+      // Subsequent non-modifier keydown cancels any pending native-delete reconciler
+      rich.innerHTML = '<p><br></p>';
+      const pOnly = rich.querySelector('p') as HTMLParagraphElement;
+      setCollapsed(pOnly, 0);
+      document.dispatchEvent(new Event('selectionchange'));
+      typeString(rich, 'nihc');
+      fireKey(rich, 'Enter');
+      typeString(rich, 'womf');
+      fireKey(rich, 'Enter');
+      const trailingClause = controller
+        .getTrackedClauses(rich)
+        .find((c) => c.blockElement === pOnly && c.renderedText === '我们' && c.anchorOffset === 2)!;
+      expect(trailingClause).toBeDefined();
+
+      const delRange = document.createRange();
+      delRange.setStart(pOnly.firstChild as Text, 0);
+      delRange.setEnd(pOnly.firstChild as Text, 2);
+      sel.removeAllRanges();
+      sel.addRange(delRange);
+      fireKey(rich, 'Backspace');
+
+      // Bare Shift does NOT cancel, but non-modifier ArrowRight immediately cancels pending reconciler
+      fireKey(rich, 'Shift');
+      fireKey(rich, 'ArrowRight');
+      pOnly.textContent = '我们';
+      rich.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+      await new Promise((r) => setTimeout(r, 15));
+      expect(trailingClause.anchorOffset).toBe(2);
+    });
+
+    it('[R2-2]: pressing bare Shift while an async out-of-band patch with savedOutsideRange is pending does NOT prematurely restore outside selection or abort verifyCaretAfterFlush', async () => {
+      const combo = document.createElement('div');
+      combo.setAttribute('contenteditable', 'true');
+      combo.setAttribute('role', 'combobox');
+      document.body.appendChild(combo);
+
+      const sel = window.getSelection()!;
+      const flushMicrotasks = async () => {
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+      };
+
+      let blocks = ['领', '第二行'];
+      let pendingBlocks: string[] | null = null;
+      let pendingCarets: { blockIdx: number; offset: number } | null = null;
+      let scheduled = false;
+
+      const renderLexDom = (lines: string[], caretBlock: number, caretOff: number) => {
+        combo.innerHTML = '';
+        const pEls: HTMLElement[] = [];
+        for (const line of lines) {
+          const p = document.createElement('p');
+          const span = document.createElement('span');
+          span.setAttribute('data-lexical-text', 'true');
+          span.appendChild(document.createTextNode(line));
+          p.appendChild(span);
+          combo.appendChild(p);
+          pEls.push(p);
+        }
+        const targetP = pEls[Math.max(0, Math.min(caretBlock, pEls.length - 1))];
+        const tn = targetP.querySelector('span')!.firstChild as Text;
+        const r = document.createRange();
+        r.setStart(tn, Math.max(0, Math.min(caretOff, tn.length)));
+        r.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(r);
+      };
+
+      const scheduleFlush = () => {
+        if (scheduled) return;
+        scheduled = true;
+        queueMicrotask(() => {
+          scheduled = false;
+          if (pendingBlocks !== null && pendingCarets !== null) {
+            blocks = pendingBlocks;
+            pendingBlocks = null;
+            const c = pendingCarets;
+            pendingCarets = null;
+            renderLexDom(blocks, c.blockIdx, c.offset);
+          }
+        });
+      };
+
+      const getLexBlockAndOff = (node: Node, off: number): { bIdx: number; textOff: number } => {
+        const ps = Array.from(combo.querySelectorAll('p'));
+        for (let i = 0; i < ps.length; i++) {
+          if (ps[i] === node || ps[i].contains(node)) {
+            const tn = ps[i].querySelector('span')?.firstChild as Text | undefined;
+            const clamped = tn && node === tn ? off : off === 0 ? 0 : tn?.length ?? 0;
+            return { bIdx: i, textOff: clamped };
+          }
+        }
+        return { bIdx: 0, textOff: 0 };
+      };
+
+      const onBeforeInput = (ev: Event) => {
+        const ie = ev as InputEvent;
+        if (ie.inputType !== 'insertText' && ie.inputType !== 'deleteContentBackward') return;
+        ev.preventDefault();
+        const data = ie.inputType === 'deleteContentBackward' ? '' : (ie.data ?? '');
+        const cur = [...(pendingBlocks ?? blocks)];
+        const r = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+        if (r && !r.collapsed) {
+          const sLoc = getLexBlockAndOff(r.startContainer, r.startOffset);
+          const eLoc = getLexBlockAndOff(r.endContainer, r.endOffset);
+          const prefix = (cur[sLoc.bIdx] ?? '').slice(0, sLoc.textOff);
+          const suffix = (cur[eLoc.bIdx] ?? '').slice(eLoc.textOff);
+          cur.splice(sLoc.bIdx, eLoc.bIdx - sLoc.bIdx + 1, prefix + data + suffix);
+          pendingBlocks = cur;
+          pendingCarets = { blockIdx: sLoc.bIdx, offset: prefix.length + data.length };
+        } else {
+          const domPos = r && r.collapsed ? getLexBlockAndOff(r.startContainer, r.startOffset) : null;
+          const bIdx = domPos ? domPos.bIdx : 0;
+          const off = domPos ? domPos.textOff : (cur[bIdx] ?? '').length;
+          const line = cur[bIdx] ?? '';
+          cur[bIdx] = line.slice(0, off) + data + line.slice(off);
+          pendingBlocks = cur;
+          pendingCarets = { blockIdx: bIdx, offset: off + data.length };
+        }
+        scheduleFlush();
+      };
+
+      combo.addEventListener('beforeinput', onBeforeInput);
+      try {
+        combo.focus();
+        combo.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+        renderLexDom(blocks, 1, 2);
+
+        const [p1, p2] = Array.from(combo.querySelectorAll('p'));
+        expect(EditorAdapter.getActiveBlock(combo)).toBe(p2);
+        expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '第二行', caretOffset: 2 });
+
+        let settledCount = 0;
+        const ok = EditorAdapter.replaceRange(combo, 0, 1, '另', 1, p1, () => {
+          settledCount += 1;
+        });
+        expect(ok).toBe(true);
+        expect(EditorAdapter.isAsyncFlushPending(combo)).toBe(true);
+
+        // Pressing bare Shift (or other bare modifiers) must NOT prematurely invoke restoreFn or abort verifyCaretAfterFlush
+        fireKey(combo, 'Shift');
+        expect(EditorAdapter.isAsyncFlushPending(combo)).toBe(true);
+
+        await flushMicrotasks();
+        expect(settledCount).toBe(1);
+        expect(EditorAdapter.isAsyncFlushPending(combo)).toBe(false);
+        const [newP1, newP2] = Array.from(combo.querySelectorAll('p'));
+        expect(newP1.textContent).toBe('另');
+        expect(EditorAdapter.getActiveBlock(combo)).toBe(newP2);
+        expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '第二行', caretOffset: 2 });
+      } finally {
+        combo.removeEventListener('beforeinput', onBeforeInput);
+        combo.remove();
+      }
+    });
+
+    it('[R2-3]: standalone punctuation uses getEffectiveTextAndCaret after unflushed async edit and glued-dot reversal preserves latestExpectedCaret', async () => {
+      const combo = document.createElement('div');
+      combo.setAttribute('contenteditable', 'true');
+      combo.setAttribute('role', 'combobox');
+      document.body.appendChild(combo);
+
+      const sel = window.getSelection()!;
+      const flushMicrotasks = async () => {
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+      };
+
+      let blocks = [''];
+      let pendingBlocks: string[] | null = null;
+      let pendingCarets: { blockIdx: number; offset: number } | null = null;
+      let scheduled = false;
+
+      const renderLexDom = (lines: string[], caretBlock: number, caretOff: number) => {
+        combo.innerHTML = '';
+        if (lines.length === 1 && lines[0] === '') {
+          const ph = document.createElement('span');
+          ph.setAttribute('aria-hidden', 'true');
+          combo.appendChild(ph);
+          const r = document.createRange();
+          r.setStart(combo, 0);
+          r.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r);
+          return;
+        }
+        const pEls: HTMLElement[] = [];
+        for (const line of lines) {
+          const p = document.createElement('p');
+          const span = document.createElement('span');
+          span.setAttribute('data-lexical-text', 'true');
+          span.appendChild(document.createTextNode(line));
+          p.appendChild(span);
+          combo.appendChild(p);
+          pEls.push(p);
+        }
+        const targetP = pEls[Math.max(0, Math.min(caretBlock, pEls.length - 1))];
+        const tn = targetP.querySelector('span')!.firstChild as Text;
+        const r = document.createRange();
+        r.setStart(tn, Math.max(0, Math.min(caretOff, tn.length)));
+        r.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(r);
+      };
+
+      const scheduleFlush = () => {
+        if (scheduled) return;
+        scheduled = true;
+        queueMicrotask(() => {
+          scheduled = false;
+          if (pendingBlocks !== null && pendingCarets !== null) {
+            blocks = pendingBlocks;
+            pendingBlocks = null;
+            const c = pendingCarets;
+            pendingCarets = null;
+            renderLexDom(blocks, c.blockIdx, c.offset);
+          }
+        });
+      };
+
+      const getLexBlockAndOff = (node: Node, off: number): { bIdx: number; textOff: number } => {
+        const ps = Array.from(combo.querySelectorAll('p'));
+        for (let i = 0; i < ps.length; i++) {
+          if (ps[i] === node || ps[i].contains(node)) {
+            const tn = ps[i].querySelector('span')?.firstChild as Text | undefined;
+            const clamped = tn && node === tn ? off : off === 0 ? 0 : tn?.length ?? 0;
+            return { bIdx: i, textOff: clamped };
+          }
+        }
+        return { bIdx: 0, textOff: 0 };
+      };
+
+      const onBeforeInput = (ev: Event) => {
+        const ie = ev as InputEvent;
+        if (ie.inputType !== 'insertText' && ie.inputType !== 'deleteContentBackward') return;
+        ev.preventDefault();
+        const data = ie.inputType === 'deleteContentBackward' ? '' : (ie.data ?? '');
+        const cur = [...(pendingBlocks ?? blocks)];
+        const r = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+        if (r && !r.collapsed) {
+          const sLoc = getLexBlockAndOff(r.startContainer, r.startOffset);
+          const eLoc = getLexBlockAndOff(r.endContainer, r.endOffset);
+          const prefix = (cur[sLoc.bIdx] ?? '').slice(0, sLoc.textOff);
+          const suffix = (cur[eLoc.bIdx] ?? '').slice(eLoc.textOff);
+          cur.splice(sLoc.bIdx, eLoc.bIdx - sLoc.bIdx + 1, prefix + data + suffix);
+          pendingBlocks = cur;
+          pendingCarets = { blockIdx: sLoc.bIdx, offset: prefix.length + data.length };
+        } else {
+          const domPos = r && r.collapsed ? getLexBlockAndOff(r.startContainer, r.startOffset) : null;
+          const caret = pendingCarets ?? {
+            blockIdx: domPos ? domPos.bIdx : 0,
+            offset: domPos ? domPos.textOff : (cur[0] ?? '').length,
+          };
+          const bIdx = caret.blockIdx;
+          const off = caret.offset;
+          const line = cur[bIdx] ?? '';
+          cur[bIdx] = line.slice(0, off) + data + line.slice(off);
+          pendingBlocks = cur;
+          pendingCarets = { blockIdx: bIdx, offset: off + data.length };
+        }
+        scheduleFlush();
+      };
+
+      combo.addEventListener('beforeinput', onBeforeInput);
+      try {
+        // 1. Standalone punctuation after unflushed async nihc + Space -> ',' inserts '，' at offset 3 (NOT stale 0)
+        renderLexDom([''], 0, 0);
+        combo.focus();
+        combo.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+        typeString(combo, 'nihc');
+        fireKey(combo, ' ', { code: 'Space' });
+        fireKey(combo, ',');
+
+        const punctClause = controller
+          .getTrackedClauses(combo)
+          .find((c) => c.renderedText === '，');
+        expect(punctClause?.anchorOffset).toBe(3);
+        expect(EditorAdapter.getPendingAsyncFlush(combo)?.latestExpectedText).toBe('你好 ，');
+        expect(EditorAdapter.getPendingAsyncFlush(combo)?.latestExpectedCaret).toBe(4);
+
+        await new Promise((r) => setTimeout(r, 40));
+        await flushMicrotasks();
+        expect(combo.textContent).toBe('你好 ，');
+        expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '你好 ，', caretOffset: 4 });
+
+        // 2. Glued-dot reversal (用 foo。Bar + '(') with unflushed async Bar preserves latestExpectedCaret
+        fireKey(combo, 'Enter');
+        blocks = [''];
+        pendingBlocks = null;
+        pendingCarets = null;
+        renderLexDom([''], 0, 0);
+
+        typeString(combo, 'ys foo.');
+        await new Promise((r) => setTimeout(r, 40));
+        await flushMicrotasks();
+        expect(combo.textContent).toBe('用 foo。');
+
+        fireKey(combo, 'B', { shiftKey: true });
+        fireKey(combo, 'a');
+        fireKey(combo, 'r');
+        expect(EditorAdapter.getPendingAsyncFlush(combo)?.latestExpectedText).toBe('用 foo。Bar');
+        expect(EditorAdapter.getPendingAsyncFlush(combo)?.latestExpectedCaret).toBe(9);
+
+        const openParenEv = fireKey(combo, '(');
+        expect(openParenEv.defaultPrevented).toBe(false);
+
+        await new Promise((r) => setTimeout(r, 40));
+        await flushMicrotasks();
+        expect(combo.textContent).toBe('用 foo.Bar');
+        expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '用 foo.Bar', caretOffset: 9 });
+
+        // Also verify '.' glued-dot reversal synchronously preserves latestExpectedCaret while unflushed
+        fireKey(combo, 'Enter');
+        blocks = [''];
+        pendingBlocks = null;
+        pendingCarets = null;
+        renderLexDom([''], 0, 0);
+
+        typeString(combo, 'ys foo.');
+        await new Promise((r) => setTimeout(r, 40));
+        await flushMicrotasks();
+        expect(combo.textContent).toBe('用 foo。');
+
+        fireKey(combo, 'B', { shiftKey: true });
+        fireKey(combo, 'a');
+        fireKey(combo, 'r');
+        const dotEv = fireKey(combo, '.');
+        expect(dotEv.defaultPrevented).toBe(true);
+        expect(EditorAdapter.getPendingAsyncFlush(combo)?.latestExpectedText).toBe('用 foo.Bar.');
+        expect(EditorAdapter.getPendingAsyncFlush(combo)?.latestExpectedCaret).toBe(10);
+
+        await new Promise((r) => setTimeout(r, 40));
+        await flushMicrotasks();
+        expect(combo.textContent).toBe('用 foo.Bar.');
+        expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '用 foo.Bar.', caretOffset: 10 });
+      } finally {
+        combo.removeEventListener('beforeinput', onBeforeInput);
+        combo.remove();
+      }
+    });
+
+    it('auto-selects 2nd candidate once on clicking an uncertain word, supports ArrowUp/Esc/Enter/click-away, and preserves drag & arrow guards', () => {
+      const area = document.getElementById('multi-area') as HTMLTextAreaElement;
+      const bar = controller.getReselectBar();
+      area.focus();
+      area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      // Type "womf," + uncertain "zo" ("我们，作")
+      typeString(area, 'womf,zo');
+      expect(area.value).toBe('我们，作');
+
+      // Find exact 2nd candidate via Shift first, then cancel back to "我们，作"
+      fireKey(area, 'Shift');
+      const shiftState = bar.getState();
+      const secondCand = shiftState.candidates[shiftState.selectedIndex];
+      const secondIdx = shiftState.selectedIndex;
+      expect(secondCand).not.toBe('作');
+      fireKey(area, 'Escape');
+      expect(area.value).toBe('我们，作');
+      expect(bar.isVisible()).toBe(false);
+
+      // 1. Arrow navigation & non-collapsed drag selection over uncertain "作" must NOT open ReselectBar or mutate text
+      area.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+      area.setSelectionRange(3, 3);
+      document.dispatchEvent(new Event('selectionchange'));
+      area.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+      expect(bar.isVisible()).toBe(false);
+      expect(area.value).toBe('我们，作');
+
+      area.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+      area.setSelectionRange(3, 4);
+      document.dispatchEvent(new Event('selectionchange'));
+      area.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
+      area.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      expect(bar.isVisible()).toBe(false);
+      expect(area.value).toBe('我们，作');
+
+      // 2. Full browser click sequence (pointerdown + mousedown -> selectionchange -> mouseup + click)
+      //    opens ReselectBar and selects 2nd candidate EXACTLY ONCE (no double-step to 3rd!)
+      area.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 }));
+      area.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+      area.setSelectionRange(3, 3);
+      document.dispatchEvent(new Event('selectionchange'));
+      area.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
+      area.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+
+      expect(bar.isVisible()).toBe(true);
+      expect(bar.getState().selectedIndex).toBe(secondIdx);
+      expect(area.value).toBe(`我们，${secondCand}`);
+
+      // ArrowUp steps back to original 1st candidate ("作"); Esc restores "我们，作"
+      fireKey(area, 'ArrowUp');
+      expect(area.value).toBe('我们，作');
+      expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('作');
+      fireKey(area, 'Escape');
+      expect(bar.isVisible()).toBe(false);
+      expect(area.value).toBe('我们，作');
+
+      // 3. Mouseup-before-selectionchange order also opens once and selects 2nd candidate; Enter confirms & locks it
+      area.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+      area.setSelectionRange(4, 4);
+      area.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
+      area.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      document.dispatchEvent(new Event('selectionchange'));
+
+      expect(bar.isVisible()).toBe(true);
+      expect(bar.getState().selectedIndex).toBe(secondIdx);
+      expect(area.value).toBe(`我们，${secondCand}`);
+
+      const enterEv = fireKey(area, 'Enter');
+      expect(enterEv.defaultPrevented).toBe(true);
+      expect(bar.isVisible()).toBe(false);
+      expect(area.value).toBe(`我们，${secondCand}`);
+      const lockedClause = controller.getTrackedClauses(area)[0];
+      expect(lockedClause.segments[0].userLocked).toBe(true);
+      expect(lockedClause.segments[0].uncertain).toBe(false);
+
+      // 4. Clicking away onto another word confirms the auto-selected 2nd candidate cleanly
+      area.value = '';
+      area.setSelectionRange(0, 0);
+      fireKey(area, 'Enter');
+      typeString(area, 'womf,da');
+      expect(area.value).toBe('我们，大');
+
+      fireKey(area, 'Shift');
+      const daSecondCand = bar.getState().candidates[bar.getState().selectedIndex];
+      expect(daSecondCand).not.toBe('大');
+      fireKey(area, 'Escape');
+      expect(area.value).toBe('我们，大');
+
+      area.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+      area.setSelectionRange(3, 3);
+      document.dispatchEvent(new Event('selectionchange'));
+      area.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
+      area.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      expect(bar.isVisible()).toBe(true);
+      expect(area.value).toBe(`我们，${daSecondCand}`);
+
+      // Click away onto "我们" (offset 1) -> confirms 2nd candidate and closes ReselectBar
+      area.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+      area.setSelectionRange(1, 1);
+      document.dispatchEvent(new Event('selectionchange'));
+      area.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0 }));
+      area.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }));
+      expect(bar.isVisible()).toBe(false);
+      expect(area.value).toBe(`我们，${daSecondCand}`);
+    });
   });
 });

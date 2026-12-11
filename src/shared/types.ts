@@ -24,6 +24,7 @@ export type DomainKind = 'github' | 'slack' | 'gmail' | 'notion' | 'docs' | 'cod
 
 export interface VoidInputSettings {
   defaultActive: boolean;
+  enableGoogleDocs: boolean;
   pinyinScheme: ShuangpinSchemeId;
   toggleHotkey: ToggleHotkey;
   secondaryHotkey: ToggleHotkey;
