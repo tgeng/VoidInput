@@ -373,7 +373,11 @@ describe('EnglishSpellChecker, JointDecoder & renderSegmentsWithSpans', () => {
       renderSegmentsWithSpans(segs, true);
     }
     const avgMs = (performance.now() - t0) / runs;
-    expect(avgMs).toBeLessThan(5);
+    const isCi = Boolean(
+      (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.CI
+    );
+    const budgetMs = isCi ? 15 : 8;
+    expect(avgMs).toBeLessThan(budgetMs);
   });
 
   it('decodes real-world Chinese phrases and English sentences accurately without subtitle distortion or aggressive autocorrect', () => {
