@@ -1,0 +1,216 @@
+package com.voidinput.android
+
+import android.content.Context
+import com.dokar.quickjs.QuickJs
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.Executors
+
+data class EngineSnapshot(
+    val composingText: String = "",
+    val commitText: String? = null,
+    val handled: Boolean = false,
+    val ghostKey: String = "",
+    val uncertainRanges: List<IntRange> = emptyList(),
+    val reselectOptions: List<ReselectCandidateUi> = emptyList(),
+    val reselectSelectedIndex: Int = 0,
+    val reselectActive: Boolean = false,
+    val revision: Int = 0,
+    val needsRescore: Boolean = false,
+    val userLexiconDirty: Boolean = false,
+)
+
+data class OpenJevPendingRequest(
+    val revision: Int,
+    val bodyJson: String,
+)
+
+/**
+ * Thread-safe bridge hosting VoidInput's exact TypeScript `JointDecoder` + `UserLexicon`
+ * bundle (`assets/voidinput-core.js`) inside an in-process QuickJS runtime on a single thread.
+ */
+class VoidInputEngineBridge(private val context: Context) {
+    private val jsDispatcher: ExecutorCoroutineDispatcher =
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "voidinput-quickjs").apply { isDaemon = true }
+        }.asCoroutineDispatcher()
+
+    private var quickJs: QuickJs? = null
+    @Volatile
+    var isInitialized: Boolean = false
+        private set
+
+    suspend fun initialize(
+        userLexiconJson: String?,
+        settings: VoidInputAndroidSettings,
+    ) = withContext(jsDispatcher) {
+        if (isInitialized && quickJs != null) return@withContext
+
+        val qjs = QuickJs.create(jobDispatcher = jsDispatcher)
+        val coreBundle = context.assets.open("voidinput-core.js").bufferedReader().use { it.readText() }
+        val lexiconJson = context.assets.open("lexicon.json").bufferedReader().use { it.readText() }
+
+        qjs.evaluate<Any?>(coreBundle, "voidinput-core.js")
+
+        val settingsJson = JSONObject().apply {
+            put("autoPunctuation", settings.autoPunctuation)
+            put("autoSpaceCjkLatin", settings.autoSpaceCjkLatin)
+            put("inputScheme", settings.inputScheme)
+        }.toString()
+
+        val initCall = buildString {
+            append("VoidInputEngine.init(")
+            append(JSONObject.quote(lexiconJson))
+            append(", ")
+            append(if (userLexiconJson != null) JSONObject.quote(userLexiconJson) else "undefined")
+            append(", ")
+            append(JSONObject.quote(settingsJson))
+            append(")")
+        }
+        qjs.evaluate<String>(initCall, "init.js")
+
+        quickJs = qjs
+        isInitialized = true
+    }
+
+    suspend fun updateSettings(settings: VoidInputAndroidSettings) = withContext(jsDispatcher) {
+        val qjs = quickJs ?: return@withContext
+        val json = JSONObject().apply {
+            put("autoPunctuation", settings.autoPunctuation)
+            put("autoSpaceCjkLatin", settings.autoSpaceCjkLatin)
+            put("inputScheme", settings.inputScheme)
+        }.toString()
+        qjs.evaluate<String>("VoidInputEngine.updateSettings(${JSONObject.quote(json)})")
+    }
+
+    suspend fun onLetter(ch: String, leftContext: String): EngineSnapshot =
+        callSnapshot("VoidInputEngine.onLetter(${JSONObject.quote(ch)}, ${JSONObject.quote(leftContext)})")
+
+    suspend fun onSpace(leftContext: String): EngineSnapshot =
+        callSnapshot("VoidInputEngine.onSpace(${JSONObject.quote(leftContext)})")
+
+    suspend fun onPunctuation(ch: String, leftContext: String): EngineSnapshot =
+        callSnapshot("VoidInputEngine.onPunctuation(${JSONObject.quote(ch)}, ${JSONObject.quote(leftContext)})")
+
+    suspend fun onBackspace(): EngineSnapshot =
+        callSnapshot("VoidInputEngine.onBackspace()")
+
+    suspend fun commit(preserveSpace: Boolean = false): EngineSnapshot =
+        callSnapshot("VoidInputEngine.commit($preserveSpace)")
+
+    suspend fun reset(): EngineSnapshot =
+        callSnapshot("VoidInputEngine.reset()")
+
+    suspend fun openReselect(caretOffset: Int?, force: Boolean = true): EngineSnapshot {
+        val arg = caretOffset?.toString() ?: "undefined"
+        return callSnapshot("VoidInputEngine.openReselect($arg, $force)")
+    }
+
+    suspend fun selectCandidate(index: Int): EngineSnapshot =
+        callSnapshot("VoidInputEngine.selectCandidate($index)")
+
+    suspend fun closeReselect(): EngineSnapshot =
+        callSnapshot("VoidInputEngine.closeReselect()")
+
+    suspend fun exportUserLexiconJson(): String? = withContext(jsDispatcher) {
+        val qjs = quickJs ?: return@withContext null
+        qjs.evaluate<String>("VoidInputEngine.exportUserLexicon()")
+    }
+
+    suspend fun buildOpenJevRequest(
+        leftContext: String,
+        appLabel: String,
+    ): OpenJevPendingRequest? = withContext(jsDispatcher) {
+        val qjs = quickJs ?: return@withContext null
+        val raw = qjs.evaluate<String>(
+            "VoidInputEngine.buildOpenJevScoreRequest(${JSONObject.quote(leftContext)}, ${JSONObject.quote(appLabel)})"
+        )
+        if (raw == "null" || raw.isBlank()) return@withContext null
+        val obj = JSONObject(raw)
+        val rev = obj.getInt("revision")
+        val body = obj.getJSONObject("body").toString()
+        OpenJevPendingRequest(revision = rev, bodyJson = body)
+    }
+
+    suspend fun applyOpenJevResponse(
+        expectedRevision: Int,
+        rawResponseJson: String,
+    ): EngineSnapshot? = withContext(jsDispatcher) {
+        val qjs = quickJs ?: return@withContext null
+        val raw = qjs.evaluate<String>(
+            "VoidInputEngine.applyOpenJevScoreResponse($expectedRevision, ${JSONObject.quote(rawResponseJson)})"
+        )
+        if (raw == "null" || raw.isBlank()) return@withContext null
+        parseSnapshot(raw)
+    }
+
+    fun close() {
+        try {
+            quickJs?.close()
+        } catch (_: Exception) {
+            // Ignore shutdown errors
+        }
+        quickJs = null
+        isInitialized = false
+        jsDispatcher.close()
+    }
+
+    private suspend fun callSnapshot(jsExpr: String): EngineSnapshot = withContext(jsDispatcher) {
+        val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
+        val raw = qjs.evaluate<String>(jsExpr)
+        parseSnapshot(raw)
+    }
+
+    private fun parseSnapshot(json: String): EngineSnapshot {
+        val obj = JSONObject(json)
+        val ranges = mutableListOf<IntRange>()
+        val rawRanges: JSONArray? = obj.optJSONArray("uncertainRanges")
+        if (rawRanges != null) {
+            for (i in 0 until rawRanges.length()) {
+                val pair = rawRanges.optJSONArray(i) ?: continue
+                if (pair.length() >= 2) {
+                    ranges.add(pair.getInt(0) until pair.getInt(1))
+                }
+            }
+        }
+
+        val options = mutableListOf<ReselectCandidateUi>()
+        val rawOpts: JSONArray? = obj.optJSONArray("reselectOptions")
+        if (rawOpts != null) {
+            for (i in 0 until rawOpts.length()) {
+                val item = rawOpts.optJSONObject(i) ?: continue
+                options.add(
+                    ReselectCandidateUi(
+                        index = item.optInt("index", i),
+                        text = item.optString("text", ""),
+                        kind = item.optString("kind", "zh"),
+                        isCurrent = item.optBoolean("isCurrent", false),
+                    )
+                )
+            }
+        }
+
+        val commitVal = if (obj.has("commitText") && !obj.isNull("commitText")) {
+            obj.optString("commitText")
+        } else {
+            null
+        }
+
+        return EngineSnapshot(
+            composingText = obj.optString("composingText", ""),
+            commitText = commitVal,
+            handled = obj.optBoolean("handled", false),
+            ghostKey = obj.optString("ghostKey", ""),
+            uncertainRanges = ranges,
+            reselectOptions = options,
+            reselectSelectedIndex = obj.optInt("reselectSelectedIndex", 0),
+            reselectActive = obj.optBoolean("reselectActive", false),
+            revision = obj.optInt("revision", 0),
+            needsRescore = obj.optBoolean("needsRescore", false),
+            userLexiconDirty = obj.optBoolean("userLexiconDirty", false),
+        )
+    }
+}

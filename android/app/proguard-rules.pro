@@ -1,0 +1,2 @@
+-keep class com.dokar.quickjs.** { *; }
+-keep class com.voidinput.android.** { *; }

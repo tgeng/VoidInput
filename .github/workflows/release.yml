@@ -1,4 +1,4 @@
-name: Build & Release Chrome Extension
+name: Build & Release Chrome Extension + Android APK
 
 on:
   push:
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-and-release:
+  build-chrome:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -48,12 +48,74 @@ jobs:
           (cd dist && zip -r ../VoidInput-chrome-dist.zip .)
           ls -lh VoidInput-chrome-dist.zip
 
-      - name: Upload workflow artifact
+      - name: Upload Chrome extension artifact
         uses: actions/upload-artifact@v4
         with:
           name: VoidInput-chrome-dist
           path: VoidInput-chrome-dist.zip
           if-no-files-found: error
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Node dependencies & build Android core assets
+        run: |
+          npm ci
+          npm run build:android-core
+
+      - name: Ensure Android SDK 36 installed
+        run: |
+          SDK_MANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDK_MANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDK_MANAGER" "platforms;android-36" "build-tools;35.0.0"
+
+      - name: Build Android APK & run unit tests
+        working-directory: android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk ../VoidInput-android.apk
+          ls -lh ../VoidInput-android.apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoidInput-android-apk
+          path: VoidInput-android.apk
+          if-no-files-found: error
+
+  publish-release:
+    needs: [build-chrome, build-android]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Chrome extension artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: VoidInput-chrome-dist
+
+      - name: Download Android APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: VoidInput-android-apk
 
       - name: Update rolling latest-main release
         if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
@@ -67,11 +129,15 @@ jobs:
           cat <<EOF > release-notes.md
           最新 \`main\` 分支自动构建产物（commit \`${SHORT_SHA}\`：${COMMIT_MSG}）。
 
-          ### 本地安装 / 升级步骤（无需 Node.js 与手动构建）
+          ### 📱 Android 安装步骤（直接手机下载，无需电脑）
+          1. 在手机浏览器打开本页，直接下载下方 **\`VoidInput-android.apk\`** 并点击安装。
+          2. 打开 **忘筌 · VoidInput** App，按首页 2 步引导启用并切换到「忘筌输入法」。
+          3. 折叠屏（如 Pixel Fold）展开内屏自动切换分体键盘，可在设置中调整布局或选填 OpenJev 服务地址。
+
+          ### 💻 Chrome 扩展安装 / 升级步骤（无需 Node.js 与手动构建）
           1. 下载下方 **\`VoidInput-chrome-dist.zip\`** 并解压到一个固定文件夹（如 \`~/VoidInput-dist\`，升级时直接覆盖解压）。
           2. 在 Chrome 地址栏打开 \`chrome://extensions\`，打开右上角 **开发者模式**。
-          3. 首次安装：点击 **加载已解压的扩展程序**，选择该解压目录。
-          4. 后续升级：覆盖解压后，只需在 \`chrome://extensions\` 点一下忘筌卡片上的 **刷新** 图标即可生效。
+          3. 首次安装：点击 **加载已解压的扩展程序**，选择该解压目录；后续升级覆盖解压后点刷新图标即可。
           EOF
 
           git tag -f "$TAG" "$GITHUB_SHA"
@@ -82,9 +148,9 @@ jobs:
               --title "VoidInput Latest (main @ ${SHORT_SHA})" \
               --notes-file release-notes.md \
               --prerelease
-            gh release upload "$TAG" VoidInput-chrome-dist.zip scripts/openjev-server.py --clobber
+            gh release upload "$TAG" VoidInput-chrome-dist.zip VoidInput-android.apk scripts/openjev-server.py --clobber
           else
-            gh release create "$TAG" VoidInput-chrome-dist.zip scripts/openjev-server.py \
+            gh release create "$TAG" VoidInput-chrome-dist.zip VoidInput-android.apk scripts/openjev-server.py \
               --title "VoidInput Latest (main @ ${SHORT_SHA})" \
               --notes-file release-notes.md \
               --prerelease
@@ -97,11 +163,12 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           cp VoidInput-chrome-dist.zip "VoidInput-${TAG}-chrome-dist.zip"
+          cp VoidInput-android.apk "VoidInput-${TAG}-android.apk"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" VoidInput-chrome-dist.zip "VoidInput-${TAG}-chrome-dist.zip" scripts/openjev-server.py --clobber
+            gh release upload "$TAG" VoidInput-chrome-dist.zip "VoidInput-${TAG}-chrome-dist.zip" VoidInput-android.apk "VoidInput-${TAG}-android.apk" scripts/openjev-server.py --clobber
           else
-            gh release create "$TAG" VoidInput-chrome-dist.zip "VoidInput-${TAG}-chrome-dist.zip" scripts/openjev-server.py \
+            gh release create "$TAG" VoidInput-chrome-dist.zip "VoidInput-${TAG}-chrome-dist.zip" VoidInput-android.apk "VoidInput-${TAG}-android.apk" scripts/openjev-server.py \
               --title "忘筌 VoidInput ${TAG}" \
               --generate-notes
           fi

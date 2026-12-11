@@ -1,0 +1,69 @@
+package com.voidinput.android
+
+import android.text.InputType
+import android.view.inputmethod.EditorInfo
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class EditorInfoClassifierTest {
+    @Test
+    fun autoBypassesPasswordUriEmailAndTerminals() {
+        assertTrue(
+            EditorInfoClassifier.shouldAutoBypass(
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                "com.android.chrome"
+            )
+        )
+        assertTrue(
+            EditorInfoClassifier.shouldAutoBypass(
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+                "com.google.android.gm"
+            )
+        )
+        assertTrue(
+            EditorInfoClassifier.shouldAutoBypass(
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
+                "com.android.chrome"
+            )
+        )
+        assertTrue(
+            EditorInfoClassifier.shouldAutoBypass(
+                InputType.TYPE_CLASS_TEXT,
+                "com.termux"
+            )
+        )
+        assertFalse(
+            EditorInfoClassifier.shouldAutoBypass(
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE,
+                "com.tencent.mm"
+            )
+        )
+    }
+
+    @Test
+    fun resolvesSmartEnterActions() {
+        assertEquals(
+            EnterAction.SEARCH,
+            EditorInfoClassifier.resolveEnterAction(
+                EditorInfo.IME_ACTION_SEARCH,
+                InputType.TYPE_CLASS_TEXT
+            )
+        )
+        assertEquals(
+            EnterAction.SEND,
+            EditorInfoClassifier.resolveEnterAction(
+                EditorInfo.IME_ACTION_SEND,
+                InputType.TYPE_CLASS_TEXT
+            )
+        )
+        assertEquals(
+            EnterAction.NEWLINE,
+            EditorInfoClassifier.resolveEnterAction(
+                EditorInfo.IME_ACTION_SEND or EditorInfo.IME_FLAG_NO_ENTER_ACTION,
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            )
+        )
+    }
+}
