@@ -25,11 +25,13 @@ import {
 } from './prompt';
 
 const DEFAULT_CHROME_TIMEOUT_MS = 1800;
-const DEFAULT_OPENJEV_TIMEOUT_MS = 4500;
+const DEFAULT_OPENJEV_TIMEOUT_MS = 15000;
 const DEFAULT_OLLAMA_TIMEOUT_MS = 1200;
 const DEFAULT_HEALTH_TIMEOUT_MS = 2000;
 const DEFAULT_OLLAMA_COOLDOWN_MS = 30_000;
 const DEFAULT_OPENJEV_COOLDOWN_MS = 5_000;
+const MAX_OPENJEV_QUEUE_SIZE = 24;
+const OPENJEV_CONSECUTIVE_TIMEOUT_THRESHOLD = 3;
 
 interface ChromeLanguageModelSession {
   prompt: (input: string, options?: { signal?: AbortSignal }) => Promise<string>;
@@ -58,14 +60,17 @@ export interface SemanticRescorerOptions {
 /** Shared negative-cache maps: normalized base URL -> cooldown expiry timestamp (ms). */
 const ollamaNegativeCache = new Map<string, number>();
 const openjevNegativeCache = new Map<string, number>();
+const openjevConsecutiveTimeouts = new Map<string, number>();
 
 export function clearOllamaHealthCache(): void {
   ollamaNegativeCache.clear();
   openjevNegativeCache.clear();
+  openjevConsecutiveTimeouts.clear();
 }
 
 export function clearOpenJevHealthCache(): void {
   openjevNegativeCache.clear();
+  openjevConsecutiveTimeouts.clear();
 }
 
 function normalizeBaseUrl(url?: string, fallback: string = DEFAULT_SETTINGS.ollamaUrl): string {
@@ -103,6 +108,18 @@ function markOpenJevOffline(baseUrl: string, cooldownMs: number): void {
 
 function markOpenJevOnline(baseUrl: string): void {
   openjevNegativeCache.delete(baseUrl);
+  openjevConsecutiveTimeouts.delete(baseUrl);
+}
+
+function isTimeoutError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (/^Timeout after \d+ms$/.test(err.message) || err.name === 'TimeoutError')
+  );
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError';
 }
 
 function getChromeLanguageModel(): ChromeLanguageModelAPI | null {
@@ -354,6 +371,27 @@ export async function checkBackendHealth(
  * - `ollama` (local Ollama `/api/generate`)
  * - `heuristic` (zero-dependency instant bidirectional rules)
  */
+type OpenJevRunResult =
+  | {
+      aborted?: false;
+      patches: RescorePatch[];
+      spanPatches: RescoreSpanPatch[];
+      confirmations: RescoreConfirmation[];
+      pass2Chained?: boolean;
+    }
+  | { aborted: true }
+  | null;
+
+interface QueuedOpenJevJob {
+  queueKey: string;
+  req: RescoreRequest;
+  bypassCooldown: boolean;
+  broadenToMultiAlt: boolean;
+  externalSignal?: AbortSignal;
+  abortCleanup?: () => void;
+  resolve: (result: OpenJevRunResult) => void;
+}
+
 export class SemanticRescorer {
   private readonly chromeTimeoutMs: number;
   private readonly openjevTimeoutMs: number;
@@ -362,6 +400,10 @@ export class SemanticRescorer {
   private readonly ollamaCooldownMs: number;
   private chromeSession: ChromeLanguageModelSession | null = null;
   private chromeSessionApi: ChromeLanguageModelAPI | null = null;
+  private readonly openJevQueue: QueuedOpenJevJob[] = [];
+  private openJevInFlight = false;
+  private readonly activeOpenJevAborts = new Set<AbortController>();
+  private disposed = false;
 
   constructor(options: SemanticRescorerOptions = {}) {
     this.chromeTimeoutMs = options.chromeTimeoutMs ?? DEFAULT_CHROME_TIMEOUT_MS;
@@ -376,7 +418,21 @@ export class SemanticRescorer {
     clearOpenJevHealthCache();
   }
 
-  dispose(): void {
+  cancelQueuedOpenJev(abortInFlight = false): void {
+    while (this.openJevQueue.length > 0) {
+      const dropped = this.openJevQueue.shift()!;
+      dropped.abortCleanup?.();
+      dropped.resolve({ aborted: true });
+    }
+    if (abortInFlight) {
+      for (const ctrl of this.activeOpenJevAborts) {
+        ctrl.abort();
+      }
+      this.activeOpenJevAborts.clear();
+    }
+  }
+
+  private disposeChromeSession(): void {
     if (this.chromeSession) {
       try {
         this.chromeSession.destroy?.();
@@ -386,6 +442,12 @@ export class SemanticRescorer {
       this.chromeSession = null;
       this.chromeSessionApi = null;
     }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.cancelQueuedOpenJev(true);
+    this.disposeChromeSession();
   }
 
   private async runChromeBuiltin(
@@ -404,7 +466,7 @@ export class SemanticRescorer {
     let clonedTurnSession: ChromeLanguageModelSession | null = null;
     try {
       if (!this.chromeSession || this.chromeSessionApi !== lm) {
-        this.dispose();
+        this.disposeChromeSession();
         this.chromeSession = await withTimeout(
           lm.create(CHROME_LM_OPTIONS),
           this.chromeTimeoutMs,
@@ -529,6 +591,7 @@ export class SemanticRescorer {
       return { aborted: true };
     }
     const controller = new AbortController();
+    this.activeOpenJevAborts.add(controller);
     const onAbort = () => controller.abort();
     externalSignal?.addEventListener('abort', onAbort, { once: true });
     try {
@@ -543,50 +606,139 @@ export class SemanticRescorer {
         controller
       );
 
-      if (externalSignal?.aborted) {
+      if (externalSignal?.aborted || this.disposed) {
         return { aborted: true };
       }
       if (response.status === 499) {
         return { aborted: true };
       }
       if (!response.ok) {
-        markOpenJevOffline(baseUrl, this.openjevCooldownMs);
+        if (response.status >= 500) {
+          markOpenJevOffline(baseUrl, this.openjevCooldownMs);
+        }
         return null;
       }
 
       const data = (await response.json()) as unknown;
       markOpenJevOnline(baseUrl);
-      if (externalSignal?.aborted) {
+      if (externalSignal?.aborted || this.disposed) {
         return { aborted: true };
       }
       return { data };
-    } catch {
-      if (externalSignal?.aborted) {
+    } catch (err) {
+      if (externalSignal?.aborted || this.disposed || isAbortError(err)) {
         return { aborted: true };
+      }
+      if (isTimeoutError(err)) {
+        const nextCount = (openjevConsecutiveTimeouts.get(baseUrl) ?? 0) + 1;
+        openjevConsecutiveTimeouts.set(baseUrl, nextCount);
+        if (nextCount >= OPENJEV_CONSECUTIVE_TIMEOUT_THRESHOLD) {
+          markOpenJevOffline(baseUrl, this.openjevCooldownMs);
+        }
+        return null;
       }
       markOpenJevOffline(baseUrl, this.openjevCooldownMs);
       return null;
     } finally {
+      this.activeOpenJevAborts.delete(controller);
       externalSignal?.removeEventListener('abort', onAbort);
     }
   }
 
-  private async runOpenJev(
+  private runOpenJev(
+    req: RescoreRequest,
+    bypassCooldown: boolean,
+    broadenToMultiAlt: boolean,
+    externalSignal?: AbortSignal,
+    queueKey?: string
+  ): Promise<OpenJevRunResult> {
+    if (this.disposed || externalSignal?.aborted) {
+      return Promise.resolve({ aborted: true });
+    }
+    if (typeof fetch !== 'function') {
+      return Promise.resolve(null);
+    }
+    const baseUrl = normalizeBaseUrl(req.settings?.openjevUrl, DEFAULT_SETTINGS.openjevUrl);
+    if (!bypassCooldown && isOpenJevInCooldown(baseUrl)) {
+      return Promise.resolve(null);
+    }
+
+    const effectiveKey = queueKey || req.clauseId || req.requestId;
+    return new Promise<OpenJevRunResult>((resolve) => {
+      const job: QueuedOpenJevJob = {
+        queueKey: effectiveKey,
+        req,
+        bypassCooldown,
+        broadenToMultiAlt,
+        externalSignal,
+        resolve,
+      };
+      if (externalSignal) {
+        const onQueuedAbort = () => {
+          const qIdx = this.openJevQueue.indexOf(job);
+          if (qIdx >= 0) {
+            this.openJevQueue.splice(qIdx, 1);
+            job.abortCleanup = undefined;
+            resolve({ aborted: true });
+          }
+        };
+        externalSignal.addEventListener('abort', onQueuedAbort, { once: true });
+        job.abortCleanup = () => externalSignal.removeEventListener('abort', onQueuedAbort);
+      }
+
+      const existingIdx = this.openJevQueue.findIndex((item) => item.queueKey === effectiveKey);
+      if (existingIdx >= 0) {
+        const superseded = this.openJevQueue[existingIdx];
+        superseded.abortCleanup?.();
+        superseded.resolve({ aborted: true });
+        this.openJevQueue[existingIdx] = job;
+      } else {
+        if (this.openJevQueue.length >= MAX_OPENJEV_QUEUE_SIZE) {
+          const dropped = this.openJevQueue.shift()!;
+          dropped.abortCleanup?.();
+          dropped.resolve({ aborted: true });
+        }
+        this.openJevQueue.push(job);
+      }
+
+      if (!this.openJevInFlight) {
+        this.drainOpenJevQueue();
+      }
+    });
+  }
+
+  private drainOpenJevQueue(): void {
+    while (!this.openJevInFlight && this.openJevQueue.length > 0) {
+      const job = this.openJevQueue.shift()!;
+      job.abortCleanup?.();
+      job.abortCleanup = undefined;
+      if (this.disposed || job.externalSignal?.aborted) {
+        job.resolve({ aborted: true });
+        continue;
+      }
+      this.openJevInFlight = true;
+      void this.executeOpenJevJob(
+        job.req,
+        job.bypassCooldown,
+        job.broadenToMultiAlt,
+        job.externalSignal
+      )
+        .then((res) => job.resolve(res))
+        .catch(() => job.resolve(null))
+        .finally(() => {
+          this.openJevInFlight = false;
+          this.drainOpenJevQueue();
+        });
+      break;
+    }
+  }
+
+  private async executeOpenJevJob(
     req: RescoreRequest,
     bypassCooldown: boolean,
     broadenToMultiAlt: boolean,
     externalSignal?: AbortSignal
-  ): Promise<
-    | {
-        aborted?: false;
-        patches: RescorePatch[];
-        spanPatches: RescoreSpanPatch[];
-        confirmations: RescoreConfirmation[];
-        pass2Chained?: boolean;
-      }
-    | { aborted: true }
-    | null
-  > {
+  ): Promise<OpenJevRunResult> {
     if (externalSignal?.aborted) return { aborted: true };
     if (typeof fetch !== 'function') return null;
 
@@ -676,9 +828,13 @@ export class SemanticRescorer {
     return { patches: parsed.patches, spanPatches: [], confirmations: parsed.confirmations };
   }
 
-  async rescore(req: RescoreRequest, signal?: AbortSignal): Promise<RescoreResponse> {
+  async rescore(
+    req: RescoreRequest,
+    signal?: AbortSignal,
+    queueKey?: string
+  ): Promise<RescoreResponse> {
     const start = performance.now();
-    if (signal?.aborted) {
+    if (this.disposed || signal?.aborted) {
       return {
         requestId: req.requestId,
         backendUsed: 'heuristic',
@@ -699,7 +855,7 @@ export class SemanticRescorer {
           patches: [],
         };
       }
-      const openjevRes = await this.runOpenJev(req, true, true, signal);
+      const openjevRes = await this.runOpenJev(req, true, true, signal, queueKey);
       if (openjevRes !== null) {
         if ('aborted' in openjevRes && openjevRes.aborted) {
           return {
@@ -738,7 +894,7 @@ export class SemanticRescorer {
       preference === 'auto' && openjevConfigured && !isOpenJevInCooldown(openjevBaseUrl);
 
     if (autoCanTryOpenJev && (hasSpans || getOpenJevTargetSlots(req, true).length > 0)) {
-      const openjevRes = await this.runOpenJev(req, false, true, signal);
+      const openjevRes = await this.runOpenJev(req, false, true, signal, queueKey);
       if (openjevRes !== null) {
         if ('aborted' in openjevRes && openjevRes.aborted) {
           return {

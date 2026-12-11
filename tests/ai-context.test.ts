@@ -17,6 +17,7 @@ import {
   applySpanPatchesToRequest,
   buildOpenJevRequest,
   buildOpenJevSpanRequest,
+  cleanOptionsForSlot,
   getOpenJevTargetSlots,
   isSettledAiSegment,
   parseOpenJevResponse,
@@ -1765,7 +1766,22 @@ describe('>=5-char ALL-CAPS stopword exclusion & silent casing-only EN ambiguity
     vi.restoreAllMocks();
   });
 
-  it('excludes >=5-char ALL-CAPS stopwords (ERROR, WARNING, UPDATE, etc.) while keeping UI/AI/API/JSON/React', () => {
+  it('excludes >=5-char ALL-CAPS stopwords (ERROR, WARNING, UPDATE, etc.), ignores single stray prose UI/AI, and keeps repeated or strong-signal UI/AI/API/JSON/React', () => {
+    const singleProseDoc = makeDoc(
+      `<!doctype html>
+      <html>
+        <head><title>Dashboard</title></head>
+        <body>
+          <div class="msg">Switch UI or AI once in body prose</div>
+          <textarea id="composer"></textarea>
+        </body>
+      </html>`,
+      'https://app.example.com/chat'
+    );
+    const singleBundle = extractWebpageContext(singleProseDoc, singleProseDoc.getElementById('composer'));
+    expect(singleBundle.enMap.ui).toBeUndefined();
+    expect(singleBundle.enMap.ai).toBeUndefined();
+
     const doc = makeDoc(
       `<!doctype html>
       <html>
@@ -1773,6 +1789,7 @@ describe('>=5-char ALL-CAPS stopword exclusion & silent casing-only EN ambiguity
         <body>
           <div class="msg">PLEASE SUBMIT DEFAULT OBJECT STRING RETURN CHECK DELETE CREATE</div>
           <div class="msg">UI AI API JSON React</div>
+          <div class="msg">Discuss UI and AI architecture</div>
           <textarea id="composer"></textarea>
         </body>
       </html>`,
@@ -2608,5 +2625,290 @@ describe('>=5-char ALL-CAPS stopword exclusion & silent casing-only EN ambiguity
     expect(rescoreHeuristically(makeRequest(spacedEnPunct))).toEqual([
       { segmentId: 's3', newText: '。', reason: 'heuristic-context' },
     ]);
+  });
+
+  describe('v0.6.0 GEN-301 OpenJev Gates, Heuristic UI Guard & Coalescing Queue', () => {
+    it('blocks premature 是->UI flips without right context, strips lowercase ui escape hatch, and guards 时(0.92)->是(0.51) & 断点->断开时', () => {
+      const segShi: RescoreSegmentInput = {
+        id: 's0',
+        raw: 'ui',
+        text: '是',
+        alternatives: ['是', '时', 'UI', 'ui'],
+        uncertain: true,
+        userLocked: false,
+        lang: 'zh',
+      };
+      // Without right context: 0.78 and strongRelativeWin (< 0.88) are rejected
+      expect(
+        parseOpenJevResponse(
+          { answers: { s0: { answer: 'UI', confidence: 0.78, probabilities: { 是: 0.12, UI: 0.78 } } } },
+          makeRequest([segShi], { leftContext: '因为换成' }),
+          0.55
+        )
+      ).toEqual([]);
+      // With right context or strong >= 0.90: allowed
+      expect(
+        parseOpenJevResponse(
+          { answers: { s0: { answer: 'UI', confidence: 0.78, probabilities: { 是: 0.12, UI: 0.78 } } } },
+          makeRequest([segShi], { leftContext: '这个', trailingContext: ' 设计很好看' }),
+          0.55
+        )
+      ).toHaveLength(1);
+
+      // cleanOptionsForSlot strips lowercase 'ui' alongside 'UI'/'是' for both lang='en' and lang='zh'
+      expect(
+        cleanOptionsForSlot(
+          {
+            id: 's0',
+            raw: 'ui',
+            text: 'UI',
+            alternatives: ['UI', '是', 'ui'],
+            uncertain: true,
+            userLocked: false,
+            lang: 'en',
+          },
+          'xiaohe'
+        )
+      ).toEqual(['UI', '是']);
+
+      // Bypass hysteresis does NOT allow zh->zh 0.51 flip over 0.92 verified '时'
+      const verifiedShi: RescoreSegmentInput = {
+        id: 's1',
+        raw: 'ui',
+        text: '时',
+        alternatives: ['时', '是', 'UI'],
+        uncertain: false,
+        userLocked: false,
+        lang: 'zh',
+        aiPass2Verified: true,
+        aiConfidence: 0.92,
+        aiHadRightContext: false,
+        aiRightContextLen: 0,
+      };
+      expect(
+        parseOpenJevResponse(
+          { answers: { s1: { answer: '是', confidence: 0.51, probabilities: { 时: 0.48, 是: 0.51 } } } },
+          makeRequest([verifiedShi], { trailingContext: ' server 就能知道' }),
+          0.55
+        )
+      ).toEqual([]);
+
+      // Confident verified dict phrase '实现' resists borderline 0.66 flip to '视线'
+      const verifiedImpl: RescoreSegmentInput = {
+        id: 's0',
+        raw: 'uixm',
+        text: '实现',
+        alternatives: ['实现', '事先', '视线'],
+        uncertain: false,
+        userLocked: false,
+        lang: 'zh',
+        isDictPhrase: true,
+        dictPhrases: ['实现', '事先', '视线'],
+      };
+      expect(
+        parseOpenJevResponse(
+          { answers: { s0: { answer: '视线', confidence: 0.66, probabilities: { 实现: 0.25, 视线: 0.66 } } } },
+          makeRequest([verifiedImpl], { trailingContext: ' fix。' }),
+          0.55
+        )
+      ).toEqual([]);
+
+      // Pass-1 overlapping dict-phrase reseg (断 | 开始 -> 断开 | 时 at 0.70) & uncertain multi-seg split (我 | 现象 | 知道 -> 我 | 先 | 想 | 知道 at 0.73)
+      const overlapReq = makeRequest([
+        { id: 'seg-0', raw: 'uds', text: 'uds', alternatives: ['uds'], uncertain: false, userLocked: false, lang: 'en' },
+        { id: 'seg-1', raw: 'dr', text: '断', alternatives: ['断', '段'], uncertain: true, userLocked: false, lang: 'zh' },
+        { id: 'seg-2', raw: 'kdui', text: '开始', alternatives: ['开始', '开时'], uncertain: false, userLocked: false, lang: 'zh', isDictPhrase: true, dictPhrases: ['开始'] },
+      ]);
+      overlapReq.spanCandidates = [
+        {
+          spanId: 'span:1..2',
+          startSegIndex: 1,
+          endSegIndex: 2,
+          raw: 'drkdui',
+          currentText: '断开始',
+          alternatives: ['断开始', '断开时'],
+          alternativeSegments: {
+            断开始: [
+              { raw: 'dr', text: '断' },
+              { raw: 'kdui', text: '开始', isDictPhrase: true, dictPhrases: ['开始'] },
+            ],
+            断开时: [
+              { raw: 'drkd', text: '断开', isDictPhrase: true, dictPhrases: ['断开'] },
+              { raw: 'ui', text: '时' },
+            ],
+          },
+        },
+      ];
+      expect(
+        parseOpenJevSpanResponse(
+          { answers: { 'span:1..2': { answer: '断开时', confidence: 0.70, probabilities: { 断开始: 0.25, 断开时: 0.70 } } } },
+          overlapReq,
+          0.55
+        )
+      ).toHaveLength(1);
+
+      const multiUncReq = makeRequest([
+        { id: 'seg-0', raw: 'wo', text: '我', alternatives: ['我'], uncertain: false, userLocked: false, lang: 'zh' },
+        { id: 'seg-1', raw: 'xmxl', text: '现象', alternatives: ['现象', '先想'], uncertain: true, userLocked: false, lang: 'zh', isDictPhrase: true, dictPhrases: ['现象'] },
+        { id: 'seg-2', raw: 'vidc', text: '知道', alternatives: ['知道'], uncertain: false, userLocked: false, lang: 'zh', isDictPhrase: true, dictPhrases: ['知道'] },
+      ]);
+      multiUncReq.spanCandidates = [
+        {
+          spanId: 'span:0..2',
+          startSegIndex: 0,
+          endSegIndex: 2,
+          raw: 'woxmxlvidc',
+          currentText: '我现象知道',
+          alternatives: ['我现象知道', '我先想知道'],
+          alternativeSegments: {
+            我现象知道: [
+              { raw: 'wo', text: '我' },
+              { raw: 'xmxl', text: '现象', isDictPhrase: true, dictPhrases: ['现象'] },
+              { raw: 'vidc', text: '知道', isDictPhrase: true, dictPhrases: ['知道'] },
+            ],
+            我先想知道: [
+              { raw: 'wo', text: '我' },
+              { raw: 'xm', text: '先' },
+              { raw: 'xl', text: '想' },
+              { raw: 'vidc', text: '知道', isDictPhrase: true, dictPhrases: ['知道'] },
+            ],
+          },
+        },
+      ];
+      expect(
+        parseOpenJevSpanResponse(
+          { answers: { 'span:0..2': { answer: '我先想知道', confidence: 0.73, probabilities: { 我现象知道: 0.20, 我先想知道: 0.73 } } } },
+          multiUncReq,
+          0.55
+        )
+      ).toHaveLength(1);
+    });
+
+    it('heuristic rescorer does not flip glued unspaced 断开时 server or 因为换成是 to ui/UI', () => {
+      const gluedShiReq = makeRequest([
+        { id: 's0', raw: 'uds', text: 'uds', alternatives: ['uds'], uncertain: false, userLocked: false, lang: 'en' },
+        { id: 's1', raw: 'drkd', text: '断开', alternatives: ['断开'], uncertain: false, userLocked: false, lang: 'zh', spaceBefore: true },
+        { id: 's2', raw: 'ui', text: '时', alternatives: ['时', '是', 'ui'], uncertain: true, userLocked: false, lang: 'zh', spaceBefore: false },
+        { id: 's3', raw: 'server', text: 'server', alternatives: ['server'], uncertain: false, userLocked: false, lang: 'en', spaceBefore: true },
+      ]);
+      expect(rescoreHeuristically(gluedShiReq)).toEqual([]);
+
+      const huanChengReq = makeRequest(
+        [
+          { id: 's0', raw: 'ybww', text: '因为', alternatives: ['因为'], uncertain: false, userLocked: false, lang: 'zh' },
+          { id: 's1', raw: 'hrig', text: '换成', alternatives: ['换成'], uncertain: false, userLocked: false, lang: 'zh' },
+          { id: 's2', raw: 'ui', text: '是', alternatives: ['是', '时', 'UI', 'ui'], uncertain: true, userLocked: false, lang: 'zh' },
+        ],
+        { pageSummary: 'We checked UI metrics once.' }
+      );
+      expect(rescoreHeuristically(huanChengReq)).toEqual([]);
+    });
+
+    it('SemanticRescorer serializes & coalesces queued OpenJev jobs by queueKey and avoids 5s cooldown on 1-2 timeouts (only >=3 or 5xx/network)', async () => {
+      clearOpenJevHealthCache();
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const seenStates: string[] = [];
+      const blockers: Array<() => void> = [];
+
+      globalThis.fetch = vi.fn(async (_url, init) => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        const parsed = JSON.parse(String(init?.body ?? '{}'));
+        seenStates.push(String(parsed.state ?? ''));
+        await new Promise<void>((resolve) => {
+          blockers.push(resolve);
+        });
+        inFlight--;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            answers: { s0: { type: 'choice', answer: '直出', confidence: 0.91, probabilities: { 指出: 0.09, 直出: 0.91 } } },
+          }),
+        } as unknown as Response;
+      }) as unknown as typeof fetch;
+
+      const rescorer = new SemanticRescorer({ openjevTimeoutMs: 5000, openjevCooldownMs: 5000 });
+      const mk = (id: string, leftContext: string) =>
+        makeRequest(
+          [{ id: 's0', raw: 'viiu', text: '指出', alternatives: ['指出', '直出'], uncertain: true, userLocked: false, lang: 'zh' }],
+          {
+            requestId: id,
+            clauseId: id,
+            leftContext,
+            settings: {
+              aiBackend: 'openjev',
+              openjevUrl: 'http://127.0.0.1:18765',
+              openjevModel: 'openjev-local',
+              openjevMinConfidence: 0.55,
+              ollamaUrl: DEFAULT_SETTINGS.ollamaUrl,
+              ollamaModel: DEFAULT_SETTINGS.ollamaModel,
+            },
+          }
+        );
+
+      const p1 = rescorer.rescore(mk('c1', '第一'), undefined, 'k1');
+      const p2Old = rescorer.rescore(mk('c2-old', '旧二'), undefined, 'k2');
+      const p2New = rescorer.rescore(mk('c2-new', '新二'), undefined, 'k2');
+
+      await new Promise((r) => setTimeout(r, 15));
+      expect(maxInFlight).toBe(1);
+      expect(seenStates).toHaveLength(1);
+      blockers.shift()?.();
+
+      const r1 = await p1;
+      const r2Old = await p2Old;
+      expect(r1.aborted).toBeFalsy();
+      expect(r2Old.aborted).toBe(true);
+
+      await new Promise((r) => setTimeout(r, 15));
+      expect(maxInFlight).toBe(1);
+      expect(seenStates).toHaveLength(2);
+      expect(seenStates[1]).toContain('新二');
+      blockers.shift()?.();
+      const r2New = await p2New;
+      expect(r2New.patches).toEqual([{ segmentId: 's0', newText: '直出', reason: 'openjev-direct-readout', confidence: 0.91 }]);
+
+      // Cooldown tolerance: 2 timeouts stay online (uncertain bypassed anyway, check bypassCooldown=false via 'auto' mode)
+      clearOpenJevHealthCache();
+      let timeoutAttempts = 0;
+      globalThis.fetch = vi.fn(async (_url, init) => {
+        timeoutAttempts++;
+        const sig = init?.signal as AbortSignal | undefined;
+        return await new Promise<Response>((_resolve, reject) => {
+          sig?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+        });
+      }) as unknown as typeof fetch;
+
+      const shortRescorer = new SemanticRescorer({ openjevTimeoutMs: 25, openjevCooldownMs: 5000 });
+      const mkAuto = (id: string) =>
+        makeRequest(
+          [{ id: 's0', raw: 'viiu', text: '指出', alternatives: ['指出', '直出'], uncertain: false, userLocked: false, lang: 'zh' }],
+          {
+            requestId: id,
+            clauseId: id,
+            settings: {
+              aiBackend: 'auto',
+              openjevUrl: 'http://127.0.0.1:18765',
+              openjevModel: 'openjev-local',
+              openjevMinConfidence: 0.55,
+              ollamaUrl: DEFAULT_SETTINGS.ollamaUrl,
+              ollamaModel: DEFAULT_SETTINGS.ollamaModel,
+            },
+          }
+        );
+
+      await shortRescorer.rescore(mkAuto('t1'));
+      await shortRescorer.rescore(mkAuto('t2'));
+      expect(timeoutAttempts).toBe(2);
+      // 3rd timeout triggers cooldown, so 4th call immediately skips fetch
+      await shortRescorer.rescore(mkAuto('t3'));
+      await shortRescorer.rescore(mkAuto('t4'));
+      expect(timeoutAttempts).toBe(3);
+
+      rescorer.dispose();
+      shortRescorer.dispose();
+    });
   });
 });

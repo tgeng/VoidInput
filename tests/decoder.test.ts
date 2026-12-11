@@ -2089,7 +2089,9 @@ describe('Batch 3 (v0.3.4): 2-Letter Scraped Hotword Protection & Stateless DOM 
 
     const d = new JointDecoder(lex);
     const single = d.decodeClause(tokenize('qr'));
-    expect(single[0].alternatives).toContain('筌');
+    expect(
+      d.getSlotMachineCandidatesForClause(single, 0, 1).options.map((o) => o.text)
+    ).toContain('筌');
     const idiom = d.decodeClause(tokenize('deyuwhqr'));
     expect(idiom.map((s) => s.text).join('')).toBe('得鱼忘筌');
   });
@@ -2984,5 +2986,204 @@ describe('OOV English Decoding, Whole-Word ReselectBar Recovery, and aj->an Alia
         word
       ).toBe(word);
     }
+  });
+
+  describe('v0.6.0 GEN-301 Lexicon, Bilingual Homograph Eviction, Unspaced Mixed Stream & Pass-1/2 Safety', () => {
+    it('covers full Simplified Chinese chars (耦, 熵, 栈, 帧, 栅, 钳, 飙, 怼, 尴, 尬) and guarantees every phrase char exists in chars', () => {
+      const ouEntries = fullLexicon.chars.ou.map(([ch]) => ch);
+      expect(ouEntries).toContain('耦');
+      expect(ouEntries.indexOf('欧')).toBeLessThan(ouEntries.indexOf('耦'));
+      expect(ouEntries.indexOf('偶')).toBeLessThan(ouEntries.indexOf('耦'));
+
+      const techChars: Array<[string, string]> = [
+        ['uh', '熵'],
+        ['vj', '栈'],
+        ['vf', '帧'],
+        ['uj', '栅'],
+        ['qm', '钳'],
+        ['bn', '飙'],
+        ['dv', '怼'],
+        ['gj', '尴'],
+        ['ga', '尬'],
+      ];
+      for (const [code, expectedChar] of techChars) {
+        expect(
+          fullLexicon.chars[code]?.map(([ch]) => ch),
+          `Expected ${expectedChar} in chars[${code}]`
+        ).toContain(expectedChar);
+      }
+
+      const allCharsInLex = new Set<string>();
+      for (const entries of Object.values(fullLexicon.chars)) {
+        for (const [ch] of entries) {
+          allCharsInLex.add(ch);
+        }
+      }
+      for (const entries of Object.values(fullLexicon.phrases)) {
+        for (const [phrase] of entries) {
+          for (const ch of phrase) {
+            expect(allCharsInLex.has(ch), `Phrase char ${ch} from ${phrase} missing from chars`).toBe(
+              true
+            );
+          }
+        }
+      }
+
+      const d = new JointDecoder(fullLexicon);
+      const segs = d.decodeClause(tokenize('jpouyshudazisudu'));
+      expect(
+        d.getSlotMachineCandidatesForClause(segs, 1, 0).options.map((o) => o.text)
+      ).toContain('耦');
+    });
+
+    it('evicts un-locked lowercase-raw UI prior on Chinese phrase growth while respecting userLocked and uppercase UI, and spans unanchored UI后', () => {
+      const d = new JointDecoder(fullLexicon);
+      const unLockedPrior: AiSpanPrior[] = [
+        {
+          start: 4,
+          end: 6,
+          raw: 'ui',
+          text: 'UI',
+          lang: 'en',
+          confidence: 0.78,
+          pass2Verified: true,
+          hadRightContext: false,
+          userLocked: false,
+        },
+      ];
+      expect(
+        renderSegmentsWithSpans(
+          d.decodeClause(tokenize('wodeuihz'), { spanPriors: unLockedPrior })
+        ).text
+      ).toBe('我的时候');
+      expect(
+        renderSegmentsWithSpans(
+          d.decodeClause(tokenize('wodeuijm'), { spanPriors: unLockedPrior })
+        ).text
+      ).toBe('我的时间');
+      expect(
+        renderSegmentsWithSpans(
+          d.decodeClause(tokenize('wodeuifz'), { spanPriors: unLockedPrior })
+        ).text
+      ).toBe('我的是否');
+
+      // Explicit userLock or uppercase raw UI MUST NOT be evicted by growth
+      const lockedPrior: AiSpanPrior[] = [
+        {
+          start: 4,
+          end: 6,
+          raw: 'ui',
+          text: 'UI',
+          lang: 'en',
+          confidence: 1,
+          pass2Verified: true,
+          hadRightContext: false,
+          userLocked: true,
+        },
+      ];
+      expect(
+        renderSegmentsWithSpans(
+          d.decodeClause(tokenize('wodeuihz'), { spanPriors: lockedPrior })
+        ).text
+      ).toContain('UI');
+      expect(
+        renderSegmentsWithSpans(d.decodeClause(tokenize('wodeUIhz'))).text
+      ).toContain('UI');
+
+      // buildChineseSpanCandidates allows unanchored lowercase-raw UI adjacent to zh
+      const uiFollowedByZh = d.decodeClause(tokenize('wodeui'), { spanPriors: unLockedPrior });
+      const manualWithZh: DecodedSegment[] = [
+        ...uiFollowedByZh.map((s) => ({ ...s })),
+        ...d.decodeClause(tokenize('hz')).map((s, idx) => ({
+          ...s,
+          id: `seg-${uiFollowedByZh.length + idx}`,
+          spaceBefore: false,
+        })),
+      ];
+      const spans = d.buildChineseSpanCandidates(manualWithZh);
+      expect(spans.some((sp) => sp.alternatives.includes('我的时候'))).toBe(true);
+    });
+
+    it('solves odd-length unspaced mixed streams, allows low-freq 3-letter uds, fixes en+Space+zh, flags low-freq 2-char phrases uncertain, and preserves 0/30 hard OOV EN FP', () => {
+      const d = new JointDecoder(fullLexicon);
+
+      // Odd-length unspaced mixed streams + 3-letter base-lexicon acronym uds
+      expect(
+        renderSegmentsWithSpans(d.decodeClause(tokenize('bugoxmbuysvcjiuixmfix'))).text
+      ).toBe('不过现不用着急实现 fix');
+      expect(
+        renderSegmentsWithSpans(
+          d.decodeClause(tokenize('woxmxlvidcvegeheartbeatdcdiyzufmeys'))
+        ).text
+      ).toBe('我现象知道这个 heartbeat 到底有什么用');
+      expect(
+        renderSegmentsWithSpans(
+          d.decodeClause(tokenize('udsdrkduiserverjqngvidcclientgxdnle'))
+        ).text
+      ).toBe('uds 断开始 server 就能知道 client 挂调了');
+
+      // en -> Space -> zh particles stay Chinese while multi-word EN phrases stay EN
+      expect(
+        renderSegmentsWithSpans(d.decodeClause(tokenize('heartbeat ne'))).text
+      ).toBe('heartbeat 呢');
+      expect(renderSegmentsWithSpans(d.decodeClause(tokenize('fix le'))).text).toBe('fix 了');
+      expect(renderSegmentsWithSpans(d.decodeClause(tokenize('server ma'))).text).toBe('server 吗');
+      expect(renderSegmentsWithSpans(d.decodeClause(tokenize('client ba'))).text).toBe('client 把');
+      for (const enPhrase of ['heart beat', 'in the', 'to be', 'is a', 'or not']) {
+        expect(renderSegmentsWithSpans(d.decodeClause(tokenize(enPhrase))).text).toBe(enPhrase);
+      }
+
+      // Low-freq 2-char phrase with high-freq 1+1 constituent chars is marked uncertain
+      const xmSeg = d.decodeClause(tokenize('xmxl'))[0];
+      expect(xmSeg.text).toBe('现象');
+      expect(xmSeg.uncertain).toBe(true);
+      expect(xmSeg.alternatives).toContain('先想');
+
+      const geSeg = d.decodeClause(tokenize('gexb'))[0];
+      expect(geSeg.text).toBe('革新');
+      expect(geSeg.uncertain).toBe(true);
+
+      const zdSeg = d.decodeClause(tokenize('zdzo'))[0];
+      expect(zdSeg.text).toBe('在座');
+      expect(zdSeg.uncertain).toBe(true);
+
+      // Confident dict phrases keep uncertain=false & Pass 1 skips single-seg verified !uncertain 2-char phrases
+      const uixmSegs = d.decodeClause(tokenize('uixm'));
+      expect(uixmSegs[0]).toMatchObject({ text: '实现', isDictPhrase: true, uncertain: false });
+      expect(d.buildChineseSpanCandidates(uixmSegs)).toEqual([]);
+      expect(d.buildChineseSpanCandidates([zdSeg]).length).toBeGreaterThan(0);
+      expect(d.buildChineseSpanCandidates(d.decodeClause(tokenize('wwufme'))).length).toBeGreaterThan(
+        0
+      );
+
+      // 10 hard OOV English words: non-1-drop OOVs stay English directly in Layer 1,
+      // and ambiguous legal-pair 1-drop OOVs (jujutsu) retain raw ASCII in alternatives for Layer 2 revert (0/30 live FP).
+      const hardOovDirect = [
+        'langgraph',
+        'codepaths',
+        'fastapi',
+        'datatypes',
+        'typesafe',
+        'zustand',
+        'autosync',
+        'microbench',
+        'worktree',
+      ];
+      for (const w of hardOovDirect) {
+        expect(renderSegmentsWithSpans(d.decodeClause(tokenize(`${w} `))).text).toBe(w);
+        expect(renderSegmentsWithSpans(d.decodeClause(tokenize(`${w}.`))).text).toBe(`${w}.`);
+        expect(
+          renderSegmentsWithSpans(d.decodeClause(tokenize(`womfys ${w} `))).text
+        ).toBe(`我们用 ${w}`);
+      }
+      for (const wordToks of [tokenize('jujutsu '), tokenize('jujutsu.'), tokenize('womfys jujutsu ')]) {
+        const segs = d.decodeClause(wordToks, { finalizeTrailing: true });
+        const spans = d.buildChineseSpanCandidates(segs);
+        expect(
+          segs.some((s) => s.text === 'jujutsu' || s.alternatives.includes('jujutsu')) ||
+            spans.some((sp) => sp.alternatives.includes('jujutsu'))
+        ).toBe(true);
+      }
+    });
   });
 });

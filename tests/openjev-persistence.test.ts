@@ -764,13 +764,13 @@ describe('VoidInputController persistent multi-round OpenJev feedback integratio
           const ojReq = buildOpenJevRequest(req, 'openjev-local', true);
           payloads.push({ req, oj: ojReq });
           if (round === 1) {
-            // Round 1: confirm '我们' (seg-0) with high confidence, patch '错的' -> 'code' (seg-1)
+            // Round 1: confirm '我们' (seg-0) at settled (<0.90) confidence, patch '错的' -> 'code' (seg-1)
             return {
               requestId: req.requestId,
               backendUsed: 'openjev',
               latencyMs: 5,
               patches: [{ segmentId: 'seg-1', newText: 'code', confidence: 0.93 }],
-              confirmations: [{ segmentId: 'seg-0', text: '我们', confidence: 0.96 }],
+              confirmations: [{ segmentId: 'seg-0', text: '我们', confidence: 0.87 }],
             };
           }
           // Subsequent rounds: confirm everything evaluated (DOM text must NOT be rewritten!)
@@ -809,8 +809,10 @@ describe('VoidInputController persistent multi-round OpenJev feedback integratio
       expect(payloads[1]!.req.skipSpanResegment).toBe(true);
       expect(payloads[1]!.oj!.questions['seg-1']?.current).toBe('code');
       expect(payloads[1]!.oj!.questions['seg-0']?.suffix).toBe(' code');
-      // High-confidence Pass 2 patch clears uncertain CSS.highlights without adding any <span>!
-      expect(mockMap.has('voidinput-uncertain')).toBe(false);
+      // Unanchored bilingual homograph ('code') without right context keeps uncertain CSS.highlights
+      // until trailing context arrives, without adding any <span>!
+      expect(mockMap.has('voidinput-uncertain')).toBe(true);
+      expect(controller.getActiveClause()!.segments[1].uncertain).toBe(true);
       expect(ce.querySelectorAll('span').length).toBe(0);
       expect(controller.getActiveClause()!.segments[0].aiRightContextLen).toBe(4);
 
@@ -833,6 +835,8 @@ describe('VoidInputController persistent multi-round OpenJev feedback integratio
       expect(segsAfterR3[1].aiPass2Verified).toBe(true);
       expect(segsAfterR3[1].aiHadRightContext).toBe(true);
       expect(segsAfterR3[1].aiRightContextLen).toBe(3);
+      expect(segsAfterR3[1].uncertain).toBe(false);
+      expect(mockMap.has('voidinput-uncertain')).toBe(false);
 
       // With NO new right context typed, seg-0..4 are all settled -> Enter commit skips redundant OpenJev calls!
       const callsBefore = payloads.length;
@@ -1223,6 +1227,7 @@ describe('VoidInputController persistent multi-round OpenJev feedback integratio
       doc: document,
       lexicon,
       idlePatchWindowMs: 5,
+      serializeOpenJevQueue: false,
       settings: {
         defaultActive: true,
         aiBackend: 'openjev',
@@ -2133,6 +2138,7 @@ describe('VoidInputController persistent multi-round OpenJev feedback integratio
       doc: document,
       lexicon,
       idlePatchWindowMs: 5,
+      serializeOpenJevQueue: false,
       settings: {
         defaultActive: true,
         aiBackend: 'openjev',
@@ -2365,6 +2371,7 @@ describe('VoidInputController persistent multi-round OpenJev feedback integratio
       doc: document,
       lexicon,
       idlePatchWindowMs: 400,
+      serializeOpenJevQueue: false,
       settings: {
         defaultActive: true,
         aiBackend: 'openjev',
@@ -3211,7 +3218,7 @@ describe('Scraped English casing protection, OpenJev Pass 2 gatekeeping & aiOver
             confirmations: req.segments.slice(0, patchedIdx).map((s) => ({
               segmentId: s.id,
               text: s.text,
-              confidence: 0.95,
+              confidence: 0.87,
             })),
           };
         }
@@ -3236,5 +3243,334 @@ describe('Scraped English casing protection, OpenJev Pass 2 gatekeeping & aiOver
     }
     expect(passReqs[1].qKeys).toContain(`seg-${patchedIdx - 2}`);
     expect(passReqs[1].qKeys).toContain(`seg-${patchedIdx - 1}`);
+  });
+
+  describe('v0.6.0 GEN-301 Unanchored Homograph Guard, Serialized Queue & Retroactive Cross-Clause Retry', () => {
+    it('keeps unanchored UI homograph uncertain=true, unfrozen in isSettledAiSegment, clears stray spaceBefore on UI->是 flip, and skips Pass 3 >= 0.90', async () => {
+      document.body.innerHTML = `<input id="hg-input" type="text" />`;
+      const payloads: Array<{ oj: ReturnType<typeof buildOpenJevRequest> }> = [];
+      let round = 0;
+
+      controller = new VoidInputController({
+        doc: document,
+        lexicon,
+        idlePatchWindowMs: 5,
+        settings: {
+          defaultActive: true,
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          rescoreDelayMs: 10,
+        },
+        rescoreTransport: async (req) => {
+          round++;
+          const oj = buildOpenJevRequest(req, 'openjev-local', true);
+          payloads.push({ oj });
+          if (round === 1) {
+            return {
+              requestId: req.requestId,
+              backendUsed: 'openjev',
+              latencyMs: 5,
+              patches: [{ segmentId: 'seg-1', newText: 'UI', confidence: 0.91 }],
+              confirmations: [{ segmentId: 'seg-0', text: '我们', confidence: 0.96 }],
+            };
+          }
+          const uiSeg = req.segments.find((s) => s.raw === 'ui');
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: uiSeg && uiSeg.text === 'UI' ? [{ segmentId: uiSeg.id, newText: '是', confidence: 0.93 }] : [],
+          };
+        },
+      });
+      await controller.init();
+
+      const input = document.getElementById('hg-input') as HTMLInputElement;
+      input.focus();
+      input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      // Type "womfui" -> Patch seg-1 -> UI without right context; seg-0 >= 0.95 skips Pass 3
+      typeString(input, 'womfui');
+      await waitFor(() => input.value === '我们 UI' && round === 1);
+      await new Promise((r) => setTimeout(r, 35));
+      expect(round).toBe(1);
+      const seg1AfterR1 = controller.getActiveClause()!.segments[1];
+      expect(seg1AfterR1.uncertain).toBe(true);
+      expect(seg1AfterR1.aiHadRightContext).toBe(false);
+      // Unanchored homograph is NEVER frozen by isSettledAiSegment until rightLen >= 5 && conf >= 0.90
+      expect(
+        isSettledAiSegment(seg1AfterR1, 1, 2, controller.getActiveClause()!.segments)
+      ).toBe(false);
+
+      // Growing right context ("以后") flips UI -> 是 and strips stray spaceBefore on 以后!
+      typeString(input, 'yihz');
+      await waitFor(() => input.value === '我们是以后' && round >= 2);
+      expect(input.value).toBe('我们是以后');
+      expect(controller.getActiveClause()!.segments[2].spaceBefore).toBe(false);
+    });
+
+    it('serializes OpenJev requests in controller queue reading fresh leftContext at dispatch time, and triggers 1 bounded cross-clause retry', async () => {
+      document.body.innerHTML = `<textarea id="q-area"></textarea>`;
+      const area = document.getElementById('q-area') as HTMLTextAreaElement;
+      const recorded: Array<{ clauseId?: string; leftContext: string; trailingContext?: string }> = [];
+      let inFlight = 0;
+      let maxInFlight = 0;
+      let resolveEntered!: () => void;
+      const firstCallEntered = new Promise<void>((resolve) => {
+        resolveEntered = resolve;
+      });
+      let releaseFirstCall: (() => void) | undefined;
+      const queueController = new VoidInputController({
+        doc: document,
+        lexicon,
+        idlePatchWindowMs: 5,
+        settings: {
+          defaultActive: true,
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          rescoreDelayMs: 10,
+        },
+        rescoreTransport: async (req) => {
+          inFlight++;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          const callIdx = recorded.length;
+          recorded.push({
+            clauseId: req.clauseId,
+            leftContext: req.leftContext,
+            trailingContext: req.trailingContext,
+          });
+          if (callIdx === 0) {
+            await new Promise<void>((resolveRelease) => {
+              releaseFirstCall = resolveRelease;
+              resolveEntered();
+            });
+          } else {
+            await new Promise((r) => setTimeout(r, 10));
+          }
+          inFlight--;
+
+          const viiuSeg = req.segments.find((s) => s.raw === 'viiu');
+          if (viiuSeg && callIdx === 0) {
+            return {
+              requestId: req.requestId,
+              backendUsed: 'openjev',
+              latencyMs: 20,
+              patches: [{ segmentId: viiuSeg.id, newText: '直出', confidence: 0.78 }],
+            };
+          }
+          if (viiuSeg && req.trailingContext && req.trailingContext.includes('很多')) {
+            return {
+              requestId: req.requestId,
+              backendUsed: 'openjev',
+              latencyMs: 20,
+              patches: [{ segmentId: viiuSeg.id, newText: '指出', confidence: 0.94 }],
+            };
+          }
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 20,
+            patches: [],
+            confirmations: req.segments.map((s) => ({ segmentId: s.id, text: s.text, confidence: 0.95 })),
+          };
+        },
+      });
+      controller = queueController;
+      await queueController.init();
+
+      area.focus();
+      area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      // Type Clause 1 ("viiu ") and hold its OpenJev call in-flight, then commit Clause 2 ("hfdo ")
+      typeString(area, 'viiu ');
+      await firstCallEntered;
+      typeString(area, 'hfdo ');
+      // Ensure C2's commit rescore timer has queued behind C1 before releasing C1
+      await new Promise((r) => setTimeout(r, 25));
+      releaseFirstCall?.();
+      await waitFor(() => recorded.length >= 3 && area.value === '指出 很多 ');
+
+      expect(maxInFlight).toBe(1);
+      // Clause 2 waited behind in-flight Clause 1 and read patched DOM ("直出 ") as leftContext at dispatch time!
+      const c2Call = recorded.find((r) => r.clauseId !== recorded[0].clauseId);
+      expect(c2Call).toBeDefined();
+      expect(c2Call!.leftContext).toContain('直出');
+      // Cross-clause retry ran on Clause 1 with trailingContext containing "很多" and flipped 直出 -> 指出
+      expect(recorded.some((r) => r.clauseId === recorded[0].clauseId && r.trailingContext?.includes('很多'))).toBe(true);
+      expect(area.value).toBe('指出 很多 ');
+
+      // Confirm 1-shot retry guard: further clauses do NOT re-retry Clause 1
+      const countBeforeC3 = recorded.length;
+      typeString(area, 'womf ');
+      await waitFor(() => recorded.length > countBeforeC3);
+      await new Promise((r) => setTimeout(r, 40));
+      const c1RetriesAfter = recorded
+        .slice(countBeforeC3)
+        .filter((r) => r.clauseId === recorded[0].clauseId);
+      expect(c1RetriesAfter.length).toBe(0);
+    });
+
+    it('drains newly enqueued jobs after clearRescoreJobQueue() while an old-epoch job is still settling', async () => {
+      const area = document.createElement('textarea');
+      document.body.appendChild(area);
+
+      let releaseFirstCall: () => void = () => {};
+      let firstCallResolveEntered: () => void = () => {};
+      const firstCallEntered = new Promise<void>((resolve) => {
+        firstCallResolveEntered = resolve;
+      });
+      const recorded: RescoreRequest[] = [];
+      let callCount = 0;
+
+      const queueController = new VoidInputController({
+        doc: document,
+        lexicon,
+        idlePatchWindowMs: 5,
+        settings: {
+          defaultActive: true,
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          rescoreDelayMs: 5,
+        },
+        rescoreTransport: async (req) => {
+          callCount += 1;
+          recorded.push(req);
+          if (callCount === 1) {
+            firstCallResolveEntered();
+            await new Promise<void>((resolve) => {
+              releaseFirstCall = resolve;
+            });
+          }
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [],
+          };
+        },
+      });
+      controller = queueController;
+      await queueController.init();
+
+      area.focus();
+      area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      typeString(area, 'womf ');
+      await firstCallEntered;
+
+      // Clear queue (bumping epoch) while job 1 is still in-flight, then enqueue job 2 before job 1 settles
+      (queueController as unknown as { clearRescoreJobQueue: () => void }).clearRescoreJobQueue();
+      typeString(area, 'hfdo ');
+      await new Promise((r) => setTimeout(r, 25));
+
+      releaseFirstCall();
+      await waitFor(() => recorded.some((r) => r.segments.map((s) => s.raw).join('') === 'hfdo'));
+      expect(recorded.some((r) => r.segments.map((s) => s.raw).join('') === 'hfdo')).toBe(true);
+    });
+
+    it('buildChineseSpanCandidates does not merge segments across suppressedSpaceBefore: true', () => {
+      const decoder = new JointDecoder(lexicon);
+      const segs = decoder.decodeClause(
+        [
+          { kind: 'word', raw: 'ui' },
+          { kind: 'space', raw: ' ', suppressSpace: true },
+          { kind: 'word', raw: 'yihz' },
+        ],
+        {
+          spanPriors: [
+            {
+              start: 0,
+              end: 2,
+              raw: 'ui',
+              text: '是',
+              lang: 'zh',
+              confidence: 0.92,
+              pass2Verified: true,
+            },
+          ],
+        }
+      );
+
+      expect(segs.length).toBe(2);
+      expect(segs[0].text).toBe('是');
+      expect(segs[1].text).toBe('以后');
+      expect(segs[1].spaceBefore).toBe(false);
+      expect(segs[1].suppressedSpaceBefore).toBe(true);
+
+      const spans = decoder.buildChineseSpanCandidates(segs);
+      expect(spans.some((sp) => sp.startSegIndex <= 0 && sp.endSegIndex >= 1)).toBe(false);
+    });
+
+    it('applySettings switching aiBackend from openjev to heuristic clears rescoreJobQueue and lastBackendUsed', async () => {
+      const area = document.createElement('textarea');
+      document.body.appendChild(area);
+
+      let releaseSecondCall: () => void = () => {};
+      let secondCallResolveEntered: () => void = () => {};
+      const secondCallEntered = new Promise<void>((resolve) => {
+        secondCallResolveEntered = resolve;
+      });
+      let callCount = 0;
+
+      const queueController = new VoidInputController({
+        doc: document,
+        lexicon,
+        idlePatchWindowMs: 5,
+        settings: {
+          defaultActive: true,
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          rescoreDelayMs: 5,
+        },
+        rescoreTransport: async (req) => {
+          callCount += 1;
+          if (callCount === 2) {
+            secondCallResolveEntered();
+            await new Promise<void>((resolve) => {
+              releaseSecondCall = resolve;
+            });
+          }
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [],
+          };
+        },
+      });
+      controller = queueController;
+      await queueController.init();
+
+      area.focus();
+      area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      // Complete 1st call so lastBackendUsed becomes 'openjev'
+      typeString(area, 'womf ');
+      await waitFor(() => callCount >= 1);
+
+      // Hold 2nd call in-flight, then queue a 3rd job behind it
+      typeString(area, 'hfdo ');
+      await secondCallEntered;
+      typeString(area, 'yzhf ');
+      await new Promise((r) => setTimeout(r, 25));
+
+      const internal = queueController as unknown as {
+        rescoreJobQueue: unknown[];
+        lastBackendUsed?: string;
+      };
+      expect(internal.rescoreJobQueue.length).toBeGreaterThan(0);
+      expect(internal.lastBackendUsed).toBe('openjev');
+
+      queueController.applySettings({
+        ...DEFAULT_SETTINGS,
+        defaultActive: true,
+        aiBackend: 'heuristic',
+      });
+
+      expect(internal.rescoreJobQueue.length).toBe(0);
+      expect(internal.lastBackendUsed).toBeUndefined();
+
+      releaseSecondCall();
+    });
   });
 });

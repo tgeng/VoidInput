@@ -20,7 +20,7 @@ const MOVIE_CHAR_TOTAL = 46841097;
 const BOOK_WORD_TOTAL = 16560059569;
 const MOVIE_WORD_TOTAL = 33546516;
 
-const MAX_CHARS = 4000;
+const MAX_CHARS = 9000;
 const MAX_PHRASES = 42000;
 const MAX_ENGLISH = 62000;
 
@@ -64,6 +64,7 @@ function buildCharTable(
   movieCharFreq,
   pinyinFreq,
   dictEntries = [],
+  phrases = {},
   curatedPhrases = []
 ) {
   // Map single char -> Map<xiaoheCode, empiricalReadingWeight>
@@ -172,22 +173,47 @@ function buildCharTable(
     }
   }
 
-  // Ensure every unique CJK character appearing in CURATED_ZH_PHRASES is also
-  // represented in `chars` (even if ranked outside top MAX_CHARS, e.g. '筌' from '忘筌'),
-  // using a low fallback score strictly below existing top-4000 entries for that code.
-  const includedChars = new Set(topChars.map(([ch]) => ch));
-  const missingCuratedChars = new Set();
-  for (const [phrase] of curatedPhrases) {
-    for (const ch of phrase) {
-      if (/^[\u4e00-\u9fff]$/.test(ch) && simpChars.has(ch) && !includedChars.has(ch)) {
-        missingCuratedChars.add(ch);
+  // Guarantee that EVERY Simplified Chinese character appearing anywhere in `phrases`
+  // (plus CURATED_ZH_PHRASES) also exists in `chars` under its Xiaohe reading(s), using
+  // a clean low floor (capped at 3.0 and strictly below existing chars when possible) so
+  // it never disrupts top-1 frequent chars while remaining selectable in ReselectBar.
+  const phraseCharReadings = new Map();
+  const recordPhraseReading = (ch, code) => {
+    if (!/^[\u4e00-\u9fff]$/.test(ch) || !simpChars.has(ch)) return;
+    let set = phraseCharReadings.get(ch);
+    if (!set) {
+      set = new Set();
+      phraseCharReadings.set(ch, set);
+    }
+    if (code) set.add(code);
+  };
+  for (const [phraseCode, entries] of Object.entries(phrases)) {
+    for (const [word] of entries) {
+      if (phraseCode.length === word.length * 2) {
+        for (let i = 0; i < word.length; i++) {
+          recordPhraseReading(word[i], phraseCode.slice(i * 2, i * 2 + 2));
+        }
+      } else {
+        for (const ch of word) {
+          recordPhraseReading(ch, null);
+        }
       }
     }
   }
-  if (missingCuratedChars.size > 0) {
-    const dictReadings = new Map();
+  for (const [phrase] of curatedPhrases) {
+    for (const ch of phrase) {
+      recordPhraseReading(ch, null);
+    }
+  }
+
+  const charsMissingAnyEntry = new Set();
+  for (const ch of phraseCharReadings.keys()) {
+    charsMissingAnyEntry.add(ch);
+  }
+  const dictReadings = new Map();
+  if (charsMissingAnyEntry.size > 0) {
     for (const entry of dictEntries) {
-      if (!entry.simp || !missingCuratedChars.has(entry.simp)) continue;
+      if (!entry.simp || !charsMissingAnyEntry.has(entry.simp)) continue;
       const rawPy = entry.searchablePinyin || entry.pinyin;
       if (!rawPy) continue;
       const code = pinyinSyllableToXiaohe(normalizePinyinSyllable(rawPy));
@@ -199,26 +225,36 @@ function buildCharTable(
       }
       codes.add(code);
     }
-    for (const ch of missingCuratedChars) {
-      const codes = new Set(dictReadings.get(ch) || []);
+  }
+
+  const includedChars = new Set(topChars.map(([ch]) => ch));
+  for (const [ch, phraseCodes] of phraseCharReadings.entries()) {
+    const targetCodes = new Set(phraseCodes);
+    if (!includedChars.has(ch)) {
+      for (const c of dictReadings.get(ch) || []) targetCodes.add(c);
       const emp = pfMap.get(ch);
-      if (codes.size === 0 && emp && emp.size > 0) {
-        for (const c of emp.keys()) codes.add(c);
+      if (emp && emp.size > 0) {
+        for (const c of emp.keys()) targetCodes.add(c);
       }
-      if (codes.size === 0) {
+      if (targetCodes.size === 0) {
         const primary = pinyin(ch, { toneType: 'none', type: 'array', v: true })[0];
-        const primaryCode = primary ? pinyinSyllableToXiaohe(normalizePinyinSyllable(primary)) : null;
-        if (primaryCode) codes.add(primaryCode);
+        const primaryCode = primary
+          ? pinyinSyllableToXiaohe(normalizePinyinSyllable(primary))
+          : null;
+        if (primaryCode) targetCodes.add(primaryCode);
       }
-      for (const code of codes) {
-        const existingList = chars[code];
-        const lowestExistingScore =
-          existingList && existingList.length > 0
-            ? Math.min(...existingList.map(([, s]) => s))
-            : 5.0;
-        const fallbackScore = round2(Math.max(0.1, Math.min(lowestExistingScore - 0.5, 4.5)));
-        addEntry(code, ch, fallbackScore);
+    }
+    for (const code of targetCodes) {
+      const existingList = chars[code];
+      if (existingList && existingList.some(([existingCh]) => existingCh === ch)) {
+        continue;
       }
+      const lowestExistingScore =
+        existingList && existingList.length > 0
+          ? Math.min(...existingList.map(([, s]) => s))
+          : 3.5;
+      const fallbackScore = round2(Math.max(0.1, Math.min(lowestExistingScore - 0.5, 2.5)));
+      addEntry(code, ch, fallbackScore);
     }
   }
 
@@ -1469,15 +1505,16 @@ function main() {
   const subtlexEntries = require('subtlex-word-frequencies/index.json');
 
   const simpChars = buildSimplifiedCharSet(dictEntries);
+  const phrases = buildPhraseTable(simpChars, bookWordFrequencies, movieWordFrequencies);
   const chars = buildCharTable(
     simpChars,
     bookCharFreq,
     movieCharFreq,
     pinyinFreq,
     dictEntries,
+    phrases,
     CURATED_ZH_PHRASES
   );
-  const phrases = buildPhraseTable(simpChars, bookWordFrequencies, movieWordFrequencies);
   const english = buildEnglishTable(subtlexEntries, phrases);
 
   const lexicon = { chars, phrases, english };

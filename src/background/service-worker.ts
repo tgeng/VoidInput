@@ -11,6 +11,7 @@ export function clearInFlightRescores(): void {
     controller.abort();
   }
   inFlightByClauseKey.clear();
+  rescorer.cancelQueuedOpenJev(true);
 }
 
 const HANDLED_MESSAGE_TYPES = new Set<RuntimeMessage['type']>([
@@ -64,7 +65,11 @@ export async function handleRuntimeMessage(
         inFlightByClauseKey.set(clauseKey, controller);
       }
       try {
-        return await rescorer.rescore(message.payload, controller?.signal);
+        return await rescorer.rescore(
+          message.payload,
+          controller?.signal,
+          clauseKey ?? undefined
+        );
       } catch {
         if (controller?.signal.aborted) {
           return {

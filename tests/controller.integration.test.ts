@@ -1337,6 +1337,7 @@ describe('VoidInputController end-to-end integration', () => {
       doc: document,
       lexicon,
       idlePatchWindowMs: 10,
+      serializeOpenJevQueue: false,
       settings: {
         defaultActive: true,
         aiBackend: 'openjev',
@@ -4871,6 +4872,8 @@ describe('VoidInputController end-to-end integration', () => {
     const timeoutCombo = installAsyncCombobox('setTimeout0');
     try {
       timeoutCombo.reset();
+      // Start on a fresh animation frame so jsdom's 16ms rAF phase never beats setTimeout(0).
+      await new Promise((r) => requestAnimationFrame(() => r(undefined)));
       combo.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
       typeString(combo, 'lkwd');
       for (
@@ -8075,6 +8078,8 @@ describe('VoidInputController end-to-end integration', () => {
       fireKey(rich, 'Enter');
       typeString(rich, 'womf');
       fireKey(rich, 'Enter');
+      // Let commit Layer 2 rescore timers settle before intentionally creating an unreconciled DOM state below.
+      await new Promise((r) => setTimeout(r, 35));
       const trailingClause = controller
         .getTrackedClauses(rich)
         .find((c) => c.blockElement === pOnly && c.renderedText === '我们' && c.anchorOffset === 2)!;

@@ -5,6 +5,7 @@ import {
   CHINESE_PUNCTUATION_MAP,
   ZH_TO_ASCII_PUNCTUATION_MAP,
   countRightNonPunctChars,
+  getBilingualHomographForScheme,
   isBilingualHomographRaw,
   isSettledAiSegment,
 } from '../shared/constants';
@@ -97,6 +98,14 @@ export function cleanOptionsForSlot(
   const seen = new Set<string>();
   const rawLower = seg.raw.toLowerCase();
   const isHomograph = isBilingualHomographRaw(seg.raw, scheme);
+  const homo = isHomograph ? getBilingualHomographForScheme(seg.raw, scheme) : undefined;
+  const hasCjkOptions = seg.alternatives.some((a) => CJK_RE.test(a));
+  const hasUppercaseCanonicalHomograph = Boolean(
+    homo &&
+      homo.en === homo.en.toUpperCase() &&
+      homo.en !== rawLower &&
+      seg.alternatives.includes(homo.en)
+  );
   const deduped: string[] = [];
 
   const isExactTypedEnglish =
@@ -108,6 +117,19 @@ export function cleanOptionsForSlot(
     // Never let Layer 2 replace an exact typed English dictionary word with a different English word
     // (only keep the exact English word itself plus any CJK bilingual-homograph candidates).
     if (isExactTypedEnglish && !CJK_RE.test(alt) && alt.toLowerCase() !== rawLower) {
+      continue;
+    }
+    // Strip lowercase raw escape hatch for non-homograph Chinese slots AND for uppercase-acronym
+    // bilingual homographs (e.g. 'ui' alongside 'UI'/'是', 'ai' alongside 'AI'/'爱') so lowercase raw
+    // doesn't dilute probability mass against the canonical acronym and CJK choices.
+    if (
+      isHomograph &&
+      hasCjkOptions &&
+      hasUppercaseCanonicalHomograph &&
+      alt === seg.raw &&
+      alt === rawLower &&
+      alt !== seg.text
+    ) {
       continue;
     }
     // Skip raw Xiaohe manual escape hatch at tail of Chinese segments so OpenJev scores real words only
@@ -243,6 +265,7 @@ export function getOpenJevTargetSlots(
         ? countRightNonPunctChars(req.segments, i) > 0
         : hasTrailingRight);
     if (seg.lang === 'punct' && !seg.uncertain && !canRetryPunctWithRight) continue;
+    const isHomograph = isBilingualHomographRaw(seg.raw, scheme);
     const settledViaTrailing =
       !hasFollowingContentSeg &&
       tailChars >= 2 &&
@@ -250,14 +273,18 @@ export function getOpenJevTargetSlots(
       seg.aiPass2Verified === true &&
       (seg.aiConfidence ?? 0) >= 0.85 &&
       seg.aiHadRightContext === true &&
+      (!isHomograph ||
+        ((seg.aiRightContextLen ?? 0) >= 5 && (seg.aiConfidence ?? 0) >= 0.90)) &&
       (seg.aiRightContextLen ?? tailChars) >= 2 &&
       currentRightChars <= (seg.aiRightContextLen ?? currentRightChars);
-    if (settledViaTrailing || isSettledAiSegment(seg, i, req.segments.length, req.segments)) {
+    if (
+      settledViaTrailing ||
+      isSettledAiSegment(seg, i, req.segments.length, req.segments, scheme)
+    ) {
       continue;
     }
 
     const isUncertain = uncertainIds.has(seg.id);
-    const isHomograph = isBilingualHomographRaw(seg.raw, scheme);
     // In OpenJev mode, also evaluate unlocked Chinese segments that have real homophone choices
     // (avoiding pure-English tokens that are already exact dictionary words unless uncertain/homograph).
     const isBroadCandidate =
@@ -510,9 +537,21 @@ export function parseOpenJevResponse(
     const hasRightGrowth =
       currentRightChars > prevRightChars || (!seg.aiHadRightContext && currentRightChars > 0);
 
+    const scheme: ShuangpinSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
+    const isHomograph = isBilingualHomographRaw(seg.raw, scheme);
+    const chosenIsAscii = /^[\x00-\x7F]+$/.test(chosen);
+    const isCrossLangHomographFlip =
+      (seg.lang === 'en' && !chosenIsAscii) || (seg.lang === 'zh' && chosenIsAscii);
+    const bypassHomographHysteresis =
+      isHomograph &&
+      isCrossLangHomographFlip &&
+      (!seg.aiHadRightContext || prevRightChars < 5) &&
+      hasRightGrowth;
+
     // Oscillation hysteresis: once a slot was Pass-2 verified, require stronger evidence to flip
-    // when right-hand context has not grown since the prior Pass-2 decision.
-    if (seg.aiPass2Verified === true) {
+    // when right-hand context has not grown since the prior Pass-2 decision (never lock unanchored
+    // bilingual homographs against cross-language flips once right-hand context arrives).
+    if (seg.aiPass2Verified === true && !bypassHomographHysteresis) {
       const hysteresisMin = Math.max(minConfidence, AI_HYSTERESIS_MIN_CONFIDENCE);
       if (confidence === undefined) {
         if (seg.aiHadRightContext && !hasRightGrowth) continue;
@@ -543,9 +582,17 @@ export function parseOpenJevResponse(
       (segIndex < req.segments.length - 1 &&
         req.segments.slice(segIndex + 1).some((s) => s.lang !== 'raw' && s.text.trim().length > 0)) ||
       Boolean(req.trailingContext?.trim());
-    const effectiveMinConfidence = hasRightContext
-      ? minConfidence
-      : Math.max(minConfidence, 0.62);
+    const isConfidentDictPhraseReplacement =
+      seg.lang === 'zh' &&
+      !seg.uncertain &&
+      seg.isDictPhrase === true &&
+      [...seg.text].length >= 2 &&
+      !chosenIsAscii;
+    const effectiveMinConfidence = isConfidentDictPhraseReplacement
+      ? Math.max(minConfidence, 0.72)
+      : hasRightContext
+        ? minConfidence
+        : Math.max(minConfidence, 0.62);
 
     // Guard against unanchored drift on full-width sentence punctuation when preceding text is Chinese
     // and no right-hand text exists yet (while still allowing halfwidth recovery after pure-English reversions).
@@ -563,11 +610,25 @@ export function parseOpenJevResponse(
       if ((confidence ?? 0) < 0.90) continue;
     }
 
+    // Require strong posterior before prematurely flipping a Chinese bilingual homograph (e.g. "是")
+    // to its unspaced English acronym ("UI") when no right-hand context has arrived yet.
+    const isZhHomographToEnWithoutRight =
+      seg.lang === 'zh' &&
+      !hasRightContext &&
+      !seg.spaceBefore &&
+      isHomograph &&
+      /^[\x00-\x7F]+$/.test(chosen);
+    if (isZhHomographToEnWithoutRight) {
+      if ((confidence ?? 0) < 0.88) continue;
+    }
+
     // Confidence gating: accept if calibrated posterior >= effectiveMinConfidence, OR when choosing
     // among multiple options the winner beats current text by >= 2.5x (>= 0.40 with right context,
     // >= 0.50 without right context).
     const strongRelativeWin =
       !isFullwidthPunctToHalfwidthWithoutRight &&
+      !isZhHomographToEnWithoutRight &&
+      !isConfidentDictPhraseReplacement &&
       confidence !== undefined &&
       currentProb !== undefined &&
       currentProb > 0 &&
@@ -637,7 +698,13 @@ export function buildOpenJevSpanRequest(
   if (validSpans.length === 0) return null;
 
   const sentenceFull = joinSegmentsNatural(req.segments.map((s) => s.text));
-  const { state, left } = formatOpenJevState(req, sentenceFull);
+  const normTrailing = normalizeTrailingContext(req.trailingContext);
+  const sentenceWithTrailing = normTrailing
+    ? sentenceFull
+      ? `${sentenceFull}${normTrailing}`
+      : normTrailing.trimStart()
+    : sentenceFull;
+  const { state, left } = formatOpenJevState(req, sentenceWithTrailing);
 
   const questions: Record<string, OpenJevChoiceQuestion> = {};
   for (const sp of validSpans) {
@@ -645,7 +712,13 @@ export function buildOpenJevSpanRequest(
     const rightSegTexts = req.segments.slice(sp.endSegIndex + 1).map((s) => s.text);
     const clausePrefix = joinSegmentsNatural(leftSegTexts);
     const fullPrefix = left ? joinSegmentsNatural([left, clausePrefix]) : clausePrefix;
-    const suffix = joinSegmentsNatural(rightSegTexts);
+    const rawSuffix = joinSegmentsNatural(rightSegTexts);
+    const suffix =
+      rightSegTexts.length > 0
+        ? normTrailing
+          ? `${rawSuffix}${normTrailing}`
+          : rawSuffix
+        : normTrailing.trimStart();
 
     const prefixHasAsciiTail =
       fullPrefix.length > 0 && ASCII_WORD_RE.test(fullPrefix[fullPrefix.length - 1]);
@@ -684,31 +757,46 @@ export function buildOpenJevSpanRequest(
  */
 function breaksVerifiedDictPhraseIntoNonDict(
   curSegs: SpanSegmentBreakdownItem[] | undefined,
-  newSegs: SpanSegmentBreakdownItem[] | undefined
-): boolean {
-  if (!curSegs || !newSegs || curSegs.length === 0 || newSegs.length === 0) return false;
-  const newVerifiedRanges = new Set<string>();
+  newSegs: SpanSegmentBreakdownItem[] | undefined,
+  sourceSegments?: RescoreSegmentInput[]
+): { broken: boolean; allBrokenUncertain: boolean } {
+  if (!curSegs || !newSegs || curSegs.length === 0 || newSegs.length === 0) {
+    return { broken: false, allBrokenUncertain: false };
+  }
+  const newVerifiedSpans: Array<{ start: number; end: number }> = [];
   let nOff = 0;
   for (const ns of newSegs) {
     const nLen = [...ns.text].length;
     if (ns.isDictPhrase && nLen >= 2) {
-      newVerifiedRanges.add(`${nOff}:${nOff + nLen}`);
+      newVerifiedSpans.push({ start: nOff, end: nOff + nLen });
     }
     nOff += nLen;
   }
+  const sourceMatchesCur =
+    Array.isArray(sourceSegments) && sourceSegments.length === curSegs.length;
+  let broken = false;
+  let allBrokenUncertain = sourceMatchesCur;
   let cOff = 0;
-  for (const cs of curSegs) {
+  for (let i = 0; i < curSegs.length; i++) {
+    const cs = curSegs[i];
     const cLen = [...cs.text].length;
     if (cs.isDictPhrase && cLen >= 2) {
-      const rangeKey = `${cOff}:${cOff + cLen}`;
-      const newTextSlice = newSegs.map((s) => s.text).join('').slice(cOff, cOff + cLen);
-      if (newTextSlice !== cs.text && !newVerifiedRanges.has(rangeKey)) {
-        return true;
+      const cStart = cOff;
+      const cEnd = cOff + cLen;
+      const newTextSlice = newSegs.map((s) => s.text).join('').slice(cStart, cEnd);
+      const hasOverlappingNewDict = newVerifiedSpans.some(
+        (nv) => nv.start < cEnd && nv.end > cStart
+      );
+      if (newTextSlice !== cs.text && !hasOverlappingNewDict) {
+        broken = true;
+        if (!sourceMatchesCur || !sourceSegments![i]?.uncertain) {
+          allBrokenUncertain = false;
+        }
       }
     }
     cOff += cLen;
   }
-  return false;
+  return { broken, allBrokenUncertain: broken && allBrokenUncertain };
 }
 
 export function parseOpenJevSpanResponse(
@@ -782,21 +870,48 @@ export function parseOpenJevSpanResponse(
     if (anyLocked) continue;
 
     const hasRightContext =
-      sp.endSegIndex < req.segments.length - 1 &&
-      req.segments.slice(sp.endSegIndex + 1).some((s) => s.lang !== 'raw' && s.text.trim().length > 0);
-    const breaksDictPhrase =
+      (sp.endSegIndex < req.segments.length - 1 &&
+        req.segments.slice(sp.endSegIndex + 1).some((s) => s.lang !== 'raw' && s.text.trim().length > 0)) ||
+      Boolean(req.trailingContext?.trim());
+    const scheme: ShuangpinSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
+    let allSpanSegsVerified = false;
+    for (let k = sp.startSegIndex; k <= sp.endSegIndex; k++) {
+      const spanSeg = req.segments[k];
+      if (spanSeg?.aiPass2Verified && (spanSeg.aiConfidence ?? 0) >= 0.85) {
+        allSpanSegsVerified = true;
+      } else {
+        allSpanSegsVerified = false;
+        break;
+      }
+    }
+    const isSingleVerifiedDictReplacement =
+      allSpanSegsVerified &&
       !sp.isOneDropSpan &&
-      breaksVerifiedDictPhraseIntoNonDict(
-        sp.alternativeSegments?.[sp.currentText],
-        sp.alternativeSegments?.[chosen]
+      req.segments.slice(sp.startSegIndex, sp.endSegIndex + 1).some(
+        (s) => s.lang === 'zh' && isBilingualHomographRaw(s.raw, scheme)
       );
+    const brokenCheck = !sp.isOneDropSpan
+      ? breaksVerifiedDictPhraseIntoNonDict(
+          sp.alternativeSegments?.[sp.currentText],
+          sp.alternativeSegments?.[chosen],
+          req.segments.slice(sp.startSegIndex, sp.endSegIndex + 1)
+        )
+      : { broken: false, allBrokenUncertain: false };
+    const breaksDictPhrase = brokenCheck.broken;
+    const hasUncertainInsideMultiSegSpan =
+      breaksDictPhrase && sp.startSegIndex < sp.endSegIndex && brokenCheck.allBrokenUncertain;
     const effectiveMinConfidence = breaksDictPhrase
-      ? Math.max(minConfidence, 0.80)
-      : hasRightContext
-        ? minConfidence
-        : Math.max(minConfidence, 0.62);
+      ? hasUncertainInsideMultiSegSpan
+        ? Math.max(minConfidence, 0.68)
+        : Math.max(minConfidence, 0.80)
+      : isSingleVerifiedDictReplacement
+        ? Math.max(minConfidence, 0.72)
+        : hasRightContext
+          ? minConfidence
+          : Math.max(minConfidence, 0.62);
     const strongRelativeWin =
       !breaksDictPhrase &&
+      !isSingleVerifiedDictReplacement &&
       confidence !== undefined &&
       currentProb !== undefined &&
       currentProb > 0 &&

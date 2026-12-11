@@ -33,6 +33,8 @@ export interface ClauseToken {
   /** Optional Layer 1 punctuation classification persisted on punct tokens */
   punctUseZh?: boolean;
   punctUncertain?: boolean;
+  /** Suppress explicit Space effect when an EN homograph flips back to ZH */
+  suppressSpace?: boolean;
 }
 
 export interface SemicolonRoutingContext {
@@ -304,6 +306,12 @@ interface TokenHypothesis {
   prePriorStrongEn?: boolean;
   /** Pre-prior totalScore before a prior synthetically boosts totalScore */
   prePriorTotalScore?: number;
+  /** True when hypothesis is a non-dictionary raw ASCII/Xiaohe fallback */
+  isRawFallback?: boolean;
+  /** Applied longRawPenalty (negative delta) to prevent double penalization */
+  longRawPenaltyApplied?: number;
+  /** True when the English hypothesis is an unverified live-prefix guess (not an exact/hotword/learned word) */
+  isLivePrefix?: boolean;
 }
 
 interface WordItem {
@@ -311,6 +319,7 @@ interface WordItem {
   raw: string;
   lower: string;
   spaceBefore: boolean;
+  suppressedSpaceBefore?: boolean;
   isTrailing: boolean;
   streamStart: number;
   streamEnd: number;
@@ -1644,6 +1653,20 @@ export class JointDecoder {
               const compAltScore = top1CompText === cand.text ? top2CompScore : top1CompScore;
               if (compAltScore > secondEdgeScore) {
                 secondEdgeScore = compAltScore;
+              }
+              // Low-frequency 2-char phrases whose constituent single chars are both high-frequency
+              // (e.g. 革新 6.77 vs 个+新, 现象 9.37 vs 先+想, 在座 6.58 vs 再+做) stay uncertain for Layer 2.
+              if (
+                !cand.fromScrapedHotword &&
+                cand.score < 10.0 &&
+                (compC1s[0]?.score ?? 0) >= 12.0 &&
+                (compC2s[0]?.score ?? 0) >= 12.0 &&
+                this.userLexicon.getUnigramBoost(phraseCode, cand.text) <= 0
+              ) {
+                secondEdgeScore = Math.max(
+                  secondEdgeScore,
+                  edgeScore - (MARGIN_UNCERTAIN_THRESHOLD - 0.1)
+                );
               }
             }
             insertBeam(targetPos, {
@@ -3110,7 +3133,7 @@ export class JointDecoder {
       return {
         lang: 'en',
         totalScore: score,
-        ...(isKnownDotSuffix ? { strongEn: true } : {}),
+        ...(isKnownDotSuffix ? { strongEn: true } : { isLivePrefix: true }),
         segments: [
           {
             raw,
@@ -3311,6 +3334,8 @@ export class JointDecoder {
       return {
         lang: 'en',
         totalScore: score,
+        isRawFallback: true,
+        ...(longRawPenalty !== 0 ? { longRawPenaltyApplied: longRawPenalty } : {}),
         segments: [
           {
             raw,
@@ -3335,6 +3360,8 @@ export class JointDecoder {
       return {
         lang: 'en',
         totalScore: score,
+        isRawFallback: true,
+        ...(longRawPenalty !== 0 ? { longRawPenaltyApplied: longRawPenalty } : {}),
         segments: [
           {
             raw,
@@ -3357,6 +3384,7 @@ export class JointDecoder {
       return {
         lang: 'en',
         totalScore: score,
+        isRawFallback: true,
         segments: [
           {
             raw,
@@ -3556,6 +3584,25 @@ export class JointDecoder {
               ? phraseCands[1].score - PHRASE_BASELINE + bonus
               : edgeScore - 8.0;
           const alts = phraseCands.slice(0, 12).map((c) => c.text);
+          if (edgeLen === 4) {
+            for (const pair of this.getCompositional2CharCandidates(sub, new Set(alts), 8)) {
+              alts.push(pair);
+            }
+            if (
+              !phraseCands[0].fromScrapedHotword &&
+              phraseCands[0].score < 10.0 &&
+              this.userLexicon.getUnigramBoost(sub, phraseCands[0].text) <= 0
+            ) {
+              const c1Top = this.getZhCharCandidates(sub.slice(0, 2))[0]?.score ?? 0;
+              const c2Top = this.getZhCharCandidates(sub.slice(2, 4))[0]?.score ?? 0;
+              if (c1Top >= 12.0 && c2Top >= 12.0) {
+                secondEdgeScore = Math.max(
+                  secondEdgeScore,
+                  edgeScore - (MARGIN_UNCERTAIN_THRESHOLD - 0.1)
+                );
+              }
+            }
+          }
           if (phraseCands[0].fromScrapedHotword || phraseCands.some((c) => c.fromScrapedHotword)) {
             if (phraseCands[0].fromScrapedHotword) {
               secondEdgeScore = Math.max(secondEdgeScore, edgeScore - 0.4);
@@ -3626,6 +3673,17 @@ export class JointDecoder {
           );
           const baseFreq = exact ? exact.baseFreq : 16.0;
           const isHotword = Boolean(exact?.isHotword) && !suppressScraped2Letter;
+          const alignsRightToXiaoheOrEnd =
+            pos + edgeLen === len ||
+            (pos + edgeLen + 2 <= len &&
+              this.adapter.isCodeString(lower.slice(pos + edgeLen, pos + edgeLen + 2)) &&
+              !this.adapter.hasIllegalPair(lower.slice(pos + edgeLen, pos + edgeLen + 2)));
+          const lowFreq3LetterEn =
+            edgeLen === 3 &&
+            exact !== null &&
+            baseFreq >= 1.5 &&
+            (!isTrailing || pos + edgeLen < len) &&
+            alignsRightToXiaoheOrEnd;
           const isStrongEn =
             (isHotword && (hasUpper || illegalXiaohe || edgeLen >= 4)) ||
             (learnedEn !== null && (hasUpper || illegalXiaohe || edgeLen >= 4)) ||
@@ -3634,6 +3692,7 @@ export class JointDecoder {
             (edgeLen >= 5 && baseFreq >= 5.0) ||
             (edgeLen === 4 && baseFreq >= 7.5) ||
             (edgeLen === 3 && baseFreq >= 5.5) ||
+            lowFreq3LetterEn ||
             (!suppressScraped2Letter && SHORT_EN_ACRONYMS.has(sub));
           if (!isStrongEn) continue;
 
@@ -3643,10 +3702,18 @@ export class JointDecoder {
           const zhTopFreq = suppressScraped2Letter
             ? this.getLexiconChars(sub)?.[0]?.[1] ?? 0
             : 0;
+          const useLowFreq3BaseScore =
+            edgeLen === 3 &&
+            baseFreq < 5.5 &&
+            !hasUpper &&
+            !illegalXiaohe &&
+            !(isHotword && exact?.isCustomHotword);
           const effectiveFreq = exact
             ? suppressScraped2Letter
               ? Math.min(exact.baseFreq > 0 ? exact.baseFreq : zhTopFreq - 2.0, zhTopFreq - 1.5)
-              : exact.freq
+              : useLowFreq3BaseScore
+                ? baseFreq
+                : exact.freq
             : 16.0 + this.userLexicon.getUnigramBoost(sub, learnedEn!.text);
           const edgeScore = effectiveFreq - EN_BASELINE + illegalBonus + lengthBonus + capBonus;
           const { displayText, extraAlts, secondScore } =
@@ -3829,7 +3896,13 @@ export class JointDecoder {
       if (p.end < word.raw.length) {
         const suffix = word.lower.slice(p.end);
         const grownSlice = word.lower.slice(p.start);
-        if (p.lang === 'zh') {
+        const isEvictableLowerEnHomograph =
+          p.lang === 'en' &&
+          !p.userLocked &&
+          !p.hadRightContext &&
+          p.raw === p.raw.toLowerCase() &&
+          isBilingualHomographRaw(p.raw, this.pinyinScheme);
+        if (p.lang === 'zh' || isEvictableLowerEnHomograph) {
           const ovLen = p.end - p.start;
           let matchedLexPhrase = false;
           for (
@@ -4128,6 +4201,38 @@ export class JointDecoder {
       if (mixedHyp) {
         hypotheses.push(mixedHyp);
       }
+
+      if (
+        enHyp?.isRawFallback &&
+        !word.isTrailing &&
+        lower.length % 2 === 1 &&
+        this.adapter.hasIllegalPair(lower) &&
+        !preferEnglish &&
+        !preferEnglishAfterSpace &&
+        !/[A-Z]/.test(raw) &&
+        !this.isCompoundEnglishWord(lower) &&
+        !this.isMorphologicalEnglishWord(lower)
+      ) {
+        const mixedHasDictPhrase = Boolean(
+          mixedHyp?.segments.some(
+            (s) =>
+              s.lang === 'zh' &&
+              [...s.text].length >= 2 &&
+              this.getVerifiedDictPhraseInfo(s.raw.toLowerCase(), s.text).isDictPhrase === true
+          )
+        );
+        if (lower.length >= 11 || mixedHasDictPhrase) {
+          const longRawPenalty = (lower.length - 5) * -4.0;
+          const alreadyApplied = enHyp.longRawPenaltyApplied ?? 0;
+          const delta = longRawPenalty - alreadyApplied;
+          if (delta < 0) {
+            enHyp.totalScore += delta;
+            enHyp.segments[0].score += delta;
+            enHyp.segments[0].secondScore = enHyp.segments[0].score - 5.0;
+            enHyp.longRawPenaltyApplied = longRawPenalty;
+          }
+        }
+      }
     }
 
     if (hasSubwordPriors && hypotheses.length > 1) {
@@ -4199,6 +4304,16 @@ export class JointDecoder {
           typeof curHyp !== 'string' &&
           (usePrePrior ? (curHyp.prePriorStrongEn ?? curHyp.strongEn) : curHyp.strongEn);
         const bothStrongEn = Boolean(prevStrong && curStrong);
+        if (
+          spaceBefore &&
+          typeof curHyp !== 'string' &&
+          curHyp.isLivePrefix &&
+          !curStrong &&
+          curHyp.segments.length === 1 &&
+          curHyp.segments[0].raw.length <= 2
+        ) {
+          return 0;
+        }
         if (spaceBefore && allStrongEnSpaced && bothStrongEn) {
           return EN_SPACE_SAME_LANG_BONUS;
         }
@@ -4211,6 +4326,18 @@ export class JointDecoder {
         return allStrongEnSpaced ? ZH_SPACE_SAME_LANG_PENALTY : 0;
       }
       return ZH_SAME_LANG_BONUS;
+    }
+    if (
+      spaceBefore &&
+      prevLang === 'en' &&
+      curLang === 'zh' &&
+      !allStrongEnSpaced &&
+      typeof curHyp !== 'string' &&
+      curHyp.segments.length === 1 &&
+      curHyp.segments[0].raw.length === 2 &&
+      !curHyp.segments[0].isOneDrop
+    ) {
+      return 0;
     }
     return SWITCH_LANG_PENALTY;
   }
@@ -4260,6 +4387,7 @@ export class JointDecoder {
     const wordItems: WordItem[] = [];
     const punctItems: PunctItem[] = [];
     let pendingSpace = false;
+    let pendingSuppressedSpace = false;
     let streamOffset = 0;
 
     // Identify index of final token to detect live trailing typing
@@ -4272,7 +4400,12 @@ export class JointDecoder {
       const tokEnd = tokStart + tok.raw.length;
       streamOffset = tokEnd;
       if (tok.kind === 'space') {
-        pendingSpace = true;
+        if (tok.suppressSpace) {
+          pendingSuppressedSpace = true;
+        } else {
+          pendingSpace = true;
+          pendingSuppressedSpace = false;
+        }
       } else if (tok.kind === 'word') {
         const GLUE_PUNCT = new Set(['-', '_', '/', ':']);
         const prevTok = i > 0 ? tokens[i - 1] : null;
@@ -4288,12 +4421,14 @@ export class JointDecoder {
           raw: tok.raw,
           lower: tok.raw.toLowerCase(),
           spaceBefore: pendingSpace,
+          ...(pendingSuppressedSpace ? { suppressedSpaceBefore: true } : {}),
           isTrailing: !options.finalizeTrailing && i === lastTokenIndex,
           streamStart: tokStart,
           streamEnd: tokEnd,
           suppressScrapedRecase: (gluedToPunct || ((preferEnglish || Boolean(options.preferAsciiDotSuffix)) && i === 0)) && tok.raw === tok.raw.toLowerCase(),
         });
         pendingSpace = false;
+        pendingSuppressedSpace = false;
       } else if (tok.kind === 'punct') {
         punctItems.push({
           tokenIndex: i,
@@ -4305,6 +4440,7 @@ export class JointDecoder {
           punctUncertain: tok.punctUncertain,
         });
         pendingSpace = false;
+        pendingSuppressedSpace = false;
       }
     }
 
@@ -4618,6 +4754,10 @@ export class JointDecoder {
           const isOneDropSeg = Boolean(seg.isOneDrop || prior?.isOneDrop);
           const resolvedCanonicalRaw = seg.canonicalRaw ?? prior?.canonicalRaw;
           const intraMargin = seg.score - seg.secondScore;
+          const lostValidMixedToRaw =
+            Boolean(chosen.isRawFallback) &&
+            !chosen.strongEn &&
+            allHyps.some((h) => h !== chosen && h.segments.some((s) => s.lang === 'zh'));
           const isUncertain = prior
             ? prior.uncertain !== undefined
               ? prior.uncertain && finalAlts.length > 1
@@ -4625,7 +4765,7 @@ export class JointDecoder {
                   prior.pass2Verified &&
                   (prior.confidence ?? 0) >= AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD
                 )
-            : isOneDropSeg
+            : isOneDropSeg || lostValidMixedToRaw
               ? true
               : (isExplicitUpperEn || isExplicitPostSpaceEn) && chosen.strongEn
                 ? false
@@ -4647,6 +4787,9 @@ export class JointDecoder {
             uncertain: isUncertain,
             userLocked: false,
             spaceBefore: seg.spaceBefore,
+            ...(sIdx === 0 && wordItems[wPtr].suppressedSpaceBefore
+              ? { suppressedSpaceBefore: true }
+              : {}),
             ...dictInfo,
             ...(isOneDropSeg ? { isOneDrop: true } : {}),
             ...(resolvedCanonicalRaw ? { canonicalRaw: resolvedCanonicalRaw } : {}),
@@ -6544,14 +6687,38 @@ export class JointDecoder {
     segments: DecodedSegment[],
     maxSpans = 8
   ): RescoreSpanCandidate[] {
+    const isUnanchoredEnHomograph = (
+      seg: DecodedSegment | undefined,
+      segIdx: number
+    ): boolean => {
+      if (!seg || seg.lang !== 'en' || seg.userLocked || seg.isOneDrop) return false;
+      if (seg.pinnedChars && Object.keys(seg.pinnedChars).length > 0) return false;
+      if (seg.aiHadRightContext === true) return false;
+      if (seg.raw !== seg.raw.toLowerCase()) return false;
+      if (!isBilingualHomographRaw(seg.raw, this.pinyinScheme)) return false;
+      const rl = seg.raw.toLowerCase();
+      if (!this.adapter.isCodeString(rl) || rl.length !== 2 || this.adapter.hasIllegalPair(rl)) {
+        return false;
+      }
+      const prev = segIdx > 0 ? segments[segIdx - 1] : undefined;
+      const next = segIdx + 1 < segments.length ? segments[segIdx + 1] : undefined;
+      return Boolean(
+        (prev && prev.lang === 'zh' && !seg.spaceBefore) ||
+          (next && next.lang === 'zh' && !next.spaceBefore)
+      );
+    };
+
+    const segCharCount = (seg: DecodedSegment): number =>
+      seg.lang === 'zh' ? [...seg.text].length : Math.floor(seg.raw.length / 2);
+
     const firstUnverifiedIdx = segments.findIndex(
-      (s) => !s.userLocked && s.lang === 'zh' && !s.aiPass2Verified
+      (s, idx) => !s.userLocked && (s.lang === 'zh' || isUnanchoredEnHomograph(s, idx)) && !s.aiPass2Verified
     );
     const firstNonSettledIdx = segments.findIndex(
       (s, idx) =>
         !s.userLocked &&
-        s.lang === 'zh' &&
-        !isSettledAiSegment(s, idx, segments.length, segments)
+        (s.lang === 'zh' || isUnanchoredEnHomograph(s, idx)) &&
+        !isSettledAiSegment(s, idx, segments.length, segments, this.pinyinScheme)
     );
     const tailAnchorIdx = firstUnverifiedIdx !== -1 ? firstUnverifiedIdx : firstNonSettledIdx;
     if (tailAnchorIdx === -1) return [];
@@ -6563,10 +6730,14 @@ export class JointDecoder {
       firstUnverifiedIdx !== -1 ? Math.max(0, firstUnverifiedIdx - 2) : tailAnchorIdx;
 
     const isEligibleZh = (seg: DecodedSegment | undefined, segIdx: number): boolean => {
-      if (!seg || seg.lang !== 'zh' || seg.userLocked || seg.isOneDrop) return false;
+      if (!seg || seg.userLocked || seg.isOneDrop) return false;
+      if (seg.lang === 'en') {
+        return isUnanchoredEnHomograph(seg, segIdx);
+      }
+      if (seg.lang !== 'zh') return false;
       if (seg.pinnedChars && Object.keys(seg.pinnedChars).length > 0) return false;
       if (
-        isSettledAiSegment(seg, segIdx, segments.length, segments) &&
+        isSettledAiSegment(seg, segIdx, segments.length, segments, this.pinyinScheme) &&
         segIdx < minSettledBoundaryIdx
       ) {
         return false;
@@ -6608,12 +6779,12 @@ export class JointDecoder {
           s.lang !== 'zh' ||
           s.userLocked ||
           (s.pinnedChars && Object.keys(s.pinnedChars).length > 0) ||
-          (k > startIdx && s.spaceBefore)
+          (k > startIdx && (s.spaceBefore || s.suppressedSpaceBefore))
         ) {
           blocked = true;
           break;
         }
-        if (!isSettledAiSegment(s, k, segments.length, segments)) {
+        if (!isSettledAiSegment(s, k, segments.length, segments, this.pinyinScheme)) {
           allSettled = false;
         }
         const curRightLen = countRightNonPunctChars(segments, k);
@@ -6712,6 +6883,8 @@ export class JointDecoder {
     const emitWindow = (startIdx: number, endIdx: number): void => {
       let combinedRaw = '';
       let currentText = '';
+      let charLen = 0;
+      let hasZhSeg = false;
       let hasUncertain = false;
       let hasNonSettled = false;
       let hasNeedSpanEval = false;
@@ -6719,8 +6892,10 @@ export class JointDecoder {
         const seg = segments[k];
         combinedRaw += seg.raw;
         currentText += seg.text;
+        charLen += segCharCount(seg);
+        if (seg.lang === 'zh') hasZhSeg = true;
         if (seg.uncertain) hasUncertain = true;
-        if (!isSettledAiSegment(seg, k, segments.length, segments)) {
+        if (!isSettledAiSegment(seg, k, segments.length, segments, this.pinyinScheme)) {
           hasNonSettled = true;
         }
         const curRightLen = countRightNonPunctChars(segments, k);
@@ -6732,11 +6907,19 @@ export class JointDecoder {
           hasNeedSpanEval = true;
         }
       }
-      if (!hasNonSettled || !hasNeedSpanEval) return;
-      const charLen = [...currentText].length;
+      if (!hasZhSeg || !hasNonSettled || !hasNeedSpanEval) return;
       if (charLen < 2 || charLen > 7) return;
-      // Skip single 1-char segment (handled directly by per-slot scoring)
-      if (startIdx === endIdx && charLen < 2) return;
+      // Skip single 1-char segments (per-slot scoring) AND 2-char verified low-ambiguity
+      // dict phrases (Pass 2 handles their homophone disambiguation once neighboring prefix repairs).
+      if (
+        startIdx === endIdx &&
+        (charLen < 2 ||
+          (charLen <= 2 &&
+            segments[startIdx].isDictPhrase === true &&
+            !segments[startIdx].uncertain))
+      ) {
+        return;
+      }
 
       const { alternatives, alternativeSegments } = this.generateDiverseNBestChinese(
         combinedRaw,
@@ -6772,6 +6955,7 @@ export class JointDecoder {
       while (
         j + 1 < segments.length &&
         !segments[j + 1].spaceBefore &&
+        !segments[j + 1].suppressedSpaceBefore &&
         isEligibleCleanZh(segments[j + 1], j + 1)
       ) {
         j++;
@@ -6788,21 +6972,21 @@ export class JointDecoder {
         winHasNonSettled = false;
         for (let w = fromIdx; w <= toIdx; w++) {
           if (segments[w].uncertain) winHasUncertain = true;
-          if (!isSettledAiSegment(segments[w], w, segments.length, segments)) {
+          if (!isSettledAiSegment(segments[w], w, segments.length, segments, this.pinyinScheme)) {
             winHasNonSettled = true;
           }
         }
       };
 
       for (let k = i; k <= j; k++) {
-        const segChars = [...segments[k].text].length;
+        const segChars = segCharCount(segments[k]);
         const segUnc = Boolean(segments[k].uncertain);
-        const segNonSettled = !isSettledAiSegment(segments[k], k, segments.length, segments);
+        const segNonSettled = !isSettledAiSegment(segments[k], k, segments.length, segments, this.pinyinScheme);
         let remainingFromK = 0;
         let remainingToAnchor = 0;
         let hitAnchor = false;
         for (let r = k; r <= j; r++) {
-          const rLen = [...segments[r].text].length;
+          const rLen = segCharCount(segments[r]);
           remainingFromK += rLen;
           if (!hitAnchor) {
             remainingToAnchor += rLen;
@@ -6819,9 +7003,9 @@ export class JointDecoder {
           !winHasNonSettled &&
           winStart < k - 1 &&
           winChars + remainingToAnchor > 6 &&
-          isSettledAiSegment(segments[winStart], winStart, segments.length, segments)
+          isSettledAiSegment(segments[winStart], winStart, segments.length, segments, this.pinyinScheme)
         ) {
-          winChars -= [...segments[winStart].text].length;
+          winChars -= segCharCount(segments[winStart]);
           winStart++;
           recomputeWinFlags(winStart, k - 1);
         }
@@ -6851,9 +7035,9 @@ export class JointDecoder {
           winChars > 0 &&
           winChars + segChars > maxWinChars &&
           winStart < k &&
-          isSettledAiSegment(segments[winStart], winStart, segments.length, segments)
+          isSettledAiSegment(segments[winStart], winStart, segments.length, segments, this.pinyinScheme)
         ) {
-          winChars -= [...segments[winStart].text].length;
+          winChars -= segCharCount(segments[winStart]);
           winStart++;
           recomputeWinFlags(winStart, k - 1);
         }

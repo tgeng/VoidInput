@@ -149,16 +149,16 @@ const BILINGUAL_RULES: Record<string, BilingualRule> = {
   ui: {
     enWord: 'UI',
     enLeft:
-      /(?:画|改|调|做|写|看|重构|优化|设计|前端|页面|新|旧|这个|那个|整体|一套|的|the|new|app|web|mobile|react|vue|figma|css)\s*$/i,
+      /(?:画|改|调|重构|优化|设计|前端|页面|整体|一套|the|new|app|web|mobile|react|vue|figma|css)\s*$/i,
     enRight:
       /^(?:界面|组件|设计|交互|布局|样式|风格|效果|稿|图|库|框架|渲染|测试|展示|层|很|太|真|好|丑|卡|component|design|layer|test|state)/i,
     enAny:
       /(?:界面|前端|组件|布局|样式|交互|按钮|弹窗|主题|切图|设计稿|figma|css|dom|react|vue|tailwind|shadcn|antd|ux|gui)/i,
     zhMap: {
       是: {
-        left: /(?:这|那|它|他|她|我|你|我们|你们|他们|问题|答案|结果|原因|意思|目标|重点|关键|区别|特点|优点|缺点|目前|现在|应该|可能|肯定|确实|主要|其实|大概|应该|就|也|都|还|不|真|总|才|要|因为|所以|如果|虽然|但是)\s*$/,
+        left: /(?:这|那|它|他|她|我|你|我们|你们|他们|问题|答案|结果|原因|意思|目标|重点|关键|区别|特点|优点|缺点|目前|现在|应该|可能|肯定|确实|主要|其实|大概|就|也|都|还|不|真|总|才|要|因为|所以|如果|虽然|但是|换成|原本|本来)\s*$/,
         right:
-          /^(?:错的|对的|真的|假的|这样|那样|因为|为了|由于|什么|怎么|谁|哪|一个|一种|一回事|不是|否|可以|需要|由|在|从|把|被|给|让|指|用来|很|非常|挺|太|最)/,
+          /^(?:错的|对的|真的|假的|这样|那样|因为|为了|由于|什么|怎么|谁|哪|一个|一种|一回事|不是|否|可以|需要|由|在|从|把|被|给|让|指|用来|很|非常|挺|太|最|以后|之后|之前|的话)/,
         baseBias: 0.6,
       },
       事: {
@@ -763,7 +763,14 @@ function isRawEscapeHatch(
 ): boolean {
   if (seg.lang !== 'zh') return false;
   const rawLower = seg.raw.toLowerCase();
-  if (isBilingualHomographRaw(seg.raw, scheme)) return false;
+  const homo = isBilingualHomographRaw(seg.raw, scheme)
+    ? getBilingualHomographForScheme(seg.raw, scheme)
+    : undefined;
+  if (homo) {
+    const isUppercaseAcronym = homo.en === homo.en.toUpperCase() && homo.en !== rawLower;
+    if (!isUppercaseAcronym) return false;
+    return cand === seg.raw && cand === rawLower && (seg.alternatives.includes(homo.en) || candIndex === totalAlts - 1);
+  }
   return cand === seg.raw && cand === rawLower && candIndex === totalAlts - 1;
 }
 
@@ -817,8 +824,14 @@ function scoreBilingualCandidate(
       if (rule.enLeft?.test(ctx.leftJoined)) score += 3.2;
       if (rule.enRight?.test(ctx.rightJoined)) score += 3.2;
       if (rule.enAny?.test(combinedNeighbors)) score += 2.2;
-      if (ctx.leftHasEnglish) score += 1.2;
-      if (ctx.rightHasEnglish) score += 1.2;
+      const gluedUnspacedAfterCjk =
+        seg.lang === 'zh' &&
+        !seg.spaceBefore &&
+        CHINESE_RE.test(ctx.immediateLeft.slice(-1));
+      if (!gluedUnspacedAfterCjk || rule.enLeft?.test(ctx.leftJoined) || rule.enRight?.test(ctx.rightJoined) || rule.enAny?.test(combinedNeighbors)) {
+        if (ctx.leftHasEnglish) score += 1.2;
+        if (ctx.rightHasEnglish) score += 1.2;
+      }
       if (isTechDomain) score += 0.45;
       if (hasTechSummary && summaryContainsEnglishWord(ctx.pageSummaryLower, rule.enWord.toLowerCase())) {
         score += 0.9;

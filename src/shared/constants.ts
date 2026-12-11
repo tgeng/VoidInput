@@ -139,6 +139,7 @@ export const AI_HYSTERESIS_MIN_CONFIDENCE = 0.65;
 export const AI_HYSTERESIS_MARGIN = 0.12;
 
 export interface AiSettledCheckableSegment {
+  raw?: string;
   userLocked: boolean;
   uncertain?: boolean;
   aiPass2Verified?: boolean;
@@ -174,7 +175,8 @@ export function isSettledAiSegment(
   seg: AiSettledCheckableSegment,
   segIndex: number,
   totalSegments: number,
-  segments?: ReadonlyArray<{ lang: SegmentLang; text: string }>
+  segments?: ReadonlyArray<{ lang: SegmentLang; text: string }>,
+  scheme: ShuangpinSchemeId = 'xiaohe'
 ): boolean {
   if (seg.userLocked) return false;
   if (seg.aiPass2Verified !== true) return false;
@@ -182,8 +184,10 @@ export function isSettledAiSegment(
   if (seg.aiHadRightContext !== true) return false;
   if (segIndex >= totalSegments - 1) return false;
 
+  const isHomograph = seg.raw ? isBilingualHomographRaw(seg.raw, scheme) : false;
   const prevRightLen = seg.aiRightContextLen;
   if (prevRightLen === undefined) {
+    if (isHomograph) return false;
     if (segments) {
       return countRightNonPunctChars(segments, segIndex) >= 2;
     }
@@ -195,6 +199,7 @@ export function isSettledAiSegment(
     if (currentRightChars < 2) return false;
     const wellAnchored =
       !seg.uncertain &&
+      seg.aiHadRightContext === true &&
       (seg.aiConfidence ?? 0) >= 0.90 &&
       prevRightLen >= 5;
     if (!wellAnchored && currentRightChars > prevRightLen) {

@@ -182,6 +182,8 @@ export interface DecodedSegment {
   pinnedChars?: Record<number, string>;
   /** True if preceded by an explicit space key */
   spaceBefore: boolean;
+  /** True if preceded by a suppressed space token (e.g. reverted bilingual homograph + Space) */
+  suppressedSpaceBefore?: boolean;
   /** Transient visual flag after Layer 2 silent patch */
   patched?: boolean;
   /** True when Layer 2 AI resolved or confirmed this segment */
