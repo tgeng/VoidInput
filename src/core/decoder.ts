@@ -1071,7 +1071,7 @@ export class JointDecoder {
     this.maxPhraseKeyLen = maxLen;
   }
 
-  private getZhCharCandidates(code: string, includeScrapedHotwords = true): ScoredCandidate[] {
+  getZhCharCandidates(code: string, includeScrapedHotwords = true): ScoredCandidate[] {
     const out: ScoredCandidate[] = [];
     const seen = new Set<string>();
     const { explicitList, scrapedList } = this.getChineseHotwordLists(code);

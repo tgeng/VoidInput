@@ -300,14 +300,20 @@ class VoidInputEngineBridge(private val context: Context) {
             for (i in 0 until rawOpts.length()) {
                 val item = rawOpts.optJSONObject(i) ?: continue
                 val text = item.optString("text", "")
+                val kind = item.optString("kind", "zh")
+                val defaultGroupId = if (kind == "en" || kind == "raw") "en" else "zh"
+                val defaultGroupLabel = if (kind == "en" || kind == "raw") "EN" else "中"
                 options.add(
                     ReselectCandidateUi(
                         index = item.optInt("index", i),
                         text = text,
                         replacementText = item.optString("replacementText", text),
-                        kind = item.optString("kind", "zh"),
+                        kind = kind,
                         isCurrent = item.optBoolean("isCurrent", false),
                         priority = item.optDouble("priority", 1.0).toFloat(),
+                        groupId = item.optString("groupId", defaultGroupId).ifBlank { defaultGroupId },
+                        groupLabel = item.optString("groupLabel", defaultGroupLabel).ifBlank { defaultGroupLabel },
+                        groupWeight = item.optDouble("groupWeight", 1.0).toFloat().coerceIn(0.05f, 1f),
                     )
                 )
             }

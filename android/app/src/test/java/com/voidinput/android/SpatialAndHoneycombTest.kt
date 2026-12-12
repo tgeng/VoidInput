@@ -281,4 +281,119 @@ class SpatialAndHoneycombTest {
         assertEquals(listOf("£", "¢", "€", "¥", "^", "°", "=", "{", "}", "\\"), GBOARD_SYMBOL_P2_ROW_2)
         assertEquals(listOf("%", "©", "®", "™", "✓", "[", "]"), GBOARD_SYMBOL_P2_ROW_3)
     }
+
+    @Test
+    fun cjkRadicalTableClassifiesCommonPianpangBushouAccurately() {
+        // 氵 (水 radical 85)
+        val waterRad = CjkRadicalTable.radicalIdForChar('法')
+        assertTrue(waterRad > 0)
+        assertEquals(waterRad, CjkRadicalTable.radicalIdForChar('滑'))
+        assertEquals(waterRad, CjkRadicalTable.radicalIdForChar('清'))
+
+        // 扌 (手 radical 64)
+        val handRad = CjkRadicalTable.radicalIdForChar('打')
+        assertEquals(handRad, CjkRadicalTable.radicalIdForChar('搭'))
+        assertEquals(handRad, CjkRadicalTable.radicalIdForChar('措'))
+        assertTrue(handRad != waterRad)
+
+        // 讠 (言 radical 149)
+        val speechRad = CjkRadicalTable.radicalIdForChar('试')
+        assertEquals(speechRad, CjkRadicalTable.radicalIdForChar('诗'))
+        assertEquals(speechRad, CjkRadicalTable.radicalIdForChar('话'))
+
+        // Non-CJK returns 0
+        assertEquals(0, CjkRadicalTable.radicalIdForChar('a'))
+    }
+
+    @Test
+    fun honeycombSplitsSpatialGroupsOnOppositeSidesAndGrowsOrganicallyBeyondThreeLayers() {
+        // 1. 50/50 spatial split: 'fa' vs 'da'
+        val faChars = listOf("法", "罚", "伐", "乏", "阀", "砝", "珐", "垡")
+        val daChars = listOf("大", "打", "达", "答", "搭", "哒", "嗒", "沓")
+        val spatialCandidates = buildList {
+            add(ReselectCandidateUi(0, "发", "发", "zh", isCurrent = true, priority = 1f, groupId = "zh:fa", groupLabel = "fa", groupWeight = 0.52f))
+            faChars.forEachIndexed { i, ch ->
+                add(ReselectCandidateUi(1 + i, ch, ch, "zh", isCurrent = false, priority = 0.95f - i * 0.08f, groupId = "zh:fa", groupLabel = "fa", groupWeight = 0.52f))
+            }
+            daChars.forEachIndexed { i, ch ->
+                add(ReselectCandidateUi(20 + i, ch, ch, "zh", isCurrent = false, priority = 0.95f - i * 0.08f, groupId = "zh:da", groupLabel = "da", groupWeight = 0.48f))
+            }
+        }
+
+        val splitCells = HoneycombLayoutEngine.buildCells(
+            centerText = "发",
+            candidates = spatialCandidates,
+            anchorX = 540f,
+            anchorY = 600f,
+            viewportWidth = 1080f,
+            viewportHeight = 1400f,
+            baseRadiusPx = 56f,
+        )
+        val center = splitCells.first { it.isCenter }
+        val faPlaced = splitCells.filter { it.groupId == "zh:fa" }
+        val daPlaced = splitCells.filter { it.groupId == "zh:da" }
+        assertEquals(faChars.size, faPlaced.size)
+        assertEquals(daChars.size, daPlaced.size)
+
+        // 'fa' group sits cleanly on the LEFT half; 'da' group sits cleanly on the RIGHT half!
+        val avgFaX = faPlaced.map { it.centerX }.average()
+        val avgDaX = daPlaced.map { it.centerX }.average()
+        assertTrue("Expected fa left of center ($avgFaX) and da right of center ($avgDaX)", avgFaX < center.centerX && avgDaX > center.centerX)
+
+        // 2. Asymmetric 2/3 ZH (24 chars) + 1/3 EN (3 words) grows organically past 3 layers on the ZH side!
+        val denseZh = listOf("试", "是", "事", "市", "世", "视", "诗", "时", "室", "式", "示", "师", "识", "实", "使", "始", "势", "适", "释", "饰", "逝", "誓", "嗜", "拭")
+        val asymCandidates = buildList {
+            add(ReselectCandidateUi(0, "是", "是", "zh", isCurrent = true, priority = 1f, groupId = "zh:ui", groupLabel = "ui", groupWeight = 0.68f))
+            denseZh.forEachIndexed { i, ch ->
+                add(ReselectCandidateUi(1 + i, ch, ch, "zh", isCurrent = false, priority = 0.98f - i * 0.03f, groupId = "zh:ui", groupLabel = "ui", groupWeight = 0.68f))
+            }
+            listOf("UI", "ui", "Ui").forEachIndexed { i, w ->
+                add(ReselectCandidateUi(50 + i, w, w, "en", isCurrent = false, priority = 0.9f - i * 0.2f, groupId = "en", groupLabel = "EN", groupWeight = 0.32f))
+            }
+        }
+
+        val asymCells = HoneycombLayoutEngine.buildCells(
+            centerText = "是",
+            candidates = asymCandidates,
+            anchorX = 540f,
+            anchorY = 700f,
+            viewportWidth = 1080f,
+            viewportHeight = 1400f,
+            baseRadiusPx = 56f,
+        )
+        val asymCenter = asymCells.first { it.isCenter }
+        val zhCells = asymCells.filter { it.groupId == "zh:ui" }
+        val enCells = asymCells.filter { it.groupId == "en" }
+        assertTrue("Dense ZH side should grow organically to >= 3 layers", zhCells.maxOf { it.ring } >= 3)
+        assertEquals(3, enCells.size)
+        // All EN cells occupy the right-hand wedge
+        assertTrue(enCells.all { it.centerX > asymCenter.centerX })
+        // Every single cell stays strictly inside viewport bounds
+        for (cell in asymCells) {
+            assertTrue(cell.centerX - cell.radius >= 0f)
+            assertTrue(cell.centerX + cell.radius <= 1080f)
+            assertTrue(cell.centerY - cell.radius >= 0f)
+            assertTrue(cell.centerY + cell.radius <= 1400f)
+        }
+
+        // Radical clustering: 试 & 诗 (both 讠 radical 149) should be placed near each other (<= 2.6 radii apart)
+        val shi1 = zhCells.first { it.label == "试" }
+        val shi2 = zhCells.first { it.label == "诗" }
+        val radPairDist = hypot(shi1.centerX - shi2.centerX, shi1.centerY - shi2.centerY)
+        assertTrue("Same-radical chars 试 & 诗 should cluster closely (dist=$radPairDist)", radPairDist <= 56f * 2.5f)
+    }
+
+    @Test
+    fun floatingKeyboardLayoutClampsOutOfRangeValuesCleanly() {
+        val clamped = FloatingKeyboardLayout(
+            widthFraction = 0.1f,
+            heightScale = 3.0f,
+            offsetXFraction = -0.5f,
+            offsetYFraction = 1.9f,
+        ).clamped()
+        assertEquals(FloatingKeyboardLayout.MIN_WIDTH_FRACTION, clamped.widthFraction, 1e-4f)
+        assertEquals(FloatingKeyboardLayout.MAX_HEIGHT_SCALE, clamped.heightScale, 1e-4f)
+        assertEquals(0f, clamped.offsetXFraction, 1e-4f)
+        assertEquals(1f, clamped.offsetYFraction, 1e-4f)
+    }
 }

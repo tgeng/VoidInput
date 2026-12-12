@@ -1,10 +1,13 @@
 package com.voidinput.android
 
 import android.content.res.Configuration
+import android.graphics.Rect as AndroidRect
 import android.view.HapticFeedbackConstants
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -16,12 +19,16 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
@@ -60,10 +67,12 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 private val XIAOHE_HINTS = mapOf(
     "q" to "iu", "w" to "ei", "e" to "e", "r" to "uan", "t" to "ue",
@@ -112,7 +121,20 @@ interface KeyboardCallbacks {
     fun onMoveCursor(delta: Int)
     fun onOpenSettings()
     fun onKeyboardHeightChanged(heightPx: Int)
+    fun onToggleFloatingKeyboard()
+    fun onFloatingBoundsChanged(rect: AndroidRect)
+    fun onFloatingLayoutChanged(isSplit: Boolean, layout: FloatingKeyboardLayout, commitToPrefs: Boolean)
+    fun onFloatingManipulationChanged(active: Boolean)
 }
+
+private fun resolveIsSplitKeyboard(splitMode: SplitKeyboardMode, config: Configuration): Boolean =
+    when (splitMode) {
+        SplitKeyboardMode.ALWAYS -> true
+        SplitKeyboardMode.OFF -> false
+        SplitKeyboardMode.AUTO ->
+            config.screenWidthDp >= 600 ||
+                config.orientation == Configuration.ORIENTATION_LANDSCAPE
+    }
 
 private data class KeyboardPalette(
     val bg: Color,
@@ -163,11 +185,10 @@ private fun rememberKeyboardPalette(): KeyboardPalette {
 
 /**
  * Full IME root view:
- * - Transparent top area lets touches pass directly through to host apps when Honeycomb is closed
- *   (controlled by `VoidInputImeService.onComputeInsets`).
- * - When Honeycomb is open, renders the radial hex cluster directly around the edited character
- *   (on-screen via `CursorAnchorInfo` or above the pressed character pill) with BOTH
- *   press-hold-drag-release AND tap-to-tap support!
+ * - Supports BOTH bottom-docked mode AND a Floating, Drag-to-Move, Corner-Drag-to-Resize
+ *   keyboard card (with independent persisted size/position for Compact vs Split foldable layouts!).
+ * - When Honeycomb is open, renders the organic radial hex cluster around the tapped character
+ *   while keeping the keyboard 100% directly interactive in 1 tap!
  */
 @Composable
 fun VoidInputImeRootView(
@@ -178,12 +199,38 @@ fun VoidInputImeRootView(
 ) {
     val view = LocalView.current
     val density = LocalDensity.current
+    val config = LocalConfiguration.current
+    val palette = rememberKeyboardPalette()
+
+    val isSplit = resolveIsSplitKeyboard(state.splitMode, config)
+    val activeFloatingLayout = if (isSplit) state.floatingSplitLayout else state.floatingCompactLayout
 
     var rootWidthPx by remember { mutableFloatStateOf(0f) }
     var rootHeightPx by remember { mutableFloatStateOf(0f) }
     var keyboardHeightPx by remember { mutableFloatStateOf(0f) }
+    var floatingCardHeightPx by remember { mutableFloatStateOf(0f) }
+    var floatingCardTopPx by remember { mutableFloatStateOf(0f) }
 
-    val hexRadiusPx = with(density) { 28.dp.toPx() }
+    val statusBarTopPx = with(density) { WindowInsets.statusBars.asPaddingValues().calculateTopPadding().toPx() }
+    val navBarBottomPx = with(density) { WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding().toPx() }
+    val hexRadiusPx = with(density) { 27.dp.toPx() }
+
+    // Floating geometry in root px
+    val minCardW = minOf(rootWidthPx * FloatingKeyboardLayout.MIN_WIDTH_FRACTION, with(density) { 270.dp.toPx() })
+        .coerceAtLeast(with(density) { 220.dp.toPx() })
+    val maxCardW = (rootWidthPx - with(density) { 12.dp.toPx() }).coerceAtLeast(minCardW)
+    val floatingCardWidthPx = if (rootWidthPx > 0f) {
+        (rootWidthPx * activeFloatingLayout.widthFraction).coerceIn(minCardW, maxCardW)
+    } else {
+        0f
+    }
+    val topSafePx = statusBarTopPx + with(density) { 8.dp.toPx() }
+    val bottomSafePx = (rootHeightPx - navBarBottomPx - with(density) { 8.dp.toPx() }).coerceAtLeast(topSafePx + 120f)
+    val freeX = (rootWidthPx - floatingCardWidthPx).coerceAtLeast(0f)
+    val freeY = (bottomSafePx - topSafePx - floatingCardHeightPx).coerceAtLeast(0f)
+    val floatingPosX = (freeX * activeFloatingLayout.offsetXFraction).coerceIn(0f, freeX)
+    val floatingPosY = (topSafePx + freeY * activeFloatingLayout.offsetYFraction)
+        .coerceIn(topSafePx, (bottomSafePx - floatingCardHeightPx).coerceAtLeast(topSafePx))
 
     val honeycombCells = remember(
         state.reselectActive,
@@ -191,6 +238,8 @@ fun VoidInputImeRootView(
         state.reselectOptions,
         state.honeycombAnchorX,
         state.honeycombAnchorY,
+        state.floatingKeyboard,
+        floatingCardTopPx,
         rootWidthPx,
         rootHeightPx,
         keyboardHeightPx,
@@ -198,10 +247,17 @@ fun VoidInputImeRootView(
         if (!state.reselectActive || state.reselectOptions.isEmpty() || rootWidthPx <= 0f || rootHeightPx <= 0f) {
             emptyList()
         } else {
-            val overlayHeightPx = (rootHeightPx - keyboardHeightPx).coerceAtLeast(hexRadiusPx * 4f)
+            val overlayHeightPx = if (state.floatingKeyboard) {
+                rootHeightPx.coerceAtLeast(hexRadiusPx * 4f)
+            } else {
+                (rootHeightPx - keyboardHeightPx).coerceAtLeast(hexRadiusPx * 4f)
+            }
             val defaultAnchorX = rootWidthPx * 0.5f
-            val defaultAnchorY = (overlayHeightPx - hexRadiusPx * 2.5f)
-                .coerceAtLeast(hexRadiusPx * 2.5f)
+            val defaultAnchorY = if (state.floatingKeyboard && floatingCardTopPx > hexRadiusPx * 3f) {
+                (floatingCardTopPx - hexRadiusPx * 2.5f).coerceAtLeast(hexRadiusPx * 2.5f)
+            } else {
+                (overlayHeightPx - hexRadiusPx * 2.5f).coerceAtLeast(hexRadiusPx * 2.5f)
+            }
             val anchorX = state.honeycombAnchorX ?: defaultAnchorX
             val anchorY = state.honeycombAnchorY ?: defaultAnchorY
 
@@ -223,6 +279,38 @@ fun VoidInputImeRootView(
         }
     }
 
+    val renderHoneycombOverlay: @Composable (Modifier) -> Unit = { overlayModifier ->
+        if (state.reselectActive && honeycombCells.isNotEmpty()) {
+            HoneycombRadialOverlay(
+                cells = honeycombCells,
+                hoveredCandidateIndex = state.hoveredCandidateIndex,
+                onHoverCandidate = { idx ->
+                    if (idx != state.hoveredCandidateIndex) {
+                        hoverTickHaptic()
+                        callbacks.onPreviewCandidate(idx)
+                    }
+                },
+                onTapCandidate = { idx ->
+                    if (hapticEnabled) {
+                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    }
+                    callbacks.onSelectCandidate(idx)
+                },
+                onDragReleaseCandidate = { idx ->
+                    if (idx != null) {
+                        callbacks.onSelectCandidate(idx)
+                    } else {
+                        callbacks.onCancelPreview()
+                    }
+                },
+                onDismiss = {
+                    callbacks.onCancelPreview()
+                },
+                modifier = overlayModifier,
+            )
+        }
+    }
+
     MaterialTheme {
         Box(
             modifier = Modifier
@@ -232,31 +320,288 @@ fun VoidInputImeRootView(
                     rootHeightPx = coords.size.height.toFloat()
                 }
         ) {
-            // Docked keyboard at bottom of IME window
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .onGloballyPositioned { coords ->
-                        val h = coords.size.height
-                        if (h > 0 && h.toFloat() != keyboardHeightPx) {
-                            keyboardHeightPx = h.toFloat()
-                            callbacks.onKeyboardHeightChanged(h)
+            if (state.floatingKeyboard && rootWidthPx > 0f) {
+                // In Floating mode, place Honeycomb behind the floating card so every key on the
+                // floating keyboard stays 100% directly tappable in 1 tap while Honeycomb floats around text!
+                renderHoneycombOverlay(Modifier.fillMaxSize())
+
+                val latestLayout by rememberUpdatedState(activeFloatingLayout)
+                val latestIsSplit by rememberUpdatedState(isSplit)
+                val latestFreeX by rememberUpdatedState(freeX)
+                val latestFreeY by rememberUpdatedState(freeY)
+                val latestRootW by rememberUpdatedState(rootWidthPx)
+                val latestCardH by rememberUpdatedState(floatingCardHeightPx)
+
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = palette.bg,
+                    shadowElevation = 10.dp,
+                    border = BorderStroke(
+                        width = if (state.isManipulatingFloatingKeyboard) 1.5.dp else 1.dp,
+                        color = if (state.isManipulatingFloatingKeyboard) {
+                            palette.accentBg
+                        } else {
+                            palette.hintText.copy(alpha = 0.28f)
+                        },
+                    ),
+                    modifier = Modifier
+                        .offset { IntOffset(floatingPosX.roundToInt(), floatingPosY.roundToInt()) }
+                        .width(with(density) { floatingCardWidthPx.toDp() })
+                        .onGloballyPositioned { coords ->
+                            val b = coords.boundsInRoot()
+                            val h = coords.size.height.toFloat()
+                            if (h > 0f) {
+                                floatingCardHeightPx = h
+                                floatingCardTopPx = b.top
+                            }
+                            callbacks.onFloatingBoundsChanged(
+                                AndroidRect(
+                                    b.left.roundToInt(),
+                                    b.top.roundToInt(),
+                                    b.right.roundToInt(),
+                                    b.bottom.roundToInt(),
+                                )
+                            )
+                        }
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        VoidInputKeyboardView(
+                            state = state,
+                            spatialModel = spatialModel,
+                            honeycombCells = honeycombCells,
+                            hapticEnabled = hapticEnabled,
+                            callbacks = callbacks,
+                            isFloating = true,
+                            floatingHeightScale = activeFloatingLayout.heightScale,
+                            floatingWidthFraction = activeFloatingLayout.widthFraction,
+                        )
+
+                        // Bottom Move + Dual-Corner Resize Control Strip
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(28.dp)
+                                .background(palette.barBg)
+                                .padding(horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            // Bottom-Left Resize Grip (drag left = wider, drag down = taller)
+                            Box(
+                                modifier = Modifier
+                                    .width(38.dp)
+                                    .height(26.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .pointerInput(Unit) {
+                                        var draft = latestLayout
+                                        detectDragGestures(
+                                            onDragStart = {
+                                                draft = latestLayout
+                                                callbacks.onFloatingManipulationChanged(true)
+                                            },
+                                            onDrag = { change, dragAmount ->
+                                                change.consume()
+                                                val rw = latestRootW.coerceAtLeast(300f)
+                                                val ch = latestCardH.coerceAtLeast(180f)
+                                                val dW = -dragAmount.x / rw * 1.15f
+                                                val dH = dragAmount.y / ch * 0.9f
+                                                draft = draft.copy(
+                                                    widthFraction = draft.widthFraction + dW,
+                                                    heightScale = draft.heightScale + dH,
+                                                ).clamped()
+                                                callbacks.onFloatingLayoutChanged(latestIsSplit, draft, false)
+                                            },
+                                            onDragEnd = {
+                                                callbacks.onFloatingLayoutChanged(latestIsSplit, draft, true)
+                                                callbacks.onFloatingManipulationChanged(false)
+                                            },
+                                            onDragCancel = {
+                                                callbacks.onFloatingLayoutChanged(latestIsSplit, draft, true)
+                                                callbacks.onFloatingManipulationChanged(false)
+                                            },
+                                        )
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "◣",
+                                    color = palette.hintText,
+                                    fontSize = 12.sp,
+                                )
+                            }
+
+                            // Center Drag-to-Move Pill
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(26.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .pointerInput(Unit) {
+                                        var draft = latestLayout
+                                        detectDragGestures(
+                                            onDragStart = {
+                                                draft = latestLayout
+                                                callbacks.onFloatingManipulationChanged(true)
+                                            },
+                                            onDrag = { change, dragAmount ->
+                                                change.consume()
+                                                val nextOffX = if (latestFreeX > 1f) {
+                                                    draft.offsetXFraction + dragAmount.x / latestFreeX
+                                                } else {
+                                                    draft.offsetXFraction
+                                                }
+                                                val nextOffY = if (latestFreeY > 1f) {
+                                                    draft.offsetYFraction + dragAmount.y / latestFreeY
+                                                } else {
+                                                    draft.offsetYFraction
+                                                }
+                                                draft = draft.copy(
+                                                    offsetXFraction = nextOffX,
+                                                    offsetYFraction = nextOffY,
+                                                ).clamped()
+                                                callbacks.onFloatingLayoutChanged(latestIsSplit, draft, false)
+                                            },
+                                            onDragEnd = {
+                                                callbacks.onFloatingLayoutChanged(latestIsSplit, draft, true)
+                                                callbacks.onFloatingManipulationChanged(false)
+                                            },
+                                            onDragCancel = {
+                                                callbacks.onFloatingLayoutChanged(latestIsSplit, draft, true)
+                                                callbacks.onFloatingManipulationChanged(false)
+                                            },
+                                        )
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(42.dp)
+                                            .height(4.dp)
+                                            .clip(RoundedCornerShape(2.dp))
+                                            .background(palette.hintText.copy(alpha = 0.55f))
+                                    )
+                                }
+                            }
+
+                            // Quick Reset-Size + Dock buttons
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = "↺",
+                                    color = palette.hintText,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            if (hapticEnabled) {
+                                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                            }
+                                            val def = if (isSplit) {
+                                                FloatingKeyboardLayout.DEFAULT_SPLIT
+                                            } else {
+                                                FloatingKeyboardLayout.DEFAULT_COMPACT
+                                            }
+                                            callbacks.onFloatingLayoutChanged(isSplit, def, true)
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                                Text(
+                                    text = "⤓",
+                                    color = palette.accentBg,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            if (hapticEnabled) {
+                                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                            }
+                                            callbacks.onToggleFloatingKeyboard()
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+
+                            // Bottom-Right Resize Grip (drag right = wider, drag down = taller)
+                            Box(
+                                modifier = Modifier
+                                    .width(38.dp)
+                                    .height(26.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .pointerInput(Unit) {
+                                        var draft = latestLayout
+                                        detectDragGestures(
+                                            onDragStart = {
+                                                draft = latestLayout
+                                                callbacks.onFloatingManipulationChanged(true)
+                                            },
+                                            onDrag = { change, dragAmount ->
+                                                change.consume()
+                                                val rw = latestRootW.coerceAtLeast(300f)
+                                                val ch = latestCardH.coerceAtLeast(180f)
+                                                val dW = dragAmount.x / rw * 1.15f
+                                                val dH = dragAmount.y / ch * 0.9f
+                                                draft = draft.copy(
+                                                    widthFraction = draft.widthFraction + dW,
+                                                    heightScale = draft.heightScale + dH,
+                                                ).clamped()
+                                                callbacks.onFloatingLayoutChanged(latestIsSplit, draft, false)
+                                            },
+                                            onDragEnd = {
+                                                callbacks.onFloatingLayoutChanged(latestIsSplit, draft, true)
+                                                callbacks.onFloatingManipulationChanged(false)
+                                            },
+                                            onDragCancel = {
+                                                callbacks.onFloatingLayoutChanged(latestIsSplit, draft, true)
+                                                callbacks.onFloatingManipulationChanged(false)
+                                            },
+                                        )
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "◢",
+                                    color = palette.hintText,
+                                    fontSize = 12.sp,
+                                )
+                            }
                         }
                     }
-            ) {
-                VoidInputKeyboardView(
-                    state = state,
-                    spatialModel = spatialModel,
-                    honeycombCells = honeycombCells,
-                    hapticEnabled = hapticEnabled,
-                    callbacks = callbacks,
-                )
-            }
+                }
+            } else {
+                // Docked keyboard at bottom of IME window
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .onGloballyPositioned { coords ->
+                            val h = coords.size.height
+                            if (h > 0 && h.toFloat() != keyboardHeightPx) {
+                                keyboardHeightPx = h.toFloat()
+                                callbacks.onKeyboardHeightChanged(h)
+                            }
+                        }
+                ) {
+                    VoidInputKeyboardView(
+                        state = state,
+                        spatialModel = spatialModel,
+                        honeycombCells = honeycombCells,
+                        hapticEnabled = hapticEnabled,
+                        callbacks = callbacks,
+                        isFloating = false,
+                        floatingHeightScale = 1f,
+                        floatingWidthFraction = 1f,
+                    )
+                }
 
-            // Floating Honeycomb Radial Candidate Overlay bounded STRICTLY above the docked keyboard
-            // so letters, Backspace, Space, and symbols remain 100% directly interactive in 1 tap!
-            if (state.reselectActive && honeycombCells.isNotEmpty()) {
+                // Floating Honeycomb Radial Candidate Overlay bounded STRICTLY above the docked keyboard
+                // so letters, Backspace, Space, and symbols remain 100% directly interactive in 1 tap!
                 val overlayHeightPx = (rootHeightPx - keyboardHeightPx).coerceAtLeast(0f)
                 val overlayModifier = if (overlayHeightPx > 0f) {
                     Modifier
@@ -266,33 +611,7 @@ fun VoidInputImeRootView(
                 } else {
                     Modifier.fillMaxSize()
                 }
-                HoneycombRadialOverlay(
-                    cells = honeycombCells,
-                    hoveredCandidateIndex = state.hoveredCandidateIndex,
-                    onHoverCandidate = { idx ->
-                        if (idx != state.hoveredCandidateIndex) {
-                            hoverTickHaptic()
-                            callbacks.onPreviewCandidate(idx)
-                        }
-                    },
-                    onTapCandidate = { idx ->
-                        if (hapticEnabled) {
-                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        }
-                        callbacks.onSelectCandidate(idx)
-                    },
-                    onDragReleaseCandidate = { idx ->
-                        if (idx != null) {
-                            callbacks.onSelectCandidate(idx)
-                        } else {
-                            callbacks.onCancelPreview()
-                        }
-                    },
-                    onDismiss = {
-                        callbacks.onCancelPreview()
-                    },
-                    modifier = overlayModifier,
-                )
+                renderHoneycombOverlay(overlayModifier)
             }
         }
     }
@@ -305,23 +624,37 @@ fun VoidInputKeyboardView(
     honeycombCells: List<HoneycombCell>,
     hapticEnabled: Boolean,
     callbacks: KeyboardCallbacks,
+    isFloating: Boolean = false,
+    floatingHeightScale: Float = 1f,
+    floatingWidthFraction: Float = 1f,
 ) {
     val palette = rememberKeyboardPalette()
     val config = LocalConfiguration.current
     val view = LocalView.current
 
-    val isSplit = when (state.splitMode) {
-        SplitKeyboardMode.ALWAYS -> true
-        SplitKeyboardMode.OFF -> false
-        SplitKeyboardMode.AUTO ->
-            config.screenWidthDp >= 600 ||
-                config.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val isSplit = resolveIsSplitKeyboard(state.splitMode, config)
+    val baseKeyHeight = if (isSplit) 44.dp else 50.dp
+    val keyHeight = if (isFloating) {
+        (baseKeyHeight * floatingHeightScale).coerceIn(30.dp, 58.dp)
+    } else {
+        baseKeyHeight
     }
-    val keyHeight = if (isSplit) 48.dp else 50.dp
-    val centerGap = if (isSplit) 56.dp else 0.dp
+    val centerGap = when {
+        !isSplit -> 0.dp
+        isFloating -> (36.dp * floatingWidthFraction).coerceIn(14.dp, 48.dp)
+        else -> 44.dp
+    }
 
-    // Clear stale key geometry when switching between Compact/Split or 9/10-key Row 2 (';' schemes)
-    LaunchedEffect(isSplit, config.screenWidthDp, state.usesSemicolon, state.mode) {
+    // Clear stale key geometry when switching between Compact/Split, floating scale, or 9/10-key Row 2
+    LaunchedEffect(
+        isSplit,
+        isFloating,
+        floatingWidthFraction,
+        floatingHeightScale,
+        config.screenWidthDp,
+        state.usesSemicolon,
+        state.mode,
+    ) {
         spatialModel.clearGeometries()
     }
 
@@ -343,20 +676,28 @@ fun VoidInputKeyboardView(
     var shiftBoundsRoot by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
     var backspaceBoundsRoot by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
 
+    val columnModifier = if (isFloating) {
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp, vertical = 4.dp)
+    } else {
+        Modifier
+            .fillMaxWidth()
+            .windowInsetsPadding(
+                WindowInsets.systemBars
+                    .union(WindowInsets.displayCutout)
+                    .only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+            )
+            .padding(horizontal = 4.dp, vertical = 4.dp)
+    }
+
     Surface(
         color = palette.bg,
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .windowInsetsPadding(
-                    WindowInsets.systemBars
-                        .union(WindowInsets.displayCutout)
-                        .only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
-                )
-                .padding(horizontal = 4.dp, vertical = 4.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = columnModifier,
+            verticalArrangement = Arrangement.spacedBy(if (isFloating && floatingHeightScale < 0.82f) 3.dp else 5.dp),
         ) {
             // Compact whisper strip with press-and-hold character pills to bloom the Honeycomb!
             WhisperStripWithHoneycombTrigger(
@@ -1020,18 +1361,38 @@ private fun WhisperStripWithHoneycombTrigger(
                 }
             }
 
-            Text(
-                text = "⚙",
-                color = palette.hintText,
-                fontSize = 15.sp,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable {
-                        onTapHaptic()
-                        callbacks.onOpenSettings()
-                    }
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = if (state.floatingKeyboard) "⤓ 停靠" else "⤢ 浮动",
+                    color = if (state.floatingKeyboard) palette.accentBg else palette.hintText,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(palette.chipBg)
+                        .clickable {
+                            onTapHaptic()
+                            callbacks.onToggleFloatingKeyboard()
+                        }
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                )
+
+                Text(
+                    text = "⚙",
+                    color = palette.hintText,
+                    fontSize = 15.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable {
+                            onTapHaptic()
+                            callbacks.onOpenSettings()
+                        }
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
         }
     }
 }

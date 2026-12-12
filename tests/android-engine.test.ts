@@ -500,6 +500,82 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(afterLetter.reselectActive).toBe(false);
     expect(afterLetter.ghostKey).toBe('w');
   });
+
+  it('expands Honeycomb with spatial nearby-key syllables (fa + da) weighted ~50/50 for border taps, in both active and committed text', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon);
+
+    // Tap right between 'f' and 'd', then tap 'a'
+    engine.onLetter('f', '', [
+      { key: 'f', logProb: -0.15 },
+      { key: 'd', logProb: -0.22 },
+      { key: 'g', logProb: -2.4 },
+    ]);
+    engine.onLetter('a', '', [{ key: 'a', logProb: 0 }]);
+
+    const opened = engine.openReselect(1, true);
+    expect(opened.reselectActive).toBe(true);
+
+    const faOpts = opened.reselectOptions.filter((o) => !o.isCurrent && o.groupId === 'zh:fa');
+    const daOpts = opened.reselectOptions.filter((o) => !o.isCurrent && o.groupId === 'zh:da');
+    expect(faOpts.length).toBeGreaterThanOrEqual(5);
+    expect(daOpts.length).toBeGreaterThanOrEqual(5);
+
+    // Near-equal spatial border tap -> near-50/50 angular weight share between fa and da!
+    const faWeight = faOpts[0].groupWeight;
+    const daWeight = daOpts[0].groupWeight;
+    expect(faWeight).toBeGreaterThan(0.3);
+    expect(daWeight).toBeGreaterThan(0.3);
+
+    // Selecting a 'da' candidate cleanly replaces composing text and learns into UserLexicon
+    const daTarget = daOpts.find((o) => o.text === '打' || o.text === '大') ?? daOpts[0];
+    const selected = engine.selectCandidate(daTarget.index);
+    expect(selected.reselectActive).toBe(false);
+    expect(selected.composingText).toBe(daTarget.text);
+
+    // Now test committed text preserves spatial distributions too!
+    engine.commit();
+    engine.onLetter('f', '', [
+      { key: 'f', logProb: -0.15 },
+      { key: 'd', logProb: -0.22 },
+    ]);
+    engine.onLetter('a', '', [{ key: 'a', logProb: 0 }]);
+    const committedSnap = engine.commit();
+    const committedChar = committedSnap.commitText!;
+    const reopenedCommitted = engine.openReselectForCommittedText(committedChar, '');
+    expect(reopenedCommitted.reselectActive).toBe(true);
+    expect(reopenedCommitted.reselectOptions.some((o) => o.groupId === 'zh:fa')).toBe(true);
+    expect(reopenedCommitted.reselectOptions.some((o) => o.groupId === 'zh:da')).toBe(true);
+  });
+
+  it('partitions Chinese and English candidates into confidence-weighted sectors and expands rich homophone syllables beyond 15 chars', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon);
+
+    // 1. Rich homophone syllable 'ui' (shi) inside 'uijp' (时间) expands past 15 chars for >3-layer organic Honeycomb!
+    for (const ch of 'uijp') {
+      engine.onLetter(ch);
+    }
+    const openedRich = engine.openReselect(1, true);
+    expect(openedRich.reselectActive).toBe(true);
+    const richZhOpts = openedRich.reselectOptions.filter((o) => !o.isCurrent && o.groupId.startsWith('zh'));
+    expect(richZhOpts.length).toBeGreaterThan(15);
+
+    // 2. Real ZH + EN competitor ('daanuicode' -> '答案是错的', '是' also has real English option 'UI'!)
+    engine.commit();
+    for (const ch of 'daanuicode') {
+      engine.onLetter(ch);
+    }
+    const openedMixed = engine.openReselect(3, true); // '是'
+    expect(openedMixed.reselectActive).toBe(true);
+    const zhOpts = openedMixed.reselectOptions.filter((o) => !o.isCurrent && o.groupId.startsWith('zh'));
+    const enOpts = openedMixed.reselectOptions.filter((o) => !o.isCurrent && o.groupId === 'en');
+    expect(zhOpts.length).toBeGreaterThan(15);
+    expect(enOpts.length).toBeGreaterThanOrEqual(1);
+    expect(zhOpts[0].groupWeight).toBeGreaterThan(0.5);
+    expect(enOpts[0].groupWeight).toBeGreaterThan(0.25);
+    expect(enOpts[0].groupWeight).toBeLessThan(0.5);
+  });
 });
 
 

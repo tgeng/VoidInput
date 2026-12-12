@@ -10,6 +10,7 @@ import {
   type ClauseToken,
   type RenderedSpan,
   type ReselectOption,
+  type SlotMachineCandidates,
 } from '../core/decoder';
 import {
   decodeClauseWithSpatialModel,
@@ -60,8 +61,14 @@ export interface AndroidReselectItem {
   replacementText: string;
   kind: 'en' | 'zh' | 'raw';
   isCurrent: boolean;
-  /** 0..1 relative probability rank (higher = placed closer to center in Honeycomb!) */
+  /** 0..1 relative probability rank within its semantic group (higher = closer to center!) */
   priority: number;
+  /** Semantic sector group ID (e.g. "zh:fa", "zh:da", "en") */
+  groupId: string;
+  /** Short human-readable sector tag (e.g. "fa", "da", "EN") */
+  groupLabel: string;
+  /** Confidence-proportional share (0..1) of Honeycomb angular space for this group */
+  groupWeight: number;
 }
 
 export interface AndroidCommittedEdit {
@@ -104,6 +111,8 @@ export interface AndroidEngineSnapshot {
 
 interface ActiveAndroidClause {
   tokens: ClauseToken[];
+  /** Parallel per-token spatial touch streams so EVERY character in the clause retains its tap uncertainty */
+  tokenTouchStreams: (TouchKeyDistribution[] | null)[];
   /** Parallel spatial touch distributions for the trailing word token (length == last word token raw.length) */
   lastWordTouchStream: TouchKeyDistribution[];
   ghostKey: string;
@@ -121,6 +130,8 @@ interface CommittedClauseRecord {
   renderedText: string;
   segments: DecodedSegment[];
   spans: RenderedSpan[];
+  tokens: ClauseToken[];
+  tokenTouchStreams: (TouchKeyDistribution[] | null)[];
 }
 
 interface CommittedReselectTarget {
@@ -140,9 +151,17 @@ interface CommittedReselectTarget {
   historyRef?: CommittedClauseRecord;
 }
 
+interface ReselectOptionMeta {
+  groupId: string;
+  groupLabel: string;
+  groupWeight: number;
+  priority: number;
+}
+
 interface ReselectState {
   centerText: string;
   options: ReselectOption[];
+  optionMeta: ReselectOptionMeta[];
   selectedIndex: number;
   centerIndex: number;
   baseSegments: DecodedSegment[];
@@ -269,6 +288,10 @@ export class AndroidVoidInputEngine {
       renderedText: trimmedText,
       segments: cloneSegments(clause.segments),
       spans: clause.spans.map((sp) => ({ ...sp })),
+      tokens: clause.tokens.map((t) => ({ ...t })),
+      tokenTouchStreams: clause.tokenTouchStreams.map((stream) =>
+        stream ? stream.map((d) => d.map((c) => ({ ...c }))) : null
+      ),
     });
     if (this.committedHistory.length > AndroidVoidInputEngine.MAX_COMMITTED_HISTORY) {
       this.committedHistory.splice(
@@ -282,6 +305,7 @@ export class AndroidVoidInputEngine {
     if (!this.clause) {
       this.clause = {
         tokens: [],
+        tokenTouchStreams: [],
         lastWordTouchStream: [],
         ghostKey: '',
         ghostTouchDist: null,
@@ -379,13 +403,17 @@ export class AndroidVoidInputEngine {
     const gDist = this.clause.ghostTouchDist ?? [{ key: g, logProb: 0 }];
     this.clause.ghostKey = '';
     this.clause.ghostTouchDist = null;
-    const last = this.clause.tokens[this.clause.tokens.length - 1];
+    const lastIdx = this.clause.tokens.length - 1;
+    const last = this.clause.tokens[lastIdx];
     if (last && last.kind === 'word') {
       last.raw += g;
       this.clause.lastWordTouchStream.push(gDist);
+      this.clause.tokenTouchStreams[lastIdx] = this.clause.lastWordTouchStream;
     } else {
+      const stream = [gDist];
       this.clause.tokens.push({ kind: 'word', raw: g });
-      this.clause.lastWordTouchStream = [gDist];
+      this.clause.tokenTouchStreams.push(stream);
+      this.clause.lastWordTouchStream = stream;
     }
     this.redecodeClause(leftContext);
   }
@@ -416,27 +444,33 @@ export class AndroidVoidInputEngine {
       }
     }
 
-    // Order Honeycomb options by distance from centerIndex (highest probability closest to center!)
     const reselectOptions: AndroidReselectItem[] = [];
     if (this.reselect) {
-      const { options, centerIndex } = this.reselect;
+      const { options, optionMeta, centerIndex } = this.reselect;
       const orderedIndices: number[] = [];
-      // Keep probability-ordered neighbors radiating outward from centerIndex
-      for (let step = 0; step < options.length; step++) {
-        const below = centerIndex + step;
-        if (below >= 0 && below < options.length && !orderedIndices.includes(below)) {
-          orderedIndices.push(below);
-        }
-        const above = centerIndex - step;
-        if (above >= 0 && above < options.length && !orderedIndices.includes(above)) {
-          orderedIndices.push(above);
-        }
+      // Emit center first, then all remaining options ordered by within-group priority descending
+      if (centerIndex >= 0 && centerIndex < options.length) {
+        orderedIndices.push(centerIndex);
       }
+      const rest: number[] = [];
+      for (let i = 0; i < options.length; i++) {
+        if (i !== centerIndex) rest.push(i);
+      }
+      rest.sort((a, b) => {
+        const ma = optionMeta[a];
+        const mb = optionMeta[b];
+        const wa = ma?.groupWeight ?? 0.5;
+        const wb = mb?.groupWeight ?? 0.5;
+        const pa = ma?.priority ?? 0.5;
+        const pb = mb?.priority ?? 0.5;
+        if (pb !== pa) return pb - pa;
+        return wb - wa;
+      });
+      orderedIndices.push(...rest);
 
-      const maxRank = Math.max(1, orderedIndices.length - 1);
-      for (let rank = 0; rank < orderedIndices.length; rank++) {
-        const origIdx = orderedIndices[rank];
+      for (const origIdx of orderedIndices) {
         const opt = options[origIdx];
+        const meta = optionMeta[origIdx];
         reselectOptions.push({
           index: origIdx,
           text: opt.text || opt.replacementText,
@@ -444,7 +478,10 @@ export class AndroidVoidInputEngine {
           kind: opt.kind === 'en' ? 'en' : opt.kind === 'raw' ? 'raw' : 'zh',
           // Keep center anchor fixed so live previewing never shuffles surrounding hex cells
           isCurrent: origIdx === centerIndex,
-          priority: Math.max(0.1, 1 - rank / (maxRank + 1)),
+          priority: meta?.priority ?? 0.5,
+          groupId: meta?.groupId ?? (opt.kind === 'en' || opt.kind === 'raw' ? 'en' : 'zh'),
+          groupLabel: meta?.groupLabel ?? (opt.kind === 'en' || opt.kind === 'raw' ? 'EN' : '中'),
+          groupWeight: meta?.groupWeight ?? 1.0,
         });
       }
     }
@@ -488,7 +525,8 @@ export class AndroidVoidInputEngine {
     const effectiveDist: TouchKeyDistribution =
       touchDist && touchDist.length > 0 ? touchDist : [{ key: ch, logProb: 0 }];
 
-    const lastTok = c.tokens[c.tokens.length - 1];
+    const lastIdx = c.tokens.length - 1;
+    const lastTok = c.tokens[lastIdx];
     const isLower = ch >= 'a' && ch <= 'z';
 
     if (c.ghostKey) {
@@ -500,9 +538,12 @@ export class AndroidVoidInputEngine {
       if (lastTok && lastTok.kind === 'word') {
         lastTok.raw += combined;
         c.lastWordTouchStream.push(gDist, effectiveDist);
+        c.tokenTouchStreams[lastIdx] = c.lastWordTouchStream;
       } else {
+        const stream = [gDist, effectiveDist];
         c.tokens.push({ kind: 'word', raw: combined });
-        c.lastWordTouchStream = [gDist, effectiveDist];
+        c.tokenTouchStreams.push(stream);
+        c.lastWordTouchStream = stream;
       }
       this.redecodeClause(leftContext);
       return this.buildSnapshot(true);
@@ -527,9 +568,12 @@ export class AndroidVoidInputEngine {
     if (lastTok && lastTok.kind === 'word') {
       lastTok.raw += ch;
       c.lastWordTouchStream.push(effectiveDist);
+      c.tokenTouchStreams[lastIdx] = c.lastWordTouchStream;
     } else {
+      const stream = [effectiveDist];
       c.tokens.push({ kind: 'word', raw: ch });
-      c.lastWordTouchStream = [effectiveDist];
+      c.tokenTouchStreams.push(stream);
+      c.lastWordTouchStream = stream;
     }
     this.redecodeClause(leftContext);
     return this.buildSnapshot(true);
@@ -560,6 +604,7 @@ export class AndroidVoidInputEngine {
     }
 
     this.clause.tokens.push({ kind: 'space', raw: ' ' });
+    this.clause.tokenTouchStreams.push(null);
     this.clause.lastWordTouchStream = [];
     this.redecodeClause(leftContext);
     return this.buildSnapshot(true);
@@ -666,7 +711,7 @@ export class AndroidVoidInputEngine {
 
     if (lastTok.kind === 'space' || lastTok.kind === 'punct') {
       this.clause.tokens.pop();
-      this.clause.lastWordTouchStream = [];
+      this.clause.tokenTouchStreams.pop();
     } else if (
       lastSeg?.lang === 'zh' &&
       lastTok.raw.length >= 2 &&
@@ -674,15 +719,23 @@ export class AndroidVoidInputEngine {
     ) {
       // Delete 1 full Xiaohe syllable (2 keys = 1 Chinese character) cleanly!
       lastTok.raw = lastTok.raw.slice(0, -2);
-      this.clause.lastWordTouchStream = this.clause.lastWordTouchStream.slice(0, lastTok.raw.length);
+      const curStream = this.clause.tokenTouchStreams[lastIdx];
+      if (curStream) {
+        curStream.length = Math.min(curStream.length, lastTok.raw.length);
+      }
       if (!lastTok.raw) {
         this.clause.tokens.pop();
+        this.clause.tokenTouchStreams.pop();
       }
     } else {
       lastTok.raw = lastTok.raw.slice(0, -1);
-      this.clause.lastWordTouchStream = this.clause.lastWordTouchStream.slice(0, lastTok.raw.length);
+      const curStream = this.clause.tokenTouchStreams[lastIdx];
+      if (curStream) {
+        curStream.length = Math.min(curStream.length, lastTok.raw.length);
+      }
       if (!lastTok.raw) {
         this.clause.tokens.pop();
+        this.clause.tokenTouchStreams.pop();
       }
     }
 
@@ -690,6 +743,13 @@ export class AndroidVoidInputEngine {
       this.clause = null;
       return this.buildSnapshot(true);
     }
+
+    const newLastIdx = this.clause.tokens.length - 1;
+    const newLastTok = this.clause.tokens[newLastIdx];
+    this.clause.lastWordTouchStream =
+      newLastTok?.kind === 'word' && this.clause.tokenTouchStreams[newLastIdx]
+        ? this.clause.tokenTouchStreams[newLastIdx]!
+        : [];
 
     this.redecodeClause();
     return this.buildSnapshot(true);
@@ -741,6 +801,430 @@ export class AndroidVoidInputEngine {
     return this.buildSnapshot(true);
   }
 
+  /**
+   * Align `baseSegments[targetSegIdx]` back to its originating word token's spatial
+   * touch stream so Honeycomb can surface nearby-key alternatives (e.g. `fa` + `da`
+   * when the tap landed between `f` and `d`).
+   */
+  private extractTargetTouchDists(
+    baseSegments: DecodedSegment[],
+    targetSegIdx: number,
+    tokens?: ClauseToken[],
+    tokenTouchStreams?: (TouchKeyDistribution[] | null)[]
+  ): TouchKeyDistribution[] | null {
+    if (!tokens || !tokenTouchStreams || tokens.length === 0) return null;
+    let tokIdx = 0;
+    let rawPosInTok = 0;
+
+    const advanceToNextWord = () => {
+      while (tokIdx < tokens.length && tokens[tokIdx].kind !== 'word') {
+        tokIdx++;
+      }
+      rawPosInTok = 0;
+    };
+    advanceToNextWord();
+
+    for (let i = 0; i <= targetSegIdx && i < baseSegments.length; i++) {
+      const s = baseSegments[i];
+      if (s.lang === 'punct') {
+        if (tokIdx < tokens.length && tokens[tokIdx].kind === 'punct') {
+          tokIdx++;
+        }
+        advanceToNextWord();
+        continue;
+      }
+      if (i > 0 && s.spaceBefore && rawPosInTok > 0) {
+        tokIdx++;
+        advanceToNextWord();
+      }
+      if (tokIdx >= tokens.length) return null;
+      const tok = tokens[tokIdx];
+      const segRawLen = s.raw.length;
+      if (rawPosInTok + segRawLen > tok.raw.length && rawPosInTok > 0) {
+        tokIdx++;
+        advanceToNextWord();
+      }
+      if (tokIdx >= tokens.length) return null;
+      const curTok = tokens[tokIdx];
+      const startPos = rawPosInTok;
+      rawPosInTok += segRawLen;
+
+      if (i === targetSegIdx) {
+        const stream = tokenTouchStreams[tokIdx];
+        if (!stream || stream.length !== curTok.raw.length) return null;
+        if (startPos + segRawLen <= stream.length) {
+          return stream.slice(startPos, startPos + segRawLen);
+        }
+        return null;
+      }
+
+      if (rawPosInTok >= curTok.raw.length) {
+        tokIdx++;
+        advanceToNextWord();
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Expand Slot-Machine candidates with:
+   * 1. Deeper same-sound homophones (up to 22 chars so organic Honeycomb can grow beyond 3 layers)
+   * 2. Spatial nearby-key syllables (e.g. tap between `f` and `d` -> both `fa` AND `da` sectors!)
+   * 3. Spatial nearby-key English words for ambiguous taps
+   * 4. Confidence-proportional `groupWeight` per sector (`zh:fa` vs `zh:da`, or `zh` vs `en` ~2/3 vs 1/3)
+   */
+  private buildGroupedHoneycombOptions(
+    baseSegments: DecodedSegment[],
+    targetSegIdx: number,
+    charOffsetInSeg: number,
+    preferRight: boolean,
+    slot: SlotMachineCandidates,
+    tokens?: ClauseToken[],
+    tokenTouchStreams?: (TouchKeyDistribution[] | null)[]
+  ): {
+    options: ReselectOption[];
+    optionMeta: ReselectOptionMeta[];
+    centerIndex: number;
+  } {
+    const seg = baseSegments[targetSegIdx];
+    const adapter = this.decoder!.getShuangpinAdapter();
+    const options: ReselectOption[] = [...slot.options];
+    const centerIndex = slot.centerIndex;
+
+    const chars = [...seg.text];
+    const isShuangpinZhSeg =
+      seg.lang === 'zh' &&
+      chars.length > 0 &&
+      seg.raw.length === chars.length * 2 &&
+      adapter.isCodeString(seg.raw.toLowerCase());
+    const targetCharIdx = isShuangpinZhSeg
+      ? preferRight
+        ? Math.max(0, Math.min(charOffsetInSeg, chars.length - 1))
+        : charOffsetInSeg > 0
+          ? Math.min(charOffsetInSeg - 1, chars.length - 1)
+          : 0
+      : 0;
+    const primarySyl = isShuangpinZhSeg
+      ? seg.raw.slice(targetCharIdx * 2, targetCharIdx * 2 + 2).toLowerCase()
+      : seg.raw.length === 2 && adapter.isValidPair(seg.raw.toLowerCase())
+        ? seg.raw.toLowerCase()
+        : '';
+
+    const primaryZhGroupId = primarySyl ? `zh:${primarySyl}` : 'zh';
+    const primaryZhLabel = primarySyl || '中';
+
+    const optGroupIds: string[] = [];
+    const optGroupLabels: string[] = [];
+    const seenKeys = new Set<string>();
+
+    for (let i = 0; i < options.length; i++) {
+      const opt = options[i];
+      const isEnLike = opt.kind === 'en' || opt.kind === 'raw';
+      const gid = isEnLike ? 'en' : primaryZhGroupId;
+      const glabel = isEnLike ? 'EN' : primaryZhLabel;
+      optGroupIds.push(gid);
+      optGroupLabels.push(glabel);
+      seenKeys.add(`${opt.text}|${opt.replacementText}|${opt.startSegIndex}|${opt.endSegIndex}`);
+    }
+
+    const pushOption = (opt: ReselectOption, groupId: string, groupLabel: string) => {
+      const k = `${opt.text}|${opt.replacementText}|${opt.startSegIndex}|${opt.endSegIndex}`;
+      if (seenKeys.has(k)) return;
+      seenKeys.add(k);
+      options.push(opt);
+      optGroupIds.push(groupId);
+      optGroupLabels.push(groupLabel);
+    };
+
+    // 1. Expand primary Chinese syllable homophones (up to 22 chars) for rich organic multi-ring growth
+    if (isShuangpinZhSeg && primarySyl && adapter.isValidPair(primarySyl)) {
+      const extraChars = this.decoder!.getZhCharCandidates(primarySyl).slice(0, 22);
+      for (const cand of extraChars) {
+        const nextSegText =
+          chars.slice(0, targetCharIdx).join('') +
+          cand.text +
+          chars.slice(targetCharIdx + 1).join('');
+        pushOption(
+          {
+            text: cand.text,
+            replacementText: nextSegText,
+            startSegIndex: targetSegIdx,
+            endSegIndex: targetSegIdx,
+            raw: seg.raw,
+            kind: 'char',
+            learnRaw: primarySyl,
+            learnText: cand.text,
+          },
+          primaryZhGroupId,
+          primaryZhLabel
+        );
+      }
+    }
+
+    // 2. Spatial nearby-key expansion from preserved per-key TouchKeyDistribution[]
+    const spatialSylProb = new Map<string, number>();
+    if (primarySyl) {
+      spatialSylProb.set(primaryZhGroupId, 1.0);
+    }
+
+    const segDists = this.extractTargetTouchDists(
+      baseSegments,
+      targetSegIdx,
+      tokens,
+      tokenTouchStreams
+    );
+
+    const normalizeTap = (d: TouchKeyDistribution): TouchKeyDistribution => {
+      if (d.length === 0) return [];
+      const top = d[0].logProb;
+      return d.slice(0, 4).map((c) => ({
+        key: c.key.toLowerCase(),
+        logProb: Math.min(0, c.logProb - top),
+      }));
+    };
+
+    // 2a. Nearby-key Chinese syllable expansion (e.g. tap between 'f' & 'd' + 'a' -> both 'fa' and 'da'!)
+    const sylDists =
+      segDists && isShuangpinZhSeg && targetCharIdx * 2 + 2 <= segDists.length
+        ? [normalizeTap(segDists[targetCharIdx * 2]), normalizeTap(segDists[targetCharIdx * 2 + 1])]
+        : segDists && segDists.length === 2
+          ? [normalizeTap(segDists[0]), normalizeTap(segDists[1])]
+          : null;
+
+    if (sylDists && sylDists[0].length > 0 && sylDists[1].length > 0) {
+      const [d0, d1] = sylDists;
+      let primaryLp = 0;
+      let foundPrimary = false;
+      const altPairs: Array<{ syl: string; lp: number; score: number }> = [];
+
+      for (const c0 of d0) {
+        if (!adapter.isValidCodeChar(c0.key)) continue;
+        for (const c1 of d1) {
+          if (!adapter.isValidCodeChar(c1.key)) continue;
+          const lp = c0.logProb + c1.logProb;
+          if (lp < -3.0) continue;
+          const syl = c0.key + c1.key;
+          if (!adapter.isValidPair(syl)) continue;
+          if (syl === primarySyl) {
+            primaryLp = Math.max(foundPrimary ? primaryLp : -99, lp);
+            foundPrimary = true;
+            continue;
+          }
+          const canon = adapter.toCanonicalPair(syl) ?? syl;
+          const topFreq = this.lexicon?.chars[canon]?.[0]?.[1] ?? 1.0;
+          altPairs.push({ syl, lp, score: lp + topFreq * 0.08 });
+        }
+      }
+
+      const pPrimary = Math.exp(foundPrimary ? primaryLp : 0);
+      if (primarySyl) {
+        spatialSylProb.set(primaryZhGroupId, pPrimary);
+      }
+
+      altPairs.sort((a, b) => b.score - a.score);
+      const seenAltSyls = new Set<string>();
+      let addedAltGroups = 0;
+
+      for (const pair of altPairs) {
+        if (addedAltGroups >= 2) break;
+        if (seenAltSyls.has(pair.syl)) continue;
+        const pAlt = Math.exp(pair.lp);
+        // Include nearby key syllable whenever its relative spatial probability is >= 14%
+        if (pAlt / (pPrimary + pAlt) < 0.14) continue;
+        seenAltSyls.add(pair.syl);
+
+        const altCands = this.decoder!.getZhCharCandidates(pair.syl).slice(0, 14);
+        if (altCands.length === 0) continue;
+
+        const altGid = `zh:${pair.syl}`;
+        spatialSylProb.set(altGid, pAlt);
+        addedAltGroups++;
+
+        for (const cand of altCands) {
+          const nextSegText = isShuangpinZhSeg
+            ? chars.slice(0, targetCharIdx).join('') +
+              cand.text +
+              chars.slice(targetCharIdx + 1).join('')
+            : cand.text;
+          const nextRaw = isShuangpinZhSeg
+            ? seg.raw.slice(0, targetCharIdx * 2) +
+              pair.syl +
+              seg.raw.slice(targetCharIdx * 2 + 2)
+            : pair.syl;
+          pushOption(
+            {
+              text: cand.text,
+              replacementText: nextSegText,
+              startSegIndex: targetSegIdx,
+              endSegIndex: targetSegIdx,
+              raw: nextRaw,
+              kind: 'char',
+              learnRaw: pair.syl,
+              learnText: cand.text,
+            },
+            altGid,
+            pair.syl
+          );
+        }
+      }
+    }
+
+    // 2b. Nearby-key English spatial neighbor words (when target has ambiguous taps on an English word)
+    if (
+      segDists &&
+      this.lexicon &&
+      segDists.length >= 2 &&
+      segDists.length <= 16 &&
+      segDists.length === seg.raw.length
+    ) {
+      const normWordDists = segDists.map(normalizeTap);
+      const nearestLower = normWordDists.map((d) => d[0]?.key ?? '').join('');
+      const hasAmbig = normWordDists.some((d) => d.length > 1 && d[1].logProb >= -3.0);
+      if (hasAmbig && /^[a-z]+$/.test(nearestLower)) {
+        const isInitCap = seg.text.length > 0 && seg.text[0] >= 'A' && seg.text[0] <= 'Z';
+        const enNeighbors: Array<{ word: string; score: number }> = [];
+        for (let pos = 0; pos < normWordDists.length; pos++) {
+          for (const alt of normWordDists[pos].slice(1)) {
+            if (alt.logProb < -3.0 || !/^[a-z]$/.test(alt.key)) continue;
+            const probe =
+              nearestLower.slice(0, pos) + alt.key + nearestLower.slice(pos + 1);
+            const entry = this.lexicon.english[probe];
+            if (entry) {
+              const display = isInitCap
+                ? entry[0][0].toUpperCase() + entry[0].slice(1)
+                : entry[0];
+              enNeighbors.push({ word: display, score: alt.logProb * 2.0 + entry[1] });
+            }
+          }
+        }
+        enNeighbors.sort((a, b) => b.score - a.score);
+        for (const nb of enNeighbors.slice(0, 6)) {
+          pushOption(
+            {
+              text: nb.word,
+              replacementText: nb.word,
+              startSegIndex: targetSegIdx,
+              endSegIndex: targetSegIdx,
+              raw: nb.word.toLowerCase(),
+              kind: 'en',
+              learnRaw: nb.word.toLowerCase(),
+              learnText: nb.word,
+            },
+            'en',
+            'EN'
+          );
+        }
+      }
+    }
+
+    // 3. Compute confidence-proportional sector weights (`groupWeight`) & within-group priorities
+    const groupIndices = new Map<string, number[]>();
+    for (let i = 0; i < options.length; i++) {
+      if (i === centerIndex) continue;
+      const gid = optGroupIds[i];
+      let arr = groupIndices.get(gid);
+      if (!arr) {
+        arr = [];
+        groupIndices.set(gid, arr);
+      }
+      arr.push(i);
+    }
+
+    const zhGroupIds = Array.from(groupIndices.keys()).filter((g) => g.startsWith('zh'));
+    const hasEnGroup = groupIndices.has('en');
+    const enNonCenterOpts = (groupIndices.get('en') ?? []).map((i) => options[i]);
+    const hasRealEnWord = enNonCenterOpts.some((o) => o.kind === 'en');
+    const hasSubstantialEnWord = enNonCenterOpts.some(
+      (o) =>
+        o.kind === 'en' &&
+        (o.text.length >= 3 ||
+          (this.lexicon?.english[o.text.toLowerCase()]?.[1] ?? 0) >= 4.0)
+    );
+
+    let zhTotalWeight = 0;
+    let enTotalWeight = 0;
+    if (zhGroupIds.length > 0 && hasEnGroup) {
+      if (seg.lang === 'zh') {
+        if (!hasRealEnWord || (zhGroupIds.length >= 2 && !hasSubstantialEnWord)) {
+          // Raw ASCII fallback or low-freq 2-letter EN alongside spatial ZH syllables (e.g. fa vs da)
+          enTotalWeight = 0.16;
+          zhTotalWeight = 0.84;
+        } else if (zhGroupIds.length >= 2) {
+          // 2+ spatial Chinese groups + substantial English competitor -> 3-way balanced split
+          zhTotalWeight = 0.72;
+          enTotalWeight = 0.28;
+        } else {
+          // Real English competitor (e.g. "UI", "code", "make") -> ~2/3 ZH + ~1/3 EN when confident, ~55/45 when uncertain
+          zhTotalWeight = seg.uncertain ? 0.55 : 0.68;
+          enTotalWeight = 1 - zhTotalWeight;
+        }
+      } else {
+        enTotalWeight = seg.uncertain ? 0.55 : 0.68;
+        zhTotalWeight = 1 - enTotalWeight;
+      }
+    } else if (zhGroupIds.length > 0) {
+      zhTotalWeight = 1.0;
+    } else if (hasEnGroup) {
+      enTotalWeight = 1.0;
+    }
+
+    const groupWeightMap = new Map<string, number>();
+    if (hasEnGroup) {
+      groupWeightMap.set('en', enTotalWeight);
+    }
+    if (zhGroupIds.length === 1) {
+      groupWeightMap.set(zhGroupIds[0], zhTotalWeight);
+    } else if (zhGroupIds.length > 1) {
+      let sumP = 0;
+      for (const gid of zhGroupIds) {
+        sumP += spatialSylProb.get(gid) ?? 0.35;
+      }
+      for (const gid of zhGroupIds) {
+        const p = spatialSylProb.get(gid) ?? 0.35;
+        groupWeightMap.set(gid, zhTotalWeight * (sumP > 0 ? p / sumP : 1 / zhGroupIds.length));
+      }
+    }
+
+    const optionMeta: ReselectOptionMeta[] = new Array(options.length);
+    // Center item meta
+    if (centerIndex >= 0 && centerIndex < options.length) {
+      const cGid = optGroupIds[centerIndex];
+      optionMeta[centerIndex] = {
+        groupId: cGid,
+        groupLabel: optGroupLabels[centerIndex],
+        groupWeight: groupWeightMap.get(cGid) ?? 1.0,
+        priority: 1.0,
+      };
+    }
+
+    // Assign descending within-group priority so each sector's top candidates sit closest to center!
+    for (const [gid, indices] of groupIndices.entries()) {
+      const gw = groupWeightMap.get(gid) ?? 0.5;
+      // Preserve Slot-Machine's center-outward ordering for original options, followed by expanded options
+      const sorted = [...indices].sort((a, b) => {
+        const aOrig = a < slot.options.length;
+        const bOrig = b < slot.options.length;
+        if (aOrig && bOrig) {
+          return Math.abs(a - centerIndex) - Math.abs(b - centerIndex);
+        }
+        if (aOrig !== bOrig) return aOrig ? -1 : 1;
+        return a - b;
+      });
+      const denom = Math.max(1, sorted.length);
+      for (let rank = 0; rank < sorted.length; rank++) {
+        const idx = sorted[rank];
+        optionMeta[idx] = {
+          groupId: gid,
+          groupLabel: optGroupLabels[idx],
+          groupWeight: gw,
+          priority: Math.max(0.1, 1.0 - (rank / denom) * 0.85),
+        };
+      }
+    }
+
+    return { options, optionMeta, centerIndex };
+  }
+
   openReselect(caretOffsetInClause?: number, force = true): AndroidEngineSnapshot {
     if (!this.decoder || !this.clause) {
       this.reselect = null;
@@ -789,14 +1273,25 @@ export class AndroidVoidInputEngine {
       return this.buildSnapshot(false);
     }
 
-    const centerOpt = slot.options[slot.centerIndex];
+    const grouped = this.buildGroupedHoneycombOptions(
+      c.segments,
+      targetSegIdx,
+      charOffsetInSeg,
+      false,
+      slot,
+      c.tokens,
+      c.tokenTouchStreams
+    );
+
+    const centerOpt = grouped.options[grouped.centerIndex];
     const centerText = centerOpt?.text || seg.text;
 
     this.reselect = {
       centerText,
-      options: slot.options,
-      selectedIndex: slot.centerIndex,
-      centerIndex: slot.centerIndex,
+      options: grouped.options,
+      optionMeta: grouped.optionMeta,
+      selectedIndex: grouped.centerIndex,
+      centerIndex: grouped.centerIndex,
       baseSegments: cloneSegments(c.segments),
       baseSpans: c.spans.map((sp) => ({ ...sp })),
       baseRenderedText: c.renderedText,
@@ -809,8 +1304,8 @@ export class AndroidVoidInputEngine {
    * Open Honeycomb candidate picker for already-committed text around the tapped caret
    * (`textBefore` immediately left of caret, `textAfter` immediately right of caret).
    * Tries exact recently-committed VoidInput clauses first (preserving original Xiaohe /
-   * Shuangpin keys), then falls back to stateless `JointDecoder.synthesizeClauseFromDom`
-   * for arbitrary older, pasted, or pre-existing text.
+   * Shuangpin keys AND per-tap spatial distributions!), then falls back to stateless
+   * `JointDecoder.synthesizeClauseFromDom` for arbitrary older, pasted, or pre-existing text.
    */
   openReselectForCommittedText(
     textBefore: string,
@@ -976,9 +1471,19 @@ export class AndroidVoidInputEngine {
       return this.buildSnapshot(false);
     }
 
+    const grouped = this.buildGroupedHoneycombOptions(
+      baseSegments,
+      targetSegIdx,
+      charOffsetInSeg,
+      !hasLeftWord,
+      slot,
+      historyRef?.tokens,
+      historyRef?.tokenTouchStreams
+    );
+
     let minStartSeg = baseSegments.length;
     let maxEndSeg = -1;
-    for (const opt of slot.options) {
+    for (const opt of grouped.options) {
       if (opt.startSegIndex < minStartSeg) minStartSeg = opt.startSegIndex;
       if (opt.endSegIndex > maxEndSeg) maxEndSeg = opt.endSegIndex;
     }
@@ -1000,14 +1505,15 @@ export class AndroidVoidInputEngine {
     const origWindowText = baseRenderedText.slice(windowStart, windowEnd);
     const clampedRelCaret = Math.max(windowStart, Math.min(relCaret, windowEnd));
 
-    const centerOpt = slot.options[slot.centerIndex];
+    const centerOpt = grouped.options[grouped.centerIndex];
     const centerText = centerOpt?.text || seg.text;
 
     this.reselect = {
       centerText,
-      options: slot.options,
-      selectedIndex: slot.centerIndex,
-      centerIndex: slot.centerIndex,
+      options: grouped.options,
+      optionMeta: grouped.optionMeta,
+      selectedIndex: grouped.centerIndex,
+      centerIndex: grouped.centerIndex,
       baseSegments,
       baseSpans,
       baseRenderedText,
@@ -1231,6 +1737,7 @@ export class AndroidVoidInputEngine {
       ? `${rendered.text} `
       : rendered.text;
     this.clause!.tokens = rebuildTokensFromSegments(nextSegments);
+    this.clause!.tokenTouchStreams = this.clause!.tokens.map(() => null);
     this.clause!.lastWordTouchStream = [];
     this.clause!.lockedChoices.set(
       `${opt.startSegIndex}:${replacementSeg.raw}`,

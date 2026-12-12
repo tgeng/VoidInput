@@ -310,6 +310,11 @@ private fun VoidInputSetupScreen(
                     }
 
                     SettingSwitchRow(
+                        title = "浮动键盘（可自由拖拽移动与边角缩放）",
+                        checked = settings.floatingKeyboard,
+                        onCheckedChange = { updateSettings(settings.copy(floatingKeyboard = it)) },
+                    )
+                    SettingSwitchRow(
                         title = "键帽显示双拼键位提示",
                         checked = settings.showXiaoheHints,
                         onCheckedChange = { updateSettings(settings.copy(showXiaoheHints = it)) },

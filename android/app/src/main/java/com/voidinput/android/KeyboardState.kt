@@ -31,6 +31,9 @@ data class ReselectCandidateUi(
     val kind: String,
     val isCurrent: Boolean,
     val priority: Float = 1f,
+    val groupId: String = if (kind == "en" || kind == "raw") "en" else "zh",
+    val groupLabel: String = if (kind == "en" || kind == "raw") "EN" else "中",
+    val groupWeight: Float = 1f,
 )
 
 enum class ShuangpinSchemeOption(
@@ -82,6 +85,10 @@ data class KeyboardUiState(
     val usesSemicolon: Boolean = false,
     val keyHints: Map<String, String> = DEFAULT_XIAOHE_HINTS,
     val splitMode: SplitKeyboardMode = SplitKeyboardMode.AUTO,
+    val floatingKeyboard: Boolean = false,
+    val floatingCompactLayout: FloatingKeyboardLayout = FloatingKeyboardLayout.DEFAULT_COMPACT,
+    val floatingSplitLayout: FloatingKeyboardLayout = FloatingKeyboardLayout.DEFAULT_SPLIT,
+    val isManipulatingFloatingKeyboard: Boolean = false,
     val engineReady: Boolean = false,
     val openjevConnected: Boolean = false,
 )

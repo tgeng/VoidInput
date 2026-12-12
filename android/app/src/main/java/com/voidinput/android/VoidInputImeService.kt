@@ -91,6 +91,9 @@ class VoidInputImeService :
     /** Measured height of the docked keyboard panel so `onComputeInsets` keeps top area 100% click-through */
     private var measuredKeyboardHeightPx: Int = 0
 
+    /** Live root-window bounding rect of the floating keyboard card for `TOUCHABLE_INSETS_REGION` */
+    private var floatingKeyboardBoundsRect: Rect? = null
+
     /** Live on-screen caret coordinates reported by host app via `CursorAnchorInfo` */
     private var cursorScreenX: Float? = null
     private var cursorScreenY: Float? = null
@@ -120,6 +123,9 @@ class VoidInputImeService :
             schemeShortName = initialScheme.shortName,
             usesSemicolon = initialScheme.usesSemicolon,
             splitMode = settings.splitMode,
+            floatingKeyboard = settings.floatingKeyboard,
+            floatingCompactLayout = prefs.loadFloatingLayout(isSplit = false),
+            floatingSplitLayout = prefs.loadFloatingLayout(isSplit = true),
         )
 
         engine = VoidInputEngineBridge(this)
@@ -191,14 +197,37 @@ class VoidInputImeService :
 
     /**
      * Critical IME insets contract:
-     * - Host apps only resize for `measuredKeyboardHeightPx` (`contentTopInsets`), NEVER for the transparent overlay space.
-     * - When Honeycomb is CLOSED: `TOUCHABLE_INSETS_CONTENT` makes everything above the keyboard 100% click-through!
-     * - When Honeycomb is OPEN: `TOUCHABLE_INSETS_FRAME` allows full-screen touch/drag directly on the floating Honeycomb!
+     * - Docked mode: host apps resize for `measuredKeyboardHeightPx`, top area is 100% click-through
+     *   (`TOUCHABLE_INSETS_CONTENT`) when Honeycomb is closed, `TOUCHABLE_INSETS_FRAME` when open.
+     * - Floating mode: host apps remain full-screen (`contentTopInsets = decorHeight`); ONLY the floating
+     *   card rect is touchable (`TOUCHABLE_INSETS_REGION`), expanding to `TOUCHABLE_INSETS_FRAME` while
+     *   dragging/resizing the card or interacting with Honeycomb!
      */
     override fun onComputeInsets(outInsets: Insets) {
         super.onComputeInsets(outInsets)
         val decorHeight = window?.window?.decorView?.height ?: 0
-        if (decorHeight <= 0 || measuredKeyboardHeightPx <= 0) {
+        if (decorHeight <= 0) {
+            return
+        }
+
+        if (uiState.floatingKeyboard) {
+            outInsets.contentTopInsets = decorHeight
+            outInsets.visibleTopInsets = decorHeight
+            if (uiState.reselectActive || uiState.isManipulatingFloatingKeyboard) {
+                outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_FRAME
+            } else {
+                val bounds = floatingKeyboardBoundsRect
+                if (bounds != null && !bounds.isEmpty) {
+                    outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
+                    outInsets.touchableRegion.set(bounds)
+                } else {
+                    outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_CONTENT
+                }
+            }
+            return
+        }
+
+        if (measuredKeyboardHeightPx <= 0) {
             return
         }
         val keyboardTop = (decorHeight - measuredKeyboardHeightPx).coerceAtLeast(0)
@@ -396,6 +425,10 @@ class VoidInputImeService :
             schemeShortName = schemeOpt.shortName,
             usesSemicolon = schemeOpt.usesSemicolon,
             splitMode = settings.splitMode,
+            floatingKeyboard = settings.floatingKeyboard,
+            floatingCompactLayout = prefs.loadFloatingLayout(isSplit = false),
+            floatingSplitLayout = prefs.loadFloatingLayout(isSplit = true),
+            isManipulatingFloatingKeyboard = false,
         )
 
         serviceScope.launch {
@@ -449,6 +482,7 @@ class VoidInputImeService :
             OpenJevLocalEngine.unload()
         }
 
+        val floatingChanged = latest.floatingKeyboard != settings.floatingKeyboard
         settings = latest
         val schemeOpt = ShuangpinSchemeOption.fromId(settings.inputScheme)
         uiState = uiState.copy(
@@ -456,7 +490,11 @@ class VoidInputImeService :
             schemeShortName = schemeOpt.shortName,
             usesSemicolon = schemeOpt.usesSemicolon,
             splitMode = settings.splitMode,
+            floatingKeyboard = settings.floatingKeyboard,
         )
+        if (floatingChanged) {
+            window?.window?.decorView?.requestLayout()
+        }
 
         serviceScope.launch {
             if (engine.isInitialized) {
@@ -1169,6 +1207,52 @@ class VoidInputImeService :
         override fun onKeyboardHeightChanged(heightPx: Int) {
             if (heightPx > 0 && heightPx != measuredKeyboardHeightPx) {
                 measuredKeyboardHeightPx = heightPx
+                window?.window?.decorView?.requestLayout()
+            }
+        }
+
+        override fun onToggleFloatingKeyboard() {
+            val next = !uiState.floatingKeyboard
+            settings = settings.copy(floatingKeyboard = next)
+            prefs.setFloatingKeyboard(next)
+            if (!next) {
+                floatingKeyboardBoundsRect = null
+            }
+            uiState = uiState.copy(
+                floatingKeyboard = next,
+                isManipulatingFloatingKeyboard = false,
+            )
+            window?.window?.decorView?.requestLayout()
+        }
+
+        override fun onFloatingBoundsChanged(rect: Rect) {
+            if (!rect.isEmpty && rect != floatingKeyboardBoundsRect) {
+                floatingKeyboardBoundsRect = Rect(rect)
+                if (uiState.floatingKeyboard && !uiState.isManipulatingFloatingKeyboard) {
+                    window?.window?.decorView?.requestLayout()
+                }
+            }
+        }
+
+        override fun onFloatingLayoutChanged(
+            isSplit: Boolean,
+            layout: FloatingKeyboardLayout,
+            commitToPrefs: Boolean,
+        ) {
+            val clamped = layout.clamped()
+            uiState = if (isSplit) {
+                uiState.copy(floatingSplitLayout = clamped)
+            } else {
+                uiState.copy(floatingCompactLayout = clamped)
+            }
+            if (commitToPrefs) {
+                prefs.saveFloatingLayout(isSplit, clamped)
+            }
+        }
+
+        override fun onFloatingManipulationChanged(active: Boolean) {
+            if (uiState.isManipulatingFloatingKeyboard != active) {
+                uiState = uiState.copy(isManipulatingFloatingKeyboard = active)
                 window?.window?.decorView?.requestLayout()
             }
         }

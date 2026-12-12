@@ -14,9 +14,44 @@ enum class SplitKeyboardMode(val key: String) {
     }
 }
 
+data class FloatingKeyboardLayout(
+    val widthFraction: Float,
+    val heightScale: Float,
+    val offsetXFraction: Float,
+    val offsetYFraction: Float,
+) {
+    fun clamped(): FloatingKeyboardLayout = copy(
+        widthFraction = widthFraction.coerceIn(MIN_WIDTH_FRACTION, MAX_WIDTH_FRACTION),
+        heightScale = heightScale.coerceIn(MIN_HEIGHT_SCALE, MAX_HEIGHT_SCALE),
+        offsetXFraction = offsetXFraction.coerceIn(0f, 1f),
+        offsetYFraction = offsetYFraction.coerceIn(0f, 1f),
+    )
+
+    companion object {
+        const val MIN_WIDTH_FRACTION = 0.48f
+        const val MAX_WIDTH_FRACTION = 0.98f
+        const val MIN_HEIGHT_SCALE = 0.65f
+        const val MAX_HEIGHT_SCALE = 1.25f
+
+        val DEFAULT_COMPACT = FloatingKeyboardLayout(
+            widthFraction = 0.88f,
+            heightScale = 0.90f,
+            offsetXFraction = 0.50f,
+            offsetYFraction = 0.94f,
+        )
+        val DEFAULT_SPLIT = FloatingKeyboardLayout(
+            widthFraction = 0.78f,
+            heightScale = 0.80f,
+            offsetXFraction = 0.50f,
+            offsetYFraction = 0.94f,
+        )
+    }
+}
+
 data class VoidInputAndroidSettings(
     val showXiaoheHints: Boolean = true,
     val splitMode: SplitKeyboardMode = SplitKeyboardMode.AUTO,
+    val floatingKeyboard: Boolean = false,
     val hapticEnabled: Boolean = true,
     val autoPunctuation: Boolean = true,
     val autoSpaceCjkLatin: Boolean = true,
@@ -53,6 +88,7 @@ class VoidInputPrefs(context: Context) {
         return VoidInputAndroidSettings(
             showXiaoheHints = prefs.getBoolean(KEY_XIAOHE_HINTS, true),
             splitMode = SplitKeyboardMode.fromKey(prefs.getString(KEY_SPLIT_MODE, "auto")),
+            floatingKeyboard = prefs.getBoolean(KEY_FLOATING_KEYBOARD, false),
             hapticEnabled = prefs.getBoolean(KEY_HAPTIC, true),
             autoPunctuation = prefs.getBoolean(KEY_AUTO_PUNCT, true),
             autoSpaceCjkLatin = prefs.getBoolean(KEY_AUTO_SPACE, true),
@@ -74,6 +110,7 @@ class VoidInputPrefs(context: Context) {
         prefs.edit()
             .putBoolean(KEY_XIAOHE_HINTS, settings.showXiaoheHints)
             .putString(KEY_SPLIT_MODE, settings.splitMode.key)
+            .putBoolean(KEY_FLOATING_KEYBOARD, settings.floatingKeyboard)
             .putBoolean(KEY_HAPTIC, settings.hapticEnabled)
             .putBoolean(KEY_AUTO_PUNCT, settings.autoPunctuation)
             .putBoolean(KEY_AUTO_SPACE, settings.autoSpaceCjkLatin)
@@ -86,6 +123,32 @@ class VoidInputPrefs(context: Context) {
             .putString(KEY_OPENJEV_URL, settings.openjevUrl.trim())
             .putString(KEY_OPENJEV_MODEL, settings.openjevModel.trim().ifEmpty { "qwen2.5-0.5b" })
             .putString(KEY_INPUT_SCHEME, settings.inputScheme)
+            .apply()
+    }
+
+    fun setFloatingKeyboard(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_FLOATING_KEYBOARD, enabled).apply()
+    }
+
+    fun loadFloatingLayout(isSplit: Boolean): FloatingKeyboardLayout {
+        val def = if (isSplit) FloatingKeyboardLayout.DEFAULT_SPLIT else FloatingKeyboardLayout.DEFAULT_COMPACT
+        val prefix = if (isSplit) KEY_FLOAT_SPLIT_PREFIX else KEY_FLOAT_COMPACT_PREFIX
+        return FloatingKeyboardLayout(
+            widthFraction = prefs.getFloat("${prefix}w", def.widthFraction),
+            heightScale = prefs.getFloat("${prefix}h", def.heightScale),
+            offsetXFraction = prefs.getFloat("${prefix}x", def.offsetXFraction),
+            offsetYFraction = prefs.getFloat("${prefix}y", def.offsetYFraction),
+        ).clamped()
+    }
+
+    fun saveFloatingLayout(isSplit: Boolean, layout: FloatingKeyboardLayout) {
+        val clamped = layout.clamped()
+        val prefix = if (isSplit) KEY_FLOAT_SPLIT_PREFIX else KEY_FLOAT_COMPACT_PREFIX
+        prefs.edit()
+            .putFloat("${prefix}w", clamped.widthFraction)
+            .putFloat("${prefix}h", clamped.heightScale)
+            .putFloat("${prefix}x", clamped.offsetXFraction)
+            .putFloat("${prefix}y", clamped.offsetYFraction)
             .apply()
     }
 
@@ -130,6 +193,9 @@ class VoidInputPrefs(context: Context) {
         private const val PREFS_NAME = "voidinput_android_prefs"
         private const val KEY_XIAOHE_HINTS = "show_xiaohe_hints"
         private const val KEY_SPLIT_MODE = "split_mode"
+        private const val KEY_FLOATING_KEYBOARD = "floating_keyboard"
+        private const val KEY_FLOAT_COMPACT_PREFIX = "float_compact_"
+        private const val KEY_FLOAT_SPLIT_PREFIX = "float_split_"
         private const val KEY_HAPTIC = "haptic_enabled"
         private const val KEY_AUTO_PUNCT = "auto_punctuation"
         private const val KEY_AUTO_SPACE = "auto_space_cjk_latin"
