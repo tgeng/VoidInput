@@ -5,9 +5,15 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -20,18 +26,24 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -41,7 +53,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.launch
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -66,11 +82,22 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        @Suppress("DEPRECATION")
+        if (level >= TRIM_MEMORY_BACKGROUND ||
+            level == TRIM_MEMORY_RUNNING_LOW ||
+            level == TRIM_MEMORY_RUNNING_CRITICAL
+        ) {
+            OpenJevLocalEngine.unload()
+        }
+    }
 }
 
 @OptIn(
     ExperimentalMaterial3Api::class,
-    androidx.compose.foundation.layout.ExperimentalLayoutApi::class,
+    ExperimentalLayoutApi::class,
 )
 @Composable
 private fun VoidInputSetupScreen(
@@ -79,14 +106,66 @@ private fun VoidInputSetupScreen(
     onEnableIme: () -> Unit,
     onSwitchIme: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     var settings by remember { mutableStateOf(prefs.loadSettings()) }
     var sandboxText by remember { mutableStateOf("") }
-    var openjevStatus by remember { mutableStateOf("未测试（离线 Layer 1 默认已就绪）") }
+    var remoteStatus by remember { mutableStateOf("未测试（点击右侧按钮检测远程服务）") }
+    var localTestStatus by remember { mutableStateOf("下载或导入 GGUF 后可在此一键实测端侧概率推理") }
+    var localTesting by remember { mutableStateOf(false) }
+    var modelRevision by remember { mutableIntStateOf(0) }
+    val downloadState by LocalModelManager.downloadState.collectAsState()
+    val importState by LocalModelManager.importState.collectAsState()
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                settings = prefs.loadSettings()
+                modelRevision++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    LaunchedEffect(downloadState.status, downloadState.activeModelId) {
+        when (downloadState.status) {
+            DownloadStatus.COMPLETED -> {
+                settings = prefs.loadSettings()
+                modelRevision++
+                val presetName = downloadState.activeModelId
+                    ?.let { LocalModelManager.findPreset(it)?.displayName }
+                    ?: "模型"
+                localTestStatus = "✅ $presetName 下载完成并已启用"
+            }
+            DownloadStatus.CANCELLED, DownloadStatus.ERROR -> {
+                modelRevision++
+            }
+            else -> Unit
+        }
+    }
+
+    LaunchedEffect(importState.status) {
+        if (importState.status == ImportStatus.COMPLETED) {
+            settings = prefs.loadSettings()
+            modelRevision++
+            localTestStatus = "已切换为导入模型，可点击「测试离线推理」验证"
+        }
+    }
 
     fun updateSettings(next: VoidInputAndroidSettings) {
         settings = next
         prefs.saveSettings(next)
+    }
+
+    val importGgufLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        LocalModelManager.startImportFromUri(context, uri)
     }
 
     Scaffold(
@@ -96,7 +175,7 @@ private fun VoidInputSetupScreen(
                     Column {
                         Text("忘筌 · VoidInput", fontWeight = FontWeight.Bold)
                         Text(
-                            "Android MVP · v${BuildConfig.VERSION_NAME}",
+                            "Android · v${BuildConfig.VERSION_NAME}",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
@@ -124,7 +203,7 @@ private fun VoidInputSetupScreen(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        "零选词框小鹤双拼 + 英文混输 · 100% 本地离线核心 · 支持 Pixel Fold 展开分体键盘",
+                        "零选词框双拼 + 英文混输 · 支持端侧离线 GGUF OpenJev 与折叠屏自动分体键盘",
                         style = MaterialTheme.typography.bodySmall,
                     )
                     Row(
@@ -169,7 +248,7 @@ private fun VoidInputSetupScreen(
                 }
             }
 
-            // Input scheme selector (all 7 mainstream Shuangpin schemes live in v0.5.0!)
+            // Input scheme selector
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(16.dp),
@@ -180,7 +259,7 @@ private fun VoidInputSetupScreen(
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    androidx.compose.foundation.layout.FlowRow(
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
@@ -212,7 +291,10 @@ private fun VoidInputSetupScreen(
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
                         SplitKeyboardMode.entries.forEach { mode ->
                             val label = when (mode) {
                                 SplitKeyboardMode.AUTO -> "折叠屏自动分体"
@@ -250,48 +332,353 @@ private fun VoidInputSetupScreen(
                 }
             }
 
-            // Optional Layer 2 OpenJev remote server (LAN / Tailscale)
+            // Layer 2 OpenJev AI Semantic Rescoring Card (Local GGUF / Remote HTTP / Off)
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
-                        "可选 Layer 2 AI 语义自愈（OpenJev）",
+                        "Layer 2 AI 语义自愈（OpenJev）",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    Text(
-                        "留空即 100% 本地离线运行。也可填写局域网或 Tailscale 上的 OpenJev 地址（如 http://100.x.y.z:8765）。",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    OutlinedTextField(
-                        value = settings.openjevUrl,
-                        onValueChange = { updateSettings(settings.copy(openjevUrl = it)) },
-                        label = { Text("OpenJev 服务地址（可选）") },
-                        placeholder = { Text("http://100.x.y.z:8765") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        OutlinedButton(
-                            onClick = {
-                                openjevStatus = "检测中..."
-                                scope.launch {
-                                    val res = openJevClient.checkHealth(settings.openjevUrl)
-                                    openjevStatus = if (res.ok) "✅ ${res.message}" else "⚠ ${res.message}"
+                        val modeOptions = listOf(
+                            VoidInputPrefs.OPENJEV_MODE_LOCAL to "本地离线模型 (GGUF)",
+                            VoidInputPrefs.OPENJEV_MODE_REMOTE to "远程 OpenJev (HTTP)",
+                            VoidInputPrefs.OPENJEV_MODE_OFF to "关闭（仅词库+规则）",
+                        )
+                        modeOptions.forEach { (modeKey, modeLabel) ->
+                            FilterChip(
+                                selected = settings.openjevMode == modeKey,
+                                onClick = {
+                                    if (modeKey != VoidInputPrefs.OPENJEV_MODE_LOCAL) {
+                                        OpenJevLocalEngine.unload()
+                                    }
+                                    updateSettings(settings.copy(openjevMode = modeKey))
+                                },
+                                label = { Text(modeLabel) },
+                            )
+                        }
+                    }
+
+                    when (settings.openjevMode) {
+                        VoidInputPrefs.OPENJEV_MODE_LOCAL -> {
+                            Text(
+                                "纯端侧 llama.cpp ARM64 条件对数概率直读：零网络上传，键盘关闭 5 分钟后自动释放内存。",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+
+                            if (!OpenJevNative.isAvailable) {
+                                Text(
+                                    "⚠ 当前运行环境未检测到 libvoidinput_openjev.so 原生推理库（请使用 arm64-v8a 真机安装包）。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+
+                            // Recompute downloaded status whenever modelRevision or downloadState updates
+                            val activeFile = remember(modelRevision, downloadState, settings.localModelId, settings.localModelPath) {
+                                LocalModelManager.resolveActiveModelFile(context, settings)
+                            }
+
+                            LocalModelManager.PRESETS.forEach { preset ->
+                                val downloadedFile = remember(modelRevision, downloadState) {
+                                    LocalModelManager.getPresetFile(context, preset.id)
+                                }
+                                val partBytes = remember(modelRevision, downloadState) {
+                                    LocalModelManager.getPresetPartBytes(context, preset.id)
+                                }
+                                val isSelected = settings.localModelId == preset.id
+                                val isThisDownloading =
+                                    downloadState.activeModelId == preset.id &&
+                                        (downloadState.status == DownloadStatus.DOWNLOADING ||
+                                            downloadState.status == DownloadStatus.VERIFYING)
+
+                                Surface(
+                                    shape = MaterialTheme.shapes.medium,
+                                    tonalElevation = if (isSelected) 4.dp else 1.dp,
+                                    border = if (isSelected && downloadedFile != null) {
+                                        BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+                                    } else {
+                                        BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                text = preset.displayName,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                            Text(
+                                                text = preset.badge,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary,
+                                            )
+                                        }
+                                        Text(
+                                            text = preset.description,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+
+                                        if (isThisDownloading) {
+                                            LinearProgressIndicator(
+                                                progress = { downloadState.percent / 100f },
+                                                modifier = Modifier.fillMaxWidth(),
+                                            )
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                val progressLabel = if (downloadState.status == DownloadStatus.VERIFYING) {
+                                                    "正在校验 GGUF 文件头..."
+                                                } else {
+                                                    "${LocalModelManager.formatBytes(downloadState.bytesDownloaded)} / ${LocalModelManager.formatBytes(downloadState.totalBytes)} (${downloadState.percent}%)"
+                                                }
+                                                Text(
+                                                    text = progressLabel,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                )
+                                                TextButton(
+                                                    onClick = { LocalModelManager.cancelDownload() },
+                                                ) {
+                                                    Text("取消")
+                                                }
+                                            }
+                                        } else {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                if (downloadedFile != null) {
+                                                    val sizeLabel = LocalModelManager.formatBytes(downloadedFile.length())
+                                                    if (isSelected) {
+                                                        Button(
+                                                            onClick = {},
+                                                            enabled = false,
+                                                        ) {
+                                                            Text("已启用 ($sizeLabel)")
+                                                        }
+                                                    } else {
+                                                        OutlinedButton(
+                                                            onClick = {
+                                                                scope.launch {
+                                                                    OpenJevLocalEngine.unloadAndAwait()
+                                                                    updateSettings(
+                                                                        settings.copy(
+                                                                            localModelId = preset.id,
+                                                                            localModelPath = "",
+                                                                        )
+                                                                    )
+                                                                }
+                                                            },
+                                                        ) {
+                                                            Text("启用 ($sizeLabel)")
+                                                        }
+                                                    }
+                                                    TextButton(
+                                                        onClick = {
+                                                            scope.launch {
+                                                                LocalModelManager.deletePresetModel(context, preset.id)
+                                                                modelRevision++
+                                                                if (settings.localModelId == preset.id) {
+                                                                    localTestStatus = "已删除 ${preset.displayName}"
+                                                                }
+                                                            }
+                                                        },
+                                                    ) {
+                                                        Text("删除")
+                                                    }
+                                                } else {
+                                                    val anyTransferring =
+                                                        downloadState.status == DownloadStatus.DOWNLOADING ||
+                                                            downloadState.status == DownloadStatus.VERIFYING ||
+                                                            importState.status == ImportStatus.IMPORTING
+                                                    Button(
+                                                        enabled = !anyTransferring,
+                                                        onClick = {
+                                                            LocalModelManager.startPresetDownload(context, preset)
+                                                        },
+                                                    ) {
+                                                        Text(
+                                                            if (partBytes > 0L) {
+                                                                "继续下载 (已存 ${LocalModelManager.formatBytes(partBytes)})"
+                                                            } else {
+                                                                "下载模型"
+                                                            }
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                        ) {
-                            Text("测试连接")
+
+                            if (downloadState.status == DownloadStatus.ERROR && !downloadState.errorMessage.isNullOrBlank()) {
+                                Text(
+                                    text = "⚠ ${downloadState.errorMessage}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+
+                            // Custom imported model summary (if active)
+                            if (settings.localModelId == LocalModelManager.CUSTOM_MODEL_ID && settings.localModelPath.isNotBlank()) {
+                                val customFile = File(settings.localModelPath)
+                                val customValid = LocalModelManager.isValidGgufFile(customFile)
+                                Surface(
+                                    shape = MaterialTheme.shapes.medium,
+                                    tonalElevation = 4.dp,
+                                    border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(12.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "本地导入：${customFile.name}",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                            Text(
+                                                text = if (customValid) {
+                                                    "已启用 · ${LocalModelManager.formatBytes(customFile.length())}"
+                                                } else {
+                                                    "文件不存在或已失效"
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                scope.launch {
+                                                    LocalModelManager.deleteCustomModel(context, settings.localModelPath)
+                                                    updateSettings(
+                                                        settings.copy(
+                                                            localModelId = LocalModelManager.DEFAULT_MODEL_ID,
+                                                            localModelPath = "",
+                                                        )
+                                                    )
+                                                    modelRevision++
+                                                }
+                                            },
+                                        ) {
+                                            Text("移除")
+                                        }
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                val anyTransferring =
+                                    downloadState.status == DownloadStatus.DOWNLOADING ||
+                                        downloadState.status == DownloadStatus.VERIFYING ||
+                                        importState.status == ImportStatus.IMPORTING
+                                OutlinedButton(
+                                    modifier = Modifier.weight(1f),
+                                    enabled = !anyTransferring,
+                                    onClick = {
+                                        importGgufLauncher.launch(arrayOf("*/*"))
+                                    },
+                                ) {
+                                    Text(if (importState.status == ImportStatus.IMPORTING) "导入中..." else "从手机导入 .gguf 文件")
+                                }
+                                Button(
+                                    modifier = Modifier.weight(1f),
+                                    enabled = !localTesting && activeFile != null && OpenJevNative.isAvailable,
+                                    onClick = {
+                                        val modelPath = activeFile?.absolutePath ?: return@Button
+                                        localTesting = true
+                                        localTestStatus = "正在加载模型并运行 2 句中文消歧自检..."
+                                        scope.launch {
+                                            val res = OpenJevLocalEngine.runSelfTest(modelPath)
+                                            localTesting = false
+                                            localTestStatus = if (res.ok) "✅ ${res.summary}" else "⚠ ${res.summary}"
+                                        }
+                                    },
+                                ) {
+                                    Text(if (localTesting) "推理中..." else "测试离线推理")
+                                }
+                            }
+
+                            if (!importState.message.isNullOrBlank()) {
+                                Text(
+                                    text = importState.message!!,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                            Text(
+                                text = localTestStatus,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
                         }
-                        Text(
-                            text = openjevStatus,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
+
+                        VoidInputPrefs.OPENJEV_MODE_REMOTE -> {
+                            Text(
+                                "连接电脑或局域网 / Tailscale 上运行的 OpenJev 服务（scripts/openjev-server.py）。",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            OutlinedTextField(
+                                value = settings.openjevUrl,
+                                onValueChange = { updateSettings(settings.copy(openjevUrl = it)) },
+                                label = { Text("OpenJev 服务地址") },
+                                placeholder = { Text("http://100.x.y.z:8765") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        remoteStatus = "检测中..."
+                                        scope.launch {
+                                            val res = openJevClient.checkHealth(settings.openjevUrl)
+                                            remoteStatus = if (res.ok) "✅ ${res.message}" else "⚠ ${res.message}"
+                                        }
+                                    }
+                                ) {
+                                    Text("测试连接")
+                                }
+                                Text(
+                                    text = remoteStatus,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                        }
+
+                        else -> {
+                            Text(
+                                "当前以 0 MB 额外内存运行：使用本地双拼/英文词库与启发式语义纠偏实时护航，不加载大模型、不发起任何网络请求。",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
                     }
                 }
             }

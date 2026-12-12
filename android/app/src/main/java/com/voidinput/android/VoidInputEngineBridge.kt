@@ -7,6 +7,7 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.Executors
 
 data class EngineSnapshot(
@@ -65,13 +66,7 @@ class VoidInputEngineBridge(private val context: Context) {
 
         qjs.evaluate<Any?>(coreBundle, "voidinput-core.js")
 
-        val settingsJson = JSONObject().apply {
-            put("autoPunctuation", settings.autoPunctuation)
-            put("autoSpaceCjkLatin", settings.autoSpaceCjkLatin)
-            put("inputScheme", settings.inputScheme)
-            put("openjevEnabled", settings.openjevUrl.isNotBlank())
-            put("openjevModel", settings.openjevModel)
-        }.toString()
+        val settingsJson = buildEngineSettingsJson(settings, pageSummary = null)
 
         val initCall = buildString {
             append("VoidInputEngine.init(")
@@ -93,15 +88,40 @@ class VoidInputEngineBridge(private val context: Context) {
         pageSummary: String = "Android",
     ) = withContext(jsDispatcher) {
         val qjs = quickJs ?: return@withContext
-        val json = JSONObject().apply {
+        val json = buildEngineSettingsJson(settings, pageSummary = pageSummary)
+        qjs.evaluate<String>("VoidInputEngine.updateSettings(${JSONObject.quote(json)})")
+    }
+
+    private fun buildEngineSettingsJson(
+        settings: VoidInputAndroidSettings,
+        pageSummary: String?,
+    ): String {
+        val openjevEnabled = when (settings.openjevMode) {
+            VoidInputPrefs.OPENJEV_MODE_LOCAL ->
+                OpenJevNative.isAvailable && LocalModelManager.resolveActiveModelFile(context, settings) != null
+            VoidInputPrefs.OPENJEV_MODE_REMOTE -> settings.openjevUrl.isNotBlank()
+            else -> false
+        }
+        val openjevModel = if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
+            if (settings.localModelId == LocalModelManager.CUSTOM_MODEL_ID) {
+                File(settings.localModelPath).name.ifBlank { "local-gguf" }
+            } else {
+                settings.localModelId
+            }
+        } else {
+            settings.openjevModel
+        }
+
+        return JSONObject().apply {
             put("autoPunctuation", settings.autoPunctuation)
             put("autoSpaceCjkLatin", settings.autoSpaceCjkLatin)
             put("inputScheme", settings.inputScheme)
-            put("openjevEnabled", settings.openjevUrl.isNotBlank())
-            put("openjevModel", settings.openjevModel)
-            put("pageSummary", pageSummary)
+            put("openjevEnabled", openjevEnabled)
+            put("openjevModel", openjevModel)
+            if (pageSummary != null) {
+                put("pageSummary", pageSummary)
+            }
         }.toString()
-        qjs.evaluate<String>("VoidInputEngine.updateSettings(${JSONObject.quote(json)})")
     }
 
     suspend fun getSchemeMeta(schemeId: String): SchemeMeta? = withContext(jsDispatcher) {

@@ -84,11 +84,11 @@ jobs:
           npm ci
           npm run build:android-core
 
-      - name: Ensure Android SDK 36 installed
+      - name: Ensure Android SDK 36, NDK 27, and CMake installed
         run: |
           SDK_MANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDK_MANAGER" --licenses >/dev/null 2>&1 || true
-          "$SDK_MANAGER" "platforms;android-36" "build-tools;35.0.0"
+          "$SDK_MANAGER" "platforms;android-36" "build-tools;35.0.0" "ndk;27.3.13750724" "cmake;3.31.6"
 
       - name: Build Android APK & run unit tests
         working-directory: android

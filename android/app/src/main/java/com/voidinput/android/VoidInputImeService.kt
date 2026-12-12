@@ -1,6 +1,7 @@
 package com.voidinput.android
 
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.graphics.Rect
 import android.inputmethodservice.InputMethodService
@@ -35,7 +36,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.File
 
 private data class RecordedSpatialTap(
     val padX: Float,
@@ -69,6 +72,13 @@ class VoidInputImeService :
     private var currentEditorInfo: EditorInfo? = null
     private var rescoreJob: Job? = null
 
+    private val prefsChangeListener =
+        SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            serviceScope.launch {
+                reloadSettingsIfChanged()
+            }
+        }
+
     /** Measured height of the docked keyboard panel so `onComputeInsets` keeps top area 100% click-through */
     private var measuredKeyboardHeightPx: Int = 0
 
@@ -89,6 +99,7 @@ class VoidInputImeService :
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
 
         prefs = VoidInputPrefs(this)
+        prefs.registerChangeListener(prefsChangeListener)
         settings = prefs.loadSettings()
         spatialModel.loadPersonalOffsets(
             compactJson = prefs.loadSpatialOffsetsJson(isSplit = false),
@@ -207,6 +218,7 @@ class VoidInputImeService :
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
+        OpenJevLocalEngine.cancelIdleUnload()
         currentEditorInfo = attribute
         currentPackageName = attribute?.packageName
         cursorScreenX = null
@@ -272,9 +284,80 @@ class VoidInputImeService :
         }
     }
 
+    override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+        super.onStartInputView(info, restarting)
+        OpenJevLocalEngine.cancelIdleUnload()
+        reloadSettingsIfChanged()
+    }
+
+    override fun onFinishInputView(finishingInput: Boolean) {
+        super.onFinishInputView(finishingInput)
+        OpenJevLocalEngine.scheduleIdleUnload()
+    }
+
+    private fun reloadSettingsIfChanged() {
+        val latest = prefs.loadSettings()
+        if (latest == settings) {
+            if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
+                refreshOpenJevHealth()
+            }
+            return
+        }
+
+        val oldModelPath = if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
+            LocalModelManager.resolveActiveModelFile(this, settings)?.absolutePath
+        } else {
+            null
+        }
+        val newModelPath = if (latest.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
+            LocalModelManager.resolveActiveModelFile(this, latest)?.absolutePath
+        } else {
+            null
+        }
+        if (oldModelPath != null && oldModelPath != newModelPath) {
+            OpenJevLocalEngine.unload()
+        }
+
+        settings = latest
+        val schemeOpt = ShuangpinSchemeOption.fromId(settings.inputScheme)
+        uiState = uiState.copy(
+            showXiaoheHints = settings.showXiaoheHints,
+            schemeShortName = schemeOpt.shortName,
+            usesSemicolon = schemeOpt.usesSemicolon,
+            splitMode = settings.splitMode,
+        )
+
+        serviceScope.launch {
+            if (engine.isInitialized) {
+                engine.updateSettings(settings, currentPackageName ?: "Android")
+                val meta = engine.getSchemeMeta(settings.inputScheme)
+                if (meta != null) {
+                    uiState = uiState.copy(
+                        schemeShortName = meta.shortName,
+                        usesSemicolon = meta.usesSemicolon,
+                        keyHints = meta.keyHints.takeIf { it.isNotEmpty() } ?: uiState.keyHints,
+                    )
+                }
+            }
+            refreshOpenJevHealth()
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        @Suppress("DEPRECATION")
+        if (level >= TRIM_MEMORY_BACKGROUND ||
+            level == TRIM_MEMORY_RUNNING_LOW ||
+            level == TRIM_MEMORY_RUNNING_CRITICAL
+        ) {
+            OpenJevLocalEngine.unload()
+        }
+    }
+
     override fun onFinishInput() {
         super.onFinishInput()
         rescoreJob?.cancel()
+        OpenJevLocalEngine.cancelInFlight()
         flushSpatialCalibration()
         serviceScope.launch {
             if (engine.isInitialized) {
@@ -296,7 +379,9 @@ class VoidInputImeService :
     }
 
     override fun onDestroy() {
+        prefs.unregisterChangeListener(prefsChangeListener)
         rescoreJob?.cancel()
+        OpenJevLocalEngine.unload()
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
@@ -356,15 +441,48 @@ class VoidInputImeService :
         return stripTrailingComposingFromLeftContext(raw, composing, 220)
     }
 
-    private fun refreshOpenJevHealth() {
-        val url = settings.openjevUrl
-        if (url.isBlank()) {
-            uiState = uiState.copy(openjevConnected = false)
-            return
+    private fun isOpenJevActive(): Boolean = when (settings.openjevMode) {
+        VoidInputPrefs.OPENJEV_MODE_LOCAL ->
+            OpenJevNative.isAvailable && LocalModelManager.resolveActiveModelFile(this, settings) != null
+        VoidInputPrefs.OPENJEV_MODE_REMOTE -> settings.openjevUrl.isNotBlank()
+        else -> false
+    }
+
+    private fun activeOpenJevModelName(): String {
+        return if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
+            if (settings.localModelId == LocalModelManager.CUSTOM_MODEL_ID) {
+                File(settings.localModelPath).name.ifBlank { "local-gguf" }
+            } else {
+                settings.localModelId
+            }
+        } else {
+            settings.openjevModel
         }
-        serviceScope.launch {
-            val res = openJevClient.checkHealth(url)
-            uiState = uiState.copy(openjevConnected = res.ok)
+    }
+
+    private fun refreshOpenJevHealth() {
+        when (settings.openjevMode) {
+            VoidInputPrefs.OPENJEV_MODE_LOCAL -> {
+                val localReady = OpenJevNative.isAvailable &&
+                    LocalModelManager.resolveActiveModelFile(this, settings) != null
+                uiState = uiState.copy(openjevConnected = localReady)
+            }
+            VoidInputPrefs.OPENJEV_MODE_REMOTE -> {
+                OpenJevLocalEngine.unload()
+                val url = settings.openjevUrl
+                if (url.isBlank()) {
+                    uiState = uiState.copy(openjevConnected = false)
+                    return
+                }
+                serviceScope.launch {
+                    val res = openJevClient.checkHealth(url)
+                    uiState = uiState.copy(openjevConnected = res.ok)
+                }
+            }
+            else -> {
+                OpenJevLocalEngine.unload()
+                uiState = uiState.copy(openjevConnected = false)
+            }
         }
     }
 
@@ -497,22 +615,28 @@ class VoidInputImeService :
             }
         }
 
-        if (allowRescore && snap.needsRescore && settings.openjevUrl.isNotBlank() && snap.composingText.isNotEmpty() && !snap.reselectActive) {
+        if (allowRescore && snap.needsRescore && isOpenJevActive() && snap.composingText.isNotEmpty() && !snap.reselectActive) {
             scheduleOpenJevRescore(snap.revision)
         } else if (allowRescore) {
             rescoreJob?.cancel()
+            if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
+                OpenJevLocalEngine.cancelInFlight()
+            }
         }
     }
 
     private fun scheduleOpenJevRescore(targetRevision: Int) {
         rescoreJob?.cancel()
+        if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
+            OpenJevLocalEngine.cancelInFlight()
+        }
         rescoreJob = serviceScope.launch {
             delay(180)
-            val url = settings.openjevUrl
-            if (url.isBlank() || !engine.isInitialized || uiState.reselectActive) return@launch
+            if (!isActive || !engine.isInitialized || uiState.reselectActive) return@launch
             val leftCtx = getLeftContext()
             val appLabel = currentPackageName ?: "Android"
-            val pending = engine.buildOpenJevRequest(leftCtx, appLabel, settings.openjevModel)
+            val modelLabel = activeOpenJevModelName()
+            val pending = engine.buildOpenJevRequest(leftCtx, appLabel, modelLabel)
             if (pending == null) {
                 val fallback = engine.rescoreOffline(leftCtx, appLabel, targetRevision)
                 if (fallback != null) {
@@ -522,7 +646,23 @@ class VoidInputImeService :
             }
             if (pending.revision != targetRevision) return@launch
 
-            val rawResp = openJevClient.score(url, pending.bodyJson)
+            val rawResp: String? = when (settings.openjevMode) {
+                VoidInputPrefs.OPENJEV_MODE_LOCAL -> {
+                    val modelFile = LocalModelManager.resolveActiveModelFile(this@VoidInputImeService, settings)
+                    if (modelFile != null && OpenJevNative.isAvailable) {
+                        OpenJevLocalEngine.score(modelFile.absolutePath, pending.bodyJson)
+                    } else {
+                        null
+                    }
+                }
+                VoidInputPrefs.OPENJEV_MODE_REMOTE -> {
+                    val url = settings.openjevUrl
+                    if (url.isNotBlank()) openJevClient.score(url, pending.bodyJson) else null
+                }
+                else -> null
+            }
+
+            if (!isActive) return@launch
             val patched = if (rawResp != null) {
                 engine.applyOpenJevResponse(pending.revision, rawResp)
             } else {

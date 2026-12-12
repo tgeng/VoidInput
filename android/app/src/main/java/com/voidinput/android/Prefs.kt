@@ -20,23 +20,46 @@ data class VoidInputAndroidSettings(
     val hapticEnabled: Boolean = true,
     val autoPunctuation: Boolean = true,
     val autoSpaceCjkLatin: Boolean = true,
+    val openjevMode: String = VoidInputPrefs.OPENJEV_MODE_OFF,
+    val localModelId: String = LocalModelManager.DEFAULT_MODEL_ID,
+    val localModelPath: String = "",
     val openjevUrl: String = "",
     val openjevModel: String = "qwen2.5-0.5b",
     val inputScheme: String = "xiaohe",
 )
 
 class VoidInputPrefs(context: Context) {
+    private val appContext: Context = context.applicationContext
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun loadSettings(): VoidInputAndroidSettings {
+        val openjevUrl = prefs.getString(KEY_OPENJEV_URL, "")?.trim().orEmpty()
+        val savedMode = prefs.getString(KEY_OPENJEV_MODE, null)?.trim()
+        val openjevMode = when (savedMode) {
+            OPENJEV_MODE_LOCAL, OPENJEV_MODE_REMOTE, OPENJEV_MODE_OFF -> savedMode
+            else -> when {
+                openjevUrl.isNotBlank() -> OPENJEV_MODE_REMOTE
+                LocalModelManager.hasAnyDownloadedModel(appContext) -> OPENJEV_MODE_LOCAL
+                else -> OPENJEV_MODE_OFF
+            }
+        }
+        val localModelId = prefs.getString(KEY_LOCAL_MODEL_ID, LocalModelManager.DEFAULT_MODEL_ID)
+            ?.trim()
+            ?.ifEmpty { LocalModelManager.DEFAULT_MODEL_ID }
+            ?: LocalModelManager.DEFAULT_MODEL_ID
+        val localModelPath = prefs.getString(KEY_LOCAL_MODEL_PATH, "")?.trim().orEmpty()
+
         return VoidInputAndroidSettings(
             showXiaoheHints = prefs.getBoolean(KEY_XIAOHE_HINTS, true),
             splitMode = SplitKeyboardMode.fromKey(prefs.getString(KEY_SPLIT_MODE, "auto")),
             hapticEnabled = prefs.getBoolean(KEY_HAPTIC, true),
             autoPunctuation = prefs.getBoolean(KEY_AUTO_PUNCT, true),
             autoSpaceCjkLatin = prefs.getBoolean(KEY_AUTO_SPACE, true),
-            openjevUrl = prefs.getString(KEY_OPENJEV_URL, "")?.trim().orEmpty(),
+            openjevMode = openjevMode,
+            localModelId = localModelId,
+            localModelPath = localModelPath,
+            openjevUrl = openjevUrl,
             openjevModel = prefs.getString(KEY_OPENJEV_MODEL, "qwen2.5-0.5b")?.trim()
                 ?.ifEmpty { "qwen2.5-0.5b" } ?: "qwen2.5-0.5b",
             inputScheme = prefs.getString(KEY_INPUT_SCHEME, "xiaohe") ?: "xiaohe",
@@ -44,12 +67,22 @@ class VoidInputPrefs(context: Context) {
     }
 
     fun saveSettings(settings: VoidInputAndroidSettings) {
+        val normalizedMode = when (settings.openjevMode) {
+            OPENJEV_MODE_LOCAL, OPENJEV_MODE_REMOTE, OPENJEV_MODE_OFF -> settings.openjevMode
+            else -> OPENJEV_MODE_OFF
+        }
         prefs.edit()
             .putBoolean(KEY_XIAOHE_HINTS, settings.showXiaoheHints)
             .putString(KEY_SPLIT_MODE, settings.splitMode.key)
             .putBoolean(KEY_HAPTIC, settings.hapticEnabled)
             .putBoolean(KEY_AUTO_PUNCT, settings.autoPunctuation)
             .putBoolean(KEY_AUTO_SPACE, settings.autoSpaceCjkLatin)
+            .putString(KEY_OPENJEV_MODE, normalizedMode)
+            .putString(
+                KEY_LOCAL_MODEL_ID,
+                settings.localModelId.trim().ifEmpty { LocalModelManager.DEFAULT_MODEL_ID }
+            )
+            .putString(KEY_LOCAL_MODEL_PATH, settings.localModelPath.trim())
             .putString(KEY_OPENJEV_URL, settings.openjevUrl.trim())
             .putString(KEY_OPENJEV_MODEL, settings.openjevModel.trim().ifEmpty { "qwen2.5-0.5b" })
             .putString(KEY_INPUT_SCHEME, settings.inputScheme)
@@ -81,13 +114,28 @@ class VoidInputPrefs(context: Context) {
             .apply()
     }
 
+    fun registerChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) {
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+    }
+
+    fun unregisterChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) {
+        prefs.unregisterOnSharedPreferenceChangeListener(listener)
+    }
+
     companion object {
+        const val OPENJEV_MODE_LOCAL = "local"
+        const val OPENJEV_MODE_REMOTE = "remote"
+        const val OPENJEV_MODE_OFF = "off"
+
         private const val PREFS_NAME = "voidinput_android_prefs"
         private const val KEY_XIAOHE_HINTS = "show_xiaohe_hints"
         private const val KEY_SPLIT_MODE = "split_mode"
         private const val KEY_HAPTIC = "haptic_enabled"
         private const val KEY_AUTO_PUNCT = "auto_punctuation"
         private const val KEY_AUTO_SPACE = "auto_space_cjk_latin"
+        private const val KEY_OPENJEV_MODE = "openjev_mode"
+        private const val KEY_LOCAL_MODEL_ID = "local_model_id"
+        private const val KEY_LOCAL_MODEL_PATH = "local_model_path"
         private const val KEY_OPENJEV_URL = "openjev_url"
         private const val KEY_OPENJEV_MODEL = "openjev_model"
         private const val KEY_INPUT_SCHEME = "input_scheme"
