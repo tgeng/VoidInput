@@ -1,8 +1,9 @@
 import { pinyin } from 'pinyin-pro';
+import { getQuanpinIndex } from '../core/quanpin';
 import { getShuangpinAdapter } from '../core/shuangpin';
 import { pinyinListToXiaohe } from '../core/xiaohe';
 import { isBilingualHomographRaw } from '../shared/constants';
-import type { DomainKind, HotwordBundle, ShuangpinSchemeId } from '../shared/types';
+import type { DomainKind, HotwordBundle, InputSchemeId } from '../shared/types';
 
 const MAX_PAGE_SUMMARY_LEN = 220;
 const MAX_ZH_TERMS = 80;
@@ -420,7 +421,7 @@ function shouldKeepEnglishToken(
   fromCodeOrMention: boolean,
   englishLexicon?: Record<string, unknown>,
   customEnMap?: Record<string, string>,
-  pinyinScheme: ShuangpinSchemeId = 'xiaohe'
+  pinyinScheme: InputSchemeId = 'xiaohe'
 ): boolean {
   if (token.length < 2 || token.length > 36) return false;
   if (/^[0-9]+$/.test(token)) return false;
@@ -450,9 +451,13 @@ function shouldKeepEnglishToken(
 
   // Never let scraped all-lowercase non-dictionary legal Shuangpin sequences (e.g. `antvge`, `dawj`)
   // enter English hotwords and hijack Chinese input.
+  const isLegalChineseSeq =
+    pinyinScheme === 'quanpin'
+      ? getQuanpinIndex().canSegmentFull(lower)
+      : getShuangpinAdapter(pinyinScheme).isCompleteSequence(lower);
   if (
     !hasUpper &&
-    getShuangpinAdapter(pinyinScheme).isCompleteSequence(lower) &&
+    isLegalChineseSeq &&
     !customEnMap?.[lower] &&
     englishLexicon &&
     !Object.prototype.hasOwnProperty.call(englishLexicon, lower)
@@ -479,7 +484,7 @@ function addEnglishCandidates(
   enCountRef: { count: number },
   englishLexicon?: Record<string, unknown>,
   customEnMap?: Record<string, string>,
-  pinyinScheme: ShuangpinSchemeId = 'xiaohe',
+  pinyinScheme: InputSchemeId = 'xiaohe',
   enState?: EnCandidateState,
   fromStrongAcronymSignal = fromCodeOrMention
 ): void {
@@ -669,7 +674,7 @@ export function extractWebpageContext(
   activeEl: Element | null,
   customHotwords: string[] = [],
   englishLexicon?: Record<string, unknown>,
-  pinyinScheme: ShuangpinSchemeId = 'xiaohe'
+  pinyinScheme: InputSchemeId = 'xiaohe'
 ): HotwordBundle {
   const startTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const isOverBudget = (): boolean =>
@@ -971,7 +976,7 @@ export function mergePlainTextIntoHotwords(
   plainText: string,
   customHotwords: string[] = [],
   englishLexicon?: Record<string, unknown>,
-  pinyinScheme: ShuangpinSchemeId = 'xiaohe'
+  pinyinScheme: InputSchemeId = 'xiaohe'
 ): HotwordBundle {
   const rawLines = plainText
     .split(/\r?\n/)

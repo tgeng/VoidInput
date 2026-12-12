@@ -1,4 +1,4 @@
-import { isShuangpinSchemeId } from '../core/shuangpin';
+import { isInputSchemeId } from '../core/shuangpin';
 import {
   DEFAULT_SETTINGS,
   STORAGE_KEY_SETTINGS,
@@ -25,7 +25,7 @@ export async function loadSettings(): Promise<VoidInputSettings> {
   const raw = result[STORAGE_KEY_SETTINGS] as Partial<VoidInputSettings> | undefined;
   const merged: VoidInputSettings = { ...DEFAULT_SETTINGS, ...(raw ?? {}) };
   merged.enableGoogleDocs = Boolean(merged.enableGoogleDocs);
-  if (!isShuangpinSchemeId(merged.pinyinScheme)) {
+  if (!isInputSchemeId(merged.pinyinScheme)) {
     merged.pinyinScheme = DEFAULT_SETTINGS.pinyinScheme;
   }
   // Auto-migrate legacy untouched v0.2.5/v0.2.6 defaults to the new v0.2.7 hotkey layout

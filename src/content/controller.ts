@@ -36,6 +36,7 @@ import {
   isSettledAiSegment,
   isTrailingAsciiCodeClauseBoundary,
 } from '../shared/constants';
+import { getQuanpinIndex } from '../core/quanpin';
 import type { DebugLogSnapshot, RuntimeMessage, TabImeStateSnapshot } from '../shared/messages';
 import { loadSettings, loadUserLexicon, saveUserLexicon } from '../shared/storage';
 import type {
@@ -44,13 +45,13 @@ import type {
   AiSpanPrior,
   DecodedSegment,
   HotwordBundle,
+  InputSchemeId,
   LexiconData,
   RescoreConfirmation,
   RescorePatch,
   RescoreRequest,
   RescoreResponse,
   RescoreSpanPatch,
-  ShuangpinSchemeId,
   SpanSegmentBreakdownItem,
   VoidInputSettings,
 } from '../shared/types';
@@ -296,7 +297,7 @@ function removeOverlappingAiOverrides(
 
 export function markSingleOptionSegmentsVerified(
   segments: DecodedSegment[],
-  scheme: ShuangpinSchemeId = 'xiaohe'
+  scheme: InputSchemeId = 'xiaohe'
 ): boolean {
   let updated = false;
   for (let i = 0; i < segments.length; i++) {
@@ -375,7 +376,7 @@ function persistSingleOptionZhOverrides(
   ranges: SegmentStreamRange[] | null,
   overrides: AiSpanOverride[],
   targetRevision: number,
-  scheme: ShuangpinSchemeId = 'xiaohe'
+  scheme: InputSchemeId = 'xiaohe'
 ): boolean {
   if (!ranges) return false;
   let updated = false;
@@ -1078,6 +1079,7 @@ export class VoidInputController {
     this.gdocsFetchInFlight = false;
 
     this.flushPendingLearnings(true);
+    this.clearQuanpinGhostSettle();
     this.clearTimers();
     this.detachGoogleDocsIframeBridge();
     this.doc.removeEventListener('focusin', this.onFocusIn, true);
@@ -1958,6 +1960,7 @@ export class VoidInputController {
   }
 
   private clearPendingGhostKey(): boolean {
+    this.clearQuanpinGhostSettle();
     const clause = this.activeClause;
     if (!clause || !clause.ghostKey) return false;
     clause.ghostKey = '';
@@ -3493,6 +3496,81 @@ export class VoidInputController {
       return;
     }
 
+    // In Quanpin mode, treat apostrophe `'` after a Chinese syllable (e.g. `xi'an`, `fang'an`)
+    // as a zero-cost hard syllable boundary instead of committing or switching to English!
+    if (
+      e.key === "'" &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      this.decoder.getPinyinScheme() === 'quanpin' &&
+      this.activeClause &&
+      this.activeClause.element === target &&
+      this.isCaretAtActiveClauseEnd(target)
+    ) {
+      const lastSeg = this.activeClause.segments[this.activeClause.segments.length - 1];
+      const ghostLower = this.activeClause.ghostKey.toLowerCase();
+      const EN_CONTRACTION_PREFIXES = new Set([
+        'i',
+        'it',
+        'he',
+        'she',
+        'we',
+        'you',
+        'they',
+        'that',
+        'what',
+        'who',
+        'where',
+        'there',
+        'here',
+        'can',
+        'don',
+        'won',
+        'isn',
+        'aren',
+        'wasn',
+        'weren',
+        'hasn',
+        'haven',
+        'hadn',
+        'doesn',
+        'didn',
+        'wouldn',
+        'couldn',
+        'shouldn',
+        'let',
+      ]);
+      const afterZhForApostrophe =
+        (ghostLower.length > 0 &&
+          /^[a-z]+$/.test(ghostLower) &&
+          getQuanpinIndex().canSegmentFull(ghostLower) &&
+          !EN_CONTRACTION_PREFIXES.has(ghostLower)) ||
+        (!ghostLower && lastSeg?.lang === 'zh');
+      if (afterZhForApostrophe) {
+        if (this.previewSession) {
+          this.confirmPreviewSession();
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        this.clearQuanpinGhostSettle();
+        if (this.activeClause.ghostKey) {
+          const flushed = this.activeClause.ghostKey;
+          this.activeClause.ghostKey = '';
+          this.activeClause.trailingSpace = false;
+          this.caretIndicator.hideGhostKey();
+          this.appendLettersToTokens(this.activeClause, flushed);
+          this.finishLetterDecodeOnClause(this.activeClause);
+        }
+        const curTok = this.activeClause.tokens[this.activeClause.tokens.length - 1];
+        if (curTok && curTok.kind === 'word' && !curTok.raw.endsWith("'")) {
+          curTok.raw += "'";
+        }
+        return;
+      }
+    }
+
     if (isBoundaryPunctuation(e.key)) {
       this.lastZhSyllableLandedAt = 0;
       const selInfo = this.editorAdapter.getSelectionInfo(target);
@@ -3949,10 +4027,14 @@ export class VoidInputController {
           : clause.ghostKey;
       // Break out of `.` ASCII glue once a >=4-char pure-lowercase legal Xiaohe sequence appears
       // that is NOT a known English word or prefix (e.g. `strongRelativeWin.xlniviqm` -> "像你之前").
+      const isAfterDotZh =
+        this.decoder.getPinyinScheme() === 'quanpin'
+          ? /^[a-z]+$/.test(afterDotRaw) && getQuanpinIndex().canSegmentFull(afterDotRaw)
+          : this.decoder.getShuangpinAdapter().isCodeString(afterDotRaw) &&
+            this.decoder.getShuangpinAdapter().isCompleteSequence(afterDotRaw);
       if (
         afterDotRaw.length >= 4 &&
-        this.decoder.getShuangpinAdapter().isCodeString(afterDotRaw) &&
-        this.decoder.getShuangpinAdapter().isCompleteSequence(afterDotRaw) &&
+        isAfterDotZh &&
         !this.decoder.isExactEnglishWord(afterDotRaw) &&
         !this.decoder.isValidEnglishPrefix(afterDotRaw)
       ) {
@@ -4532,6 +4614,70 @@ export class VoidInputController {
     // Preserve capitalization for English words (e.g. "I", "Hello", "React") while Xiaohe uses lowercase internally
     const lower = key.toLowerCase();
 
+    const isQuanpin = this.decoder.getPinyinScheme() === 'quanpin';
+    if (isQuanpin) {
+      this.clearQuanpinGhostSettle();
+      const lastTokQp = clause.tokens[clause.tokens.length - 1];
+      const lastSegQp = clause.segments[clause.segments.length - 1];
+      const hasPriorZh = lastTokQp?.kind === 'word' && lastSegQp?.lang === 'zh';
+      const isUpperQp = ch >= 'A' && ch <= 'Z';
+
+      if (clause.ghostKey) {
+        const combined = clause.ghostKey + ch;
+        const { flushPrefix, nextGhostTail } = getQuanpinIndex().analyzeGhostTail(
+          combined,
+          (s) => this.decoder.isValidEnglishPrefix(s),
+          (s) => this.decoder.isExactEnglishWord(s),
+          hasPriorZh
+        );
+        if (!flushPrefix) {
+          clause.ghostKey = nextGhostTail;
+          this.activeClauseJustTyped = true;
+          this.caretIndicator.showGhostKey(el, nextGhostTail);
+          this.scheduleQuanpinGhostSettle(clause);
+          return;
+        }
+        clause.ghostKey = '';
+        clause.trailingSpace = false;
+        this.appendLettersToTokens(clause, flushPrefix);
+        this.finishLetterDecodeOnClause(clause);
+        if (nextGhostTail) {
+          clause.ghostKey = nextGhostTail;
+          this.caretIndicator.showGhostKey(el, nextGhostTail);
+          this.scheduleQuanpinGhostSettle(clause);
+        } else {
+          this.caretIndicator.hideGhostKey();
+        }
+        return;
+      }
+
+      if (!isUpperQp && (!lastTokQp || lastTokQp.kind !== 'word' || hasPriorZh)) {
+        const { flushPrefix, nextGhostTail } = getQuanpinIndex().analyzeGhostTail(
+          ch,
+          (s) => this.decoder.isValidEnglishPrefix(s),
+          (s) => this.decoder.isExactEnglishWord(s),
+          hasPriorZh
+        );
+        if (!flushPrefix && nextGhostTail) {
+          if (this.rescoreTimer !== null) {
+            clearTimeout(this.rescoreTimer);
+            this.rescoreTimer = null;
+          }
+          this.lastZhSyllableLandedAt = 0;
+          clause.ghostKey = nextGhostTail;
+          this.activeClauseJustTyped = true;
+          this.caretIndicator.showGhostKey(el, nextGhostTail);
+          this.scheduleQuanpinGhostSettle(clause);
+          return;
+        }
+      }
+
+      clause.trailingSpace = false;
+      this.appendLettersToTokens(clause, ch);
+      this.finishLetterDecodeOnClause(clause);
+      return;
+    }
+
     // If there was a pending ghost key, combine it with the new letter and decode immediately
     if (clause.ghostKey) {
       const combined = clause.ghostKey + ch;
@@ -4613,6 +4759,7 @@ export class VoidInputController {
   }
 
   private foldGhostKeyIntoTokens(clause: ActiveClause, clearTrailingSpace = true): boolean {
+    this.clearQuanpinGhostSettle();
     if (!clause.ghostKey) return false;
     const ch = clause.ghostKey;
     clause.ghostKey = '';
@@ -5334,7 +5481,31 @@ export class VoidInputController {
     }
   }
 
+  private quanpinGhostSettleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private clearQuanpinGhostSettle(): void {
+    if (this.quanpinGhostSettleTimer !== null) {
+      clearTimeout(this.quanpinGhostSettleTimer);
+      this.quanpinGhostSettleTimer = null;
+    }
+  }
+
+  private scheduleQuanpinGhostSettle(clause: ActiveClause): void {
+    this.clearQuanpinGhostSettle();
+    if (!clause.ghostKey) return;
+    const lower = clause.ghostKey.toLowerCase();
+    // Only auto-settle if the buffered ghostTail already forms a complete Quanpin syllable (e.g. `ni`, `gu`, `chang`)
+    if (!getQuanpinIndex().canSegmentFull(lower)) return;
+    this.quanpinGhostSettleTimer = setTimeout(() => {
+      this.quanpinGhostSettleTimer = null;
+      if (this.activeClause === clause && clause.ghostKey && this.mounted) {
+        this.flushGhostKeyToClause();
+      }
+    }, 450);
+  }
+
   private handleBackspace(el: HTMLElement, isRepeat = false): boolean {
+    this.clearQuanpinGhostSettle();
     const prevZhLandedAt = this.lastZhSyllableLandedAt;
     this.lastZhSyllableLandedAt = 0;
 
@@ -5347,6 +5518,12 @@ export class VoidInputController {
     if (!clause || clause.element !== host) return false;
 
     if (clause.ghostKey) {
+      if (clause.ghostKey.length > 1) {
+        clause.ghostKey = clause.ghostKey.slice(0, -1);
+        this.caretIndicator.showGhostKey(el, clause.ghostKey);
+        this.scheduleQuanpinGhostSettle(clause);
+        return true;
+      }
       return this.clearPendingGhostKey();
     }
 
@@ -5372,33 +5549,51 @@ export class VoidInputController {
         wasEnglishWord ||
         lastSeg?.lang !== 'zh' ||
         isResumedFromEnglishBackspace;
-      const isCleanXiaoheTail =
-        !inEnglishContext &&
-        lastSeg?.lang === 'zh' &&
-        lastTok.raw.length >= 2 &&
-        this.decoder.getShuangpinAdapter().isValidPair(lastTok.raw.slice(-2).toLowerCase()) &&
-        lastSeg.raw.length >= 2 &&
-        lastSeg.raw.length % 2 === 0;
-      const shouldSplitToInitial =
-        isCleanXiaoheTail &&
-        !isRepeat &&
-        prevZhLandedAt > 0 &&
-        Date.now() - prevZhLandedAt < ZH_FINAL_BACKSPACE_WINDOW_MS;
 
-      if (shouldSplitToInitial) {
-        restoredGhostKey = lastTok.raw.slice(-2, -1);
-        lastTok.raw = lastTok.raw.slice(0, -2);
+      if (this.decoder.getPinyinScheme() === 'quanpin' && !inEnglishContext && lastSeg?.lang === 'zh') {
+        // Delete trailing apostrophe if any, then remove the exact last syllable (1..6 chars = 1 Chinese character)
+        if (lastTok.raw.endsWith("'")) {
+          lastTok.raw = lastTok.raw.slice(0, -1);
+        }
+        const lastSyl = lastSeg.syllables?.[lastSeg.syllables.length - 1];
+        let trimLen = lastSyl ? Math.min(lastTok.raw.length, lastSyl.length) : 1;
+        // Also eat any leading apostrophe immediately preceding the deleted syllable
+        if (trimLen < lastTok.raw.length && lastTok.raw[lastTok.raw.length - trimLen - 1] === "'") {
+          trimLen += 1;
+        }
+        lastTok.raw = lastTok.raw.slice(0, -trimLen);
         if (lastTok.raw.length === 0) {
           clause.tokens.pop();
         }
       } else {
-        const trimLen = !inEnglishContext && lastSeg?.lang === 'zh' && lastTok.raw.length >= 2 ? 2 : 1;
-        nextShrunkFromEnglish =
-          trimLen === 1 && (wasEnglishWord || isResumedFromEnglishBackspace);
-        lastTok.raw = lastTok.raw.slice(0, -trimLen);
-        if (lastTok.raw.length === 0) {
-          clause.tokens.pop();
-          nextShrunkFromEnglish = false;
+        const isCleanXiaoheTail =
+          !inEnglishContext &&
+          lastSeg?.lang === 'zh' &&
+          lastTok.raw.length >= 2 &&
+          this.decoder.getShuangpinAdapter().isValidPair(lastTok.raw.slice(-2).toLowerCase()) &&
+          lastSeg.raw.length >= 2 &&
+          lastSeg.raw.length % 2 === 0;
+        const shouldSplitToInitial =
+          isCleanXiaoheTail &&
+          !isRepeat &&
+          prevZhLandedAt > 0 &&
+          Date.now() - prevZhLandedAt < ZH_FINAL_BACKSPACE_WINDOW_MS;
+
+        if (shouldSplitToInitial) {
+          restoredGhostKey = lastTok.raw.slice(-2, -1);
+          lastTok.raw = lastTok.raw.slice(0, -2);
+          if (lastTok.raw.length === 0) {
+            clause.tokens.pop();
+          }
+        } else {
+          const trimLen = !inEnglishContext && lastSeg?.lang === 'zh' && lastTok.raw.length >= 2 ? 2 : 1;
+          nextShrunkFromEnglish =
+            trimLen === 1 && (wasEnglishWord || isResumedFromEnglishBackspace);
+          lastTok.raw = lastTok.raw.slice(0, -trimLen);
+          if (lastTok.raw.length === 0) {
+            clause.tokens.pop();
+            nextShrunkFromEnglish = false;
+          }
         }
       }
     } else {

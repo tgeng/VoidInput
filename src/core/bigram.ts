@@ -241,6 +241,8 @@ const DE_NOUN_FOLLOWERS = new Set(['字', '词', '话', '人', '事', '点', '�
 
 const VERB_BEFORE_DAO = new Set(['挪', '移', '滑', '放', '回', '跳', '切', '找', '看', '遇', '收', '拿', '得', '达', '感', '想', '说', '提', '写', '打', '读', '听', '用', '做', '走', '跑', '飞', '坐', '站', '留', '等', '追', '买', '卖', '查', '搜', '点', '按']);
 
+const VERB_BEFORE_LE = new Set(['写', '改', '删', '加', '发', '看', '做', '买', '吃', '跑', '试', '换', '忘', '错', '懂', '学', '听', '说', '用', '找', '拿', '放', '开', '关', '点', '按', '崩', '挂', '修', '测', '切', '推', '拉', '装', '卸', '建', '毁', '赢', '输', '走', '来', '去', '到', '给', '问', '答', '选', '锁']);
+
 /**
  * Compute a lightweight bigram transition bonus between adjacent Chinese segments.
  * Runs in O(1) with pure Set/Record lookups so inner Viterbi loops stay sub-millisecond.
@@ -291,6 +293,10 @@ export function scoreChineseBigram(prevText: string, nextText: string): number {
 
   if (VERB_BEFORE_DAO.has(prevLast) && (nextText === '到' || nextFirst === '到')) {
     bonus += 1.5;
+  }
+
+  if (prevText.length === 1 && VERB_BEFORE_LE.has(prevText) && nextText === '了') {
+    bonus += 2.0;
   }
 
   if (CLASSIFIER_TRIGGERS.has(prevLast) && nextText.length === 1 && COMMON_CLASSIFIERS.has(nextText)) {

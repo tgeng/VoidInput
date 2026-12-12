@@ -6,11 +6,12 @@ import {
 } from '../ai/rescorer';
 import { VoidInputController } from '../content/controller';
 import { loadLexiconFromUrl } from '../core/lexicon-loader';
+import { getQuanpinIndex } from '../core/quanpin';
 import {
-  SHUANGPIN_SCHEMES,
+  INPUT_SCHEME_META,
   getShuangpinAdapter,
-  isShuangpinSchemeId,
-  type ShuangpinSchemeId,
+  isInputSchemeId,
+  type InputSchemeId,
 } from '../core/shuangpin';
 import { DEFAULT_SETTINGS } from '../shared/constants';
 import type {
@@ -34,7 +35,7 @@ const PREFS_STORAGE_KEY = 'voidinput_demo_prefs';
 type DemoBackendChoice = 'heuristic' | 'webgpu' | 'openjev' | 'chrome-builtin';
 
 interface DemoPrefs {
-  scheme: ShuangpinSchemeId;
+  scheme: InputSchemeId;
   backend: DemoBackendChoice;
   webgpuModelId: WebGpuModelId;
   openjevUrl: string;
@@ -59,11 +60,13 @@ const PRESET_EXACT_CASE_ENGLISH_TOKENS = new Set(['UI']);
 export function translateDemoPreset(
   baseRaw: string,
   baseSpaced: string,
-  scheme: ShuangpinSchemeId
+  scheme: InputSchemeId
 ): { raw: string; spaced: string } {
   if (scheme === 'xiaohe') {
     return { raw: baseRaw, spaced: baseSpaced };
   }
+  const isQp = scheme === 'quanpin';
+  const qp = isQp ? getQuanpinIndex() : null;
   const adapter = getShuangpinAdapter(scheme);
   const tokens = baseSpaced.trim().split(/\s+/);
   const spacedOut: string[] = [];
@@ -72,9 +75,18 @@ export function translateDemoPreset(
     if (!tok) continue;
     const lower = tok.toLowerCase();
     if (PRESET_EXACT_CASE_ENGLISH_TOKENS.has(tok) || PRESET_ENGLISH_TOKENS.has(lower)) {
+      if (isQp && lower === 'code' && baseRaw === 'daanuicode') {
+        // In Quanpin, "错的" is `cuode` (not the Xiaohe homograph `code`)
+        spacedOut.push('cuo de');
+        rawOut.push('cuode');
+        continue;
+      }
       spacedOut.push(tok);
       const rawTok = tok === 'TypeScript' ? 'TypeScript' : lower;
-      if (
+      if (isQp && (lower === 'user' || lower === 'name')) {
+        rawOut.push(` ${rawTok} `);
+      } else if (
+        !isQp &&
         tok === lower &&
         lower === 'user' &&
         adapter.isValidPair(lower.slice(0, 2)) &&
@@ -86,8 +98,13 @@ export function translateDemoPreset(
       }
       continue;
     }
-    const translated = adapter.fromCanonicalSequence(lower) ?? lower;
-    spacedOut.push(translated);
+    const translated = isQp
+      ? (qp!.fromCanonicalSequence(lower, false) ?? lower)
+      : (adapter.fromCanonicalSequence(lower) ?? lower);
+    const spacedTranslated = isQp
+      ? (qp!.fromCanonicalSequence(lower, true) ?? lower)
+      : translated;
+    spacedOut.push(spacedTranslated);
     rawOut.push(translated);
   }
   return {
@@ -126,7 +143,7 @@ function loadDemoPrefs(): DemoPrefs {
     const raw = window.localStorage?.getItem(PREFS_STORAGE_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<DemoPrefs>;
-    const validScheme: ShuangpinSchemeId = isShuangpinSchemeId(parsed.scheme)
+    const validScheme: InputSchemeId = isInputSchemeId(parsed.scheme)
       ? parsed.scheme
       : defaults.scheme;
     const validModel = WEBGPU_MODELS.some((m) => m.id === parsed.webgpuModelId)
@@ -555,8 +572,8 @@ export async function initDemo(): Promise<void> {
   }
 
   const syncSchemeUiLabels = (): void => {
-    const spec = SHUANGPIN_SCHEMES[prefs.scheme];
-    toggleHintsLabel.textContent = `${spec.shortName}助记`;
+    const spec = INPUT_SCHEME_META[prefs.scheme];
+    toggleHintsLabel.textContent = prefs.scheme === 'quanpin' ? '全拼键盘' : `${spec.shortName}助记`;
     if (lastSelectedPreset) {
       const translated = translateDemoPreset(
         lastSelectedPreset.baseRaw,
@@ -587,7 +604,7 @@ export async function initDemo(): Promise<void> {
 
   // Bind UI event listeners
   schemeSelect.addEventListener('change', () => {
-    const nextScheme: ShuangpinSchemeId = isShuangpinSchemeId(schemeSelect.value)
+    const nextScheme: InputSchemeId = isInputSchemeId(schemeSelect.value)
       ? schemeSelect.value
       : 'xiaohe';
     prefs.scheme = nextScheme;
@@ -701,7 +718,7 @@ export async function initDemo(): Promise<void> {
       const baseSpaced = chip.dataset.spaced || baseRaw;
       const expected = chip.dataset.expected || '';
       const translated = translateDemoPreset(baseRaw, baseSpaced, prefs.scheme);
-      const spec = SHUANGPIN_SCHEMES[prefs.scheme];
+      const spec = INPUT_SCHEME_META[prefs.scheme];
       lastSelectedPreset = {
         baseRaw,
         baseSpaced,

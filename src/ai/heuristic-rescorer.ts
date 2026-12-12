@@ -11,7 +11,7 @@ import type {
   RescorePatch,
   RescoreRequest,
   RescoreSegmentInput,
-  ShuangpinSchemeId,
+  InputSchemeId,
 } from '../shared/types';
 
 interface NeighborContext {
@@ -759,7 +759,7 @@ function isRawEscapeHatch(
   cand: string,
   candIndex: number,
   totalAlts: number,
-  scheme: ShuangpinSchemeId
+  scheme: InputSchemeId
 ): boolean {
   if (seg.lang !== 'zh') return false;
   const rawLower = seg.raw.toLowerCase();
@@ -779,7 +779,7 @@ function scoreBilingualCandidate(
   cand: string,
   candIndex: number,
   ctx: NeighborContext,
-  scheme: ShuangpinSchemeId,
+  scheme: InputSchemeId,
   adapter: ShuangpinAdapter
 ): number {
   let score = candIndex === 0 ? 0.35 : candIndex === 1 ? 0.1 : 0;
@@ -932,7 +932,7 @@ function scoreHomophoneCandidate(
 function isBilingualCandidateSet(
   seg: RescoreSegmentInput,
   uniqueAlts: string[],
-  scheme: ShuangpinSchemeId
+  scheme: InputSchemeId
 ): boolean {
   if (isBilingualHomographRaw(seg.raw, scheme)) return true;
   let hasEn = false;
@@ -1034,7 +1034,7 @@ function rescoreUncertainPunctCandidate(
 export function rescoreHeuristically(req: RescoreRequest): RescorePatch[] {
   const segments = req.segments;
   if (!segments || segments.length === 0) return [];
-  const scheme: ShuangpinSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
+  const scheme: InputSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
   const adapter = getShuangpinAdapter(scheme);
 
   const workingTexts = segments.map((s) => s.text);

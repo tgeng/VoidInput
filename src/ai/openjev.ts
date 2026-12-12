@@ -16,7 +16,7 @@ import type {
   RescoreSegmentInput,
   RescoreSpanCandidate,
   RescoreSpanPatch,
-  ShuangpinSchemeId,
+  InputSchemeId,
   SpanSegmentBreakdownItem,
 } from '../shared/types';
 import { getAmbiguousSegments } from './prompt';
@@ -93,7 +93,7 @@ export interface OpenJevChoiceAnswer {
 
 export function cleanOptionsForSlot(
   seg: RescoreSegmentInput,
-  scheme: ShuangpinSchemeId = 'xiaohe'
+  scheme: InputSchemeId = 'xiaohe'
 ): string[] {
   const seen = new Set<string>();
   const rawLower = seg.raw.toLowerCase();
@@ -248,7 +248,7 @@ export function getOpenJevTargetSlots(
     const seg = req.segments[i];
     if (seg.userLocked || seg.lang === 'raw') continue;
 
-    const scheme: ShuangpinSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
+    const scheme: InputSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
     const options = cleanOptionsForSlot(seg, scheme);
     if (options.length < 2) continue;
 
@@ -303,12 +303,13 @@ export function getOpenJevTargetSlots(
     ) {
       // Priority: 0 = uncertain/homograph, 1 = 2-char zh phrase (often compositional), 2 = single-char zh, 3 = other
       // Defer already Pass-2-verified slots with right context behind unverified / newly-contexted slots.
+      const zhCharLen = seg.lang === 'zh' ? [...seg.text].length : 0;
       const basePriority =
         isUncertain || isHomograph
           ? 0
-          : seg.raw.length === 4
+          : zhCharLen === 2
             ? 1
-            : seg.raw.length === 2
+            : zhCharLen === 1
               ? 2
               : 3;
       const prevRightChars =
@@ -537,7 +538,7 @@ export function parseOpenJevResponse(
     const hasRightGrowth =
       currentRightChars > prevRightChars || (!seg.aiHadRightContext && currentRightChars > 0);
 
-    const scheme: ShuangpinSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
+    const scheme: InputSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
     const isHomograph = isBilingualHomographRaw(seg.raw, scheme);
     const chosenIsAscii = /^[\x00-\x7F]+$/.test(chosen);
     const isCrossLangHomographFlip =
@@ -873,7 +874,7 @@ export function parseOpenJevSpanResponse(
       (sp.endSegIndex < req.segments.length - 1 &&
         req.segments.slice(sp.endSegIndex + 1).some((s) => s.lang !== 'raw' && s.text.trim().length > 0)) ||
       Boolean(req.trailingContext?.trim());
-    const scheme: ShuangpinSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
+    const scheme: InputSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
     let allSpanSegsVerified = false;
     for (let k = sp.startSegIndex; k <= sp.endSegIndex; k++) {
       const spanSeg = req.segments[k];

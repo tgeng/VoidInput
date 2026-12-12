@@ -4,9 +4,9 @@
  * build strictly against these interfaces.
  */
 
-import type { ShuangpinSchemeId } from '../core/shuangpin';
+import type { InputSchemeId, ShuangpinSchemeId } from '../core/shuangpin';
 
-export type { ShuangpinSchemeId };
+export type { InputSchemeId, ShuangpinSchemeId };
 
 export type AppScopeKey = string;
 
@@ -25,7 +25,7 @@ export type DomainKind = 'github' | 'slack' | 'gmail' | 'notion' | 'docs' | 'cod
 export interface VoidInputSettings {
   defaultActive: boolean;
   enableGoogleDocs: boolean;
-  pinyinScheme: ShuangpinSchemeId;
+  pinyinScheme: InputSchemeId;
   toggleHotkey: ToggleHotkey;
   secondaryHotkey: ToggleHotkey;
   /** Shortcut chord to force-open the candidate menu on any word (default: 'Ctrl+Space') */
@@ -202,8 +202,10 @@ export interface DecodedSegment {
   dictPhrases?: string[];
   /** True when this Chinese segment contains a recovered single-dropped-key syllable */
   isOneDrop?: boolean;
-  /** Active-scheme even-length Shuangpin code for this segment (populated for 1-drop Chinese segments) */
+  /** Active-scheme even-length Shuangpin code (for 1-drop) or canonical Xiaohe 2-char code sequence (for Quanpin) */
   canonicalRaw?: string;
+  /** Per-character raw pinyin syllables for variable-length Quanpin segments (e.g. ['fang', 'an'] for '方案') */
+  syllables?: string[];
   /** Top-N non-slicing 1-drop window candidates attached to the 1-drop segment */
   oneDropWindow?: OneDropWindowInfo;
 }
@@ -226,6 +228,7 @@ export interface RescoreSegmentInput {
   dictPhrases?: string[];
   isOneDrop?: boolean;
   canonicalRaw?: string;
+  syllables?: string[];
 }
 
 export interface SpanSegmentBreakdownItem {

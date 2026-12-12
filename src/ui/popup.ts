@@ -1,4 +1,4 @@
-import { SHUANGPIN_SCHEMES, isShuangpinSchemeId } from '../core/shuangpin';
+import { INPUT_SCHEME_META, isInputSchemeId } from '../core/shuangpin';
 import type { RuntimeMessage, RuntimeResponseMap, TabImeStateSnapshot } from '../shared/messages';
 import { getSiteState, loadSettings, saveSettings, setSiteState } from '../shared/storage';
 import type { ActivationMode, BackendHealthStatus, VoidInputSettings } from '../shared/types';
@@ -149,11 +149,11 @@ async function initPopup(): Promise<void> {
     versionBadgeEl.textContent = `v${chrome.runtime.getManifest().version}`;
   }
   const settings = await loadSettings();
-  const activeScheme = isShuangpinSchemeId(settings.pinyinScheme)
+  const activeScheme = isInputSchemeId(settings.pinyinScheme)
     ? settings.pinyinScheme
     : 'xiaohe';
   popupSchemeSelectEl.value = activeScheme;
-  schemeBadgeEl.textContent = SHUANGPIN_SCHEMES[activeScheme].shortName;
+  schemeBadgeEl.textContent = INPUT_SCHEME_META[activeScheme].shortName;
 
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
   const activeTab = tabs[0];
@@ -216,10 +216,10 @@ async function initPopup(): Promise<void> {
 }
 
 popupSchemeSelectEl.addEventListener('change', async () => {
-  const scheme = isShuangpinSchemeId(popupSchemeSelectEl.value)
+  const scheme = isInputSchemeId(popupSchemeSelectEl.value)
     ? popupSchemeSelectEl.value
     : 'xiaohe';
-  schemeBadgeEl.textContent = SHUANGPIN_SCHEMES[scheme].shortName;
+  schemeBadgeEl.textContent = INPUT_SCHEME_META[scheme].shortName;
   const next = await saveSettings({ pinyinScheme: scheme });
   if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
     try {

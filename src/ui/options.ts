@@ -6,12 +6,12 @@ import {
   saveSettings,
   setSiteState,
 } from '../shared/storage';
-import { isShuangpinSchemeId } from '../core/shuangpin';
+import { isInputSchemeId } from '../core/shuangpin';
 import type {
   AIBackendPreference,
   BackendHealthStatus,
   CaretIndicatorStyle,
-  ShuangpinSchemeId,
+  InputSchemeId,
   SiteStateMap,
   ToggleHotkey,
   VoidInputSettings,
@@ -95,7 +95,7 @@ function parseHotwords(raw: string): string[] {
 }
 
 function populateSettingsForm(settings: VoidInputSettings): void {
-  pinyinSchemeEl.value = isShuangpinSchemeId(settings.pinyinScheme)
+  pinyinSchemeEl.value = isInputSchemeId(settings.pinyinScheme)
     ? settings.pinyinScheme
     : 'xiaohe';
   defaultActiveEl.checked = settings.defaultActive;
@@ -287,9 +287,9 @@ function renderBackendHealth(health: BackendHealthStatus): void {
 
 function bindEvents(): void {
   pinyinSchemeEl.addEventListener('change', () => {
-    const scheme = isShuangpinSchemeId(pinyinSchemeEl.value)
+    const scheme = isInputSchemeId(pinyinSchemeEl.value)
       ? pinyinSchemeEl.value
-      : ('xiaohe' as ShuangpinSchemeId);
+      : ('xiaohe' as InputSchemeId);
     void persistPatch({ pinyinScheme: scheme });
   });
 

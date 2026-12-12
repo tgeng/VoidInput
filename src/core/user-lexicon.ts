@@ -1,4 +1,5 @@
-import type { ShuangpinSchemeId, UserLexiconData, UserLexiconEntryMeta } from '../shared/types';
+import type { InputSchemeId, UserLexiconData, UserLexiconEntryMeta } from '../shared/types';
+import { getQuanpinIndex } from './quanpin';
 import { getShuangpinAdapter } from './shuangpin';
 
 const MAX_UNIGRAM_KEYS = 500;
@@ -29,8 +30,20 @@ function isPureCjkText(text: string): boolean {
 function normalizeUserLexiconRaw(
   rawLower: string,
   text: string,
-  scheme: ShuangpinSchemeId = 'xiaohe'
+  scheme: InputSchemeId = 'xiaohe'
 ): string {
+  if (scheme === 'quanpin') {
+    if (isPureCjkText(text)) {
+      const qpCanon = getQuanpinIndex().canonicalizeSequenceForText(rawLower, text);
+      if (qpCanon) return qpCanon;
+      // Fallback if caller already passed a canonical Xiaohe key
+      const xh = getShuangpinAdapter('xiaohe');
+      if (xh.isCodeString(rawLower) && rawLower.length === [...text].length * 2 && xh.isCompleteSequence(rawLower)) {
+        return rawLower;
+      }
+    }
+    return rawLower;
+  }
   const adapter = getShuangpinAdapter(scheme);
   if (
     isPureCjkText(text) &&
@@ -143,20 +156,20 @@ export class UserLexicon {
   private bigrams: Record<string, Record<string, number>> = {};
   private meta: Record<string, UserLexiconEntryMeta> = {};
   private updatedAt = 0;
-  private scheme: ShuangpinSchemeId = 'xiaohe';
+  private scheme: InputSchemeId = 'xiaohe';
 
-  constructor(initial?: UserLexiconData, scheme: ShuangpinSchemeId = 'xiaohe') {
+  constructor(initial?: UserLexiconData, scheme: InputSchemeId = 'xiaohe') {
     this.scheme = scheme;
     if (initial) {
       this.load(initial);
     }
   }
 
-  setScheme(scheme: ShuangpinSchemeId): void {
+  setScheme(scheme: InputSchemeId): void {
     this.scheme = scheme;
   }
 
-  getScheme(): ShuangpinSchemeId {
+  getScheme(): InputSchemeId {
     return this.scheme;
   }
 
@@ -256,7 +269,7 @@ export class UserLexicon {
     };
   }
 
-  hasLearnedWord(raw: string, text: string, scheme?: ShuangpinSchemeId): boolean {
+  hasLearnedWord(raw: string, text: string, scheme?: InputSchemeId): boolean {
     const rawLower = raw.trim().toLowerCase();
     const chosen = text.trim();
     if (!rawLower || !chosen) return false;
@@ -264,7 +277,7 @@ export class UserLexicon {
     return this.getEffectiveWeight(normKey, chosen) > MIN_ACTIVE_WEIGHT;
   }
 
-  getEntryMeta(raw: string, text: string, scheme?: ShuangpinSchemeId): UserLexiconEntryMeta | null {
+  getEntryMeta(raw: string, text: string, scheme?: InputSchemeId): UserLexiconEntryMeta | null {
     const rawLower = raw.trim().toLowerCase();
     const chosen = text.trim();
     if (!rawLower || !chosen) return null;
@@ -284,7 +297,7 @@ export class UserLexicon {
     text: string,
     prevText?: string,
     now = Date.now(),
-    scheme?: ShuangpinSchemeId
+    scheme?: InputSchemeId
   ): void {
     const rawLower = raw.trim().toLowerCase();
     const chosen = text.trim();
@@ -326,7 +339,7 @@ export class UserLexicon {
    * Rewind a previous tentative learning from the SAME clause when the user re-edits that
    * word/clause multiple times, ensuring only the LAST final edit is remembered.
    */
-  revertSelection(raw: string, text: string, prevText?: string, scheme?: ShuangpinSchemeId): void {
+  revertSelection(raw: string, text: string, prevText?: string, scheme?: InputSchemeId): void {
     const rawLower = raw.trim().toLowerCase();
     const chosen = text.trim();
     if (!rawLower || !chosen) return;
@@ -361,7 +374,7 @@ export class UserLexicon {
    * Mark an existing learned user word as having just surfaced in Layer 1 output.
    * Never creates new entries — only updates `lastAppearedAt` on already-learned words.
    */
-  markAppeared(raw: string, text: string, now = Date.now(), scheme?: ShuangpinSchemeId): void {
+  markAppeared(raw: string, text: string, now = Date.now(), scheme?: InputSchemeId): void {
     const rawLower = raw.trim().toLowerCase();
     const chosen = text.trim();
     if (!rawLower || !chosen) return;
@@ -397,7 +410,7 @@ export class UserLexicon {
     raw: string,
     rejectedText: string,
     prevText?: string,
-    opts?: { appearedInSameClause?: boolean; now?: number; scheme?: ShuangpinSchemeId }
+    opts?: { appearedInSameClause?: boolean; now?: number; scheme?: InputSchemeId }
   ): boolean {
     const rawLower = raw.trim().toLowerCase();
     const rejected = rejectedText.trim();
@@ -473,13 +486,14 @@ export class UserLexicon {
     chosenText: string,
     prevText?: string,
     now = Date.now(),
-    scheme?: ShuangpinSchemeId
+    scheme?: InputSchemeId
   ): string[] {
     const rawLower = raw.trim().toLowerCase();
     const chosen = chosenText.trim();
     if (!rawLower || !chosen) return [];
 
-    const adapter = getShuangpinAdapter(scheme ?? this.scheme);
+    const activeScheme = scheme ?? this.scheme;
+    const adapter = getShuangpinAdapter(activeScheme);
     const demoted: string[] = [];
     const seen = new Set<string>();
 
@@ -507,18 +521,26 @@ export class UserLexicon {
       }
     };
 
-    inspectBucket(rawLower, adapter.id === 'xiaohe' ? 'all' : 'non-cjk-only');
-    if (adapter.isCodeString(rawLower) && adapter.isCompleteSequence(rawLower)) {
-      const canon = adapter.toCanonicalSequence(rawLower);
-      if (canon && (adapter.id !== 'xiaohe' || canon !== rawLower)) {
-        inspectBucket(canon, 'cjk-only');
+    if (activeScheme === 'quanpin') {
+      inspectBucket(rawLower, 'non-cjk-only');
+      const seg = getQuanpinIndex().segmentQuick(rawLower);
+      if (seg) {
+        inspectBucket(seg.canons.join(''), 'cjk-only');
+      }
+    } else {
+      inspectBucket(rawLower, adapter.id === 'xiaohe' ? 'all' : 'non-cjk-only');
+      if (adapter.isCodeString(rawLower) && adapter.isCompleteSequence(rawLower)) {
+        const canon = adapter.toCanonicalSequence(rawLower);
+        if (canon && (adapter.id !== 'xiaohe' || canon !== rawLower)) {
+          inspectBucket(canon, 'cjk-only');
+        }
       }
     }
 
     return demoted;
   }
 
-  getUnigramBoost(rawLower: string, text: string, scheme?: ShuangpinSchemeId): number {
+  getUnigramBoost(rawLower: string, text: string, scheme?: InputSchemeId): number {
     const normKey = normalizeUserLexiconRaw(rawLower, text, scheme ?? this.scheme);
     const weight = this.getEffectiveWeight(normKey, text);
     if (weight <= MIN_ACTIVE_WEIGHT) return 0;
@@ -528,7 +550,7 @@ export class UserLexicon {
     return Math.min(4.8, 2.0 + Math.log1p(weight) * 1.15);
   }
 
-  getBigramBoost(prevText: string, rawLower: string, text: string, scheme?: ShuangpinSchemeId): number {
+  getBigramBoost(prevText: string, rawLower: string, text: string, scheme?: InputSchemeId): number {
     if (!prevText) return 0;
     const ctxKey = normalizeContextKey(prevText);
     const normKey = normalizeUserLexiconRaw(rawLower, text, scheme ?? this.scheme);
@@ -540,9 +562,10 @@ export class UserLexicon {
     return Math.min(4.5, 2.2 + Math.log1p(count) * 1.1);
   }
 
-  getLearnedCandidates(rawLower: string, schemeOverride?: ShuangpinSchemeId): Array<{ text: string; count: number }> {
+  getLearnedCandidates(rawLower: string, schemeOverride?: InputSchemeId): Array<{ text: string; count: number }> {
     const out = new Map<string, number>();
-    const adapter = getShuangpinAdapter(schemeOverride ?? this.scheme);
+    const activeScheme = schemeOverride ?? this.scheme;
+    const adapter = getShuangpinAdapter(activeScheme);
     const addBucket = (key: string, filter: 'all' | 'cjk-only' | 'non-cjk-only'): void => {
       const bucket = this.unigrams[key];
       if (!bucket) return;
@@ -559,11 +582,19 @@ export class UserLexicon {
         }
       }
     };
-    addBucket(rawLower, adapter.id === 'xiaohe' ? 'all' : 'non-cjk-only');
-    if (adapter.isCodeString(rawLower) && adapter.isCompleteSequence(rawLower)) {
-      const canon = adapter.toCanonicalSequence(rawLower);
-      if (canon && (adapter.id !== 'xiaohe' || canon !== rawLower)) {
-        addBucket(canon, 'cjk-only');
+    if (activeScheme === 'quanpin') {
+      addBucket(rawLower, 'non-cjk-only');
+      const seg = getQuanpinIndex().segmentQuick(rawLower);
+      if (seg) {
+        addBucket(seg.canons.join(''), 'cjk-only');
+      }
+    } else {
+      addBucket(rawLower, adapter.id === 'xiaohe' ? 'all' : 'non-cjk-only');
+      if (adapter.isCodeString(rawLower) && adapter.isCompleteSequence(rawLower)) {
+        const canon = adapter.toCanonicalSequence(rawLower);
+        if (canon && (adapter.id !== 'xiaohe' || canon !== rawLower)) {
+          addBucket(canon, 'cjk-only');
+        }
       }
     }
     return Array.from(out.entries())

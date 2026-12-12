@@ -3,7 +3,7 @@ import type {
   RescorePatch,
   RescoreRequest,
   RescoreSegmentInput,
-  ShuangpinSchemeId,
+  InputSchemeId,
 } from '../shared/types';
 
 const MAX_PROMPT_SUMMARY_LEN = 220;
@@ -29,7 +29,7 @@ export function getAmbiguousSegments(
   opts?: { includeCasingOnlyEn?: boolean }
 ): RescoreSegmentInput[] {
   const includeCasingOnlyEn = opts?.includeCasingOnlyEn ?? false;
-  const scheme: ShuangpinSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
+  const scheme: InputSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
   return req.segments.filter(
     (seg) =>
       !seg.userLocked &&
@@ -45,7 +45,7 @@ export function hasAmbiguousSegments(req: RescoreRequest): boolean {
 
 function formatSentenceWithSlots(
   segments: RescoreSegmentInput[],
-  scheme: ShuangpinSchemeId = 'xiaohe'
+  scheme: InputSchemeId = 'xiaohe'
 ): string {
   const parts: string[] = [];
   for (const seg of segments) {

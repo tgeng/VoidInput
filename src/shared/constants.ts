@@ -1,6 +1,6 @@
 import {
   getShuangpinAdapter,
-  type ShuangpinSchemeId,
+  type InputSchemeId,
 } from '../core/shuangpin';
 import type { SegmentLang, VoidInputSettings } from './types';
 
@@ -176,7 +176,7 @@ export function isSettledAiSegment(
   segIndex: number,
   totalSegments: number,
   segments?: ReadonlyArray<{ lang: SegmentLang; text: string }>,
-  scheme: ShuangpinSchemeId = 'xiaohe'
+  scheme: InputSchemeId = 'xiaohe'
 ): boolean {
   if (seg.userLocked) return false;
   if (seg.aiPass2Verified !== true) return false;
@@ -271,18 +271,63 @@ const SCHEME_COLLIDING_EN_2_LETTER = new Set([
   'no', 'so', 'ui', 'ai',
 ]);
 
+const QUANPIN_BILINGUAL_HOMOGRAPHS: Record<string, { en: string; zh: string[] }> = {
+  you: { en: 'you', zh: ['有', '又', '由', '游'] },
+  can: { en: 'can', zh: ['参', '残', '餐', '惨'] },
+  man: { en: 'man', zh: ['慢', '满', '漫', '蛮'] },
+  she: { en: 'she', zh: ['设', '社', '射', '舍'] },
+  he: { en: 'he', zh: ['和', '合', '何', '河'] },
+  me: { en: 'me', zh: ['么', '麽'] },
+  an: { en: 'an', zh: ['按', '安', '暗', '案'] },
+  ai: { en: 'AI', zh: ['爱', '矮', '艾'] },
+  run: { en: 'run', zh: ['润'] },
+  sun: { en: 'sun', zh: ['孙', '损', '笋'] },
+  men: { en: 'men', zh: ['们', '门', '闷'] },
+  long: { en: 'long', zh: ['龙', '隆', '笼'] },
+  song: { en: 'song', zh: ['送', '松', '宋'] },
+  hang: { en: 'hang', zh: ['行', '航', '杭'] },
+  ping: { en: 'ping', zh: ['平', '评', '屏', '瓶'] },
+  fan: { en: 'fan', zh: ['反', '烦', '饭', '翻'] },
+  ban: { en: 'ban', zh: ['半', '办', '版', '班'] },
+  pan: { en: 'pan', zh: ['盘', '判', '盼'] },
+  pin: { en: 'pin', zh: ['品', '拼', '频'] },
+  gun: { en: 'gun', zh: ['滚', '棍'] },
+  die: { en: 'die', zh: ['跌', '叠', '爹'] },
+  lie: { en: 'lie', zh: ['列', '烈', '裂'] },
+  tie: { en: 'tie', zh: ['贴', '铁'] },
+  pie: { en: 'pie', zh: ['撇'] },
+  pen: { en: 'pen', zh: ['喷', '盆'] },
+  bang: { en: 'bang', zh: ['帮', '棒', '绑'] },
+  gang: { en: 'gang', zh: ['刚', '港', '钢'] },
+  ran: { en: 'ran', zh: ['然', '燃', '染'] },
+  dan: { en: 'dan', zh: ['但', '单', '淡', '蛋'] },
+  ken: { en: 'ken', zh: ['肯', '啃'] },
+  nan: { en: 'nan', zh: ['难', '男', '南'] },
+  gui: { en: 'gui', zh: ['贵', '规', '归', '鬼'] },
+  ha: { en: 'ha', zh: ['哈'] },
+  like: { en: 'like', zh: ['立刻', '理科'] },
+  name: { en: 'name', zh: ['那么', '那没'] },
+  shanghai: { en: 'shanghai', zh: ['上海', '伤害'] },
+  side: { en: 'side', zh: ['似的', '死的'] },
+  made: { en: 'made', zh: ['码的', '马的'] },
+};
+
 /**
  * Resolve scheme-aware bilingual homograph metadata for `raw`.
- * In `'xiaohe'`, delegates directly to `BILINGUAL_HOMOGRAPHS`; in other schemes,
- * excludes Xiaohe-only collisions (e.g. `ui` when invalid) while adding
+ * In `'xiaohe'`, delegates directly to `BILINGUAL_HOMOGRAPHS`; in `'quanpin'`,
+ * resolves high-frequency single-syllable & phrase Quanpin collisions; in other
+ * Shuangpin schemes, excludes invalid Xiaohe-only collisions while adding
  * scheme-specific 2-letter collisions (e.g. `or/of/ok/oh` in Microsoft/Sogou).
  */
 export function getBilingualHomographForScheme(
   raw: string,
-  scheme: ShuangpinSchemeId = 'xiaohe'
+  scheme: InputSchemeId = 'xiaohe'
 ): { en: string; zh: string[] } | undefined {
   if (!raw || (raw.length >= 2 && /[A-Z]/.test(raw))) return undefined;
   const lower = raw.toLowerCase();
+  if (scheme === 'quanpin') {
+    return QUANPIN_BILINGUAL_HOMOGRAPHS[lower];
+  }
   if (scheme === 'xiaohe') {
     return BILINGUAL_HOMOGRAPHS[lower];
   }
@@ -318,7 +363,7 @@ export function getBilingualHomographForScheme(
  */
 export function isBilingualHomographRaw(
   raw: string,
-  scheme: ShuangpinSchemeId = 'xiaohe'
+  scheme: InputSchemeId = 'xiaohe'
 ): boolean {
   return Boolean(getBilingualHomographForScheme(raw, scheme));
 }
@@ -331,7 +376,7 @@ export function isBilingualHomographRaw(
  */
 export function isCasingOnlyEnSegment(
   seg: CasingCheckableSegment,
-  scheme: ShuangpinSchemeId = 'xiaohe'
+  scheme: InputSchemeId = 'xiaohe'
 ): boolean {
   return (
     seg.lang === 'en' &&

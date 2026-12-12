@@ -15,6 +15,8 @@ export type ShuangpinSchemeId =
   | 'ziguang'
   | 'jiajia';
 
+export type InputSchemeId = ShuangpinSchemeId | 'quanpin';
+
 export const SHUANGPIN_SCHEME_IDS: readonly ShuangpinSchemeId[] = [
   'xiaohe',
   'zrm',
@@ -25,8 +27,21 @@ export const SHUANGPIN_SCHEME_IDS: readonly ShuangpinSchemeId[] = [
   'jiajia',
 ];
 
+export const INPUT_SCHEME_IDS: readonly InputSchemeId[] = [
+  ...SHUANGPIN_SCHEME_IDS,
+  'quanpin',
+];
+
 export function isShuangpinSchemeId(value: unknown): value is ShuangpinSchemeId {
   return typeof value === 'string' && (SHUANGPIN_SCHEME_IDS as readonly string[]).includes(value);
+}
+
+export function isInputSchemeId(value: unknown): value is InputSchemeId {
+  return typeof value === 'string' && (INPUT_SCHEME_IDS as readonly string[]).includes(value);
+}
+
+export function isQuanpinScheme(scheme: unknown): scheme is 'quanpin' {
+  return scheme === 'quanpin';
 }
 
 /** Standard Mandarin toneless Pinyin syllable inventory (j/q/x/y + ü represented as u). */
@@ -1060,10 +1075,31 @@ export class ShuangpinAdapter {
   }
 }
 
+export interface InputSchemeMeta {
+  id: InputSchemeId;
+  name: string;
+  shortName: string;
+  description: string;
+  usesSemicolon: boolean;
+  keyHints: Record<string, string>;
+}
+
+export const INPUT_SCHEME_META: Readonly<Record<InputSchemeId, InputSchemeMeta>> = {
+  ...SHUANGPIN_SCHEMES,
+  quanpin: {
+    id: 'quanpin',
+    name: '全拼 (Quanpin)',
+    shortName: '全拼',
+    description: '标准全拼（支持变长音节自动切分、隔音符 \' 与中英混输）',
+    usesSemicolon: false,
+    keyHints: {},
+  },
+};
+
 const ADAPTER_CACHE = new Map<ShuangpinSchemeId, ShuangpinAdapter>();
 
 export function getShuangpinAdapter(
-  scheme: ShuangpinSchemeId = 'xiaohe'
+  scheme: InputSchemeId = 'xiaohe'
 ): ShuangpinAdapter {
   const resolved: ShuangpinSchemeId = isShuangpinSchemeId(scheme) ? scheme : 'xiaohe';
   let adapter = ADAPTER_CACHE.get(resolved);

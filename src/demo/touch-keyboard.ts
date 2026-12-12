@@ -1,8 +1,9 @@
 import { EditorAdapter, isContentEditableElement, resolveContentEditableDomRange } from '../content/editor-adapter';
 import {
+  INPUT_SCHEME_META,
   SHUANGPIN_SCHEMES,
-  getShuangpinAdapter,
-  type ShuangpinSchemeId,
+  isInputSchemeId,
+  type InputSchemeId,
 } from '../core/shuangpin';
 import type { ActivationMode } from '../shared/types';
 
@@ -238,7 +239,7 @@ export interface TouchKeyboardOptions {
   onAfterKey?: (key: string) => void;
   showHints?: boolean;
   initialMode?: ActivationMode;
-  scheme?: ShuangpinSchemeId;
+  scheme?: InputSchemeId;
 }
 
 export class TouchKeyboard {
@@ -260,7 +261,7 @@ export class TouchKeyboard {
   private showHints: boolean;
   private shiftUpper: 'off' | 'once' | 'locked' = 'off';
   private mode: ActivationMode;
-  private scheme: ShuangpinSchemeId;
+  private scheme: InputSchemeId;
   private visible = true;
 
   private repeatTimer: ReturnType<typeof setTimeout> | null = null;
@@ -284,25 +285,25 @@ export class TouchKeyboard {
     this.onAfterKey = options.onAfterKey;
     this.showHints = options.showHints ?? true;
     this.mode = options.initialMode ?? 'active';
-    this.scheme = options.scheme ? getShuangpinAdapter(options.scheme).id : 'xiaohe';
+    this.scheme = isInputSchemeId(options.scheme) ? options.scheme : 'xiaohe';
 
     this.render();
   }
 
-  getScheme(): ShuangpinSchemeId {
+  getScheme(): InputSchemeId {
     return this.scheme;
   }
 
-  setScheme(scheme: ShuangpinSchemeId): void {
-    const next = getShuangpinAdapter(scheme).id;
+  setScheme(scheme: InputSchemeId): void {
+    const next: InputSchemeId = isInputSchemeId(scheme) ? scheme : 'xiaohe';
     if (this.scheme === next && this.rowsWrapEl) return;
     this.scheme = next;
-    const spec = SHUANGPIN_SCHEMES[this.scheme];
+    const spec = INPUT_SCHEME_META[this.scheme];
     if (this.rootEl) {
       this.rootEl.setAttribute('aria-label', `${spec.name}触控键盘`);
     }
     if (this.hintsBtn) {
-      this.hintsBtn.textContent = `显示${spec.shortName}助记`;
+      this.hintsBtn.textContent = this.scheme === 'quanpin' ? '全拼键盘' : `显示${spec.shortName}助记`;
     }
     this.renderRows();
   }
@@ -577,14 +578,14 @@ export class TouchKeyboard {
     this.modeBtn = null;
 
     if (this.layout === 'alpha') {
-      const adapter = getShuangpinAdapter(this.scheme);
+      const usesSemicolon = INPUT_SCHEME_META[this.scheme].usesSemicolon;
       // Row 1 & Row 2 (append `;` after `l` for Microsoft/Sogou/Ziguang schemes)
       for (let r = 0; r < 2; r++) {
         const rowEl = this.doc.createElement('div');
-        const keys = r === 1 && adapter.usesSemicolon ? [...ALPHA_ROWS[1], ';'] : ALPHA_ROWS[r];
+        const keys = r === 1 && usesSemicolon ? [...ALPHA_ROWS[1], ';'] : ALPHA_ROWS[r];
         rowEl.className =
           r === 1
-            ? adapter.usesSemicolon
+            ? usesSemicolon
               ? 'vi-kbd-row vi-kbd-row-10'
               : 'vi-kbd-row vi-kbd-row-offset'
             : 'vi-kbd-row';
@@ -735,7 +736,7 @@ export class TouchKeyboard {
   }
 
   private buildAlphaKey(ch: string): HTMLButtonElement {
-    const spec = SHUANGPIN_SCHEMES[this.scheme];
+    const spec = INPUT_SCHEME_META[this.scheme];
     const hint = spec.keyHints[ch] ?? '';
     const isAlphaLetter = ch >= 'a' && ch <= 'z';
     const btn = this.doc.createElement('button');
@@ -801,7 +802,7 @@ export class TouchKeyboard {
   private render(): void {
     this.container.textContent = '';
 
-    const spec = SHUANGPIN_SCHEMES[this.scheme];
+    const spec = INPUT_SCHEME_META[this.scheme];
     const root = this.doc.createElement('div');
     root.className = 'vi-kbd';
     root.setAttribute('data-voidinput-ui', 'touch-keyboard');
