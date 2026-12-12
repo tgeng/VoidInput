@@ -81,4 +81,49 @@ class SpatialAndHoneycombTest {
         assertEquals(firstRing1.candidateIndex, hit?.candidateIndex)
         assertNull(HoneycombLayoutEngine.hitTest(999f, 1500f, cells))
     }
+
+    @Test
+    fun honeycombCellsRemainStationaryWhenIsCurrentStaysAnchoredOnCenterAcrossPreviews() {
+        val baseCandidates = (0 until 10).map { idx ->
+            ReselectCandidateUi(
+                index = idx,
+                text = "字$idx",
+                kind = "zh",
+                isCurrent = idx == 0,
+                priority = 1f - idx * 0.08f,
+            )
+        }
+
+        val initialCells = HoneycombLayoutEngine.buildCells(
+            centerText = "字0",
+            candidates = baseCandidates,
+            anchorX = 540f,
+            anchorY = 720f,
+            viewportWidth = 1080f,
+            viewportHeight = 1600f,
+            baseRadiusPx = 64f,
+        )
+
+        // Simulating live hover/preview updates: isCurrent remains anchored on centerIndex (idx == 0),
+        // so surrounding hex cell positions, indices, and radii remain identical!
+        val previewRebuiltCells = HoneycombLayoutEngine.buildCells(
+            centerText = "字0",
+            candidates = baseCandidates.map { it.copy() },
+            anchorX = 540f,
+            anchorY = 720f,
+            viewportWidth = 1080f,
+            viewportHeight = 1600f,
+            baseRadiusPx = 64f,
+        )
+
+        assertEquals(initialCells, previewRebuiltCells)
+        val targetCell = initialCells.first { !it.isCenter && it.ring == 1 }
+        val hitAtRelease = HoneycombLayoutEngine.hitTest(
+            targetCell.centerX,
+            targetCell.centerY,
+            previewRebuiltCells,
+        )
+        assertNotNull(hitAtRelease)
+        assertEquals(targetCell.candidateIndex, hitAtRelease?.candidateIndex)
+    }
 }

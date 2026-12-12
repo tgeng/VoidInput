@@ -66,4 +66,25 @@ class EditorInfoClassifierTest {
             )
         )
     }
+
+    @Test
+    fun stripsTrailingComposingFromLeftContext() {
+        assertEquals(
+            "今天天气",
+            stripTrailingComposingFromLeftContext("今天天气zenm", "zenm")
+        )
+        assertEquals(
+            "",
+            stripTrailingComposingFromLeftContext("zenm", "zenm")
+        )
+        val longPrefix = "a".repeat(250)
+        assertEquals(
+            "a".repeat(220),
+            stripTrailingComposingFromLeftContext(longPrefix + "zenm", "zenm", 220)
+        )
+        assertEquals(
+            "unchanged",
+            stripTrailingComposingFromLeftContext("unchanged", "")
+        )
+    }
 }

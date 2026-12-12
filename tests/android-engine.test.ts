@@ -224,6 +224,128 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     // Mixed unspaced Chinese + mistyped English heals cleanly on touchscreen!
     expect(typeSentence('womfysreavt')).toBe('我们用 React');
   });
+
+  it('keeps isCurrent anchored on centerIndex across previewCandidate calls so Honeycomb cells never shuffle', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon);
+
+    for (const ch of 'nihc') {
+      engine.onLetter(ch);
+    }
+
+    const opened = engine.openReselect(2, true);
+    expect(opened.reselectActive).toBe(true);
+    const initialCurrent = opened.reselectOptions.filter((o) => o.isCurrent);
+    expect(initialCurrent).toHaveLength(1);
+    const centerOption = initialCurrent[0];
+    const initialSurrounding = opened.reselectOptions
+      .filter((o) => !o.isCurrent)
+      .map((o) => ({
+        index: o.index,
+        text: o.text,
+        replacementText: o.replacementText,
+        priority: o.priority,
+      }));
+    expect(initialSurrounding.length).toBeGreaterThan(1);
+
+    // Preview several surrounding candidates in sequence
+    for (const target of initialSurrounding.slice(0, 3)) {
+      const previewed = engine.previewCandidate(target.index);
+      expect(previewed.reselectActive).toBe(true);
+      expect(previewed.reselectCenterText).toBe(opened.reselectCenterText);
+      expect(previewed.reselectSelectedIndex).toBe(target.index);
+      expect(previewed.composingText).toBe(target.replacementText);
+
+      // isCurrent MUST stay pinned to centerOption.index; surrounding list & order stay identical
+      const curAfter = previewed.reselectOptions.filter((o) => o.isCurrent);
+      expect(curAfter).toHaveLength(1);
+      expect(curAfter[0].index).toBe(centerOption.index);
+      expect(
+        previewed.reselectOptions
+          .filter((o) => !o.isCurrent)
+          .map((o) => ({
+            index: o.index,
+            text: o.text,
+            replacementText: o.replacementText,
+            priority: o.priority,
+          }))
+      ).toEqual(initialSurrounding);
+    }
+
+    // Releasing on center / canceling restores original composingText cleanly
+    const canceled = engine.cancelPreview();
+    expect(canceled.reselectActive).toBe(false);
+    expect(canceled.composingText).toBe('你好');
+  });
+
+  it('applies valid /v1/systemone OpenJev answers and falls back to heuristic-rescorer offline or on failure', () => {
+    // 1. Offline mode (openjevEnabled: false): automatic instant 0-MB heuristic Layer-2 polish
+    const offlineEngine = new AndroidVoidInputEngine();
+    offlineEngine.init(lexicon, null, { openjevEnabled: false });
+    for (const ch of 'daanuicode') {
+      offlineEngine.onLetter(ch);
+    }
+    const offlineSnap = offlineEngine.commit();
+    expect(offlineSnap.commitText).toBe('答案是错的');
+
+    // 2. OpenJev enabled: forwards openjevModel and builds /v1/systemone payload
+    const openjevEngine = new AndroidVoidInputEngine();
+    openjevEngine.init(lexicon, null, {
+      openjevEnabled: true,
+      openjevModel: 'qwen2.5-1.5b',
+    });
+    for (const ch of 'daanuicode') {
+      openjevEngine.onLetter(ch);
+    }
+    const built = openjevEngine.buildOpenJevScoreRequest('', 'Android');
+    expect(built).not.toBeNull();
+    expect(built!.body.model).toBe('qwen2.5-1.5b');
+    const questions = built!.body.questions as Record<string, { type: string; options: string[] }>;
+    const uiEntry = Object.entries(questions).find(([, q]) => q.options.includes('是') && q.options.includes('UI'));
+    expect(uiEntry).toBeDefined();
+    const [uiSegId, uiQuestion] = uiEntry!;
+    expect(uiQuestion.type).toBe('choice');
+
+    // Valid OpenJev /v1/systemone response patches the segment cleanly
+    const applied = openjevEngine.applyOpenJevScoreResponse(built!.revision, {
+      model: 'qwen2.5-1.5b',
+      mode: 'logprob',
+      latency_ms: 8.5,
+      answers: {
+        [uiSegId]: {
+          type: 'choice',
+          answer: '是',
+          confidence: 0.94,
+          probabilities: { 是: 0.94, UI: 0.06 },
+        },
+      },
+    });
+    expect(applied).not.toBeNull();
+    expect(applied!.composingText).toContain('是');
+
+    // 3. OpenJev timeout/404/failure (null response) -> instant heuristic-rescorer fallback
+    const fallbackEngine = new AndroidVoidInputEngine();
+    fallbackEngine.init(lexicon, null, { openjevEnabled: true });
+    for (const ch of 'daanuicode') {
+      fallbackEngine.onLetter(ch);
+    }
+    const reqForTimeout = fallbackEngine.buildOpenJevScoreRequest('', 'Android');
+    expect(reqForTimeout).not.toBeNull();
+    const fallbackApplied = fallbackEngine.applyOpenJevScoreResponse(reqForTimeout!.revision, null);
+    expect(fallbackApplied).not.toBeNull();
+    expect(fallbackApplied!.composingText).toBe('答案是错的');
+
+    // Direct rescoreOffline helper also works when OpenJev server is unreachable
+    const directEngine = new AndroidVoidInputEngine();
+    directEngine.init(lexicon, null, { openjevEnabled: true });
+    for (const ch of 'womf ys react he ts') {
+      if (ch === ' ') directEngine.onSpace();
+      else directEngine.onLetter(ch);
+    }
+    const offlinePatched = directEngine.rescoreOffline('', 'Android');
+    expect(offlinePatched).not.toBeNull();
+    expect(offlinePatched!.composingText).toContain('和');
+  });
 });
 
 

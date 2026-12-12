@@ -1,3 +1,4 @@
+import { rescoreHeuristically } from '../ai/heuristic-rescorer';
 import {
   buildOpenJevRequest,
   getOpenJevTargetSlots,
@@ -39,6 +40,9 @@ export interface AndroidEngineSettings {
   autoSpaceCjkLatin: boolean;
   inputScheme: ShuangpinSchemeId | 'quanpin' | 'ziranma' | 'ms_shuangpin';
   openjevMinConfidence: number;
+  openjevEnabled?: boolean;
+  openjevModel?: string;
+  pageSummary?: string;
 }
 
 function resolveAndroidScheme(inputScheme: AndroidEngineSettings['inputScheme'] | undefined): ShuangpinSchemeId {
@@ -118,6 +122,9 @@ const DEFAULT_ANDROID_SETTINGS: AndroidEngineSettings = {
   autoSpaceCjkLatin: true,
   inputScheme: 'xiaohe',
   openjevMinConfidence: 0.75,
+  openjevEnabled: false,
+  openjevModel: 'qwen2.5-0.5b',
+  pageSummary: 'Android',
 };
 
 function isLetter(ch: string): boolean {
@@ -166,6 +173,7 @@ export class AndroidVoidInputEngine {
   private reselect: ReselectState | null = null;
   private userLexiconDirty = false;
   private lastRescoreReq: RescoreRequest | null = null;
+  private lastLeftContext = '';
   private requestCounter = 0;
 
   init(
@@ -187,6 +195,8 @@ export class AndroidVoidInputEngine {
     this.clause = null;
     this.reselect = null;
     this.userLexiconDirty = false;
+    this.lastRescoreReq = null;
+    this.lastLeftContext = '';
   }
 
   updateSettings(partial: Partial<AndroidEngineSettings>): void {
@@ -247,8 +257,9 @@ export class AndroidVoidInputEngine {
     return /[\u4e00-\u9fff，。！？；：、（）《》“”‘’]/.test(lastChar);
   }
 
-  private redecodeClause(): void {
+  private redecodeClause(leftContext = this.lastLeftContext): void {
     if (!this.decoder || !this.lexicon || !this.clause) return;
+    this.lastLeftContext = leftContext;
     const c = this.clause;
     if (c.tokens.length === 0) {
       c.segments = [];
@@ -296,9 +307,16 @@ export class AndroidVoidInputEngine {
     c.renderedText = trailingSpace ? `${rendered.text} ` : rendered.text;
     c.trailingSpace = trailingSpace;
     c.revision += 1;
+
+    if (!this.settings.openjevEnabled) {
+      this.applyHeuristicOffline(
+        leftContext,
+        this.settings.pageSummary || 'Android'
+      );
+    }
   }
 
-  private flushGhostKey(): void {
+  private flushGhostKey(leftContext = this.lastLeftContext): void {
     if (!this.clause || !this.clause.ghostKey) return;
     const g = this.clause.ghostKey;
     const gDist = this.clause.ghostTouchDist ?? [{ key: g, logProb: 0 }];
@@ -312,7 +330,7 @@ export class AndroidVoidInputEngine {
       this.clause.tokens.push({ kind: 'word', raw: g });
       this.clause.lastWordTouchStream = [gDist];
     }
-    this.redecodeClause();
+    this.redecodeClause(leftContext);
   }
 
   private buildSnapshot(
@@ -343,7 +361,7 @@ export class AndroidVoidInputEngine {
     // Order Honeycomb options by distance from centerIndex (highest probability closest to center!)
     const reselectOptions: AndroidReselectItem[] = [];
     if (this.reselect) {
-      const { options, selectedIndex, centerIndex } = this.reselect;
+      const { options, centerIndex } = this.reselect;
       const orderedIndices: number[] = [];
       // Keep probability-ordered neighbors radiating outward from centerIndex
       for (let step = 0; step < options.length; step++) {
@@ -366,7 +384,8 @@ export class AndroidVoidInputEngine {
           text: opt.text || opt.replacementText,
           replacementText: opt.replacementText,
           kind: opt.kind === 'en' ? 'en' : opt.kind === 'raw' ? 'raw' : 'zh',
-          isCurrent: origIdx === selectedIndex,
+          // Keep center anchor fixed so live previewing never shuffles surrounding hex cells
+          isCurrent: origIdx === centerIndex,
           priority: Math.max(0.1, 1 - rank / (maxRank + 1)),
         });
       }
@@ -391,7 +410,7 @@ export class AndroidVoidInputEngine {
 
   onLetter(
     ch: string,
-    _leftContext = '',
+    leftContext = '',
     touchDist?: TouchKeyDistribution | null
   ): AndroidEngineSnapshot {
     if (!this.decoder) {
@@ -405,6 +424,7 @@ export class AndroidVoidInputEngine {
 
     // Typing a new letter confirms/dismisses open reselect picker
     this.reselect = null;
+    this.lastLeftContext = leftContext;
     const c = this.ensureClause();
     const effectiveDist: TouchKeyDistribution =
       touchDist && touchDist.length > 0 ? touchDist : [{ key: ch, logProb: 0 }];
@@ -425,7 +445,7 @@ export class AndroidVoidInputEngine {
         c.tokens.push({ kind: 'word', raw: combined });
         c.lastWordTouchStream = [gDist, effectiveDist];
       }
-      this.redecodeClause();
+      this.redecodeClause(leftContext);
       return this.buildSnapshot(true);
     }
 
@@ -452,18 +472,19 @@ export class AndroidVoidInputEngine {
       c.tokens.push({ kind: 'word', raw: ch });
       c.lastWordTouchStream = [effectiveDist];
     }
-    this.redecodeClause();
+    this.redecodeClause(leftContext);
     return this.buildSnapshot(true);
   }
 
-  onSpace(_leftContext = ''): AndroidEngineSnapshot {
+  onSpace(leftContext = ''): AndroidEngineSnapshot {
     this.reselect = null;
+    this.lastLeftContext = leftContext;
     if (!this.clause || (this.clause.tokens.length === 0 && !this.clause.ghostKey)) {
       return this.buildSnapshot(false);
     }
 
     if (this.clause.ghostKey) {
-      this.flushGhostKey();
+      this.flushGhostKey(leftContext);
     }
 
     // Lock in resolved spatial spelling on word boundary before starting next token!
@@ -480,7 +501,7 @@ export class AndroidVoidInputEngine {
 
     this.clause.tokens.push({ kind: 'space', raw: ' ' });
     this.clause.lastWordTouchStream = [];
-    this.redecodeClause();
+    this.redecodeClause(leftContext);
     return this.buildSnapshot(true);
   }
 
@@ -524,8 +545,9 @@ export class AndroidVoidInputEngine {
       }
     }
 
+    this.lastLeftContext = leftContext;
     if (this.clause?.ghostKey) {
-      this.flushGhostKey();
+      this.flushGhostKey(leftContext);
     }
 
     const isZh = this.isChineseContext(leftContext);
@@ -545,6 +567,8 @@ export class AndroidVoidInputEngine {
     if (this.clause && this.clause.renderedText.length > 0) {
       const committed = `${this.clause.renderedText.trimEnd()}${outPunct}`;
       this.clause = null;
+      this.lastRescoreReq = null;
+      this.lastLeftContext = '';
       return this.buildSnapshot(true, committed);
     }
 
@@ -622,6 +646,8 @@ export class AndroidVoidInputEngine {
       ? this.clause.renderedText
       : this.clause.renderedText.trimEnd();
     this.clause = null;
+    this.lastRescoreReq = null;
+    this.lastLeftContext = '';
     return this.buildSnapshot(true, text);
   }
 
@@ -629,6 +655,7 @@ export class AndroidVoidInputEngine {
     this.clause = null;
     this.reselect = null;
     this.lastRescoreReq = null;
+    this.lastLeftContext = '';
     return this.buildSnapshot(true);
   }
 
@@ -843,11 +870,11 @@ export class AndroidVoidInputEngine {
     return this.cancelPreview();
   }
 
-  buildOpenJevScoreRequest(
-    leftContext: string,
-    pageSummary = 'Android',
-    model = 'qwen2.5-0.5b'
-  ): { revision: number; body: Record<string, unknown> } | null {
+  private buildRescoreRequest(
+    leftContext = this.lastLeftContext,
+    pageSummary = this.settings.pageSummary || 'Android',
+    model = this.settings.openjevModel || 'qwen2.5-0.5b'
+  ): RescoreRequest | null {
     const c = this.clause;
     if (!c || c.segments.length === 0) return null;
 
@@ -859,16 +886,27 @@ export class AndroidVoidInputEngine {
       alternatives: s.alternatives,
       uncertain: s.uncertain,
       userLocked: s.userLocked,
+      spaceBefore: s.spaceBefore,
+      aiResolved: s.aiResolved,
+      aiConfidence: s.aiConfidence,
+      aiHadRightContext: s.aiHadRightContext,
+      aiRightContextLen: s.aiRightContextLen,
+      aiPass2Verified: s.aiPass2Verified,
+      isDictPhrase: s.isDictPhrase,
+      dictPhrases: s.dictPhrases,
+      isOneDrop: s.isOneDrop,
+      canonicalRaw: s.canonicalRaw,
+      syllables: s.syllables,
     }));
 
-    const req: RescoreRequest = {
+    return {
       requestId: `android-${++this.requestCounter}`,
       pageSummary,
       domainKind: 'generic',
       leftContext: leftContext.slice(-220),
       segments: segInputs,
       settings: {
-        aiBackend: 'openjev',
+        aiBackend: this.settings.openjevEnabled ? 'openjev' : 'heuristic',
         ollamaUrl: '',
         ollamaModel: '',
         openjevModel: model,
@@ -876,6 +914,103 @@ export class AndroidVoidInputEngine {
         pinyinScheme: this.decoder?.getPinyinScheme() ?? 'xiaohe',
       },
     };
+  }
+
+  private applySegmentPatches(
+    patches: ReadonlyArray<{ segmentId: string; newText: string; confidence?: number }>,
+    confirmations?: ReadonlyArray<{ segmentId: string; confidence: number }>
+  ): boolean {
+    const c = this.clause;
+    if (!c) return false;
+
+    let changed = false;
+    for (const patch of patches) {
+      const seg = c.segments.find((s) => s.id === patch.segmentId);
+      if (!seg || seg.userLocked) continue;
+      if (!seg.alternatives.includes(patch.newText)) continue;
+      if (seg.text !== patch.newText) {
+        const nextLang: DecodedSegment['lang'] =
+          seg.lang === 'punct'
+            ? 'punct'
+            : /^[\x00-\x7F]+$/.test(patch.newText)
+              ? 'en'
+              : 'zh';
+        seg.text = patch.newText;
+        seg.lang = nextLang;
+        seg.selectedIndex = seg.alternatives.indexOf(patch.newText);
+        seg.uncertain = false;
+        if (patch.confidence !== undefined) {
+          seg.aiResolved = true;
+          seg.aiPass2Verified = true;
+          seg.aiConfidence = patch.confidence;
+        }
+        changed = true;
+      }
+    }
+
+    if (confirmations) {
+      for (const conf of confirmations) {
+        const seg = c.segments.find((s) => s.id === conf.segmentId);
+        if (seg && !seg.userLocked && conf.confidence >= this.settings.openjevMinConfidence) {
+          seg.uncertain = false;
+          seg.aiResolved = true;
+          seg.aiPass2Verified = true;
+          seg.aiConfidence = conf.confidence;
+        }
+      }
+    }
+
+    if (changed) {
+      const rendered = renderSegmentsWithSpans(
+        c.segments,
+        this.settings.autoSpaceCjkLatin
+      );
+      c.spans = rendered.spans;
+      c.renderedText = c.trailingSpace ? `${rendered.text} ` : rendered.text;
+    }
+    return changed;
+  }
+
+  private applyHeuristicOffline(
+    leftContext = this.lastLeftContext,
+    pageSummary = this.settings.pageSummary || 'Android'
+  ): boolean {
+    if (!this.clause || this.clause.segments.length === 0 || this.reselect) {
+      return false;
+    }
+    const req = this.buildRescoreRequest(leftContext, pageSummary);
+    if (!req) return false;
+    const patches = rescoreHeuristically(req);
+    if (patches.length === 0) return false;
+    return this.applySegmentPatches(patches);
+  }
+
+  rescoreOffline(
+    leftContext = this.lastLeftContext,
+    pageSummary = this.settings.pageSummary || 'Android',
+    expectedRevision?: number
+  ): AndroidEngineSnapshot | null {
+    const c = this.clause;
+    if (!c || this.reselect) return null;
+    if (expectedRevision !== undefined && c.revision !== expectedRevision) {
+      return null;
+    }
+    this.lastLeftContext = leftContext;
+    const changed = this.applyHeuristicOffline(leftContext, pageSummary);
+    return changed ? this.buildSnapshot(true) : null;
+  }
+
+  buildOpenJevScoreRequest(
+    leftContext: string,
+    pageSummary = this.settings.pageSummary || 'Android',
+    model = this.settings.openjevModel || 'qwen2.5-0.5b'
+  ): { revision: number; body: Record<string, unknown> } | null {
+    const c = this.clause;
+    if (!c || c.segments.length === 0) return null;
+    this.lastLeftContext = leftContext;
+
+    const req = this.buildRescoreRequest(leftContext, pageSummary, model);
+    if (!req) return null;
 
     const targets = getOpenJevTargetSlots(req);
     if (targets.length === 0) return null;
@@ -895,44 +1030,24 @@ export class AndroidVoidInputEngine {
       return null;
     }
 
-    const parsed = parseOpenJevResponseWithConfirmations(
-      rawOpenJevJson,
-      this.lastRescoreReq,
-      this.settings.openjevMinConfidence
-    );
+    const parsed =
+      rawOpenJevJson == null
+        ? null
+        : parseOpenJevResponseWithConfirmations(
+            rawOpenJevJson,
+            this.lastRescoreReq,
+            this.settings.openjevMinConfidence
+          );
     if (!parsed) {
+      // OpenJev failed/timed out or returned invalid schema -> instant 0-MB heuristic fallback!
+      this.applyHeuristicOffline(
+        this.lastRescoreReq.leftContext,
+        this.lastRescoreReq.pageSummary
+      );
       return this.buildSnapshot(true);
     }
 
-    let changed = false;
-    for (const patch of parsed.patches) {
-      const seg = c.segments.find((s) => s.id === patch.segmentId);
-      if (!seg || seg.userLocked) continue;
-      if (!seg.alternatives.includes(patch.newText)) continue;
-      if (seg.text !== patch.newText) {
-        seg.text = patch.newText;
-        seg.selectedIndex = seg.alternatives.indexOf(patch.newText);
-        seg.uncertain = false;
-        changed = true;
-      }
-    }
-
-    for (const conf of parsed.confirmations) {
-      const seg = c.segments.find((s) => s.id === conf.segmentId);
-      if (seg && !seg.userLocked && conf.confidence >= this.settings.openjevMinConfidence) {
-        seg.uncertain = false;
-      }
-    }
-
-    if (changed) {
-      const rendered = renderSegmentsWithSpans(
-        c.segments,
-        this.settings.autoSpaceCjkLatin
-      );
-      c.spans = rendered.spans;
-      c.renderedText = c.trailingSpace ? `${rendered.text} ` : rendered.text;
-    }
-
+    this.applySegmentPatches(parsed.patches, parsed.confirmations);
     return this.buildSnapshot(true);
   }
 }
@@ -1005,13 +1120,24 @@ const rpc = {
   closeReselect(): string {
     return JSON.stringify(engine.closeReselect());
   },
-  buildOpenJevScoreRequest(leftContext = '', pageSummary = 'Android'): string {
-    return JSON.stringify(engine.buildOpenJevScoreRequest(leftContext, pageSummary));
+  rescoreOffline(leftContext = '', pageSummary = 'Android', expectedRevision?: number): string {
+    return JSON.stringify(engine.rescoreOffline(leftContext, pageSummary, expectedRevision));
   },
-  applyOpenJevScoreResponse(expectedRevision: number, rawResponseJson: string): string {
+  buildOpenJevScoreRequest(leftContext = '', pageSummary = 'Android', model?: string): string {
+    return JSON.stringify(engine.buildOpenJevScoreRequest(leftContext, pageSummary, model));
+  },
+  applyOpenJevScoreResponse(expectedRevision: number, rawResponseJson?: string | null): string {
+    let parsedJson: unknown = null;
+    if (rawResponseJson && rawResponseJson !== 'null') {
+      try {
+        parsedJson = JSON.parse(rawResponseJson);
+      } catch {
+        parsedJson = null;
+      }
+    }
     const res = engine.applyOpenJevScoreResponse(
       expectedRevision,
-      JSON.parse(rawResponseJson)
+      parsedJson
     );
     return JSON.stringify(res);
   },

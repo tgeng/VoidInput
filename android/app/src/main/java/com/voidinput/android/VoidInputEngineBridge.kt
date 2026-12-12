@@ -69,6 +69,8 @@ class VoidInputEngineBridge(private val context: Context) {
             put("autoPunctuation", settings.autoPunctuation)
             put("autoSpaceCjkLatin", settings.autoSpaceCjkLatin)
             put("inputScheme", settings.inputScheme)
+            put("openjevEnabled", settings.openjevUrl.isNotBlank())
+            put("openjevModel", settings.openjevModel)
         }.toString()
 
         val initCall = buildString {
@@ -86,12 +88,18 @@ class VoidInputEngineBridge(private val context: Context) {
         isInitialized = true
     }
 
-    suspend fun updateSettings(settings: VoidInputAndroidSettings) = withContext(jsDispatcher) {
+    suspend fun updateSettings(
+        settings: VoidInputAndroidSettings,
+        pageSummary: String = "Android",
+    ) = withContext(jsDispatcher) {
         val qjs = quickJs ?: return@withContext
         val json = JSONObject().apply {
             put("autoPunctuation", settings.autoPunctuation)
             put("autoSpaceCjkLatin", settings.autoSpaceCjkLatin)
             put("inputScheme", settings.inputScheme)
+            put("openjevEnabled", settings.openjevUrl.isNotBlank())
+            put("openjevModel", settings.openjevModel)
+            put("pageSummary", pageSummary)
         }.toString()
         qjs.evaluate<String>("VoidInputEngine.updateSettings(${JSONObject.quote(json)})")
     }
@@ -176,11 +184,15 @@ class VoidInputEngineBridge(private val context: Context) {
     suspend fun buildOpenJevRequest(
         leftContext: String,
         appLabel: String,
+        model: String? = null,
     ): OpenJevPendingRequest? = withContext(jsDispatcher) {
         val qjs = quickJs ?: return@withContext null
-        val raw = qjs.evaluate<String>(
+        val callExpr = if (!model.isNullOrBlank()) {
+            "VoidInputEngine.buildOpenJevScoreRequest(${JSONObject.quote(leftContext)}, ${JSONObject.quote(appLabel)}, ${JSONObject.quote(model)})"
+        } else {
             "VoidInputEngine.buildOpenJevScoreRequest(${JSONObject.quote(leftContext)}, ${JSONObject.quote(appLabel)})"
-        )
+        }
+        val raw = qjs.evaluate<String>(callExpr)
         if (raw == "null" || raw.isBlank()) return@withContext null
         val obj = JSONObject(raw)
         val rev = obj.getInt("revision")
@@ -190,11 +202,26 @@ class VoidInputEngineBridge(private val context: Context) {
 
     suspend fun applyOpenJevResponse(
         expectedRevision: Int,
-        rawResponseJson: String,
+        rawResponseJson: String?,
     ): EngineSnapshot? = withContext(jsDispatcher) {
         val qjs = quickJs ?: return@withContext null
+        val arg = if (rawResponseJson.isNullOrBlank()) "null" else JSONObject.quote(rawResponseJson)
         val raw = qjs.evaluate<String>(
-            "VoidInputEngine.applyOpenJevScoreResponse($expectedRevision, ${JSONObject.quote(rawResponseJson)})"
+            "VoidInputEngine.applyOpenJevScoreResponse($expectedRevision, $arg)"
+        )
+        if (raw == "null" || raw.isBlank()) return@withContext null
+        parseSnapshot(raw)
+    }
+
+    suspend fun rescoreOffline(
+        leftContext: String,
+        appLabel: String,
+        expectedRevision: Int? = null,
+    ): EngineSnapshot? = withContext(jsDispatcher) {
+        val qjs = quickJs ?: return@withContext null
+        val revArg = expectedRevision?.toString() ?: "undefined"
+        val raw = qjs.evaluate<String>(
+            "VoidInputEngine.rescoreOffline(${JSONObject.quote(leftContext)}, ${JSONObject.quote(appLabel)}, $revArg)"
         )
         if (raw == "null" || raw.isBlank()) return@withContext null
         parseSnapshot(raw)

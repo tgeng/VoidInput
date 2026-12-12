@@ -45,7 +45,7 @@ class OpenJevClient {
             if (clean.isEmpty()) return@withContext null
             var conn: HttpURLConnection? = null
             try {
-                conn = (URL("$clean/v1/system_one/score").openConnection() as HttpURLConnection).apply {
+                conn = (URL("$clean/v1/systemone").openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     doOutput = true
                     connectTimeout = 1500

@@ -10,7 +10,9 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -231,43 +233,50 @@ fun HoneycombRadialOverlay(
     val textPrimary = if (dark) Color(0xFFF0F6FC) else Color(0xFF1F2328)
     val textSecondary = if (dark) Color(0xFFC9D1D9) else Color(0xFF424A53)
 
+    val currentCells by rememberUpdatedState(cells)
+    val currentOnHover by rememberUpdatedState(onHoverCandidate)
+    val currentOnTap by rememberUpdatedState(onTapCandidate)
+    val currentOnDragRelease by rememberUpdatedState(onDragReleaseCandidate)
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
+
     Box(
         modifier = modifier
             .fillMaxSize()
-            .pointerInput(cells) {
+            .pointerInput(Unit) {
                 detectTapGestures { offset ->
-                    val hit = HoneycombLayoutEngine.hitTest(offset.x, offset.y, cells)
+                    val hit = HoneycombLayoutEngine.hitTest(offset.x, offset.y, currentCells)
                     if (hit == null || hit.isCenter) {
-                        onDismiss()
+                        currentOnDismiss()
                     } else {
-                        onTapCandidate(hit.candidateIndex)
+                        currentOnTap(hit.candidateIndex)
                     }
                 }
             }
-            .pointerInput(cells) {
+            .pointerInput(Unit) {
                 var currentHover: Int? = null
                 detectDragGestures(
                     onDragStart = { offset ->
-                        val hit = HoneycombLayoutEngine.hitTest(offset.x, offset.y, cells)
+                        val hit = HoneycombLayoutEngine.hitTest(offset.x, offset.y, currentCells)
                         currentHover = hit?.takeUnless { it.isCenter }?.candidateIndex
-                        onHoverCandidate(currentHover)
+                        currentOnHover(currentHover)
                     },
                     onDrag = { change, _ ->
                         val pos = change.position
-                        val hit = HoneycombLayoutEngine.hitTest(pos.x, pos.y, cells)
+                        val hit = HoneycombLayoutEngine.hitTest(pos.x, pos.y, currentCells)
                         val nextHover = hit?.takeUnless { it.isCenter }?.candidateIndex
                         if (nextHover != currentHover) {
                             currentHover = nextHover
-                            onHoverCandidate(nextHover)
+                            currentOnHover(nextHover)
                         }
                     },
                     onDragEnd = {
-                        onDragReleaseCandidate(currentHover)
+                        val hitAtEnd = currentHover
                         currentHover = null
+                        currentOnDragRelease(hitAtEnd)
                     },
                     onDragCancel = {
-                        onDismiss()
                         currentHover = null
+                        currentOnDismiss()
                     },
                 )
             }

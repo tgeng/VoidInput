@@ -1,8 +1,10 @@
 package com.voidinput.android
 
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Rect
 import android.inputmethodservice.InputMethodService
+import android.os.Build
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.UnderlineSpan
@@ -15,6 +17,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.ComposeView
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -114,10 +117,13 @@ class VoidInputImeService :
     }
 
     override fun onCreateInputView(): View {
-        val decorView = window?.window?.decorView
-        decorView?.setViewTreeLifecycleOwner(this)
-        decorView?.setViewTreeViewModelStoreOwner(this)
-        decorView?.setViewTreeSavedStateRegistryOwner(this)
+        window?.window?.let { win ->
+            val decorView = win.decorView
+            decorView.setViewTreeLifecycleOwner(this)
+            decorView.setViewTreeViewModelStoreOwner(this)
+            decorView.setViewTreeSavedStateRegistryOwner(this)
+        }
+        configureNavigationBarAppearance(resources.configuration, configureEdgeToEdge = true)
 
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
@@ -135,6 +141,32 @@ class VoidInputImeService :
                 )
             }
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        configureNavigationBarAppearance(config = newConfig, configureEdgeToEdge = false)
+    }
+
+    private fun configureNavigationBarAppearance(
+        config: Configuration = resources.configuration,
+        configureEdgeToEdge: Boolean = false,
+    ) {
+        val win = window?.window ?: return
+        if (configureEdgeToEdge) {
+            WindowCompat.setDecorFitsSystemWindows(win, false)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                win.isNavigationBarContrastEnforced = false
+            }
+            @Suppress("DEPRECATION")
+            if (Build.VERSION.SDK_INT < 35) {
+                win.navigationBarColor = android.graphics.Color.TRANSPARENT
+            }
+        }
+        val isDark =
+            (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        WindowCompat.getInsetsController(win, win.decorView)
+            .isAppearanceLightNavigationBars = !isDark
     }
 
     /**
@@ -225,7 +257,7 @@ class VoidInputImeService :
 
         serviceScope.launch {
             if (engine.isInitialized) {
-                engine.updateSettings(settings)
+                engine.updateSettings(settings, currentPackageName ?: "Android")
                 engine.reset()
                 val meta = engine.getSchemeMeta(settings.inputScheme)
                 if (meta != null) {
@@ -319,7 +351,9 @@ class VoidInputImeService :
 
     private fun getLeftContext(): String {
         val ic = currentInputConnection ?: return ""
-        return ic.getTextBeforeCursor(220, 0)?.toString().orEmpty()
+        val composing = uiState.composingText
+        val raw = ic.getTextBeforeCursor(220 + composing.length, 0)?.toString().orEmpty()
+        return stripTrailingComposingFromLeftContext(raw, composing, 220)
     }
 
     private fun refreshOpenJevHealth() {
@@ -380,6 +414,7 @@ class VoidInputImeService :
         overrideAnchorX: Float? = null,
         overrideAnchorY: Float? = null,
         preserveAnchor: Boolean = false,
+        allowRescore: Boolean = true,
     ) {
         val ic = currentInputConnection
         if (ic != null) {
@@ -421,7 +456,7 @@ class VoidInputImeService :
         if (!snap.reselectActive) {
             nextAnchorX = null
             nextAnchorY = null
-        } else if (preserveAnchor && uiState.honeycombAnchorX != null) {
+        } else if (preserveAnchor) {
             nextAnchorX = uiState.honeycombAnchorX
             nextAnchorY = uiState.honeycombAnchorY
         } else if (overrideAnchorX != null && overrideAnchorY != null) {
@@ -462,9 +497,9 @@ class VoidInputImeService :
             }
         }
 
-        if (snap.needsRescore && settings.openjevUrl.isNotBlank() && snap.composingText.isNotEmpty() && !snap.reselectActive) {
+        if (allowRescore && snap.needsRescore && settings.openjevUrl.isNotBlank() && snap.composingText.isNotEmpty() && !snap.reselectActive) {
             scheduleOpenJevRescore(snap.revision)
-        } else {
+        } else if (allowRescore) {
             rescoreJob?.cancel()
         }
     }
@@ -474,15 +509,28 @@ class VoidInputImeService :
         rescoreJob = serviceScope.launch {
             delay(180)
             val url = settings.openjevUrl
-            if (url.isBlank() || !engine.isInitialized) return@launch
+            if (url.isBlank() || !engine.isInitialized || uiState.reselectActive) return@launch
             val leftCtx = getLeftContext()
-            val pending = engine.buildOpenJevRequest(leftCtx, currentPackageName ?: "Android")
-                ?: return@launch
+            val appLabel = currentPackageName ?: "Android"
+            val pending = engine.buildOpenJevRequest(leftCtx, appLabel, settings.openjevModel)
+            if (pending == null) {
+                val fallback = engine.rescoreOffline(leftCtx, appLabel, targetRevision)
+                if (fallback != null) {
+                    applySnapshotToInputConnection(fallback, allowRescore = false)
+                }
+                return@launch
+            }
             if (pending.revision != targetRevision) return@launch
 
-            val rawResp = openJevClient.score(url, pending.bodyJson) ?: return@launch
-            val patched = engine.applyOpenJevResponse(pending.revision, rawResp) ?: return@launch
-            applySnapshotToInputConnection(patched)
+            val rawResp = openJevClient.score(url, pending.bodyJson)
+            val patched = if (rawResp != null) {
+                engine.applyOpenJevResponse(pending.revision, rawResp)
+            } else {
+                engine.rescoreOffline(leftCtx, appLabel, pending.revision)
+            }
+            if (patched != null) {
+                applySnapshotToInputConnection(patched, allowRescore = false)
+            }
         }
     }
 
@@ -656,10 +704,14 @@ class VoidInputImeService :
 
         override fun onPreviewCandidate(index: Int?) {
             uiState = uiState.copy(hoveredCandidateIndex = index)
-            if (index == null || !engine.isInitialized) return
+            if (!engine.isInitialized) return
+            val targetIdx = index ?: uiState.reselectOptions.firstOrNull { it.isCurrent }?.index ?: return
             serviceScope.launch {
-                val snap = engine.previewCandidate(index)
-                applySnapshotToInputConnection(snap, preserveAnchor = true)
+                if (!uiState.reselectActive) return@launch
+                val snap = engine.previewCandidate(targetIdx)
+                if (uiState.reselectActive) {
+                    applySnapshotToInputConnection(snap, preserveAnchor = true)
+                }
             }
         }
 
@@ -720,4 +772,17 @@ class VoidInputImeService :
             }
         }
     }
+}
+
+internal fun stripTrailingComposingFromLeftContext(
+    raw: String,
+    composing: String,
+    maxChars: Int = 220,
+): String {
+    val stripped = if (composing.isNotEmpty() && raw.endsWith(composing)) {
+        raw.dropLast(composing.length)
+    } else {
+        raw
+    }
+    return if (stripped.length > maxChars) stripped.takeLast(maxChars) else stripped
 }

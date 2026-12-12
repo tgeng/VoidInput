@@ -14,11 +14,18 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,6 +40,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -259,7 +267,7 @@ fun VoidInputImeRootView(
                     },
                     onDragReleaseCandidate = { idx ->
                         if (idx != null) {
-                            callbacks.onConfirmPreview()
+                            callbacks.onSelectCandidate(idx)
                         } else {
                             callbacks.onCancelPreview()
                         }
@@ -325,6 +333,11 @@ fun VoidInputKeyboardView(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .windowInsetsPadding(
+                    WindowInsets.systemBars
+                        .union(WindowInsets.displayCutout)
+                        .only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                )
                 .padding(horizontal = 4.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
@@ -706,6 +719,11 @@ private fun WhisperStripWithHoneycombTrigger(
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val liftAnchorOffsetPx = with(density) { 86.dp.toPx() }
+    val currentCells by rememberUpdatedState(honeycombCells)
+    val currentCallbacks by rememberUpdatedState(callbacks)
+    val currentReselectActive by rememberUpdatedState(state.reselectActive)
+    val currentOnTapHaptic by rememberUpdatedState(onTapHaptic)
+    val currentOnTickHaptic by rememberUpdatedState(onTickHaptic)
 
     Row(
         modifier = Modifier
@@ -719,10 +737,18 @@ private fun WhisperStripWithHoneycombTrigger(
     ) {
         if (state.hasActiveClause && state.composingText.isNotEmpty() && state.mode == ActivationMode.ACTIVE) {
             // Show tail characters as tactile Honeycomb triggers (press-hold-drag OR tap!)
+            // Freeze visibleChars while Honeycomb is open so LazyRow never unmounts the active dragged pill
+            // if live preview temporarily changes composingText length.
             val fullText = state.composingText
             val startIdx = (fullText.length - 12).coerceAtLeast(0)
-            val visibleChars = remember(fullText, startIdx) {
+            val liveVisibleChars = remember(fullText, startIdx) {
                 (startIdx until fullText.length).map { i -> Pair(i + 1, fullText[i].toString()) }
+            }
+            val frozenCharsHolder = remember { object { var list: List<Pair<Int, String>> = emptyList() } }
+            val visibleChars = if (state.reselectActive && frozenCharsHolder.list.isNotEmpty()) {
+                frozenCharsHolder.list
+            } else {
+                liveVisibleChars.also { frozenCharsHolder.list = it }
             }
 
             LazyRow(
@@ -744,81 +770,115 @@ private fun WhisperStripWithHoneycombTrigger(
                                 }
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(palette.chipBg)
-                                .pointerInput(endOffset, honeycombCells) {
+                                .pointerInput(endOffset) {
                                     awaitEachGesture {
                                         val down = awaitPointerEvent().changes.firstOrNull { it.changedToDownIgnoreConsumed() }
                                             ?: return@awaitEachGesture
                                         down.consume()
 
                                         var openedViaHold = false
+                                        var hasDragged = false
                                         var lastHover: Int? = null
                                         val holdJob = scope.launch {
                                             delay(150)
                                             openedViaHold = true
-                                            onTapHaptic()
-                                            callbacks.onOpenReselect(
+                                            currentOnTapHaptic()
+                                            currentCallbacks.onOpenReselect(
                                                 caretOffset = endOffset,
                                                 anchorX = chipRootCenter.x,
                                                 anchorY = (chipRootCenter.y - liftAnchorOffsetPx).coerceAtLeast(120f),
                                             )
                                         }
 
-                                        while (true) {
-                                            val ev = awaitPointerEvent()
-                                            val chg = ev.changes.firstOrNull { it.id == down.id } ?: break
-                                            val rootPos = Offset(
-                                                chipRootCenter.x - size.width / 2f + chg.position.x,
-                                                chipRootCenter.y - size.height / 2f + chg.position.y,
-                                            )
+                                        try {
+                                            while (true) {
+                                                val ev = awaitPointerEvent()
+                                                val chg = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                                val rootPos = Offset(
+                                                    chipRootCenter.x - size.width / 2f + chg.position.x,
+                                                    chipRootCenter.y - size.height / 2f + chg.position.y,
+                                                )
 
-                                            if (chg.changedToUpIgnoreConsumed()) {
-                                                holdJob.cancel()
-                                                if (openedViaHold) {
-                                                    if (lastHover != null) {
-                                                        callbacks.onConfirmPreview()
+                                                if (chg.changedToUpIgnoreConsumed()) {
+                                                    holdJob.cancel()
+                                                    chg.consume()
+                                                    if (openedViaHold) {
+                                                        if (!hasDragged && lastHover == null) {
+                                                            // Held & released without moving -> keep Honeycomb open for tap-to-select!
+                                                            currentCallbacks.onPreviewCandidate(null)
+                                                        } else {
+                                                            val hitAtUp = HoneycombLayoutEngine.hitTest(
+                                                                rootPos.x,
+                                                                rootPos.y,
+                                                                currentCells,
+                                                            )
+                                                            val releaseCandidate = when {
+                                                                hitAtUp?.isCenter == true -> null
+                                                                hitAtUp != null -> hitAtUp.candidateIndex
+                                                                else -> lastHover
+                                                            }
+                                                            if (releaseCandidate != null) {
+                                                                currentOnTapHaptic()
+                                                                currentCallbacks.onSelectCandidate(releaseCandidate)
+                                                            } else if (hitAtUp?.isCenter == true) {
+                                                                currentCallbacks.onCancelPreview()
+                                                            } else {
+                                                                currentCallbacks.onPreviewCandidate(null)
+                                                            }
+                                                        }
                                                     } else {
-                                                        // Held & released without moving -> keep Honeycomb open for tap-to-select!
-                                                        callbacks.onPreviewCandidate(null)
+                                                        // Quick tap -> open Honeycomb in Tap-to-Select mode (uses on-screen cursor if available!)
+                                                        currentOnTapHaptic()
+                                                        currentCallbacks.onOpenReselect(
+                                                            caretOffset = endOffset,
+                                                            anchorX = null,
+                                                            anchorY = null,
+                                                        )
                                                     }
-                                                } else {
-                                                    // Quick tap -> open Honeycomb in Tap-to-Select mode (uses on-screen cursor if available!)
-                                                    onTapHaptic()
-                                                    callbacks.onOpenReselect(
+                                                    break
+                                                }
+
+                                                if (!chg.pressed) {
+                                                    holdJob.cancel()
+                                                    if (openedViaHold) {
+                                                        currentCallbacks.onCancelPreview()
+                                                    }
+                                                    break
+                                                }
+
+                                                // If finger drags upward/outward > 18px, trigger hold-drag Honeycomb immediately!
+                                                val dragDist = (chg.position - down.position).getDistance()
+                                                if (dragDist > 18f) {
+                                                    hasDragged = true
+                                                }
+                                                if (!openedViaHold && dragDist > 18f) {
+                                                    holdJob.cancel()
+                                                    openedViaHold = true
+                                                    currentOnTapHaptic()
+                                                    currentCallbacks.onOpenReselect(
                                                         caretOffset = endOffset,
-                                                        anchorX = null,
-                                                        anchorY = null,
+                                                        anchorX = chipRootCenter.x,
+                                                        anchorY = (chipRootCenter.y - liftAnchorOffsetPx).coerceAtLeast(120f),
                                                     )
                                                 }
-                                                break
-                                            }
 
-                                            // If finger drags upward/outward > 18px, trigger hold-drag Honeycomb immediately!
-                                            val dragDist = (chg.position - down.position).getDistance()
-                                            if (!openedViaHold && dragDist > 18f) {
-                                                holdJob.cancel()
-                                                openedViaHold = true
-                                                onTapHaptic()
-                                                callbacks.onOpenReselect(
-                                                    caretOffset = endOffset,
-                                                    anchorX = chipRootCenter.x,
-                                                    anchorY = (chipRootCenter.y - liftAnchorOffsetPx).coerceAtLeast(120f),
-                                                )
-                                            }
-
-                                            if (openedViaHold && honeycombCells.isNotEmpty()) {
-                                                val hit = HoneycombLayoutEngine.hitTest(
-                                                    rootPos.x,
-                                                    rootPos.y,
-                                                    honeycombCells,
-                                                )
-                                                val nextHover = hit?.takeUnless { it.isCenter }?.candidateIndex
-                                                if (nextHover != lastHover) {
-                                                    lastHover = nextHover
-                                                    onTickHaptic()
-                                                    callbacks.onPreviewCandidate(nextHover)
+                                                if (openedViaHold && hasDragged && currentReselectActive && currentCells.isNotEmpty()) {
+                                                    val hit = HoneycombLayoutEngine.hitTest(
+                                                        rootPos.x,
+                                                        rootPos.y,
+                                                        currentCells,
+                                                    )
+                                                    val nextHover = hit?.takeUnless { it.isCenter }?.candidateIndex
+                                                    if (nextHover != lastHover) {
+                                                        lastHover = nextHover
+                                                        currentOnTickHaptic()
+                                                        currentCallbacks.onPreviewCandidate(nextHover)
+                                                    }
                                                 }
+                                                chg.consume()
                                             }
-                                            chg.consume()
+                                        } finally {
+                                            holdJob.cancel()
                                         }
                                     }
                                 }
