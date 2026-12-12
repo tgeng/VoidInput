@@ -37,6 +37,9 @@ jobs:
       - name: Build Chrome extension
         run: npm run build
 
+      - name: Build standalone Web Demo HTML
+        run: npm run build:demo
+
       - name: Typecheck
         run: npm run typecheck
 
@@ -46,13 +49,16 @@ jobs:
       - name: Package dist/ into zip
         run: |
           (cd dist && zip -r ../VoidInput-chrome-dist.zip .)
-          ls -lh VoidInput-chrome-dist.zip
+          cp demo-dist/VoidInput-demo.html VoidInput-demo.html
+          ls -lh VoidInput-chrome-dist.zip VoidInput-demo.html
 
-      - name: Upload Chrome extension artifact
+      - name: Upload Chrome extension & standalone demo artifacts
         uses: actions/upload-artifact@v4
         with:
           name: VoidInput-chrome-dist
-          path: VoidInput-chrome-dist.zip
+          path: |
+            VoidInput-chrome-dist.zip
+            VoidInput-demo.html
           if-no-files-found: error
 
   build-android:
@@ -107,7 +113,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download Chrome extension artifact
+      - name: Download Chrome extension & demo artifacts
         uses: actions/download-artifact@v4
         with:
           name: VoidInput-chrome-dist
@@ -128,6 +134,9 @@ jobs:
 
           cat <<EOF > release-notes.md
           最新 \`main\` 分支自动构建产物（commit \`${SHORT_SHA}\`：${COMMIT_MSG}）。
+
+          ### 🌐 单文件离线演示页（手机/电脑浏览器直接打开）
+          - 下载下方 **\`VoidInput-demo.html\`**（已内联全部 JS/CSS 与完整词库，免装任何应用，手机浏览器直接打开即可体验触控双拼与中英混输）。
 
           ### 📱 Android 安装步骤
           - **方式 A（个人手机直接装，无需电脑）**：在手机浏览器下载下方 **\`VoidInput-android.apk\`** 并点击安装。
@@ -151,9 +160,9 @@ jobs:
               --title "VoidInput Latest (main @ ${SHORT_SHA})" \
               --notes-file release-notes.md \
               --prerelease
-            gh release upload "$TAG" VoidInput-chrome-dist.zip VoidInput-android.apk scripts/openjev-server.py --clobber
+            gh release upload "$TAG" VoidInput-chrome-dist.zip VoidInput-android.apk VoidInput-demo.html scripts/openjev-server.py --clobber
           else
-            gh release create "$TAG" VoidInput-chrome-dist.zip VoidInput-android.apk scripts/openjev-server.py \
+            gh release create "$TAG" VoidInput-chrome-dist.zip VoidInput-android.apk VoidInput-demo.html scripts/openjev-server.py \
               --title "VoidInput Latest (main @ ${SHORT_SHA})" \
               --notes-file release-notes.md \
               --prerelease
@@ -167,11 +176,12 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           cp VoidInput-chrome-dist.zip "VoidInput-${TAG}-chrome-dist.zip"
           cp VoidInput-android.apk "VoidInput-${TAG}-android.apk"
+          cp VoidInput-demo.html "VoidInput-${TAG}-demo.html"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" VoidInput-chrome-dist.zip "VoidInput-${TAG}-chrome-dist.zip" VoidInput-android.apk "VoidInput-${TAG}-android.apk" scripts/openjev-server.py --clobber
+            gh release upload "$TAG" VoidInput-chrome-dist.zip "VoidInput-${TAG}-chrome-dist.zip" VoidInput-android.apk "VoidInput-${TAG}-android.apk" VoidInput-demo.html "VoidInput-${TAG}-demo.html" scripts/openjev-server.py --clobber
           else
-            gh release create "$TAG" VoidInput-chrome-dist.zip "VoidInput-${TAG}-chrome-dist.zip" VoidInput-android.apk "VoidInput-${TAG}-android.apk" scripts/openjev-server.py \
+            gh release create "$TAG" VoidInput-chrome-dist.zip "VoidInput-${TAG}-chrome-dist.zip" VoidInput-android.apk "VoidInput-${TAG}-android.apk" VoidInput-demo.html "VoidInput-${TAG}-demo.html" scripts/openjev-server.py \
               --title "忘筌 VoidInput ${TAG}" \
               --generate-notes
           fi

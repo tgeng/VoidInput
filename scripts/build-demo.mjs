@@ -6,7 +6,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import esbuild from 'esbuild';
@@ -50,6 +50,55 @@ function ensureGeneratedAssets() {
   }
 }
 
+function pngDataUri(filePath) {
+  if (!existsSync(filePath)) return '';
+  return `data:image/png;base64,${readFileSync(filePath).toString('base64')}`;
+}
+
+async function buildSingleFileHtml() {
+  const iifeResult = await esbuild.build({
+    entryPoints: [resolve(ROOT_DIR, 'src', 'demo', 'demo.ts')],
+    bundle: true,
+    format: 'iife',
+    platform: 'browser',
+    target: ['es2022', 'chrome120', 'safari17'],
+    minify: isProd,
+    write: false,
+    logLevel: 'silent',
+  });
+  const jsCode = iifeResult.outputFiles[0].text.replace(/<\/script/gi, '<\\/script');
+  const cssCode = readFileSync(resolve(ROOT_DIR, 'src', 'demo', 'styles.css'), 'utf8').replace(
+    /<\/style/gi,
+    '<\\/style'
+  );
+  const lexiconJson = readFileSync(LEXICON_PATH, 'utf8').replace(/<\/script/gi, '\\u003c/script');
+  const icon32 = pngDataUri(resolve(ICONS_DIR, 'icon32.png'));
+  const icon128 = pngDataUri(resolve(ICONS_DIR, 'icon128.png'));
+
+  let html = readFileSync(resolve(ROOT_DIR, 'src', 'demo', 'index.html'), 'utf8');
+  if (icon32) {
+    html = html.replaceAll('./icons/icon32.png', icon32);
+  }
+  if (icon128) {
+    html = html.replaceAll('./icons/icon128.png', icon128);
+  }
+  html = html.replace(
+    '<link rel="stylesheet" href="./styles.css" />',
+    () => `<style>\n${cssCode}\n</style>`
+  );
+  html = html.replace(
+    '<script type="module" src="./demo.js"></script>',
+    () =>
+      `<script id="voidinput-inline-lexicon" type="application/json">${lexiconJson}</script>\n` +
+      `  <script>${jsCode}</script>`
+  );
+
+  const singlePath = resolve(DEMO_DIST_DIR, 'VoidInput-demo.html');
+  writeFileSync(singlePath, html, 'utf8');
+  const mb = (statSync(singlePath).size / (1024 * 1024)).toFixed(2);
+  console.log(`[VoidInput Demo] Built standalone single-file demo: ${singlePath} (${mb} MB)`);
+}
+
 async function main() {
   ensureGeneratedAssets();
 
@@ -83,6 +132,8 @@ async function main() {
       }
     }
   }
+
+  await buildSingleFileHtml();
 
   const jsSizeKb = (statSync(outJs).size / 1024).toFixed(1);
   console.log(`\n[VoidInput Demo] Built static demo into ${DEMO_DIST_DIR} (demo.js: ${jsSizeKb} KB)`);

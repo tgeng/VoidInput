@@ -12,8 +12,8 @@ android {
         applicationId = "com.voidinput.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.5.0-android"
+        versionCode = 4
+        versionName = "0.6.1-android"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

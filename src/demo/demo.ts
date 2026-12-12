@@ -15,6 +15,7 @@ import {
 import { DEFAULT_SETTINGS } from '../shared/constants';
 import type {
   AIBackendPreference,
+  LexiconData,
   RescoreRequest,
   RescoreResponse,
   VoidInputSettings,
@@ -909,8 +910,24 @@ export async function initDemo(): Promise<void> {
     }
   });
 
-  // Load full compiled lexicon JSON once (zero duplicate fetch)
-  void loadLexiconFromUrl('./data/lexicon.json').then((lexicon) => {
+  // Load full compiled lexicon JSON once (prefer inline standalone payload when present so file:// / Downloads works offline)
+  const loadDemoLexicon = async (): Promise<LexiconData> => {
+    const inlineEl = document.getElementById('voidinput-inline-lexicon');
+    const inlineRaw = inlineEl?.textContent?.trim();
+    if (inlineRaw) {
+      try {
+        const parsed = JSON.parse(inlineRaw) as Partial<LexiconData>;
+        if (parsed && typeof parsed === 'object' && parsed.chars && parsed.phrases && parsed.english) {
+          return parsed as LexiconData;
+        }
+      } catch {
+        // Fall through to URL fetch
+      }
+    }
+    return loadLexiconFromUrl('./data/lexicon.json');
+  };
+
+  void loadDemoLexicon().then((lexicon) => {
     controller.setLexicon(lexicon);
     let totalEntries = Object.keys(lexicon.english).length;
     for (const arr of Object.values(lexicon.chars)) totalEntries += arr.length;
