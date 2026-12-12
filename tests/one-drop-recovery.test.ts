@@ -1020,7 +1020,7 @@ describe('Single Dropped-Key (1-Drop) Regressions (v0.4.0 Audit Fixes #1-#7)', (
     fireKey(multi, '.');
     expect(multi.value).toBe('聚居同时。');
     expect(oneDropSpy).toHaveBeenCalledTimes(1);
-    expect(decodeSpy).toHaveBeenCalledTimes(2); // 1x ghost 'u' flush (isTrailing=true) + 1x punct trial reused by handlePunctuationKey
+    expect(decodeSpy).toHaveBeenCalledTimes(1); // 1x punct trial (with ghost 'u' folded) reused by handlePunctuationKey
 
     // 2. 'Space' boundary on 'lmhesyb ' -> 1 decodeClause + 1 solveOneDropChineseHypothesis
     multi.value = '';
@@ -1283,6 +1283,106 @@ describe('Single Dropped-Key (1-Drop) Regressions (v0.4.0 Audit Fixes #1-#7)', (
     for (const opt of slot.options) {
       expect(opt.startSegIndex).toBe(3);
       expect(opt.endSegIndex).toBe(3);
+    }
+  });
+
+  it('[v0.6.1] rejects hallucinated 1-drop on trailing accidental extra key + ? while preserving real 1-drop recoveries', () => {
+    const decoder = controller.getDecoder();
+
+    const falseCases: Array<{ raw: string; expectedText?: string; badHallucinations: string[] }> = [
+      { raw: 'ufmel', expectedText: '什么l？', badHallucinations: ['什么了'] },
+      { raw: 'ufmem', expectedText: '什么m？', badHallucinations: ['什么们'] },
+      { raw: 'ufmek', expectedText: '什么k？', badHallucinations: ['什么可'] },
+      { raw: 'womfl', expectedText: '我们l？', badHallucinations: ['我们了', '我门将'] },
+      { raw: 'zfyhl', expectedText: '怎样l？', badHallucinations: ['怎样了', '怎样皇'] },
+      { raw: 'zeyhl', badHallucinations: ['则阳光', '则摇晃'] },
+      { raw: 'uibul', badHallucinations: ['是不想', '是不爽'] },
+      { raw: 'xbdvl', badHallucinations: ['心对象', '心态装'] },
+      { raw: 'ufmemal', expectedText: '什么吗l？', badHallucinations: ['什么马路'] },
+      { raw: 'ufmenel', expectedText: '什么呢l？', badHallucinations: ['什么呢了'] },
+      {
+        raw: 'jbtmtmqizfyhnel',
+        expectedText: '今天天气怎样呢l？',
+        badHallucinations: ['jbtmtmqizfyhnel'],
+      },
+    ];
+
+    for (const { raw, expectedText, badHallucinations } of falseCases) {
+      const segs = decoder.decodeClause([
+        { kind: 'word', raw },
+        { kind: 'punct', raw: '?' },
+      ]);
+      const rendered = renderSegmentsWithSpans(segs).text;
+      expect(segs.some((s) => s.isOneDrop), `unexpected 1-drop on ${raw}? -> ${rendered}`).toBe(
+        false
+      );
+      if (expectedText) {
+        expect(rendered).toBe(expectedText);
+      }
+      for (const bad of badHallucinations) {
+        expect(rendered).not.toContain(bad);
+      }
+
+      const editor = document.getElementById('editor') as HTMLInputElement;
+      editor.value = '';
+      editor.setSelectionRange(0, 0);
+      editor.focus();
+      editor.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      typeString(editor, raw);
+      fireKey(editor, '?');
+      expect(
+        controller.getTrackedClauses(editor).some((c) => c.segments.some((s) => s.isOneDrop)),
+        `controller unexpected 1-drop on ${raw}? -> ${editor.value}`
+      ).toBe(false);
+      if (expectedText) {
+        expect(editor.value).toBe(expectedText);
+      }
+      for (const bad of badHallucinations) {
+        expect(editor.value).not.toContain(bad);
+      }
+    }
+
+    const realCases: Array<{ raw: string; expectedText: string }> = [
+      { raw: 'lmhesyb', expectedText: '联合死因？' },
+      { raw: 'wofjbtm', expectedText: '我们今天？' },
+      { raw: 'womfbgd', expectedText: '我们不该？' },
+      { raw: 'uibui', expectedText: '是不是？' },
+    ];
+    for (const { raw, expectedText } of realCases) {
+      const segs = decoder.decodeClause([
+        { kind: 'word', raw },
+        { kind: 'punct', raw: '?' },
+      ]);
+      expect(renderSegmentsWithSpans(segs).text).toBe(expectedText);
+      expect(segs.some((s) => s.isOneDrop)).toBe(true);
+    }
+  });
+
+  it('recovers 7-key 1-drop Chinese phrases (jquijpb?, mwyjiuu?) without hijacking near-English OOV words', () => {
+    const decoder = controller.getDecoder();
+    const oneDropCases: Array<{ raw: string; expectedText: string; badText: string }> = [
+      { raw: 'jquijpb', expectedText: '就是产品？', badText: '就世界b' },
+      { raw: 'mwyjiuu', expectedText: '没有技术？', badText: '没演出u' },
+    ];
+    for (const { raw, expectedText, badText } of oneDropCases) {
+      const segs = decoder.decodeClause([
+        { kind: 'word', raw },
+        { kind: 'punct', raw: '?' },
+      ]);
+      const rendered = renderSegmentsWithSpans(segs).text;
+      expect(rendered).toBe(expectedText);
+      expect(rendered).not.toContain(badText);
+      expect(segs.some((s) => s.isOneDrop)).toBe(true);
+    }
+
+    const asciiOovCases = ['julia', 'devin', 'mimir', 'rizin', 'darcs'];
+    for (const raw of asciiOovCases) {
+      const segs = decoder.decodeClause([
+        { kind: 'word', raw },
+        { kind: 'punct', raw: '?' },
+      ]);
+      expect(renderSegmentsWithSpans(segs).text).toBe(`${raw}?`);
+      expect(segs.some((s) => s.isOneDrop)).toBe(false);
     }
   });
 });

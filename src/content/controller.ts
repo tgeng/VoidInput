@@ -3508,16 +3508,12 @@ export class VoidInputController {
       if (this.previewSession) {
         this.confirmPreviewSession();
       }
-      if (this.activeClause?.ghostKey && this.isCaretAtActiveClauseEnd(target)) {
-        this.flushGhostKeyToClause();
-      }
+      const isAtActiveEnd = Boolean(
+        this.activeClause && this.isCaretAtActiveClauseEnd(target)
+      );
 
       // Dynamic Glued Reversal Rule 3(c): immediate '(' or '.' after an English/raw post-dot clause (`foo.bar()`, `a.b.c`)
-      if (
-        (e.key === '(' || e.key === '.') &&
-        this.activeClause &&
-        this.isCaretAtActiveClauseEnd(target)
-      ) {
+      if ((e.key === '(' || e.key === '.') && this.activeClause && isAtActiveEnd) {
         this.maybeFlipGluedDotBeforeOperatorOrSuffixClause(this.activeClause, e.key);
       }
 
@@ -3528,7 +3524,8 @@ export class VoidInputController {
       if (
         (e.key === '.' || e.key === ':') &&
         posNow &&
-        (!this.activeClause || this.activeClause.renderedLength === 0)
+        (!this.activeClause ||
+          (this.activeClause.renderedLength === 0 && !this.activeClause.ghostKey))
       ) {
         const adj = this.findAdjacentTrailingPunctClause(
           target,
@@ -3546,8 +3543,12 @@ export class VoidInputController {
         }
       }
 
+      const clauseForPunct =
+        this.activeClause && (!this.activeClause.ghostKey || isAtActiveEnd)
+          ? this.activeClause
+          : null;
       const { decision, predecodedSegments, predecodedSpanPriors } = this.settings.autoPunctuation
-        ? this.classifyPunctuationLayer1Internal(e.key, this.activeClause, beforeCaret)
+        ? this.classifyPunctuationLayer1Internal(e.key, clauseForPunct, beforeCaret)
         : {
             decision: { useZh: false, uncertain: false, trackInClause: false },
             predecodedSegments: undefined,
@@ -4123,7 +4124,8 @@ export class VoidInputController {
     clause: ActiveClause,
     triggerKey: string
   ): void {
-    if (clause.ghostKey || clause.trailingSpace || clause.segments.length === 0) return;
+    if (clause.trailingSpace) return;
+    if (!clause.ghostKey && clause.segments.length === 0) return;
     if (triggerKey !== '(' && triggerKey !== '.' && triggerKey !== '[' && triggerKey !== '=') {
       return;
     }
@@ -4137,7 +4139,29 @@ export class VoidInputController {
     const adjLast = adj?.segments[adj.segments.length - 1];
     if (!adj || !adjLast || adjLast.text !== '。' || adjLast.userLocked) return;
     if (!this.isPunctClausePrecededByLatinOrDigit(adj, pos.text)) return;
-    if (!clause.segments.every((s) => s.lang === 'en' || s.lang === 'raw')) return;
+    let isAllAsciiOrRaw =
+      clause.segments.length > 0 &&
+      clause.segments.every((s) => s.lang === 'en' || s.lang === 'raw');
+    if (clause.ghostKey) {
+      const effectiveTokens: ClauseToken[] = clause.tokens.map((t) => ({ ...t }));
+      const lastTok = effectiveTokens[effectiveTokens.length - 1];
+      if (lastTok && lastTok.kind === 'word') {
+        lastTok.raw += clause.ghostKey;
+      } else {
+        effectiveTokens.push({ kind: 'word', raw: clause.ghostKey });
+      }
+      const trial = this.decoder.decodeClause(effectiveTokens, {
+        autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
+        autoPunctuation: this.settings.autoPunctuation,
+        preferEnglish: this.isClauseContinuingAsciiGlue(clause),
+        preferEnglishAfterSpace: Boolean(clause.preferEnglishAfterSpace),
+        preferAsciiDotSuffix: this.shouldPreferAsciiDotSuffix(clause),
+        spanPriors: this.getSpanPriorsForClause(clause),
+      });
+      isAllAsciiOrRaw =
+        trial.length > 0 && trial.every((s) => s.lang === 'en' || s.lang === 'raw');
+    }
+    if (!isAllAsciiOrRaw) return;
     this.flipTrailingPunctInClause(
       adj,
       'ascii',
@@ -4580,15 +4604,22 @@ export class VoidInputController {
     }
   }
 
+  private foldGhostKeyIntoTokens(clause: ActiveClause, clearTrailingSpace = true): boolean {
+    if (!clause.ghostKey) return false;
+    const ch = clause.ghostKey;
+    clause.ghostKey = '';
+    if (clearTrailingSpace) {
+      clause.trailingSpace = false;
+    }
+    this.caretIndicator.hideGhostKey();
+    this.appendLettersToTokens(clause, ch);
+    return true;
+  }
+
   private flushGhostKeyToClause(): void {
     this.lastZhSyllableLandedAt = 0;
     const clause = this.activeClause;
-    if (!clause || !clause.ghostKey) return;
-    const ch = clause.ghostKey;
-    clause.ghostKey = '';
-    clause.trailingSpace = false;
-    this.caretIndicator.hideGhostKey();
-    this.appendLettersToTokens(clause, ch);
+    if (!clause || !this.foldGhostKeyIntoTokens(clause)) return;
     this.redecodeAndRenderClause(clause);
   }
 
@@ -4603,14 +4634,7 @@ export class VoidInputController {
     // Atomically fold any pending 1-letter ghostKey (e.g. 'a' or 'i') into tokens WITHOUT
     // performing an intermediate DOM write — avoids 2 back-to-back execCommands that caused
     // single-letter Space swallowing in Lexical / ProseMirror / React editors!
-    let hadGhost = false;
-    if (clause.ghostKey) {
-      const ch = clause.ghostKey;
-      clause.ghostKey = '';
-      this.caretIndicator.hideGhostKey();
-      this.appendLettersToTokens(clause, ch);
-      hadGhost = true;
-    }
+    const hadGhost = this.foldGhostKeyIntoTokens(clause, false);
 
     const lastTok = clause.tokens[clause.tokens.length - 1];
     if (!lastTok || lastTok.kind === 'space') {
@@ -4892,7 +4916,9 @@ export class VoidInputController {
       return { decision: { useZh: false, uncertain: false, trackInClause: false } };
     }
 
-    const normBefore = beforeCaret.replace(/\u00A0/g, ' ');
+    const ghostSuffix = activeClause?.ghostKey ?? '';
+    const effectiveBefore = ghostSuffix ? `${beforeCaret}${ghostSuffix}` : beforeCaret;
+    const normBefore = effectiveBefore.replace(/\u00A0/g, ' ');
     const lineStart = normBefore.lastIndexOf('\n') + 1;
     const lineBefore = normBefore.slice(lineStart);
     const prevChar = normBefore.length > 0 ? normBefore[normBefore.length - 1] : '';
@@ -4914,7 +4940,10 @@ export class VoidInputController {
     }
 
     const activeLastSeg =
-      activeClause && !activeClause.trailingSpace && activeClause.segments.length > 0
+      activeClause &&
+      !activeClause.trailingSpace &&
+      !ghostSuffix &&
+      activeClause.segments.length > 0
         ? activeClause.segments[activeClause.segments.length - 1]
         : null;
     const directlyAfterZh =
@@ -5001,7 +5030,7 @@ export class VoidInputController {
     let trialPreferEnAfterSpace = false;
     if (
       activeClause &&
-      !activeClause.trailingSpace &&
+      (!activeClause.trailingSpace || Boolean(ghostSuffix)) &&
       PROSE_PUNCT_KEYS.has(key) &&
       activeClause.anchorOffset >= lineStart
     ) {
@@ -5013,17 +5042,24 @@ export class VoidInputController {
         trialSpanPriors = this.getSpanPriorsForClause(activeClause);
         trialContinueAsciiGlue = this.isClauseContinuingAsciiGlue(activeClause);
         trialPreferEnAfterSpace = Boolean(activeClause.preferEnglishAfterSpace);
-        trialWithPunct = this.decoder.decodeClause(
-          [...activeClause.tokens, { kind: 'punct', raw: key }],
-          {
-            autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
-            autoPunctuation: this.settings.autoPunctuation,
-            preferEnglish: trialContinueAsciiGlue,
-            preferEnglishAfterSpace: trialPreferEnAfterSpace,
-            preferAsciiDotSuffix: this.shouldPreferAsciiDotSuffix(activeClause),
-            spanPriors: trialSpanPriors,
+        const trialTokens: ClauseToken[] = activeClause.tokens.map((t) => ({ ...t }));
+        if (ghostSuffix) {
+          const lastActiveTok = trialTokens[trialTokens.length - 1];
+          if (!activeClause.trailingSpace && lastActiveTok && lastActiveTok.kind === 'word') {
+            lastActiveTok.raw += ghostSuffix;
+          } else {
+            trialTokens.push({ kind: 'word', raw: ghostSuffix });
           }
-        );
+        }
+        trialTokens.push({ kind: 'punct', raw: key });
+        trialWithPunct = this.decoder.decodeClause(trialTokens, {
+          autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
+          autoPunctuation: this.settings.autoPunctuation,
+          preferEnglish: trialContinueAsciiGlue,
+          preferEnglishAfterSpace: trialPreferEnAfterSpace,
+          preferAsciiDotSuffix: this.shouldPreferAsciiDotSuffix(activeClause),
+          spanPriors: trialSpanPriors,
+        });
         if (!trialWithPunct.some((s) => s.lang === 'zh')) {
           const track = activeClause.segments.some((s) => s.lang === 'zh');
           return {
@@ -5190,11 +5226,8 @@ export class VoidInputController {
 
     if (this.activeClause && this.isCaretAtActiveClauseEnd(el)) {
       this.activeClause.lastKeystrokeAt = this.lastKeystrokeAt;
-      let validPredecoded = predecodedSegments;
-      if (this.activeClause.ghostKey) {
-        validPredecoded = undefined;
-        this.flushGhostKeyToClause();
-      }
+      const validPredecoded = predecodedSegments;
+      this.foldGhostKeyIntoTokens(this.activeClause);
       this.activeClause.trailingSpace = false;
       this.activeClause.tokens.push({
         kind: 'punct',
@@ -5977,12 +6010,7 @@ export class VoidInputController {
     if (clause.ghostKey) {
       if (finalizeOneDropBeforeCommit) {
         if (atEnd) {
-          const ch = clause.ghostKey;
-          clause.ghostKey = '';
-          clause.trailingSpace = false;
-          this.caretIndicator.hideGhostKey();
-          this.appendLettersToTokens(clause, ch);
-          hadGhost = true;
+          hadGhost = this.foldGhostKeyIntoTokens(clause);
         } else {
           clause.ghostKey = '';
           this.caretIndicator.hideGhostKey();

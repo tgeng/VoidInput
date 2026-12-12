@@ -1983,6 +1983,8 @@ export class JointDecoder {
       isOneDrop: boolean;
       expCode: string;
       isPhrase: boolean;
+      isDictPhrase: boolean;
+      phraseFreq: number;
       edgeScore: number;
       secondEdgeScore: number;
       cands: ScoredCandidate[];
@@ -1995,6 +1997,7 @@ export class JointDecoder {
       seg: DropDpSeg | null;
       prev: DropDpNode | null;
       phraseCount: number;
+      dropCoveredByDictPhrase: boolean;
     }
 
     interface DropPathResult {
@@ -2004,13 +2007,22 @@ export class JointDecoder {
       dropK: number;
       expCode: string;
       phraseCount: number;
+      dropCoveredByDictPhrase: boolean;
     }
 
     const physForDrop = (sylIdx: number, dropK: number): number =>
       sylIdx <= dropK ? 2 * sylIdx : 2 * sylIdx - 1;
 
-    const getPhraseCandsWithConstruct = (canonCode: string): ScoredCandidate[] => {
-      const cands = [...this.getZhPhraseCandidates(canonCode)];
+    const getPhraseCandsWithConstruct = (
+      canonCode: string,
+      dictPhrasesOnly = false
+    ): ScoredCandidate[] => {
+      const base = this.getZhPhraseCandidates(canonCode, !dictPhrasesOnly);
+      if (dictPhrasesOnly) {
+        const verifiedSet = new Set(this.getVerifiedChinesePhrases(canonCode));
+        return base.filter((c) => !c.fromScrapedHotword && verifiedSet.has(c.text));
+      }
+      const cands = [...base];
       if (canonCode.length === 6 || canonCode.length === 8) {
         const seen = new Set(cands.map((c) => c.text));
         for (const pc of this.getProductiveChineseConstructionCandidates(canonCode)) {
@@ -2050,6 +2062,7 @@ export class JointDecoder {
         seg: null,
         prev: null,
         phraseCount: 0,
+        dropCoveredByDictPhrase: false,
       });
 
       const maxEdgeSyl = Math.min(4, Math.max(2, this.maxPhraseKeyLen >> 1), sylCount);
@@ -2101,6 +2114,8 @@ export class JointDecoder {
               isOneDrop: spansDrop,
               expCode,
               isPhrase: m >= 2,
+              isDictPhrase: true,
+              phraseFreq: 50,
               edgeScore: 50,
               secondEdgeScore: 0,
               cands,
@@ -2118,6 +2133,7 @@ export class JointDecoder {
                 seg,
                 prev,
                 phraseCount: prev.phraseCount + (m >= 2 ? 1 : 0),
+                dropCoveredByDictPhrase: prev.dropCoveredByDictPhrase || spansDrop,
               });
             }
           }
@@ -2129,42 +2145,49 @@ export class JointDecoder {
           const pTo = physForDrop(gFrom + 1, dropK);
           if (!enforcePriors || !crossesZhPrior(pFrom, pTo)) {
             if (i === localDrop) {
-              for (const expCode of expandedAtDrop) {
-                const cCands = this.getZhCharCandidates(expCode).slice(0, charLimitDropPerCode);
-                for (let ci = 0; ci < cCands.length; ci++) {
-                  const cand = cCands[ci];
-                  const secondCandScore =
-                    cCands.length > 1
-                      ? cCands[ci === 0 ? 1 : 0].score - CHAR_BASELINE + joinPen
-                      : cand.score - CHAR_BASELINE + joinPen - 5.0;
-                  const seg: DropDpSeg = {
-                    sFrom: gFrom,
-                    sTo: gFrom + 1,
-                    physStart: pFrom,
-                    physEnd: pTo,
-                    raw: raw.slice(pFrom, pTo),
-                    canonicalRaw: expCode,
-                    text: cand.text,
-                    isOneDrop: true,
-                    expCode,
-                    isPhrase: false,
-                    edgeScore: cand.score - CHAR_BASELINE + joinPen,
-                    secondEdgeScore: secondCandScore,
-                    cands: cCands,
-                  };
-                  for (const prev of cur) {
-                    const bg =
-                      prev.lastText
-                        ? scoreChineseBigram(prev.lastText, cand.text) +
-                          this.userLexicon.getBigramBoost(prev.lastText, expCode, cand.text)
-                        : 0;
-                    states[i + 1].push({
-                      score: prev.score + (cand.score - CHAR_BASELINE) + joinPen + bg,
-                      lastText: cand.text,
-                      seg,
-                      prev,
-                      phraseCount: prev.phraseCount,
-                    });
+              if (!hasZhPrior && maxResults === 1) {
+                // Never expand standalone 1-char segments at dropPos for top-1 1-drop decoding.
+              } else {
+                for (const expCode of expandedAtDrop) {
+                  const cCands = this.getZhCharCandidates(expCode).slice(0, charLimitDropPerCode);
+                  for (let ci = 0; ci < cCands.length; ci++) {
+                    const cand = cCands[ci];
+                    const secondCandScore =
+                      cCands.length > 1
+                        ? cCands[ci === 0 ? 1 : 0].score - CHAR_BASELINE + joinPen
+                        : cand.score - CHAR_BASELINE + joinPen - 5.0;
+                    const seg: DropDpSeg = {
+                      sFrom: gFrom,
+                      sTo: gFrom + 1,
+                      physStart: pFrom,
+                      physEnd: pTo,
+                      raw: raw.slice(pFrom, pTo),
+                      canonicalRaw: expCode,
+                      text: cand.text,
+                      isOneDrop: true,
+                      expCode,
+                      isPhrase: false,
+                      isDictPhrase: false,
+                      phraseFreq: cand.score,
+                      edgeScore: cand.score - CHAR_BASELINE + joinPen,
+                      secondEdgeScore: secondCandScore,
+                      cands: cCands,
+                    };
+                    for (const prev of cur) {
+                      const bg =
+                        prev.lastText
+                          ? scoreChineseBigram(prev.lastText, cand.text) +
+                            this.userLexicon.getBigramBoost(prev.lastText, expCode, cand.text)
+                          : 0;
+                      states[i + 1].push({
+                        score: prev.score + (cand.score - CHAR_BASELINE) + joinPen + bg,
+                        lastText: cand.text,
+                        seg,
+                        prev,
+                        phraseCount: prev.phraseCount,
+                        dropCoveredByDictPhrase: prev.dropCoveredByDictPhrase,
+                      });
+                    }
                   }
                 }
               }
@@ -2188,6 +2211,8 @@ export class JointDecoder {
                   isOneDrop: false,
                   expCode: '',
                   isPhrase: false,
+                  isDictPhrase: false,
+                  phraseFreq: cand.score,
                   edgeScore: cand.score - CHAR_BASELINE + joinPen,
                   secondEdgeScore: secondCandScore,
                   cands: cCands,
@@ -2204,6 +2229,7 @@ export class JointDecoder {
                     seg,
                     prev,
                     phraseCount: prev.phraseCount,
+                    dropCoveredByDictPhrase: prev.dropCoveredByDictPhrase,
                   });
                 }
               }
@@ -2221,11 +2247,21 @@ export class JointDecoder {
           if (spansDrop) {
             const pre = this.adapter.canonicalizeSequence(lower.slice(pFrom, 2 * dropK));
             const suf = this.adapter.canonicalizeSequence(lower.slice(2 * dropK + 1, pTo));
+            const requireDictForDrop = !hasZhPrior && maxResults === 1;
             for (const expCode of expandedAtDrop) {
               const fullCanon = pre + expCode + suf;
-              const pCands = getPhraseCandsWithConstruct(fullCanon).slice(0, phraseLimit);
+              const pCands = getPhraseCandsWithConstruct(fullCanon, requireDictForDrop).slice(
+                0,
+                phraseLimit
+              );
+              const verifiedSet = requireDictForDrop
+                ? null
+                : new Set(this.getVerifiedChinesePhrases(fullCanon));
               for (let ci = 0; ci < pCands.length; ci++) {
                 const cand = pCands[ci];
+                const isDict =
+                  requireDictForDrop ||
+                  (!cand.fromScrapedHotword && Boolean(verifiedSet?.has(cand.text)));
                 const edgeBase = cand.score - PHRASE_BASELINE + bonus;
                 const secondEdgeScore =
                   pCands.length > 1
@@ -2242,6 +2278,8 @@ export class JointDecoder {
                   isOneDrop: true,
                   expCode,
                   isPhrase: true,
+                  isDictPhrase: isDict,
+                  phraseFreq: cand.score,
                   edgeScore: edgeBase,
                   secondEdgeScore,
                   cands: pCands,
@@ -2258,6 +2296,7 @@ export class JointDecoder {
                     seg,
                     prev,
                     phraseCount: prev.phraseCount + 1,
+                    dropCoveredByDictPhrase: prev.dropCoveredByDictPhrase || isDict,
                   });
                 }
               }
@@ -2265,8 +2304,10 @@ export class JointDecoder {
           } else {
             const fullCanon = this.adapter.canonicalizeSequence(lower.slice(pFrom, pTo));
             const pCands = getPhraseCandsWithConstruct(fullCanon).slice(0, phraseLimit);
+            const verifiedSet = new Set(this.getVerifiedChinesePhrases(fullCanon));
             for (let ci = 0; ci < pCands.length; ci++) {
               const cand = pCands[ci];
+              const isDict = !cand.fromScrapedHotword && verifiedSet.has(cand.text);
               const edgeBase = cand.score - PHRASE_BASELINE + bonus;
               const secondEdgeScore =
                 pCands.length > 1
@@ -2283,6 +2324,8 @@ export class JointDecoder {
                 isOneDrop: false,
                 expCode: '',
                 isPhrase: true,
+                isDictPhrase: isDict,
+                phraseFreq: cand.score,
                 edgeScore: edgeBase,
                 secondEdgeScore,
                 cands: pCands,
@@ -2299,6 +2342,7 @@ export class JointDecoder {
                   seg,
                   prev,
                   phraseCount: prev.phraseCount + 1,
+                  dropCoveredByDictPhrase: prev.dropCoveredByDictPhrase,
                 });
               }
             }
@@ -2329,6 +2373,9 @@ export class JointDecoder {
       }
 
       let endStates = states[sylCount];
+      if (!hasZhPrior && maxResults === 1) {
+        endStates = endStates.filter((st) => st.dropCoveredByDictPhrase);
+      }
       if (endStates.length === 0) return [];
       if (rightBoundaryText) {
         endStates = endStates.map((st) => ({
@@ -2358,16 +2405,103 @@ export class JointDecoder {
           dropK,
           expCode: expSeg?.expCode ?? '',
           phraseCount: st.phraseCount,
+          dropCoveredByDictPhrase: st.dropCoveredByDictPhrase,
         });
         if (out.length >= maxResults) break;
       }
       return out;
     };
 
+    const validEvenPrefix = !hasZhPrior && !this.adapter.hasIllegalPair(lower.slice(0, -1));
+    let prefixLastPhraseSpan: { start: number; end: number } | null = null;
+    let prefAvgPerChar = -Infinity;
+    if (validEvenPrefix) {
+      const prefRaw = raw.slice(0, -1);
+      const prefHyp = this.solveChineseHypothesis(
+        {
+          ...word,
+          raw: prefRaw,
+          lower: prefRaw.toLowerCase(),
+          isTrailing: false,
+          streamEnd: word.streamStart + prefRaw.length,
+        },
+        []
+      );
+      if (prefHyp && prefHyp.segments.length > 0) {
+        prefAvgPerChar = prefHyp.totalScore / ((len - 1) >> 1);
+        let off = 0;
+        for (let idx = 0; idx < prefHyp.segments.length; idx++) {
+          const ps = prefHyp.segments[idx];
+          const pEnd = off + ps.raw.length;
+          if (
+            idx === prefHyp.segments.length - 1 &&
+            ps.lang === 'zh' &&
+            ps.raw.length >= 4 &&
+            this.getVerifiedChinesePhrases(ps.raw.toLowerCase()).includes(ps.text)
+          ) {
+            prefixLastPhraseSpan = { start: off, end: pEnd };
+          }
+          off = pEnd;
+        }
+      }
+    }
+
+    const isValidOneDropCandidate = (top1: DropPathResult, dropK: number): boolean => {
+      if (hasZhPrior) return true;
+      const dpAvg = top1.score / L;
+      if (!top1.dropCoveredByDictPhrase || top1.phraseCount < 1 || dpAvg <= -3.2) {
+        return false;
+      }
+      const dropSeg = top1.segs.find((s) => s.isOneDrop);
+      if (!dropSeg || !dropSeg.isDictPhrase) return false;
+      if (!validEvenPrefix) return true;
+
+      const dropChars = dropSeg.sTo - dropSeg.sFrom;
+      if (dropK === L - 1) {
+        // When expanding the very last key after a 100%-legal Shuangpin prefix, require
+        // a strong dict phrase and never slice an intact trailing prefix phrase in half.
+        if (dropChars === 2 && dropSeg.phraseFreq < 9.5) return false;
+        if (dropChars >= 3 && dropSeg.phraseFreq < 9.0) return false;
+        if (prefixLastPhraseSpan && dropSeg.physStart > prefixLastPhraseSpan.start) {
+          return false;
+        }
+      } else {
+        if (prefixLastPhraseSpan) {
+          const extendsIntactPrefixPhrase =
+            dropSeg.physStart <= prefixLastPhraseSpan.start && dropSeg.physEnd === len;
+          if (!extendsIntactPrefixPhrase) {
+            if (dropSeg.physEnd > prefixLastPhraseSpan.start + 1) {
+              return false;
+            }
+            const hasTailDictPhraseAtEnd = top1.segs.some(
+              (s) => !s.isOneDrop && s.physEnd === len && s.isDictPhrase
+            );
+            const beatsPrefixWithMultiplePhrases =
+              dpAvg >= prefAvgPerChar && top1.phraseCount >= 2;
+            if (!hasTailDictPhraseAtEnd && !beatsPrefixWithMultiplePhrases) {
+              return false;
+            }
+          }
+        }
+        // Reject mid-word shifted low-freq tail absorption (e.g. 'uibul' -> '是不爽' via 'buul':7.01)
+        // unless the 1-drop genuinely rescues a corrupted trailing syllable (e.g. 'lmhesyb', 'womfbgd').
+        if (
+          dropSeg.physEnd === len &&
+          dropChars === 2 &&
+          dropSeg.phraseFreq < 9.5 &&
+          prefAvgPerChar > -Infinity &&
+          dpAvg < prefAvgPerChar + 0.5
+        ) {
+          return false;
+        }
+      }
+      return true;
+    };
+
     const kResults: Array<{ dropK: number; top1: DropPathResult }> = [];
     for (const k of dropPositions) {
       const res = runWindowOrFullDP(0, L, k, 1, '', '', true);
-      if (res.length > 0) {
+      if (res.length > 0 && isValidOneDropCandidate(res[0], k)) {
         kResults.push({ dropK: k, top1: res[0] });
       }
     }
@@ -2379,10 +2513,6 @@ export class JointDecoder {
     const best = kResults[0].top1;
     const dropKTop = kResults[0].dropK;
     const dpAvgPerChar = best.score / L;
-
-    if (!hasZhPrior && (best.phraseCount < 1 || dpAvgPerChar <= -3.2)) {
-      return null;
-    }
 
     // Build non-slicing code-diverse Top-16 window around plausible drop positions
     const plausible = kResults.filter((r) => r.top1.score >= best.score - 8.5).slice(0, 4);
@@ -4085,11 +4215,61 @@ export class JointDecoder {
       !preferDotSuffix &&
       !enHyp?.strongEn &&
       !wholePrior &&
-      !word.isTrailing
+      !word.isTrailing &&
+      word.lower.length >= 5 &&
+      word.lower.length % 2 === 1
     ) {
       const oneDropHyp = this.solveOneDropChineseHypothesis(word, activePriors);
       if (oneDropHyp) {
         zhHyp = oneDropHyp;
+      } else if (
+        zhHyp &&
+        enHyp?.isRawFallback &&
+        !/[A-Z]/.test(raw) &&
+        !this.isCompoundEnglishWord(lower) &&
+        !this.isMorphologicalEnglishWord(lower) &&
+        !this.adapter.hasIllegalPair(lower.slice(0, -1)) &&
+        zhHyp.segments.length >= 2
+      ) {
+        const straySpellHits = lower.length <= 24 ? this.spellChecker.suggest(lower, 2) : [];
+        const nearEnglishWord = straySpellHits.some(
+          (s) => s.distance === 1 || (lower.length >= 7 && s.freq >= 5.0)
+        );
+        const prefixSegs = zhHyp.segments.slice(0, -1);
+        const tailSeg = zhHyp.segments[zhHyp.segments.length - 1];
+        if (
+          !nearEnglishWord &&
+          tailSeg.lang === 'raw' &&
+          tailSeg.raw.length === 1 &&
+          prefixSegs.every((s) => s.lang === 'zh')
+        ) {
+          let maxDictPhraseFreq = 0;
+          let dictCoveredChars = 0;
+          let prefixCharCount = 0;
+          for (const seg of prefixSegs) {
+            prefixCharCount += seg.text.length;
+            if (seg.raw.length < 4) continue;
+            const cands = this.getZhPhraseCandidates(seg.raw.toLowerCase(), false);
+            const matched = cands.find((c) => !c.fromScrapedHotword && c.text === seg.text);
+            if (matched) {
+              dictCoveredChars += seg.text.length;
+              if (matched.score > maxDictPhraseFreq) {
+                maxDictPhraseFreq = matched.score;
+              }
+            }
+          }
+          const hasStrongPrefixEvidence =
+            maxDictPhraseFreq >= 9.5 &&
+            (lower.length === 5 || (prefixCharCount > 0 && dictCoveredChars / prefixCharCount >= 0.5));
+          if (hasStrongPrefixEvidence) {
+            tailSeg.score = TRAILING_RAW_PENALTY;
+            tailSeg.secondScore = TRAILING_RAW_PENALTY - 5.0;
+            zhHyp.totalScore = Math.max(
+              zhHyp.totalScore + (TRAILING_RAW_PENALTY - NON_TRAILING_RAW_PENALTY),
+              enHyp.totalScore + 2.0
+            );
+          }
+        }
       }
     }
 

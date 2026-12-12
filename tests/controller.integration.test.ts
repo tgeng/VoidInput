@@ -8517,5 +8517,190 @@ describe('VoidInputController end-to-end integration', () => {
       expect(bar.isVisible()).toBe(false);
       expect(area.value).toBe(`我们，${daSecondCand}`);
     });
+
+    it('[v0.6.1]: pressing ? with non-empty activeClause.ghostKey performs at most 1 DOM write and keeps actualCaret === targetCaret on async contentEditable', async () => {
+      const combo = document.createElement('div');
+      combo.setAttribute('contenteditable', 'true');
+      combo.setAttribute('role', 'combobox');
+      document.body.appendChild(combo);
+
+      const sel = window.getSelection()!;
+      const flushMicrotasks = async () => {
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+      };
+
+      let lineText = '';
+      let pendingText: string | null = null;
+      let pendingCaret: number | null = null;
+      let scheduled = false;
+      let beforeInputCalls = 0;
+
+      const renderLexDom = (text: string, caretOff: number) => {
+        combo.innerHTML = '';
+        const p = document.createElement('p');
+        if (text) {
+          const span = document.createElement('span');
+          span.setAttribute('data-lexical-text', 'true');
+          const tn = document.createTextNode(text);
+          span.appendChild(tn);
+          p.appendChild(span);
+          combo.appendChild(p);
+          const r = document.createRange();
+          r.setStart(tn, Math.max(0, Math.min(caretOff, tn.length)));
+          r.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r);
+        } else {
+          p.appendChild(document.createElement('br'));
+          combo.appendChild(p);
+          const r = document.createRange();
+          r.setStart(p, 0);
+          r.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r);
+        }
+      };
+
+      const onBeforeInput = (ev: Event) => {
+        const ie = ev as InputEvent;
+        if (ie.inputType !== 'insertText' && ie.inputType !== 'deleteContentBackward') return;
+        beforeInputCalls++;
+        ev.preventDefault();
+        const data = ie.inputType === 'deleteContentBackward' ? '' : (ie.data ?? '');
+        const cur = pendingText ?? lineText;
+        const r = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+        let start = pendingCaret ?? cur.length;
+        let end = start;
+        if (pendingCaret === null && r) {
+          const tn = combo.querySelector('span')?.firstChild;
+          if (tn && r.startContainer === tn && r.endContainer === tn) {
+            start = r.startOffset;
+            end = r.endOffset;
+          }
+        }
+        start = Math.max(0, Math.min(start, cur.length));
+        end = Math.max(start, Math.min(end, cur.length));
+        pendingText = cur.slice(0, start) + data + cur.slice(end);
+        pendingCaret = start + data.length;
+        if (!scheduled) {
+          scheduled = true;
+          queueMicrotask(() => {
+            scheduled = false;
+            if (pendingText !== null && pendingCaret !== null) {
+              lineText = pendingText;
+              pendingText = null;
+              const c = pendingCaret;
+              pendingCaret = null;
+              renderLexDom(lineText, c);
+            }
+          });
+        }
+      };
+
+      const replaceSpy = vi.spyOn(EditorAdapter.prototype, 'replaceRange');
+      combo.addEventListener('beforeinput', onBeforeInput);
+      try {
+        const resetEditor = () => {
+          lineText = '';
+          pendingText = null;
+          pendingCaret = null;
+          renderLexDom('', 0);
+          combo.focus();
+          combo.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+        };
+
+        // 1. Trailing accidental key held in ghostKey ('ufme' -> '什么' + ghost 'l'), then '?':
+        //    MUST execute ONLY 1 DOM write (replaceRange + beforeinput) and keep actualCaret === targetCaret.
+        resetEditor();
+        typeString(combo, 'ufmel');
+        await flushMicrotasks();
+        expect(combo.textContent).toBe('什么');
+        expect(controller.getActiveClause()?.ghostKey).toBe('l');
+
+        replaceSpy.mockClear();
+        beforeInputCalls = 0;
+        const debugBefore = controller.getDebugLogSnapshot().events.length;
+        fireKey(combo, '?');
+        expect(replaceSpy).toHaveBeenCalledTimes(1);
+        expect(beforeInputCalls).toBe(1);
+        const newWriteEvents = controller
+          .getDebugLogSnapshot()
+          .events.slice(debugBefore)
+          .filter((ev) => ev.includes('[writeDom]'));
+        expect(newWriteEvents).toHaveLength(1);
+
+        await flushMicrotasks();
+        expect(combo.textContent).not.toContain('什么了');
+        expect(combo.textContent).toBe('什么l？');
+        expect(EditorAdapter.getTextAndCaret(combo)).toEqual({
+          text: '什么l？',
+          caretOffset: 4,
+        });
+
+        // 2. Real 1-drop trailing ghostKey ('uibu' -> '是不' + ghost 'i'), then '?':
+        //    MUST perform 1 atomic DOM write -> '是不是？' with exact caret at end.
+        resetEditor();
+        typeString(combo, 'uibui');
+        await flushMicrotasks();
+        expect(combo.textContent).toBe('是不');
+        expect(controller.getActiveClause()?.ghostKey).toBe('i');
+
+        replaceSpy.mockClear();
+        beforeInputCalls = 0;
+        fireKey(combo, '?');
+        expect(replaceSpy).toHaveBeenCalledTimes(1);
+        expect(beforeInputCalls).toBe(1);
+
+        await flushMicrotasks();
+        expect(combo.textContent).toBe('是不是？');
+        expect(EditorAdapter.getTextAndCaret(combo)).toEqual({
+          text: '是不是？',
+          caretOffset: 4,
+        });
+
+        // 3. Clause-start ghostKey after Chinese+Space ('nihc ' + 'a' -> ghost 'a'), then '?':
+        //    MUST perform 1 atomic DOM write -> '你好 a？' with exact caret at end.
+        resetEditor();
+        typeString(combo, 'nihc');
+        fireKey(combo, ' ', { code: 'Space' });
+        await flushMicrotasks();
+        fireKey(combo, 'a');
+        expect(controller.getActiveClause()?.ghostKey).toBe('a');
+
+        replaceSpy.mockClear();
+        beforeInputCalls = 0;
+        fireKey(combo, '?');
+        expect(replaceSpy).toHaveBeenCalledTimes(1);
+        expect(beforeInputCalls).toBe(1);
+
+        await flushMicrotasks();
+        expect(combo.textContent).toBe('你好 a？');
+        expect(EditorAdapter.getTextAndCaret(combo)).toEqual({
+          text: '你好 a？',
+          caretOffset: 5,
+        });
+      } finally {
+        replaceSpy.mockRestore();
+        combo.removeEventListener('beforeinput', onBeforeInput);
+        combo.remove();
+      }
+    });
+
+    it('keeps ASCII punctuation for OOV English/tech tokens with ghostKey at line start (bazel?, xprof.)', () => {
+      const editor = document.getElementById('single-input') as HTMLInputElement;
+      const cases = [
+        { word: 'bazel', punct: '?', expected: 'bazel?' },
+        { word: 'xprof', punct: '.', expected: 'xprof.' },
+      ];
+      for (const { word, punct, expected } of cases) {
+        editor.value = '';
+        editor.setSelectionRange(0, 0);
+        editor.focus();
+        editor.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+        typeString(editor, word);
+        fireKey(editor, punct);
+        expect(editor.value).toBe(expected);
+      }
+    });
   });
 });
