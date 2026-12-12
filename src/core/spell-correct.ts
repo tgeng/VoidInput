@@ -29,6 +29,65 @@ const HOTWORD_BASE_FREQ = 16.0;
 const HOTWORD_BOOST = 6.0;
 const EDIT_DISTANCE_WEIGHT = 8.0;
 
+/** Staggered QWERTY key coordinates (in key-width units) for touchscreen typo proximity scoring. */
+const QWERTY_COORDS: Record<string, readonly [number, number]> = {
+  q: [0, 0], w: [1, 0], e: [2, 0], r: [3, 0], t: [4, 0],
+  y: [5, 0], u: [6, 0], i: [7, 0], o: [8, 0], p: [9, 0],
+  a: [0.35, 1], s: [1.35, 1], d: [2.35, 1], f: [3.35, 1], g: [4.35, 1],
+  h: [5.35, 1], j: [6.35, 1], k: [7.35, 1], l: [8.35, 1],
+  z: [0.85, 2], x: [1.85, 2], c: [2.85, 2], v: [3.85, 2],
+  b: [4.85, 2], n: [5.85, 2], m: [6.85, 2],
+};
+
+export function qwertyKeyDistance(a: string, b: string): number {
+  const ca = QWERTY_COORDS[a.toLowerCase()];
+  const cb = QWERTY_COORDS[b.toLowerCase()];
+  if (!ca || !cb) return 99;
+  const dx = ca[0] - cb[0];
+  const dy = ca[1] - cb[1];
+  return Math.hypot(dx, dy);
+}
+
+/**
+ * Returns true if `a` and `b` have the same length and differ at exactly one index
+ * whose letters are physical QWERTY neighbors (horizontal, vertical, or diagonal thumb slip).
+ */
+export function isQwertyNeighborSubstitution(a: string, b: string, maxRadius = 1.45): boolean {
+  if (a.length !== b.length || a.length < 2) return false;
+  let diffIdx = -1;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      if (diffIdx !== -1) return false;
+      diffIdx = i;
+    }
+  }
+  if (diffIdx === -1) return false;
+  return qwertyKeyDistance(a[diffIdx], b[diffIdx]) <= maxRadius;
+}
+
+/**
+ * Compute average QWERTY key distance across all substituted positions for same-length pairs.
+ * Returns null if lengths differ or there are no differing positions.
+ */
+function sameLengthSubstitutionDistance(a: string, b: string): { count: number; maxDist: number } | null {
+  if (a.length !== b.length) return null;
+  let count = 0;
+  let maxDist = 0;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      count++;
+      const d = qwertyKeyDistance(a[i], b[i]);
+      if (d > maxDist) maxDist = d;
+    }
+  }
+  return count > 0 ? { count, maxDist } : null;
+}
+
+export interface SpellSuggestOptions {
+  /** When true (touchscreen / mobile), rank QWERTY-adjacent substitutions & high-freq edit-2 candidates more aggressively */
+  touchMode?: boolean;
+}
+
 /**
  * Optimal String Alignment (restricted Damerau-Levenshtein) distance.
  * Counts adjacent transpositions (e.g. "raect" <-> "react") as edit distance 1.
@@ -277,9 +336,10 @@ export class EnglishSpellChecker {
     }
   }
 
-  suggest(word: string, maxEditDistance = 2): SpellCandidate[] {
+  suggest(word: string, maxEditDistance = 2, options?: SpellSuggestOptions): SpellCandidate[] {
     const lower = word.toLowerCase();
     if (!lower || lower.length < 2) return [];
+    const touchMode = Boolean(options?.touchMode);
 
     const effectiveMax = lower.length <= 2
       ? Math.min(1, Math.max(0, maxEditDistance))
@@ -312,6 +372,16 @@ export class EnglishSpellChecker {
           (isHotword && 'baseWord' in entry ? entry.baseWord : undefined) ?? baseEntry?.word;
         const isCustomHotword =
           isHotword && 'isCustomHotword' in entry ? entry.isCustomHotword : undefined;
+        let qwertyBonus = 0;
+        if (touchMode && dist > 0) {
+          const sub = sameLengthSubstitutionDistance(lower, entry.lower);
+          if (sub) {
+            if (sub.count === 1 && sub.maxDist <= 1.25) qwertyBonus = 2.6;
+            else if (sub.count === 1 && sub.maxDist <= 1.55) qwertyBonus = 1.6;
+            else if (sub.count === 2 && sub.maxDist <= 1.45) qwertyBonus = 2.0;
+          }
+        }
+        const editWeight = touchMode ? 5.2 : EDIT_DISTANCE_WEIGHT;
         resultsByLower.set(entry.lower, {
           word: entry.word,
           lower: entry.lower,
@@ -319,7 +389,7 @@ export class EnglishSpellChecker {
           freq: entry.freq,
           baseFreq,
           ...(baseWord !== undefined ? { baseWord } : {}),
-          score: entry.freq - dist * EDIT_DISTANCE_WEIGHT,
+          score: entry.freq - dist * editWeight + qwertyBonus,
           isHotword,
           ...(isCustomHotword !== undefined ? { isCustomHotword } : {}),
         });
@@ -363,10 +433,20 @@ export class EnglishSpellChecker {
     }
 
     const candidates = Array.from(resultsByLower.values());
-    candidates.sort((a, b) => {
-      if (a.distance !== b.distance) return a.distance - b.distance;
-      return b.freq - a.freq;
-    });
+    if (touchMode) {
+      candidates.sort((a, b) => {
+        if (a.distance === 0 && b.distance > 0) return -1;
+        if (b.distance === 0 && a.distance > 0) return 1;
+        if (b.score !== a.score) return b.score - a.score;
+        if (a.distance !== b.distance) return a.distance - b.distance;
+        return b.freq - a.freq;
+      });
+    } else {
+      candidates.sort((a, b) => {
+        if (a.distance !== b.distance) return a.distance - b.distance;
+        return b.freq - a.freq;
+      });
+    }
 
     return candidates.slice(0, 10);
   }

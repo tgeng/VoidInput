@@ -1265,9 +1265,17 @@ export class VoidInputController {
     this.refreshWebpageContextNow(this.activeElement ?? this.doc.activeElement);
   }
 
+  private touchMode = false;
+
+  setTouchMode(enabled: boolean): void {
+    this.touchMode = Boolean(enabled);
+    this.decoder.setTouchMode(this.touchMode);
+  }
+
   setLexicon(data: LexiconData): void {
     this.decoder = new JointDecoder(data, this.userLexicon, {
       pinyinScheme: this.settings.pinyinScheme,
+      touchMode: this.touchMode,
     });
     this.decoder.setHotwords(this.hotwords);
     if (this.mounted) {

@@ -24,7 +24,11 @@ import type {
 } from '../shared/types';
 import { scoreChineseBigram } from './bigram';
 import { getShuangpinAdapter, type ShuangpinAdapter } from './shuangpin';
-import { EnglishSpellChecker, type SpellCandidate } from './spell-correct';
+import {
+  EnglishSpellChecker,
+  isQwertyNeighborSubstitution,
+  type SpellCandidate,
+} from './spell-correct';
 import { UserLexicon } from './user-lexicon';
 
 export interface ClauseToken {
@@ -64,6 +68,8 @@ export interface DecodeOptions {
   spanPriors?: AiSpanPrior[];
   /** When true, finalize the trailing token as completed (used on Space/Enter boundary finalization) */
   finalizeTrailing?: boolean;
+  /** When true (touchscreen / mobile), apply more aggressive QWERTY-aware English spell correction */
+  touchMode?: boolean;
 }
 
 export interface RenderedSpan {
@@ -441,11 +447,13 @@ export class JointDecoder {
   private charToReadings: Map<string, Array<{ code: string; freq: number }>> | null = null;
   private pinyinScheme: ShuangpinSchemeId = 'xiaohe';
   private adapter: ShuangpinAdapter = getShuangpinAdapter('xiaohe');
+  private touchMode = false;
+  private activeTouchMode = false;
 
   constructor(
     lexicon: LexiconData,
     userLexicon?: UserLexicon,
-    options?: { pinyinScheme?: ShuangpinSchemeId } | ShuangpinSchemeId
+    options?: { pinyinScheme?: ShuangpinSchemeId; touchMode?: boolean } | ShuangpinSchemeId
   ) {
     this.lexicon = lexicon;
     this.spellChecker = new EnglishSpellChecker(lexicon.english);
@@ -454,11 +462,22 @@ export class JointDecoder {
       this.adapter = getShuangpinAdapter(scheme);
       this.pinyinScheme = this.adapter.id;
     }
+    if (typeof options === 'object' && options?.touchMode) {
+      this.touchMode = true;
+    }
     if (userLexicon) {
       this.userLexicon = userLexicon;
       this.recomputeMaxPhraseKeyLen();
     }
     this.userLexicon.setScheme(this.pinyinScheme);
+  }
+
+  setTouchMode(enabled: boolean): void {
+    this.touchMode = Boolean(enabled);
+  }
+
+  isTouchMode(): boolean {
+    return this.touchMode;
   }
 
   getPinyinScheme(): ShuangpinSchemeId {
@@ -3279,15 +3298,20 @@ export class JointDecoder {
       };
     }
 
-    // 3. Calm, desktop-grade typo correction:
-    // - Never auto-replace <=4 letter unknown words (e.g. "jev", "mcp", "ctx").
-    // - For 5-letter unknown words, ONLY auto-replace unmistakable mechanical slips:
-    //   adjacent transposition ("raect"->"React", "chekc"->"check", "wierd"->"weird"),
-    //   triple repeat ("goood"->"good"), or single missing char into an ultra-high-freq word ("shoud"->"should", "simpl"->"simple").
-    //   Unknown 5-letter identifiers like "serde", "tokio", "mycli", "fgeng" stay verbatim!
-    // - For >=6-letter unknown words, require edit-1/transposition into a real high-frequency word (freq >= 8.0).
-    if (lower.length >= 5) {
-      const suggestions = this.spellChecker.suggest(lower, 2);
+    // 3. Typo correction:
+    // - Desktop (!activeTouchMode): calm, programmer-safe typo correction (unchanged).
+    // - Touchscreen (activeTouchMode): aggressive QWERTY-aware correction covering 3-4 letter
+    //   thumb slips ("tge"->"the", "thst"->"that", "wirh"->"with", "frok"->"from"), 5-letter
+    //   neighbor/edit-1 slips ("helli"->"hello", "wirld"->"world", "reavt"->"React", "abour"->"about"),
+    //   and >=6-letter edit-2 slips ("definatly"->"definitely", "probaly"->"probably", "becasue"->"because"),
+    //   while still protecting valid live prefixes, ALL-CAPS acronyms, and exact Chinese phrases.
+    const isTouchMode = this.activeTouchMode;
+    const isShortAllCapsAcronym =
+      raw.length <= 5 && raw === raw.toUpperCase() && /[A-Z]/.test(raw);
+    const minTypoLen = isTouchMode ? 3 : 5;
+    if (lower.length >= minTypoLen && !isShortAllCapsAcronym) {
+      const maxDist = lower.length <= 4 ? 1 : 2;
+      const suggestions = this.spellChecker.suggest(lower, maxDist, { touchMode: isTouchMode });
       if (suggestions.length > 0) {
         const best = suggestions[0];
         const isTransposition = isSingleTransposition(lower, best.word.toLowerCase());
@@ -3296,17 +3320,59 @@ export class JointDecoder {
           best.distance === 1 &&
           best.word.length === lower.length - 1 &&
           /(.)\1/.test(lower);
+        const isQwertySub =
+          best.distance === 1 && isQwertyNeighborSubstitution(lower, best.lower);
         const isHighFreqMissingChar5 =
           lower.length === 5 &&
           best.distance === 1 &&
           best.word.length === 6 &&
           best.freq >= 8.5;
-        const isCalmAutoCorrectEligible =
-          lower.length === 5
-            ? isTransposition || hasTripleRepeat || isHighFreqMissingChar5
-            : isTransposition || isKeyBounce || lower.length >= 7
-              ? (best.distance === 1 || isTransposition) && best.freq >= 5.0
-              : best.distance === 1 && best.freq >= 6.5;
+
+        let isAutoCorrectEligible = false;
+        if (isTouchMode) {
+          const isValidZhPhrase =
+            !preferEnglish &&
+            !preferEnglishAfterSpace &&
+            lower.length % 2 === 0 &&
+            this.hasExactChinesePhrase(lower);
+          const isLiveValidEnPrefix =
+            isTrailing && !hasTripleRepeat && this.spellChecker.isValidPrefix(lower);
+          if (!isValidZhPhrase && !isLiveValidEnPrefix) {
+            if (lower.length === 3) {
+              isAutoCorrectEligible =
+                best.distance === 1 &&
+                best.lower.length >= 3 &&
+                (((isQwertySub || isTransposition) && best.freq >= 10.5) ||
+                  (!isTrailing && best.lower.length === 4 && best.freq >= 11.8));
+            } else if (lower.length === 4) {
+              isAutoCorrectEligible =
+                best.distance === 1 &&
+                (((isQwertySub || isTransposition || isKeyBounce) && best.freq >= 7.5) ||
+                  (!isTrailing && best.freq >= 9.2) ||
+                  (best.isHotword && best.freq >= 12.0));
+            } else if (lower.length === 5) {
+              isAutoCorrectEligible =
+                best.distance === 1 &&
+                (((isQwertySub || isTransposition || hasTripleRepeat || isKeyBounce) &&
+                  best.freq >= 5.5) ||
+                  best.freq >= 7.0 ||
+                  best.isHotword);
+            } else {
+              // >= 6 chars: aggressive edit-1 and high-confidence edit-2
+              isAutoCorrectEligible =
+                (best.distance === 1 && (best.freq >= 4.2 || best.isHotword)) ||
+                (best.distance === 2 && (best.freq >= 7.2 || best.isHotword));
+            }
+          }
+        } else {
+          isAutoCorrectEligible =
+            lower.length === 5
+              ? isTransposition || hasTripleRepeat || isHighFreqMissingChar5
+              : isTransposition || isKeyBounce || lower.length >= 7
+                ? (best.distance === 1 || isTransposition) && best.freq >= 5.0
+                : best.distance === 1 && best.freq >= 6.5;
+        }
+
         const remAfterDe =
           lower.startsWith('de') && lower.length >= 5 ? lower.slice(2) : '';
         const remExact = remAfterDe ? this.spellChecker.lookupExact(remAfterDe) : null;
@@ -3320,14 +3386,20 @@ export class JointDecoder {
           remExact !== null &&
           (remExact.freq >= 5.5 || remExact.isHotword);
         const allowAutoCorrect =
-          isCalmAutoCorrectEligible &&
+          isAutoCorrectEligible &&
           !blocksDeSplitForLowFreqTypo &&
-          (!isTrailing || illegalXiaohe || preferEnglish || preferEnglishAfterSpace || hasTripleRepeat || lower.length >= 6);
+          (!isTrailing ||
+            illegalXiaohe ||
+            preferEnglish ||
+            preferEnglishAfterSpace ||
+            hasTripleRepeat ||
+            lower.length >= (isTouchMode ? 5 : 6));
 
         if (allowAutoCorrect) {
           const effDist = isTransposition ? 1 : best.distance;
+          const editPenalty = isTouchMode ? (isQwertySub ? 2.6 : 3.4) : 4.5;
           const score =
-            best.freq - EN_BASELINE - effDist * 4.5 + illegalBonus + capBonus;
+            best.freq - EN_BASELINE - effDist * editPenalty + illegalBonus + capBonus;
           const fallbackSecondScore =
             suggestions.length > 1
               ? suggestions[1].freq -
@@ -3366,7 +3438,7 @@ export class JointDecoder {
         }
 
         // Otherwise keep user's exact typed text verbatim and quietly offer suggestions in alternatives
-        if (illegalXiaohe || preferEnglish || preferEnglishAfterSpace) {
+        if (lower.length >= 5 && (illegalXiaohe || preferEnglish || preferEnglishAfterSpace)) {
           const remAfterDe =
             lower.startsWith('de') && lower.length >= 5
               ? this.spellChecker.lookupExact(lower.slice(2))
@@ -3873,19 +3945,34 @@ export class JointDecoder {
           continue;
         }
 
-        // Conservative typo-corrected embedded English word (single edit or transposition, len >= 5)
-        if (edgeLen >= 5 && this.adapter.hasIllegalPair(sub)) {
-          const suggestions = this.spellChecker.suggest(sub, 2);
+        // Typo-corrected embedded English word (desktop: len >= 5 edit-1/transposition; touchMode: also len 4 QWERTY/transposition and len >= 6 edit-2)
+        const minEmbeddedTypoLen = this.activeTouchMode ? 4 : 5;
+        if (edgeLen >= minEmbeddedTypoLen && this.adapter.hasIllegalPair(sub)) {
+          const suggestions = this.spellChecker.suggest(sub, edgeLen <= 4 ? 1 : 2, {
+            touchMode: this.activeTouchMode,
+          });
           if (suggestions.length > 0 && suggestions[0].word.length >= 4) {
             const best = suggestions[0];
-            if (
-              best.distance === 1 ||
-              isSingleTransposition(sub, best.word.toLowerCase())
-            ) {
+            const isTrans = isSingleTransposition(sub, best.word.toLowerCase());
+            const isNeighbor =
+              best.distance === 1 && isQwertyNeighborSubstitution(sub, best.lower);
+            const eligibleEmbedded = this.activeTouchMode
+              ? edgeLen === 4
+                ? best.distance === 1 && (isNeighbor || isTrans) && best.freq >= 8.0
+                : best.distance === 1 ||
+                  isTrans ||
+                  (edgeLen >= 6 && best.distance === 2 && (best.freq >= 7.5 || best.isHotword))
+              : best.distance === 1 || isTrans;
+            if (eligibleEmbedded) {
+              const penaltyPerEdit = this.activeTouchMode
+                ? isNeighbor
+                  ? 3.2
+                  : 4.2
+                : TYPO_PENALTY_PER_EDIT;
               const edgeScore =
                 best.freq -
                 EN_BASELINE -
-                best.distance * TYPO_PENALTY_PER_EDIT +
+                best.distance * penaltyPerEdit +
                 ILLEGAL_XIAOHE_EN_BONUS +
                 (edgeLen >= 5 ? 1.2 : 0.3);
               const sliceRaw = raw.slice(pos, pos + edgeLen);
@@ -4558,6 +4645,16 @@ export class JointDecoder {
   }
 
   decodeClause(tokens: ClauseToken[], options: DecodeOptions = {}): DecodedSegment[] {
+    const prevTouchMode = this.activeTouchMode;
+    this.activeTouchMode = options.touchMode ?? this.touchMode;
+    try {
+      return this.decodeClauseInternal(tokens, options);
+    } finally {
+      this.activeTouchMode = prevTouchMode;
+    }
+  }
+
+  private decodeClauseInternal(tokens: ClauseToken[], options: DecodeOptions = {}): DecodedSegment[] {
     if (!tokens || tokens.length === 0) return [];
 
     const autoPunctuation = options.autoPunctuation ?? true;

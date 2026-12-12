@@ -519,6 +519,7 @@ export async function initDemo(): Promise<void> {
     toggleKeyboardChk.checked = show;
     kbdDock.hidden = !show;
     touchKeyboard.setVisible(show);
+    controller.setTouchMode(show);
     syncEditorInputMode();
     updateViewportDockMetrics();
     saveDemoPrefs(prefs);

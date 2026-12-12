@@ -180,7 +180,10 @@ export class AndroidVoidInputEngine {
     if (userLexiconData) {
       this.userLexicon.load(userLexiconData);
     }
-    this.decoder = new JointDecoder(lexicon, this.userLexicon, { pinyinScheme: scheme });
+    this.decoder = new JointDecoder(lexicon, this.userLexicon, {
+      pinyinScheme: scheme,
+      touchMode: true,
+    });
     this.clause = null;
     this.reselect = null;
     this.userLexiconDirty = false;

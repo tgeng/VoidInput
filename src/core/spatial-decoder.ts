@@ -163,12 +163,12 @@ function generateEnglishSpatialHypotheses(
   // Exact match
   considerWord(nearestLower, 0);
 
-  // Collect positions with plausible alternate keys (relative logProb >= -2.6)
+  // Collect positions with plausible alternate keys (wider radius -3.4 for touchscreen English slips)
   const altPositions: Array<{ idx: number; alts: TouchKeyCandidate[] }> = [];
   for (let i = 0; i < len; i++) {
     const alts = dists[i]
       .slice(1)
-      .filter((c) => c.logProb >= -2.6 && /^[a-zA-Z]$/.test(c.key));
+      .filter((c) => c.logProb >= -3.4 && /^[a-zA-Z]$/.test(c.key));
     if (alts.length > 0) {
       altPositions.push({ idx: i, alts });
     }
@@ -198,7 +198,7 @@ function generateEnglishSpatialHypotheses(
       for (const a1 of first.alts.slice(0, 2)) {
         for (const a2 of second.alts.slice(0, 2)) {
           const lp = a1.logProb + a2.logProb;
-          if (lp < -3.6) continue;
+          if (lp < -4.6) continue;
           const cand =
             nearestLower.slice(0, first.idx) +
             a1.key.toLowerCase() +
@@ -213,8 +213,8 @@ function generateEnglishSpatialHypotheses(
 
   return Array.from(results.values()).sort(
     (a, b) =>
-      b.spatialLogProb * SPATIAL_LAMBDA + b.priorBonus -
-      (a.spatialLogProb * SPATIAL_LAMBDA + a.priorBonus)
+      b.spatialLogProb * 2.4 + b.priorBonus -
+      (a.spatialLogProb * 2.4 + a.priorBonus)
   );
 }
 
@@ -284,8 +284,12 @@ export function decodeClauseWithSpatialModel(
   lastWordTouchStream: TouchKeyDistribution[] | null | undefined,
   options: DecodeOptions = {}
 ): SpatialDecodeResult {
+  const effectiveOptions: DecodeOptions = {
+    ...options,
+    touchMode: options.touchMode ?? true,
+  };
   const adapter = decoder.getShuangpinAdapter();
-  const baseSegments = decoder.decodeClause(tokens, options);
+  const baseSegments = decoder.decodeClause(tokens, effectiveOptions);
   if (!lastWordTouchStream || lastWordTouchStream.length === 0 || tokens.length === 0) {
     return { segments: baseSegments };
   }
@@ -307,12 +311,12 @@ export function decodeClauseWithSpatialModel(
     return { segments: baseSegments };
   }
 
-  // Skip spatial expansion if every tap is unambiguously centered (no 2nd candidate >= -2.5)
+  // Skip spatial expansion if every tap is unambiguously centered (no 2nd candidate >= -3.4)
   const normDists = lastWordTouchStream.map((d, idx) =>
     normalizeDist(d, targetTok.raw[idx] ?? '')
   );
   const hasAnyAmbiguity = normDists.some(
-    (d) => d.length > 1 && d[1].logProb >= -2.6
+    (d) => d.length > 1 && d[1].logProb >= -3.4
   );
   if (!hasAnyAmbiguity) {
     return { segments: baseSegments };
@@ -390,10 +394,12 @@ export function decodeClauseWithSpatialModel(
         ? baseSegments
         : decoder.decodeClause(
             tokens.map((t, i) => (i === lastWordIdx ? { ...t, raw: hyp.raw } : t)),
-            options
+            effectiveOptions
           );
     const lmScore = scoreDecodedSegments(segs, lexicon, adapter);
-    const jointScore = lmScore + SPATIAL_LAMBDA * hyp.spatialLogProb;
+    const trailingSeg = segs[segs.length - 1];
+    const spatialLambda = trailingSeg?.lang === 'en' ? 2.4 : SPATIAL_LAMBDA;
+    const jointScore = lmScore + spatialLambda * hyp.spatialLogProb;
     evaluated.push({ hyp, segments: segs, jointScore });
   }
 

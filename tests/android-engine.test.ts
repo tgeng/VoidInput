@@ -187,5 +187,43 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(confirmed.composingText).toBe(alt2.replacementText);
     expect(confirmed.userLexiconDirty).toBe(true);
   });
+
+  it('applies aggressive QWERTY-aware English spell-check on touchscreen (3-4 char, 5-char neighbor, >=6 char edit-2) without hurting Chinese or desktop', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon);
+
+    const typeSentence = (input: string): string => {
+      engine.commit();
+      let composing = '';
+      for (const ch of input) {
+        const snap = ch === ' ' ? engine.onSpace() : engine.onLetter(ch);
+        composing = snap.composingText;
+      }
+      return composing;
+    };
+
+    // 3-char & 4-char QWERTY slips + 5-char neighbor slips + >=6-char edit-2 slips
+    expect(typeSentence('tge ')).toBe('the ');
+    expect(typeSentence('yiu ')).toBe('you ');
+    expect(typeSentence('thst ')).toBe('that ');
+    expect(typeSentence('wirh ')).toBe('with ');
+    expect(typeSentence('frok ')).toBe('from ');
+    expect(typeSentence('jusr ')).toBe('just ');
+    expect(typeSentence('helli wirld ')).toBe('hello world ');
+    expect(typeSentence('abour woukd rhink ')).toBe('about would think ');
+    expect(typeSentence('definatly probaly becasue ')).toBe('definitely probably because ');
+    expect(typeSentence('tomorow somthing ')).toBe('tomorrow something ');
+
+    // Protects exact Chinese Xiaohe phrases & live valid prefixes & ALL-CAPS acronyms
+    expect(typeSentence('nihc')).toBe('你好');
+    expect(typeSentence('womf')).toBe('我们');
+    expect(typeSentence('abou')).toBe('abou');
+    expect(typeSentence('API ')).toBe('API ');
+    expect(typeSentence('SQL ')).toBe('SQL ');
+
+    // Mixed unspaced Chinese + mistyped English heals cleanly on touchscreen!
+    expect(typeSentence('womfysreavt')).toBe('我们用 React');
+  });
 });
+
 
