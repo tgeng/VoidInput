@@ -384,6 +384,57 @@ class SpatialAndHoneycombTest {
     }
 
     @Test
+    fun honeycombFlushZeroGapTessellationAndDeduplicatesLabels() {
+        val baseR = 56f
+        val candidatesWithDupes = listOf(
+            ReselectCandidateUi(0, "发", "发", "zh", isCurrent = true, priority = 1.0f, groupId = "zh:fa", groupLabel = "fa", groupWeight = 1f),
+            // Duplicate of centerText and duplicate surrounding chars MUST be stripped!
+            ReselectCandidateUi(1, "发", "发", "zh", isCurrent = false, priority = 0.99f, groupId = "zh:fa", groupLabel = "fa", groupWeight = 1f),
+            ReselectCandidateUi(2, "法", "法", "zh", isCurrent = false, priority = 0.95f, groupId = "zh:fa", groupLabel = "fa", groupWeight = 1f),
+            ReselectCandidateUi(3, "法", "方法", "zh", isCurrent = false, priority = 0.94f, groupId = "zh:fa", groupLabel = "fa", groupWeight = 1f),
+            ReselectCandidateUi(4, "罚", "罚", "zh", isCurrent = false, priority = 0.90f, groupId = "zh:fa", groupLabel = "fa", groupWeight = 1f),
+            ReselectCandidateUi(5, "伐", "伐", "zh", isCurrent = false, priority = 0.85f, groupId = "zh:fa", groupLabel = "fa", groupWeight = 1f),
+            ReselectCandidateUi(6, "乏", "乏", "zh", isCurrent = false, priority = 0.80f, groupId = "zh:fa", groupLabel = "fa", groupWeight = 1f),
+            ReselectCandidateUi(7, "阀", "阀", "zh", isCurrent = false, priority = 0.75f, groupId = "zh:fa", groupLabel = "fa", groupWeight = 1f),
+            ReselectCandidateUi(8, "砝", "砝", "zh", isCurrent = false, priority = 0.70f, groupId = "zh:fa", groupLabel = "fa", groupWeight = 1f),
+            ReselectCandidateUi(9, "珐", "珐", "zh", isCurrent = false, priority = 0.65f, groupId = "zh:fa", groupLabel = "fa", groupWeight = 1f),
+        )
+
+        val cells = HoneycombLayoutEngine.buildCells(
+            centerText = "发",
+            candidates = candidatesWithDupes,
+            anchorX = 540f,
+            anchorY = 700f,
+            viewportWidth = 1080f,
+            viewportHeight = 1400f,
+            baseRadiusPx = baseR,
+        )
+
+        // Strict deduplication: every visible label (including center) is unique!
+        val labels = cells.map { it.label }
+        assertEquals(labels.size, labels.toSet().size)
+        assertEquals(1, labels.count { it == "发" })
+        assertEquals(1, labels.count { it == "法" })
+        assertEquals(8, cells.size) // center + 7 unique surrounding
+
+        // Zero-gap flush tessellation: uniform radius across ALL rings & exact sqrt(3) * R spacing!
+        val center = cells.first { it.isCenter }
+        val expectedEdgeSpacing = baseR * kotlin.math.sqrt(3.0).toFloat()
+        for (cell in cells) {
+            assertEquals("Tile ${cell.label} must use uniform flush radius", baseR, cell.radius, 0.01f)
+            if (cell.ring == 1) {
+                val dist = hypot(cell.centerX - center.centerX, cell.centerY - center.centerY)
+                assertEquals(
+                    "Ring-1 tile ${cell.label} must sit flush against center hex edge",
+                    expectedEdgeSpacing,
+                    dist,
+                    0.5f,
+                )
+            }
+        }
+    }
+
+    @Test
     fun floatingKeyboardLayoutClampsOutOfRangeValuesCleanly() {
         val clamped = FloatingKeyboardLayout(
             widthFraction = 0.1f,

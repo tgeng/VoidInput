@@ -101,6 +101,8 @@ class VoidInputImeService :
     /** Recent touch coordinates for online EMA spatial personalization */
     private val recentWordTaps = ArrayList<RecordedSpatialTap>(16)
     private var lastResolvedRaw: String? = null
+    /** Track last applied uncertain underline spans so openReselect avoids redundant setComposingText */
+    private var lastAppliedUncertainRanges: List<IntRange> = emptyList()
 
     private var uiState by mutableStateOf(KeyboardUiState())
 
@@ -352,6 +354,7 @@ class VoidInputImeService :
                     isApplyingEngineEdit = false
                 }
                 engine.clearComposingKeepHistory()
+                lastAppliedUncertainRanges = emptyList()
                 uiState = uiState.copy(
                     ghostKey = "",
                     composingText = "",
@@ -385,6 +388,7 @@ class VoidInputImeService :
         cursorScreenY = null
         recentWordTaps.clear()
         lastResolvedRaw = null
+        lastAppliedUncertainRanges = emptyList()
 
         currentInputConnection?.requestCursorUpdates(
             InputConnection.CURSOR_UPDATE_IMMEDIATE or InputConnection.CURSOR_UPDATE_MONITOR
@@ -528,6 +532,7 @@ class VoidInputImeService :
         rescoreJob?.cancel()
         selectionReselectJob?.cancel()
         honeycombFollowsCursor = false
+        lastAppliedUncertainRanges = emptyList()
         OpenJevLocalEngine.cancelInFlight()
         flushSpatialCalibration()
         serviceScope.launch {
@@ -738,6 +743,12 @@ class VoidInputImeService :
         val hadComposingText = uiState.composingText.isNotEmpty()
         val committedEdit = snap.committedEdit
         val commitText = snap.commitText
+        val composingChanged =
+            snap.composingText != uiState.composingText ||
+                snap.uncertainRanges != lastAppliedUncertainRanges
+        val shouldSetComposing =
+            snap.composingText.isNotEmpty() &&
+                (composingChanged || committedEdit != null || commitText != null)
         val shouldClearComposing =
             hadComposingText &&
                 snap.composingText.isEmpty() &&
@@ -747,7 +758,7 @@ class VoidInputImeService :
         val needsIcEdit =
             committedEdit != null ||
                 commitText != null ||
-                snap.composingText.isNotEmpty() ||
+                shouldSetComposing ||
                 shouldClearComposing
 
         if (ic != null && needsIcEdit) {
@@ -766,7 +777,7 @@ class VoidInputImeService :
                 if (commitText != null) {
                     ic.commitText(commitText, 1)
                 }
-                if (snap.composingText.isNotEmpty()) {
+                if (shouldSetComposing) {
                     val spannable = SpannableString(snap.composingText)
                     for (range in snap.uncertainRanges) {
                         val s = range.first.coerceIn(0, spannable.length)
@@ -781,8 +792,12 @@ class VoidInputImeService :
                         }
                     }
                     ic.setComposingText(spannable, 1)
+                    lastAppliedUncertainRanges = snap.uncertainRanges
                 } else if (shouldClearComposing) {
                     ic.setComposingText("", 1)
+                    lastAppliedUncertainRanges = emptyList()
+                } else if (snap.composingText.isEmpty()) {
+                    lastAppliedUncertainRanges = emptyList()
                 }
             } finally {
                 ic.endBatchEdit()

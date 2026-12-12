@@ -124,6 +124,7 @@ interface ActiveAndroidClause {
   revision: number;
   lockedChoices: Map<string, string>;
   resolvedLastRaw?: string;
+  preferEnglishAfterSpace?: boolean;
 }
 
 interface CommittedClauseRecord {
@@ -232,6 +233,7 @@ export class AndroidVoidInputEngine {
   private lastRescoreReq: RescoreRequest | null = null;
   private lastLeftContext = '';
   private requestCounter = 0;
+  private pendingEnglishAfterSpace = false;
 
   init(
     lexicon: LexiconData,
@@ -255,6 +257,7 @@ export class AndroidVoidInputEngine {
     this.userLexiconDirty = false;
     this.lastRescoreReq = null;
     this.lastLeftContext = '';
+    this.pendingEnglishAfterSpace = false;
   }
 
   updateSettings(partial: Partial<AndroidEngineSettings>): void {
@@ -266,6 +269,7 @@ export class AndroidVoidInputEngine {
       this.reselect = null;
       this.committedHistory = [];
       this.lastRescoreReq = null;
+      this.pendingEnglishAfterSpace = false;
     }
     this.userLexicon.setScheme(scheme);
     this.decoder?.setPinyinScheme(scheme);
@@ -301,8 +305,12 @@ export class AndroidVoidInputEngine {
     }
   }
 
-  private ensureClause(): ActiveAndroidClause {
+  private ensureClause(leftContext = this.lastLeftContext): ActiveAndroidClause {
     if (!this.clause) {
+      const normBefore = leftContext.replace(/\u00A0/g, ' ');
+      const afterChineseSpace = /[\u4e00-\u9fff] $/.test(normBefore);
+      const preferEnAfterSpace = this.pendingEnglishAfterSpace || afterChineseSpace;
+      this.pendingEnglishAfterSpace = false;
       this.clause = {
         tokens: [],
         tokenTouchStreams: [],
@@ -315,6 +323,7 @@ export class AndroidVoidInputEngine {
         trailingSpace: false,
         revision: 0,
         lockedChoices: new Map(),
+        preferEnglishAfterSpace: preferEnAfterSpace,
       };
     }
     return this.clause;
@@ -360,6 +369,7 @@ export class AndroidVoidInputEngine {
       {
         autoPunctuation: this.settings.autoPunctuation,
         autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
+        preferEnglishAfterSpace: Boolean(c.preferEnglishAfterSpace),
       }
     );
     const decoded = spatialRes.segments;
@@ -380,8 +390,7 @@ export class AndroidVoidInputEngine {
     const trailingSpace =
       c.tokens.length > 0 &&
       c.tokens[c.tokens.length - 1].kind === 'space' &&
-      rendered.text.length > 0 &&
-      !/[\u4e00-\u9fff]$/.test(rendered.text);
+      rendered.text.length > 0;
 
     c.segments = decoded;
     c.spans = rendered.spans;
@@ -521,7 +530,7 @@ export class AndroidVoidInputEngine {
     // Typing a new letter confirms/dismisses open reselect picker
     this.reselect = null;
     this.lastLeftContext = leftContext;
-    const c = this.ensureClause();
+    const c = this.ensureClause(leftContext);
     const effectiveDist: TouchKeyDistribution =
       touchDist && touchDist.length > 0 ? touchDist : [{ key: ch, logProb: 0 }];
 
@@ -583,6 +592,10 @@ export class AndroidVoidInputEngine {
     this.reselect = null;
     this.lastLeftContext = leftContext;
     if (!this.clause || (this.clause.tokens.length === 0 && !this.clause.ghostKey)) {
+      const normBefore = leftContext.replace(/\u00A0/g, ' ');
+      if (/[\u4e00-\u9fff]$/.test(normBefore)) {
+        this.pendingEnglishAfterSpace = true;
+      }
       return this.buildSnapshot(false);
     }
 
@@ -591,21 +604,56 @@ export class AndroidVoidInputEngine {
     }
 
     // Lock in resolved spatial spelling on word boundary before starting next token!
-    const lastTok = this.clause.tokens[this.clause.tokens.length - 1];
-    if (lastTok && lastTok.kind === 'word' && this.clause.resolvedLastRaw) {
-      lastTok.raw = this.clause.resolvedLastRaw;
+    const c = this.clause;
+    const lastTok = c.tokens[c.tokens.length - 1];
+    if (lastTok && lastTok.kind === 'word' && c.resolvedLastRaw) {
+      lastTok.raw = c.resolvedLastRaw;
     }
 
     if (lastTok && lastTok.kind === 'space') {
-      const committed = `${this.clause.renderedText.trimEnd()} `;
-      this.recordCommittedClause(this.clause);
+      const committed = `${c.renderedText.trimEnd()} `;
+      this.recordCommittedClause(c);
       this.clause = null;
       return this.buildSnapshot(true, committed);
     }
 
-    this.clause.tokens.push({ kind: 'space', raw: ' ' });
-    this.clause.tokenTouchStreams.push(null);
-    this.clause.lastWordTouchStream = [];
+    // If `preferEnglishAfterSpace` kept a single non-exact-English live-prefix word in EN (e.g. "这个 da "),
+    // re-decode neutrally on Space so genuine Chinese commits cleanly and Space signals English next.
+    if (
+      this.decoder &&
+      c.preferEnglishAfterSpace &&
+      c.tokens.length === 1 &&
+      lastTok?.kind === 'word' &&
+      !this.decoder.isExactEnglishWord(lastTok.raw) &&
+      c.segments[c.segments.length - 1]?.lang === 'en'
+    ) {
+      c.preferEnglishAfterSpace = false;
+      this.redecodeClause(leftContext);
+    }
+
+    const lastSeg = c.segments[c.segments.length - 1];
+    const isStandaloneBilingualHomograph = Boolean(
+      this.decoder &&
+        c.tokens.length === 1 &&
+        lastTok?.kind === 'word' &&
+        lastSeg?.lang === 'zh' &&
+        this.decoder.isExactEnglishWord(lastTok.raw.toLowerCase())
+    );
+
+    // Space after Chinese commits Chinese + literal Space and strongly signals English next!
+    // (Standalone exact-English homographs like "go" / "he" / "name" / "code" stay in-clause with trailing Space
+    // so Space immediately flips them to English.)
+    if (lastSeg?.lang === 'zh' && !isStandaloneBilingualHomograph) {
+      const committed = `${c.renderedText.trimEnd()} `;
+      this.recordCommittedClause(c);
+      this.clause = null;
+      this.pendingEnglishAfterSpace = true;
+      return this.buildSnapshot(true, committed);
+    }
+
+    c.tokens.push({ kind: 'space', raw: ' ' });
+    c.tokenTouchStreams.push(null);
+    c.lastWordTouchStream = [];
     this.redecodeClause(leftContext);
     return this.buildSnapshot(true);
   }
@@ -789,6 +837,7 @@ export class AndroidVoidInputEngine {
     this.reselect = null;
     this.lastRescoreReq = null;
     this.lastLeftContext = '';
+    this.pendingEnglishAfterSpace = false;
     return this.buildSnapshot(false);
   }
 
@@ -798,6 +847,7 @@ export class AndroidVoidInputEngine {
     this.committedHistory = [];
     this.lastRescoreReq = null;
     this.lastLeftContext = '';
+    this.pendingEnglishAfterSpace = false;
     return this.buildSnapshot(true);
   }
 
@@ -888,9 +938,6 @@ export class AndroidVoidInputEngine {
   } {
     const seg = baseSegments[targetSegIdx];
     const adapter = this.decoder!.getShuangpinAdapter();
-    const options: ReselectOption[] = [...slot.options];
-    const centerIndex = slot.centerIndex;
-
     const chars = [...seg.text];
     const isShuangpinZhSeg =
       seg.lang === 'zh' &&
@@ -913,27 +960,57 @@ export class AndroidVoidInputEngine {
     const primaryZhGroupId = primarySyl ? `zh:${primarySyl}` : 'zh';
     const primaryZhLabel = primarySyl || '中';
 
+    const options: ReselectOption[] = [];
     const optGroupIds: string[] = [];
     const optGroupLabels: string[] = [];
-    const seenKeys = new Set<string>();
+    const optOrigSlotDist: number[] = [];
+    const seenDisplayLabels = new Set<string>();
 
-    for (let i = 0; i < options.length; i++) {
-      const opt = options[i];
-      const isEnLike = opt.kind === 'en' || opt.kind === 'raw';
-      const gid = isEnLike ? 'en' : primaryZhGroupId;
-      const glabel = isEnLike ? 'EN' : primaryZhLabel;
-      optGroupIds.push(gid);
-      optGroupLabels.push(glabel);
-      seenKeys.add(`${opt.text}|${opt.replacementText}|${opt.startSegIndex}|${opt.endSegIndex}`);
+    // Always place the center option first at index 0 so centerIndex = 0 and its label is reserved
+    const rawCenterOpt = slot.options[slot.centerIndex] ?? slot.options[0];
+    const centerDisplayLabel = (rawCenterOpt?.text || rawCenterOpt?.replacementText || seg.text).trim();
+    if (rawCenterOpt) {
+      const isEnCenter = rawCenterOpt.kind === 'en' || rawCenterOpt.kind === 'raw';
+      options.push(rawCenterOpt);
+      optGroupIds.push(isEnCenter ? 'en' : primaryZhGroupId);
+      optGroupLabels.push(isEnCenter ? 'EN' : primaryZhLabel);
+      optOrigSlotDist.push(0);
+      if (centerDisplayLabel) {
+        seenDisplayLabels.add(centerDisplayLabel);
+      }
     }
+    const centerIndex = 0;
+
+    // Visit remaining Slot-Machine options in center-outward order so the highest-priority
+    // option for any display label wins and zero duplicate characters ever enter the Honeycomb!
+    const slotVisitOrder: number[] = [];
+    for (let step = 1; step < slot.options.length; step++) {
+      const below = slot.centerIndex + step;
+      if (below >= 0 && below < slot.options.length) slotVisitOrder.push(below);
+      const above = slot.centerIndex - step;
+      if (above >= 0 && above < slot.options.length) slotVisitOrder.push(above);
+    }
+    for (const origIdx of slotVisitOrder) {
+      const opt = slot.options[origIdx];
+      const displayLabel = (opt.text || opt.replacementText).trim();
+      if (!displayLabel || seenDisplayLabels.has(displayLabel)) continue;
+      seenDisplayLabels.add(displayLabel);
+      const isEnLike = opt.kind === 'en' || opt.kind === 'raw';
+      options.push(opt);
+      optGroupIds.push(isEnLike ? 'en' : primaryZhGroupId);
+      optGroupLabels.push(isEnLike ? 'EN' : primaryZhLabel);
+      optOrigSlotDist.push(Math.abs(origIdx - slot.centerIndex));
+    }
+    const origSlotCount = options.length;
 
     const pushOption = (opt: ReselectOption, groupId: string, groupLabel: string) => {
-      const k = `${opt.text}|${opt.replacementText}|${opt.startSegIndex}|${opt.endSegIndex}`;
-      if (seenKeys.has(k)) return;
-      seenKeys.add(k);
+      const displayLabel = (opt.text || opt.replacementText).trim();
+      if (!displayLabel || seenDisplayLabels.has(displayLabel)) return;
+      seenDisplayLabels.add(displayLabel);
       options.push(opt);
       optGroupIds.push(groupId);
       optGroupLabels.push(groupLabel);
+      optOrigSlotDist.push(Number.MAX_SAFE_INTEGER);
     };
 
     // 1. Expand primary Chinese syllable homophones (up to 22 chars) for rich organic multi-ring growth
@@ -1202,10 +1279,12 @@ export class AndroidVoidInputEngine {
       const gw = groupWeightMap.get(gid) ?? 0.5;
       // Preserve Slot-Machine's center-outward ordering for original options, followed by expanded options
       const sorted = [...indices].sort((a, b) => {
-        const aOrig = a < slot.options.length;
-        const bOrig = b < slot.options.length;
+        const aOrig = a < origSlotCount;
+        const bOrig = b < origSlotCount;
         if (aOrig && bOrig) {
-          return Math.abs(a - centerIndex) - Math.abs(b - centerIndex);
+          const dDiff = optOrigSlotDist[a] - optOrigSlotDist[b];
+          if (dDiff !== 0) return dDiff;
+          return a - b;
         }
         if (aOrig !== bOrig) return aOrig ? -1 : 1;
         return a - b;
@@ -1244,16 +1323,38 @@ export class AndroidVoidInputEngine {
         ? Math.max(0, Math.min(caretOffsetInClause, c.renderedText.length))
         : c.renderedText.length;
 
-    let targetSegIdx = c.segments.length - 1;
+    let targetSegIdx = -1;
     let charOffsetInSeg = 0;
+    let preferRight = false;
 
-    for (let i = 0; i < c.spans.length; i++) {
-      const sp = c.spans[i];
-      if (caret >= sp.start && caret <= sp.end) {
-        targetSegIdx = i;
-        charOffsetInSeg = Math.max(0, caret - sp.start);
-        break;
+    // Look-Right-First: cursor sits to the LEFT of the selected character!
+    if (caret < c.renderedText.length) {
+      for (let i = 0; i < c.spans.length; i++) {
+        const sp = c.spans[i];
+        if (caret >= sp.start && caret < sp.end) {
+          targetSegIdx = i;
+          charOffsetInSeg = Math.max(0, caret - sp.start);
+          preferRight = true;
+          break;
+        }
       }
+    }
+    // Fallback Look-Left at end of clause or immediately before a space
+    if (targetSegIdx < 0) {
+      for (let i = 0; i < c.spans.length; i++) {
+        const sp = c.spans[i];
+        if (caret > sp.start && caret <= sp.end) {
+          targetSegIdx = i;
+          charOffsetInSeg = Math.max(0, caret - sp.start);
+          preferRight = false;
+          break;
+        }
+      }
+    }
+    if (targetSegIdx < 0) {
+      targetSegIdx = c.segments.length - 1;
+      charOffsetInSeg = c.segments[targetSegIdx]?.text.length ?? 0;
+      preferRight = false;
     }
 
     const seg = c.segments[targetSegIdx];
@@ -1265,7 +1366,9 @@ export class AndroidVoidInputEngine {
     const slot = this.decoder.getSlotMachineCandidatesForClause(
       c.segments,
       targetSegIdx,
-      charOffsetInSeg
+      charOffsetInSeg,
+      undefined,
+      { preferRight }
     );
 
     if (slot.options.length <= 1) {
@@ -1277,7 +1380,7 @@ export class AndroidVoidInputEngine {
       c.segments,
       targetSegIdx,
       charOffsetInSeg,
-      false,
+      preferRight,
       slot,
       c.tokens,
       c.tokenTouchStreams
@@ -1303,9 +1406,8 @@ export class AndroidVoidInputEngine {
   /**
    * Open Honeycomb candidate picker for already-committed text around the tapped caret
    * (`textBefore` immediately left of caret, `textAfter` immediately right of caret).
-   * Tries exact recently-committed VoidInput clauses first (preserving original Xiaohe /
-   * Shuangpin keys AND per-tap spatial distributions!), then falls back to stateless
-   * `JointDecoder.synthesizeClauseFromDom` for arbitrary older, pasted, or pre-existing text.
+   * Follows Look-Right-First so the cursor sits cleanly to the LEFT of the selected
+   * character (falling back to the character before the cursor at end-of-word/text).
    */
   openReselectForCommittedText(
     textBefore: string,
@@ -1330,6 +1432,8 @@ export class AndroidVoidInputEngine {
       return this.buildSnapshot(false);
     }
 
+    // Look-Right-First: cursor sits to the LEFT of the selected character whenever possible!
+    const preferRight = hasRightWord;
     const combined = safeBefore + safeAfter;
     const caret = safeBefore.length;
 
@@ -1397,15 +1501,15 @@ export class AndroidVoidInputEngine {
       while (searchFrom <= combined.length - needle.length) {
         const pos = combined.indexOf(needle, searchFrom);
         if (pos < 0) break;
-        const inRange = hasLeftWord
-          ? pos < caret && caret <= pos + needle.length
-          : pos <= caret && caret < pos + needle.length;
+        const inRange = preferRight
+          ? pos <= caret && caret < pos + needle.length
+          : pos < caret && caret <= pos + needle.length;
         if (inRange) {
           const resolved = resolveTargetInSpans(
             rec.spans,
             rec.segments,
             caret - pos,
-            hasLeftWord
+            !preferRight
           );
           if (resolved) {
             bestHistMatch = { rec, startPos: pos, resolved };
@@ -1427,14 +1531,14 @@ export class AndroidVoidInputEngine {
     } else {
       // Pass 2: Stateless reverse lookup on arbitrary/older/pasted host text
       const synth = this.decoder.synthesizeClauseFromDom(combined, caret, {
-        preferRight: !hasLeftWord,
+        preferRight,
       });
       if (synth && synth.segments.length > 0) {
         const resolved = resolveTargetInSpans(
           synth.spans,
           synth.segments,
           synth.relCaret,
-          hasLeftWord
+          !preferRight
         );
         if (resolved) {
           baseSegments = cloneSegments(synth.segments);
@@ -1463,7 +1567,7 @@ export class AndroidVoidInputEngine {
       targetSegIdx,
       charOffsetInSeg,
       undefined,
-      { preferRight: !hasLeftWord }
+      { preferRight }
     );
 
     if (slot.options.length <= 1) {
@@ -1475,7 +1579,7 @@ export class AndroidVoidInputEngine {
       baseSegments,
       targetSegIdx,
       charOffsetInSeg,
-      !hasLeftWord,
+      preferRight,
       slot,
       historyRef?.tokens,
       historyRef?.tokenTouchStreams

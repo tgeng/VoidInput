@@ -176,9 +176,11 @@ const UNMATCHED_RAW_SCORE = -25.0;
 const TYPO_PENALTY_PER_EDIT = 6.0;
 
 const ZH_SAME_LANG_BONUS = 2.6;
-const ZH_SPACE_SAME_LANG_PENALTY = -1.6;
+const ZH_SPACE_SAME_LANG_PENALTY = -3.2;
 const EN_SAME_LANG_BONUS = 2.4;
-const EN_SPACE_SAME_LANG_BONUS = 4.2;
+const EN_SPACE_SAME_LANG_BONUS = 4.6;
+const TRAILING_SPACE_EN_WORD_BONUS = 3.6;
+const TRAILING_SPACE_EN_SHORT_BONUS = 2.2;
 const SWITCH_LANG_PENALTY = -2.5;
 const MARGIN_UNCERTAIN_THRESHOLD = 1.6;
 
@@ -328,6 +330,7 @@ interface WordItem {
   raw: string;
   lower: string;
   spaceBefore: boolean;
+  spaceAfter?: boolean;
   suppressedSpaceBefore?: boolean;
   isTrailing: boolean;
   streamStart: number;
@@ -3479,7 +3482,7 @@ export class JointDecoder {
     preferEnglishAfterSpace = false,
     preferDotSuffix = false
   ): (TokenHypothesis & { strongEn?: boolean }) | null {
-    const { raw, lower, spaceBefore, isTrailing, suppressScrapedRecase } = word;
+    const { raw, lower, spaceBefore, spaceAfter, isTrailing, suppressScrapedRecase } = word;
     if (raw.includes(';')) return null;
 
     const CONTRACTION_SUFFIXES = new Set(['re', 'll', 've', 'm', 's', 't', 'd']);
@@ -3507,7 +3510,7 @@ export class JointDecoder {
     // Support common 1-letter English words ("i" / "I" / "a" / "A") so English sentences stay continuous
     if (lower.length === 1) {
       if (lower === 'i' || lower === 'a' || preferEnglish || preferEnglishAfterSpace) {
-        const score = -2.2;
+        const score = spaceAfter || spaceBefore ? 0.8 : -2.2;
         return {
           lang: 'en',
           totalScore: score,
@@ -3598,12 +3601,24 @@ export class JointDecoder {
         : exact
           ? baseExactFreq + learnedBoost
           : 7.5 + learnedBoost;
+      // Explicit trailing Space immediately after a genuine English word strongly hints English
+      // (in VoidInput, Chinese flows continuously without Space), while leaving zh-sandwiched
+      // words (e.g. "wo he ni", "womf core dhui") and "v0.3.9 和 127.0.0.1" intact.
+      const isGenuineEnForSpace =
+        !suppressScraped2Letter &&
+        (lower.length >= 3 || CORE_EN_2_LETTER.has(lower) || Boolean(exact?.isHotword && lower.length >= 2));
+      const spaceHintBonus =
+        spaceAfter && isGenuineEnForSpace && lower !== 'he'
+          ? lower.length >= 3
+            ? TRAILING_SPACE_EN_WORD_BONUS
+            : TRAILING_SPACE_EN_SHORT_BONUS
+          : 0;
       const rawScore =
-        effectiveFreq - EN_BASELINE + illegalBonus + oddExactBonus + noZhPhraseBonus + capBonus;
+        effectiveFreq - EN_BASELINE + illegalBonus + oddExactBonus + noZhPhraseBonus + capBonus + spaceHintBonus;
       const score = preferDotSuffix && ASCII_DOT_SUFFIXES.has(lower)
         ? 8.0 + capBonus
         : preferEnglishAfterSpace
-          ? Math.max(rawScore, 2.4)
+          ? Math.max(rawScore, isGenuineEnForSpace ? 3.2 : 2.4)
           : preferEnglish
             ? Math.max(rawScore, 1.5)
             : rawScore;
@@ -3878,8 +3893,9 @@ export class JointDecoder {
         if (allowAutoCorrect) {
           const effDist = isTransposition ? 1 : best.distance;
           const editPenalty = isTouchMode ? (isQwertySub ? 2.6 : 3.4) : 4.5;
+          const typoSpaceBonus = spaceBefore || spaceAfter ? 1.8 : 0;
           const score =
-            best.freq - EN_BASELINE - effDist * editPenalty + illegalBonus + capBonus;
+            best.freq - EN_BASELINE - effDist * editPenalty + illegalBonus + capBonus + typoSpaceBonus;
           const fallbackSecondScore =
             suggestions.length > 1
               ? suggestions[1].freq -
@@ -5452,7 +5468,7 @@ export class JointDecoder {
         ) {
           return 0;
         }
-        if (spaceBefore && allStrongEnSpaced && bothStrongEn) {
+        if (spaceBefore && bothStrongEn) {
           return EN_SPACE_SAME_LANG_BONUS;
         }
         return EN_SAME_LANG_BONUS;
@@ -5559,6 +5575,9 @@ export class JointDecoder {
         const prevTok = i > 0 ? tokens[i - 1] : null;
         const nextTok = i + 1 < tokens.length ? tokens[i + 1] : null;
         const nextWordTok = i + 2 < tokens.length ? tokens[i + 2] : null;
+        const spaceAfter = Boolean(
+          i + 1 === lastTokenIndex && nextTok?.kind === 'space' && !nextTok.suppressSpace
+        );
         const gluedToPunct =
           (prevTok?.kind === 'punct' && (GLUE_PUNCT.has(prevTok.raw) || prevTok.raw === '.')) ||
           (nextTok?.kind === 'punct' &&
@@ -5569,6 +5588,7 @@ export class JointDecoder {
           raw: tok.raw,
           lower: tok.raw.toLowerCase(),
           spaceBefore: pendingSpace,
+          ...(spaceAfter ? { spaceAfter: true } : {}),
           ...(pendingSuppressedSpace ? { suppressedSpaceBefore: true } : {}),
           isTrailing: !options.finalizeTrailing && i === lastTokenIndex,
           streamStart: tokStart,

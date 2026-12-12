@@ -1,16 +1,13 @@
 package com.voidinput.android
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -18,7 +15,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Fill
@@ -133,13 +129,14 @@ private data class PlacedInGroup(
 )
 
 /**
- * Pure hexagonal axial-grid layout engine that packs candidates organically like a honeycomb
- * around `(anchorX, anchorY)` with:
+ * Flush-tessellated hexagonal axial-grid layout engine:
+ * - Zero gaps: every hexagon uses uniform `tileRadius == stepRadius == baseRadiusPx`, so adjacent
+ *   tiles share exact flush edges like a real beehive!
+ * - Zero duplicates: deduplicates strictly by display label (and never repeats `centerText`).
  * - Confidence-proportional angular sectors (e.g. ~50/50 for spatial `fa` vs `da`,
- *   ~2/3 Chinese + ~1/3 English when Chinese is confident, or full 360° for single-group homophones)
- * - Unlimited organic multi-layer growth (Rings 1, 2, 3, 4, 5, 6+ bounded only by screen space —
- *   dense sectors grow naturally on their side without forcing a rigid symmetric hexagon!)
- * - Kangxi radical (偏旁部首) spatial clustering so same-radical Chinese homophones sit adjacent!
+ *   ~2/3 Chinese + ~1/3 English when Chinese is confident).
+ * - Unlimited organic multi-layer growth bounded only by available screen space, with contiguous
+ *   cohesion and Kangxi radical (偏旁部首) adjacency clustering!
  */
 object HoneycombLayoutEngine {
     private val SQRT3 = sqrt(3.0).toFloat()
@@ -193,14 +190,6 @@ object HoneycombLayoutEngine {
         return slots
     }
 
-    private fun cellRadiusForRing(ring: Int, baseRadiusPx: Float): Float = when (ring) {
-        0 -> baseRadiusPx * 0.96f
-        1 -> baseRadiusPx * 0.97f
-        2 -> baseRadiusPx * 0.90f
-        3 -> baseRadiusPx * 0.85f
-        else -> baseRadiusPx * 0.82f
-    }
-
     fun buildCells(
         centerText: String,
         candidates: List<ReselectCandidateUi>,
@@ -210,14 +199,27 @@ object HoneycombLayoutEngine {
         viewportHeight: Float,
         baseRadiusPx: Float,
     ): List<HoneycombCell> {
-        val surrounding = candidates
-            .filterNot { it.isCurrent }
-            .take(MAX_SURROUNDING_CELLS)
+        // Belt-and-suspenders deduplication by display label so no duplicate char ever appears
+        val centerLabel = centerText.trim()
+        val seenLabels = HashSet<String>(candidates.size + 1)
+        if (centerLabel.isNotEmpty()) {
+            seenLabels.add(centerLabel)
+        }
+        val surrounding = ArrayList<ReselectCandidateUi>(candidates.size)
+        for (cand in candidates) {
+            if (cand.isCurrent) continue
+            val lbl = cand.text.trim()
+            if (lbl.isEmpty() || !seenLabels.add(lbl)) continue
+            surrounding.add(cand)
+            if (surrounding.size >= MAX_SURROUNDING_CELLS) break
+        }
 
-        val stepRadius = baseRadiusPx * 1.05f
-        val edgePad = baseRadiusPx + 8f
+        // Exact flush tessellation: center-to-center distance == flat-to-flat diameter (baseRadiusPx * sqrt(3))
+        val stepRadius = baseRadiusPx
+        val tileRadius = baseRadiusPx
+        val edgePad = tileRadius + 6f
 
-        // Group candidates by semantic groupId (e.g. "zh:fa", "zh:da", "en"), primary highest-weight group first
+        // Group candidates by semantic groupId (e.g. "zh:fa", "zh:da", "en"), highest-weight group first
         val groupedMap = LinkedHashMap<String, MutableList<ReselectCandidateUi>>()
         for (cand in surrounding) {
             groupedMap.getOrPut(cand.groupId) { ArrayList() }.add(cand)
@@ -232,7 +234,7 @@ object HoneycombLayoutEngine {
             }
             .sortedByDescending { it.third.first }
 
-        // Build proportional angular sectors summing to 2*PI
+        // Partition full 360° into contiguous sectors proportional to group confidence weight
         val sectors = ArrayList<SectorSpec>(orderedGroups.size)
         if (orderedGroups.size == 1) {
             val (gid, label, pair) = orderedGroups[0]
@@ -244,19 +246,19 @@ object HoneycombLayoutEngine {
                     weight = 1f,
                     startAngle = -PI,
                     sweepAngle = 2.0 * PI,
-                    centerAngle = -PI * 0.5, // Upper-biased when single full-circle sector
+                    centerAngle = -PI * 0.5,
                     candidates = pair.second,
                 )
             )
         } else if (orderedGroups.size >= 2) {
-            val minSweep = PI / 3.0 // At least 60 degrees per active sector
+            val minSweep = PI / 3.0 // At least 60° for every active group
             val rawWeights = orderedGroups.map { it.third.first.toDouble() }
             val sumW = rawWeights.sum().coerceAtLeast(1e-6)
             val rawSweeps = rawWeights.map { max(minSweep, (it / sumW) * 2.0 * PI) }
             val sweepSum = rawSweeps.sum()
             val normSweeps = rawSweeps.map { (it / sweepSum) * 2.0 * PI }
 
-            // Orient primary sector (index 0) centered on the LEFT (PI), secondary sectors across the RIGHT (0)
+            // Primary sector centered LEFT (PI), secondary sectors cleanly across RIGHT (0)
             var cursorAngle = PI - normSweeps[0] * 0.5
             for (idx in orderedGroups.indices) {
                 val (gid, label, pair) = orderedGroups[idx]
@@ -278,32 +280,38 @@ object HoneycombLayoutEngine {
             }
         }
 
-        // Gently clamp anchor so center + at least inner Ring 1 (and Ring 2 when compact) stay cleanly inside viewport
+        // Gently clamp anchor so center + inner rings sit cleanly inside viewport
         val desiredInnerMargin = if (surrounding.size <= 18) {
-            minOf(stepRadius * 3.1f + baseRadiusPx, viewportWidth * 0.42f)
+            minOf(stepRadius * 3.0f + tileRadius, viewportWidth * 0.42f)
         } else {
-            minOf(stepRadius * 2.1f + baseRadiusPx, viewportWidth * 0.35f)
+            minOf(stepRadius * 2.1f + tileRadius, viewportWidth * 0.35f)
         }
         val minAnchorX = max(edgePad, desiredInnerMargin)
         val maxAnchorX = (viewportWidth - minAnchorX).coerceAtLeast(minAnchorX)
-        val desiredVertMargin = minOf(stepRadius * 2.1f + baseRadiusPx, viewportHeight * 0.35f)
+        val desiredVertMargin = minOf(stepRadius * 2.1f + tileRadius, viewportHeight * 0.35f)
         val minAnchorY = max(edgePad, desiredVertMargin)
         val maxAnchorY = (viewportHeight - minAnchorY).coerceAtLeast(minAnchorY)
 
         val clampedX = anchorX.coerceIn(minAnchorX, maxAnchorX)
         val clampedY = anchorY.coerceIn(minAnchorY, maxAnchorY)
 
-        // Generate full organic hex lattice and filter strictly by viewport bounds (screen space is the only limit!)
+        // Filter lattice strictly by viewport bounds (screen space is the only limit!)
         val lattice = buildLattice(stepRadius, MAX_LATTICE_RING).filter { slot ->
-            val r = cellRadiusForRing(slot.ring, baseRadiusPx)
             val cx = clampedX + slot.dx
             val cy = clampedY + slot.dy
-            cx - r >= 0f && cx + r <= viewportWidth && cy - r >= 0f && cy + r <= viewportHeight
+            cx - tileRadius >= 0f &&
+                cx + tileRadius <= viewportWidth &&
+                cy - tileRadius >= 0f &&
+                cy + tileRadius <= viewportHeight
         }
 
         val occupied = HashSet<Long>(surrounding.size + 4)
         fun slotKey(q: Int, r: Int): Long = ((q.toLong() + 1000L) shl 16) or (r.toLong() + 1000L)
         occupied.add(slotKey(0, 0))
+
+        // Track all occupied axial coords so new tiles always attach flush to existing tiles (zero floating holes!)
+        val allOccupiedCoords = ArrayList<Pair<Int, Int>>(surrounding.size + 1)
+        allOccupiedCoords.add(Pair(0, 0))
 
         val result = ArrayList<HoneycombCell>(surrounding.size + 1)
         result.add(
@@ -313,7 +321,7 @@ object HoneycombLayoutEngine {
                 ring = 0,
                 centerX = clampedX,
                 centerY = clampedY,
-                radius = cellRadiusForRing(0, baseRadiusPx),
+                radius = tileRadius,
                 isCenter = true,
                 isCurrent = true,
                 kind = "center",
@@ -324,7 +332,7 @@ object HoneycombLayoutEngine {
             )
         )
 
-        // Place each sector's candidates in descending probability order with Kangxi radical magnetism!
+        // Place each sector's candidates in descending probability order with flush cohesion + radical clustering
         for (sector in sectors) {
             val sectorSlots = lattice.filter { slot ->
                 isAngleInSector(slot.angle, sector.startAngle, sector.sweepAngle)
@@ -339,10 +347,22 @@ object HoneycombLayoutEngine {
 
                 for (slot in sectorSlots) {
                     if (slotKey(slot.q, slot.r) in occupied) continue
-                    // Primary cost: inner rings closest to center + slight preference toward sector's visual center
+
+                    // Count flush neighbors already placed (ensures one contiguous, zero-hole mosaic!)
+                    var touchingCount = 0
+                    for (occ in allOccupiedCoords) {
+                        if (hexDistance(slot.q, slot.r, occ.first, occ.second) == 1) {
+                            touchingCount++
+                        }
+                    }
+                    // Never leave a floating disconnected tile when adjacent slots exist
+                    val disconnectedPenalty = if (touchingCount == 0) 12.0f else 0f
+
                     var score = slot.ring * 2.4f +
+                        disconnectedPenalty -
+                        (touchingCount.coerceAtMost(3) * 0.25f) +
                         angularDistance(slot.angle, sector.centerAngle).toFloat() * 0.16f
-                    // Upper bias when single full-circle sector so Ring 1 fills top-first
+
                     if (sectors.size == 1 && slot.dy < 0f) {
                         score -= 0.08f
                     }
@@ -369,11 +389,12 @@ object HoneycombLayoutEngine {
                     }
                 }
 
-                // Organic spill: if this sector hit a screen edge, allow gently spilling near sector boundary
+                // Organic spill for single-group Honeycomb if an edge is reached
                 if (bestSlot == null && sectors.size == 1) {
                     for (slot in lattice) {
                         if (slotKey(slot.q, slot.r) in occupied) continue
-                        val score = slot.ring * 2.4f
+                        val touches = allOccupiedCoords.any { hexDistance(slot.q, slot.r, it.first, it.second) == 1 }
+                        val score = slot.ring * 2.4f + if (touches) 0f else 12.0f
                         if (score < bestScore) {
                             bestScore = score
                             bestSlot = slot
@@ -383,6 +404,7 @@ object HoneycombLayoutEngine {
 
                 val chosen = bestSlot ?: break
                 occupied.add(slotKey(chosen.q, chosen.r))
+                allOccupiedCoords.add(Pair(chosen.q, chosen.r))
                 placedInGroup.add(PlacedInGroup(chosen.q, chosen.r, radId))
 
                 result.add(
@@ -392,7 +414,7 @@ object HoneycombLayoutEngine {
                         ring = chosen.ring,
                         centerX = clampedX + chosen.dx,
                         centerY = clampedY + chosen.dy,
-                        radius = cellRadiusForRing(chosen.ring, baseRadiusPx),
+                        radius = tileRadius,
                         isCenter = false,
                         isCurrent = cand.isCurrent,
                         kind = cand.kind,
@@ -409,15 +431,15 @@ object HoneycombLayoutEngine {
     }
 
     /**
-     * Hit-test pointer `(x, y)` against computed Honeycomb cells.
-     * Returns the closest cell within `1.18 * radius`, or `null` if pointer moved outside the honeycomb.
+     * Hit-test pointer `(x, y)` against flush Honeycomb tiles.
+     * Picks the closest tile whose center is within `radius * 1.05f` (exact hex boundary).
      */
     fun hitTest(x: Float, y: Float, cells: List<HoneycombCell>): HoneycombCell? {
         var best: HoneycombCell? = null
         var bestDist = Float.MAX_VALUE
         for (cell in cells) {
             val d = hypot(x - cell.centerX, y - cell.centerY)
-            if (d <= cell.radius * 1.18f && d < bestDist) {
+            if (d <= cell.radius * 1.05f && d < bestDist) {
                 bestDist = d
                 best = cell
             }
@@ -439,13 +461,10 @@ private fun buildPointyHexPath(cx: Float, cy: Float, radius: Float): Path {
 }
 
 /**
- * Radial Honeycomb Candidate Overlay:
- * - Renders tightly packed pointy-top hexagons clustering organically around the edited character.
- * - Multi-group sectors (e.g. `fa` vs `da`, or Chinese vs English) receive distinct subtle tints
- *   and crisp sector badges so the user immediately sees which side belongs to which key/language.
- * - Supports BOTH:
- *   1. Press-and-hold → drag onto hex → release (live previews on every hex change!)
- *   2. Tap → tap any hex to confirm (tap center or outside to dismiss!)
+ * Seamless Flush-Tessellated Honeycomb Candidate Overlay:
+ * - Uniform pointy-top hexagonal tiles locked edge-to-edge with ZERO gaps and crisp shared hairline borders.
+ * - Calm, restrained per-sector surface tinting when multiple groups are active (e.g. `fa` vs `da`, ZH vs EN).
+ * - Supports BOTH press-hold-drag-release AND tap-to-select!
  */
 @Composable
 fun HoneycombRadialOverlay(
@@ -460,24 +479,19 @@ fun HoneycombRadialOverlay(
     val dark = isSystemInDarkTheme()
     val density = LocalDensity.current
 
-    val centerFill = if (dark) Color(0xCC1E242E) else Color(0xD9FFFFFF)
-    val ring1Fill = if (dark) Color(0xF22B3340) else Color(0xF5FFFFFF)
-    val ring2Fill = if (dark) Color(0xDE222833) else Color(0xE8F3F6FA)
-    val ringOuterFill = if (dark) Color(0xD21C222C) else Color(0xDFEBF0F7)
-
-    // Distinct subtle fills & accents for multi-sector Honeycomb (alternate spatial key / English)
-    val altZhFill = if (dark) Color(0xEB1D3532) else Color(0xF2E7F7F2)
-    val altZhBorder = if (dark) Color(0xAA4ECDC4) else Color(0x99168A7B)
-    val enFill = if (dark) Color(0xEB222D46) else Color(0xF2EBF2FF)
-    val enBorder = if (dark) Color(0xAA6EA8FE) else Color(0x992563EB)
-    val alt2Fill = if (dark) Color(0xEB352B1E) else Color(0xF2FFF5E6)
-    val alt2Border = if (dark) Color(0xAAD8A35D) else Color(0x99C27816)
+    // Clean, calm material palette — crisp hairline grid, subtle sector tones, zero muddy shadows
+    val centerFill = if (dark) Color(0xF51E2A3A) else Color(0xF8E8F1FD)
+    val primaryFill = if (dark) Color(0xF5252A33) else Color(0xFAFFFFFF)
+    val primaryOuterFill = if (dark) Color(0xF220252E) else Color(0xF8F7F9FC)
+    val altZhFill = if (dark) Color(0xF51F302E) else Color(0xFAEEF8F5)
+    val enFill = if (dark) Color(0xF5212B3D) else Color(0xFAEDF3FE)
+    val alt2Fill = if (dark) Color(0xF52F2921) else Color(0xFAFBF5EC)
 
     val hoverFill = if (dark) Color(0xFF2F81F7) else Color(0xFF1A73E8)
-    val borderColor = if (dark) Color(0x668B949E) else Color(0x4457606A)
+    val gridLineColor = if (dark) Color(0x558B949E) else Color(0x3857606A)
     val accentBorder = if (dark) Color(0xFF58A6FF) else Color(0xFF1A73E8)
     val textPrimary = if (dark) Color(0xFFF0F6FC) else Color(0xFF1F2328)
-    val textSecondary = if (dark) Color(0xFFC9D1D9) else Color(0xFF424A53)
+    val textSecondary = if (dark) Color(0xFFD0D7DE) else Color(0xFF32383F)
 
     val currentCells by rememberUpdatedState(cells)
     val currentOnHover by rememberUpdatedState(onHoverCandidate)
@@ -485,14 +499,9 @@ fun HoneycombRadialOverlay(
     val currentOnDragRelease by rememberUpdatedState(onDragReleaseCandidate)
     val currentOnDismiss by rememberUpdatedState(onDismiss)
 
-    // Detect if multiple semantic groups are active so we can tint secondary sectors & show tiny sector pills
-    val distinctGroups = remember(cells) {
-        cells.filterNot { it.isCenter }
-            .groupBy { it.groupId }
-            .values
-            .filter { it.isNotEmpty() }
+    val hasMultipleSectors = remember(cells) {
+        cells.filterNot { it.isCenter }.map { it.groupId }.distinct().size >= 2
     }
-    val hasMultipleSectors = distinctGroups.size >= 2
 
     Box(
         modifier = modifier
@@ -536,7 +545,7 @@ fun HoneycombRadialOverlay(
                 )
             }
     ) {
-        // Draw outer rings first -> inner rings -> center -> hovered cell on top!
+        // Draw normal flush tiles first -> center accent border -> hovered tile on top!
         val drawOrder = remember(cells, hoveredCandidateIndex) {
             cells.sortedWith(
                 compareBy<HoneycombCell> {
@@ -550,18 +559,22 @@ fun HoneycombRadialOverlay(
         }
 
         Canvas(modifier = Modifier.fillMaxSize()) {
+            // Pass 1: Single soft unified silhouette shadow behind the whole cluster (never smears between tiles!)
             for (cell in drawOrder) {
-                val isHovered = !cell.isCenter && cell.candidateIndex == hoveredCandidateIndex
-                val drawRadius = if (isHovered) cell.radius * 1.14f else cell.radius
-                val hexPath = buildPointyHexPath(cell.centerX, cell.centerY, drawRadius)
-
-                // Soft drop shadow hex
-                val shadowPath = buildPointyHexPath(cell.centerX, cell.centerY + 3f, drawRadius)
+                val shadowHex = buildPointyHexPath(cell.centerX, cell.centerY + 4f, cell.radius + 1.5f)
                 drawPath(
-                    path = shadowPath,
-                    color = Color.Black.copy(alpha = if (isHovered) 0.28f else 0.14f),
+                    path = shadowHex,
+                    color = Color.Black.copy(alpha = if (dark) 0.24f else 0.10f),
                     style = Fill,
                 )
+            }
+
+            // Pass 2: Seamless flush hex fills + crisp hairline grid strokes
+            for (cell in drawOrder) {
+                val isHovered = !cell.isCenter && cell.candidateIndex == hoveredCandidateIndex
+                // Slight +0.6px bleed seals anti-aliasing seams between adjacent flush edges!
+                val drawRadius = if (isHovered) cell.radius * 1.07f else cell.radius + 0.6f
+                val hexPath = buildPointyHexPath(cell.centerX, cell.centerY, drawRadius)
 
                 val isEnCell = cell.kind == "en" || cell.kind == "raw"
                 val fill = when {
@@ -570,30 +583,25 @@ fun HoneycombRadialOverlay(
                     hasMultipleSectors && isEnCell -> enFill
                     hasMultipleSectors && cell.groupSlotIndex == 1 -> altZhFill
                     hasMultipleSectors && cell.groupSlotIndex >= 2 -> alt2Fill
-                    cell.ring == 1 -> ring1Fill
-                    cell.ring == 2 -> ring2Fill
-                    else -> ringOuterFill
+                    cell.ring <= 1 -> primaryFill
+                    else -> primaryOuterFill
                 }
                 drawPath(path = hexPath, color = fill, style = Fill)
 
                 val strokeCol = when {
-                    isHovered -> Color.White.copy(alpha = 0.85f)
+                    isHovered -> Color.White.copy(alpha = 0.9f)
                     cell.isCenter -> accentBorder
-                    hasMultipleSectors && isEnCell -> enBorder
-                    hasMultipleSectors && cell.groupSlotIndex == 1 -> altZhBorder
-                    hasMultipleSectors && cell.groupSlotIndex >= 2 -> alt2Border
-                    else -> borderColor
+                    else -> gridLineColor
+                }
+                val strokeW = when {
+                    isHovered -> 2.4f
+                    cell.isCenter -> 2.2f
+                    else -> 1.1f
                 }
                 drawPath(
                     path = hexPath,
                     color = strokeCol,
-                    style = Stroke(
-                        width = when {
-                            isHovered || cell.isCenter -> 2.5f
-                            hasMultipleSectors && (isEnCell || cell.groupSlotIndex > 0) -> 1.8f
-                            else -> 1.2f
-                        }
-                    ),
+                    style = Stroke(width = strokeW),
                 )
             }
         }
@@ -601,19 +609,17 @@ fun HoneycombRadialOverlay(
         // Crisp centered labels for each hexagon
         for (cell in drawOrder) {
             val isHovered = !cell.isCenter && cell.candidateIndex == hoveredCandidateIndex
-            val boxSizePx = (cell.radius * 1.75f).roundToInt()
+            val boxSizePx = (cell.radius * 1.68f).roundToInt()
             val boxSizeDp = with(density) { boxSizePx.toDp() }
             val fontSize = when {
                 cell.label.length >= 5 -> 11.sp
                 cell.label.length >= 3 -> 13.sp
-                cell.ring >= 3 -> 15.sp
-                cell.ring == 2 -> 16.sp
-                else -> 19.sp
+                else -> 18.sp
             }
             val labelColor = when {
                 isHovered -> Color.White
                 cell.isCenter -> accentBorder
-                cell.ring == 1 -> textPrimary
+                cell.ring <= 1 -> textPrimary
                 else -> textSecondary
             }
 
@@ -636,42 +642,6 @@ fun HoneycombRadialOverlay(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-            }
-        }
-
-        // Subtle sector tag pills when Honeycomb displays multiple groups (e.g. `fa` vs `da`, or `zh` vs `EN`)
-        if (hasMultipleSectors) {
-            for (groupCells in distinctGroups) {
-                val first = groupCells.first()
-                val tag = first.groupLabel
-                if (tag.isBlank()) continue
-                val topCell = groupCells.minByOrNull { it.centerY - it.radius } ?: first
-                val isEnGroup = first.kind == "en" || first.kind == "raw"
-                val pillBg = when {
-                    isEnGroup -> enBorder
-                    first.groupSlotIndex == 1 -> altZhBorder
-                    first.groupSlotIndex >= 2 -> alt2Border
-                    else -> accentBorder.copy(alpha = 0.82f)
-                }
-                val tagX = (topCell.centerX - 18f).roundToInt().coerceAtLeast(4)
-                val tagY = (topCell.centerY - topCell.radius - 16f).roundToInt().coerceAtLeast(2)
-
-                Box(
-                    modifier = Modifier
-                        .offset { IntOffset(tagX, tagY) }
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(pillBg)
-                        .padding(horizontal = 5.dp, vertical = 1.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = tag,
-                        color = Color.White,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                    )
-                }
             }
         }
     }

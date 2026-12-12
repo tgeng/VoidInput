@@ -5016,10 +5016,10 @@ export class VoidInputController {
     }
 
     const isStandaloneBilingualHomograph =
-      effectiveSegs.length === 1 &&
+      clause.tokens.length === 1 &&
+      lastTok.kind === 'word' &&
       lastSeg?.lang === 'zh' &&
-      lastTok.raw.toLowerCase() === lastSeg.raw.toLowerCase() &&
-      this.decoder.isExactEnglishWord(lastSeg.raw.toLowerCase());
+      this.decoder.isExactEnglishWord(lastTok.raw.toLowerCase());
     // Space immediately after Chinese is NEVER eaten: commit the Chinese clause cleanly,
     // render a literal visible ' ' right away, and signal the next clause to prefer English!
     // (Only a standalone clause-initial bilingual homograph like "he" / "name" stays in-clause

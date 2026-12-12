@@ -189,7 +189,7 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(confirmed.userLexiconDirty).toBe(true);
   });
 
-  it('targets the exact character tapped in the whisper strip without off-by-one shift across every position', () => {
+  it('targets the character immediately to the right of the cursor (caret sits on the left of the selected char, falling back to left at end-of-clause)', () => {
     const engine = new AndroidVoidInputEngine();
     engine.init(lexicon);
 
@@ -201,10 +201,12 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     engine.onBackspace(); // clear ghost key 'a'
     expect(snap.composingText).toBe('今天天气');
 
-    // Whisper strip passes endOffset = i + 1 (1..4) for each char index i (0..3)
-    expect(engine.openReselect(1, true).reselectCenterText).toBe('今');
+    // Look-Right-First: cursor sits to the LEFT of the selected character!
+    // |今天天气 -> 今, 今|天天气 -> 天, 今天|天气 -> 天, 今天天|气 -> 气, 今天天气| -> 气 (end fallback)
+    expect(engine.openReselect(0, true).reselectCenterText).toBe('今');
+    expect(engine.openReselect(1, true).reselectCenterText).toBe('天');
     expect(engine.openReselect(2, true).reselectCenterText).toBe('天');
-    expect(engine.openReselect(3, true).reselectCenterText).toBe('天');
+    expect(engine.openReselect(3, true).reselectCenterText).toBe('气');
     expect(engine.openReselect(4, true).reselectCenterText).toBe('气');
   });
 
@@ -390,7 +392,7 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     const punctCommit = engine.onPunctuation('.');
     expect(punctCommit.commitText).toBe('我们用 React。');
 
-    const doc = { text: punctCommit.commitText!, caret: 2 }; // Tap between "我们" and "用 React。"
+    const doc = { text: punctCommit.commitText!, caret: 1 }; // Cursor on LEFT of "们": "我|们用 React。"
 
     // Open Honeycomb on committed "们" (uses exact committedHistory with original Xiaohe keys!)
     const opened = engine.openReselectForCommittedText(
@@ -401,6 +403,9 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(opened.committedEdit).toBeUndefined();
     expect(opened.reselectCenterText).toBe('们');
     expect(opened.reselectOptions.length).toBeGreaterThan(2);
+    // Zero duplicate display labels in Honeycomb
+    const openedLabels = opened.reselectOptions.map((o) => o.text);
+    expect(new Set(openedLabels).size).toBe(openedLabels.length);
 
     // Live-preview an alternate candidate, then cancel -> host text restored verbatim!
     const alt = opened.reselectOptions.find((o) => !o.isCurrent && o.text !== '们')!;
@@ -418,8 +423,8 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     applyEdit(doc, canceled.committedEdit);
     expect(doc.text).toBe('我们用 React。');
 
-    // Re-open on committed "React" (index 9, right before "。"), preview + confirm
-    doc.caret = 9;
+    // Re-open on committed "React" (index 4 = left edge of "React", right before "React。"), preview + confirm
+    doc.caret = 4;
     const openedEn = engine.openReselectForCommittedText(
       doc.text.slice(0, doc.caret),
       doc.text.slice(doc.caret)
@@ -444,9 +449,9 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     const engine = new AndroidVoidInputEngine();
     engine.init(lexicon);
 
-    // Never typed in this engine: pre-existing Chinese text
+    // Never typed in this engine: pre-existing Chinese text (Look-Right-First: "昨|天天气真好" -> "天")
     const preText = '昨天天气真好';
-    const openedZh = engine.openReselectForCommittedText(preText.slice(0, 2), preText.slice(2));
+    const openedZh = engine.openReselectForCommittedText(preText.slice(0, 1), preText.slice(1));
     expect(openedZh.reselectActive).toBe(true);
     expect(openedZh.reselectCenterText).toBe('天');
     expect(openedZh.reselectOptions.length).toBeGreaterThan(2);
@@ -457,9 +462,14 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(sel.committedEdit).toBeDefined();
     expect(sel.userLexiconDirty).toBe(true);
 
-    // Pre-existing English typo word -> spell suggestions available on tap!
+    // End-of-clause fallback ("昨天天气真好|" -> "好")
+    const openedEnd = engine.openReselectForCommittedText(preText, '');
+    expect(openedEnd.reselectActive).toBe(true);
+    expect(openedEnd.reselectCenterText).toBe('好');
+
+    // Pre-existing English typo word -> spell suggestions available on tap! ("I like |reavt very much")
     const enText = 'I like reavt very much';
-    const openedEn = engine.openReselectForCommittedText(enText.slice(0, 12), enText.slice(12));
+    const openedEn = engine.openReselectForCommittedText(enText.slice(0, 7), enText.slice(7));
     expect(openedEn.reselectActive).toBe(true);
     expect(
       openedEn.reselectOptions.some((o) => o.replacementText.toLowerCase() === 'react')
@@ -501,7 +511,7 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(afterLetter.ghostKey).toBe('w');
   });
 
-  it('expands Honeycomb with spatial nearby-key syllables (fa + da) weighted ~50/50 for border taps, in both active and committed text', () => {
+  it('expands Honeycomb with spatial nearby-key syllables (fa + da) weighted ~50/50 for border taps, with zero duplicate labels', () => {
     const engine = new AndroidVoidInputEngine();
     engine.init(lexicon);
 
@@ -513,8 +523,10 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     ]);
     engine.onLetter('a', '', [{ key: 'a', logProb: 0 }]);
 
-    const opened = engine.openReselect(1, true);
+    const opened = engine.openReselect(0, true);
     expect(opened.reselectActive).toBe(true);
+    const labels = opened.reselectOptions.map((o) => o.text);
+    expect(new Set(labels).size).toBe(labels.length);
 
     const faOpts = opened.reselectOptions.filter((o) => !o.isCurrent && o.groupId === 'zh:fa');
     const daOpts = opened.reselectOptions.filter((o) => !o.isCurrent && o.groupId === 'zh:da');
@@ -542,13 +554,15 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     engine.onLetter('a', '', [{ key: 'a', logProb: 0 }]);
     const committedSnap = engine.commit();
     const committedChar = committedSnap.commitText!;
-    const reopenedCommitted = engine.openReselectForCommittedText(committedChar, '');
+    const reopenedCommitted = engine.openReselectForCommittedText('', committedChar);
     expect(reopenedCommitted.reselectActive).toBe(true);
+    const committedLabels = reopenedCommitted.reselectOptions.map((o) => o.text);
+    expect(new Set(committedLabels).size).toBe(committedLabels.length);
     expect(reopenedCommitted.reselectOptions.some((o) => o.groupId === 'zh:fa')).toBe(true);
     expect(reopenedCommitted.reselectOptions.some((o) => o.groupId === 'zh:da')).toBe(true);
   });
 
-  it('partitions Chinese and English candidates into confidence-weighted sectors and expands rich homophone syllables beyond 15 chars', () => {
+  it('partitions Chinese and English candidates into confidence-weighted sectors with zero duplicate labels and expands rich homophones beyond 15 chars', () => {
     const engine = new AndroidVoidInputEngine();
     engine.init(lexicon);
 
@@ -556,18 +570,23 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     for (const ch of 'uijp') {
       engine.onLetter(ch);
     }
-    const openedRich = engine.openReselect(1, true);
+    const openedRich = engine.openReselect(0, true); // Look-Right-First: |时间 -> 时
     expect(openedRich.reselectActive).toBe(true);
+    const richLabels = openedRich.reselectOptions.map((o) => o.text);
+    expect(new Set(richLabels).size).toBe(richLabels.length);
     const richZhOpts = openedRich.reselectOptions.filter((o) => !o.isCurrent && o.groupId.startsWith('zh'));
     expect(richZhOpts.length).toBeGreaterThan(15);
 
-    // 2. Real ZH + EN competitor ('daanuicode' -> '答案是错的', '是' also has real English option 'UI'!)
+    // 2. Real ZH + EN competitor ('daanuicode' -> '答案是错的', '是' at index 2 also has real English option 'UI'!)
     engine.commit();
     for (const ch of 'daanuicode') {
       engine.onLetter(ch);
     }
-    const openedMixed = engine.openReselect(3, true); // '是'
+    const openedMixed = engine.openReselect(2, true); // Look-Right-First: 答案|是错的 -> 是
     expect(openedMixed.reselectActive).toBe(true);
+    expect(openedMixed.reselectCenterText).toBe('是');
+    const mixedLabels = openedMixed.reselectOptions.map((o) => o.text);
+    expect(new Set(mixedLabels).size).toBe(mixedLabels.length);
     const zhOpts = openedMixed.reselectOptions.filter((o) => !o.isCurrent && o.groupId.startsWith('zh'));
     const enOpts = openedMixed.reselectOptions.filter((o) => !o.isCurrent && o.groupId === 'en');
     expect(zhOpts.length).toBeGreaterThan(15);
@@ -575,6 +594,43 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(zhOpts[0].groupWeight).toBeGreaterThan(0.5);
     expect(enOpts[0].groupWeight).toBeGreaterThan(0.25);
     expect(enOpts[0].groupWeight).toBeLessThan(0.5);
+  });
+
+  it('treats Space as a strong English signal on Android (flips homographs on Space & switches Chinese+Space cleanly to English)', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon);
+
+    const typeAll = (input: string): string => {
+      engine.reset();
+      let committed = '';
+      let composing = '';
+      for (const ch of input) {
+        const snap = ch === ' ' ? engine.onSpace(committed) : engine.onLetter(ch, committed);
+        if (snap.commitText) committed += snap.commitText;
+        composing = snap.composingText;
+      }
+      return committed + composing;
+    };
+
+    // Single bilingual homograph followed immediately by Space flips straight to English!
+    expect(typeAll('go ')).toBe('go ');
+    expect(typeAll('we ')).toBe('we ');
+    expect(typeAll('do ')).toBe('do ');
+    expect(typeAll('so ')).toBe('so ');
+    expect(typeAll('code ')).toBe('code ');
+    expect(typeAll('time ')).toBe('time ');
+    expect(typeAll('he is')).toBe('he is');
+    expect(typeAll('go live')).toBe('go live');
+    expect(typeAll('name code')).toBe('name code');
+    expect(typeAll('he made me go home')).toBe('he made me go home');
+
+    // Chinese + Space commits Chinese with visible Space and signals English for the next word!
+    expect(typeAll('womfys go')).toBe('我们用 go');
+    expect(typeAll('vege code')).toBe('这个 code');
+    expect(typeAll('vege ui')).toBe('这个 UI');
+    expect(typeAll('bfdi ai')).toBe('本地 AI');
+    // Genuine Chinese after Space still works with Space preserved verbatim!
+    expect(typeAll('womf nihc')).toBe('我们 你好');
   });
 });
 

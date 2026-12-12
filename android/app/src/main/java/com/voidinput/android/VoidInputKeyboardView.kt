@@ -14,7 +14,6 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -33,8 +32,6 @@ import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -368,7 +365,6 @@ fun VoidInputImeRootView(
                         VoidInputKeyboardView(
                             state = state,
                             spatialModel = spatialModel,
-                            honeycombCells = honeycombCells,
                             hapticEnabled = hapticEnabled,
                             callbacks = callbacks,
                             isFloating = true,
@@ -430,6 +426,34 @@ fun VoidInputImeRootView(
                                 )
                             }
 
+                            // Mode toggle (忘 / EN) placed right beside bottom-left grip (below-left of comma)
+                            Text(
+                                text = when (state.mode) {
+                                    ActivationMode.ACTIVE -> "忘"
+                                    ActivationMode.INACTIVE -> "EN"
+                                    ActivationMode.BYPASSED -> "🔒"
+                                },
+                                color = if (state.mode == ActivationMode.ACTIVE) palette.accentBg else palette.keyText,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(
+                                        if (state.mode == ActivationMode.ACTIVE) {
+                                            palette.accentBg.copy(alpha = 0.16f)
+                                        } else {
+                                            palette.chipBg
+                                        }
+                                    )
+                                    .clickable {
+                                        if (hapticEnabled) {
+                                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                        }
+                                        callbacks.onToggleMode()
+                                    }
+                                    .padding(horizontal = 9.dp, vertical = 3.dp),
+                            )
+
                             // Center Drag-to-Move Pill
                             Box(
                                 modifier = Modifier
@@ -487,7 +511,7 @@ fun VoidInputImeRootView(
                                 }
                             }
 
-                            // Quick Reset-Size + Dock buttons
+                            // Quick Reset-Size + Dock + Settings buttons
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -509,7 +533,7 @@ fun VoidInputImeRootView(
                                             }
                                             callbacks.onFloatingLayoutChanged(isSplit, def, true)
                                         }
-                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                        .padding(horizontal = 5.dp, vertical = 2.dp),
                                 )
                                 Text(
                                     text = "⤓",
@@ -524,7 +548,21 @@ fun VoidInputImeRootView(
                                             }
                                             callbacks.onToggleFloatingKeyboard()
                                         }
-                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                                )
+                                Text(
+                                    text = "⚙",
+                                    color = palette.hintText,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            if (hapticEnabled) {
+                                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                            }
+                                            callbacks.onOpenSettings()
+                                        }
+                                        .padding(horizontal = 5.dp, vertical = 2.dp),
                                 )
                             }
 
@@ -591,7 +629,6 @@ fun VoidInputImeRootView(
                     VoidInputKeyboardView(
                         state = state,
                         spatialModel = spatialModel,
-                        honeycombCells = honeycombCells,
                         hapticEnabled = hapticEnabled,
                         callbacks = callbacks,
                         isFloating = false,
@@ -621,7 +658,6 @@ fun VoidInputImeRootView(
 fun VoidInputKeyboardView(
     state: KeyboardUiState,
     spatialModel: SpatialTouchModel,
-    honeycombCells: List<HoneycombCell>,
     hapticEnabled: Boolean,
     callbacks: KeyboardCallbacks,
     isFloating: Boolean = false,
@@ -664,18 +700,13 @@ fun VoidInputKeyboardView(
         }
     }
 
-    fun tickHaptic() {
-        if (hapticEnabled) {
-            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-        }
-    }
-
     // Track active multi-touch pointers inside the unified alpha spatial canvas
     val activePointerKeys = remember { mutableStateMapOf<PointerId, String>() }
     var alphaPadRootPos by remember { mutableStateOf(Offset.Zero) }
     var shiftBoundsRoot by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
     var backspaceBoundsRoot by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
 
+    val navBarBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val columnModifier = if (isFloating) {
         Modifier
             .fillMaxWidth()
@@ -686,9 +717,9 @@ fun VoidInputKeyboardView(
             .windowInsetsPadding(
                 WindowInsets.systemBars
                     .union(WindowInsets.displayCutout)
-                    .only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                    .only(WindowInsetsSides.Horizontal)
             )
-            .padding(horizontal = 4.dp, vertical = 4.dp)
+            .padding(start = 4.dp, end = 4.dp, top = 6.dp)
     }
 
     Surface(
@@ -699,16 +730,6 @@ fun VoidInputKeyboardView(
             modifier = columnModifier,
             verticalArrangement = Arrangement.spacedBy(if (isFloating && floatingHeightScale < 0.82f) 3.dp else 5.dp),
         ) {
-            // Compact whisper strip with press-and-hold character pills to bloom the Honeycomb!
-            WhisperStripWithHoneycombTrigger(
-                state = state,
-                palette = palette,
-                honeycombCells = honeycombCells,
-                onTapHaptic = ::tapHaptic,
-                onTickHaptic = ::tickHaptic,
-                callbacks = callbacks,
-            )
-
             if (state.layer == KeyboardLayer.ALPHA) {
                 // Unified Multi-Touch Spatial Keypad Surface (handles pure (x, y) coords for all 26 keys!)
                 Box(
@@ -983,7 +1004,7 @@ fun VoidInputKeyboardView(
                 }
             }
 
-            // Bottom row: ?123/ABC · 忘/EN · ,/< · Space (cursor swipe!) · ./> · Enter
+            // Bottom row (exact Gboard layout): ?123/ABC · ,/< · Space (cursor swipe!) · ./> · Enter
             val isExtSymbols = state.layer == KeyboardLayer.SYMBOLS_EXT
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -995,26 +1016,10 @@ fun VoidInputKeyboardView(
                     bg = palette.funcKeyBg,
                     fg = palette.keyText,
                     height = keyHeight,
-                    modifier = Modifier.weight(1.25f),
+                    modifier = Modifier.weight(1.35f),
                     onClick = {
                         tapHaptic()
                         callbacks.onToggleLayer()
-                    },
-                )
-
-                FuncKey(
-                    label = when (state.mode) {
-                        ActivationMode.ACTIVE -> "忘"
-                        ActivationMode.INACTIVE -> "EN"
-                        ActivationMode.BYPASSED -> "🔒"
-                    },
-                    bg = if (state.mode == ActivationMode.ACTIVE) palette.accentBg.copy(alpha = 0.2f) else palette.funcKeyBg,
-                    fg = if (state.mode == ActivationMode.ACTIVE) palette.accentBg else palette.keyText,
-                    height = keyHeight,
-                    modifier = Modifier.weight(1.1f),
-                    onClick = {
-                        tapHaptic()
-                        callbacks.onToggleMode()
                     },
                 )
 
@@ -1028,18 +1033,24 @@ fun VoidInputKeyboardView(
                     bg = palette.funcKeyBg,
                     fg = palette.keyText,
                     height = keyHeight,
-                    modifier = Modifier.weight(0.9f),
+                    modifier = Modifier.weight(0.95f),
                     onClick = {
                         tapHaptic()
                         callbacks.onSymbol(if (isExtSymbols) "<" else ",")
                     },
                 )
 
+                val spaceLabel = when {
+                    state.ghostKey.isNotEmpty() -> "忘筌 · ${state.ghostKey}"
+                    state.mode == ActivationMode.ACTIVE -> "忘筌 · 滑动移光标"
+                    state.mode == ActivationMode.BYPASSED -> "🔒 EN"
+                    else -> "Space"
+                }
                 SpaceCursorSliderKey(
-                    label = if (state.mode == ActivationMode.ACTIVE) "忘筌 · 滑动移光标" else "Space",
+                    label = spaceLabel,
                     height = keyHeight,
                     palette = palette,
-                    modifier = Modifier.weight(if (isSplit) 4.0f else 3.4f),
+                    modifier = Modifier.weight(if (isSplit) 4.8f else 4.2f),
                     onTap = {
                         tapHaptic()
                         callbacks.onSpace()
@@ -1060,7 +1071,7 @@ fun VoidInputKeyboardView(
                     bg = palette.funcKeyBg,
                     fg = palette.keyText,
                     height = keyHeight,
-                    modifier = Modifier.weight(0.9f),
+                    modifier = Modifier.weight(0.95f),
                     onClick = {
                         tapHaptic()
                         callbacks.onSymbol(if (isExtSymbols) ">" else ".")
@@ -1080,318 +1091,110 @@ fun VoidInputKeyboardView(
                 )
             }
 
-            Spacer(modifier = Modifier.height(2.dp))
-        }
-    }
-}
-
-/**
- * Ultra-minimal whisper bar:
- * - Idle / Happy Path: just `忘 · 小鹤` badge + optional odd `ghostKey` + `⚙`.
- * - Active clause: shows compact interactive character pills — **press & hold any character**
- *   to bloom the radial Honeycomb right above it and drag-release to pick, OR **quick-tap**
- *   to keep the Honeycomb open for tap-to-select!
- */
-@Composable
-private fun WhisperStripWithHoneycombTrigger(
-    state: KeyboardUiState,
-    palette: KeyboardPalette,
-    honeycombCells: List<HoneycombCell>,
-    onTapHaptic: () -> Unit,
-    onTickHaptic: () -> Unit,
-    callbacks: KeyboardCallbacks,
-) {
-    val scope = rememberCoroutineScope()
-    val density = LocalDensity.current
-    val liftAnchorOffsetPx = with(density) { 86.dp.toPx() }
-    val currentCells by rememberUpdatedState(honeycombCells)
-    val currentCallbacks by rememberUpdatedState(callbacks)
-    val currentReselectActive by rememberUpdatedState(state.reselectActive)
-    val currentOnTapHaptic by rememberUpdatedState(onTapHaptic)
-    val currentOnTickHaptic by rememberUpdatedState(onTickHaptic)
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(38.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(palette.barBg)
-            .padding(horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        if (state.hasActiveClause && state.composingText.isNotEmpty() && state.mode == ActivationMode.ACTIVE) {
-            // Show tail characters as tactile Honeycomb triggers (press-hold-drag OR tap!)
-            // Freeze visibleChars while Honeycomb is open so LazyRow never unmounts the active dragged pill
-            // if live preview temporarily changes composingText length.
-            val fullText = state.composingText
-            val startIdx = (fullText.length - 12).coerceAtLeast(0)
-            val liveVisibleChars = remember(fullText, startIdx) {
-                (startIdx until fullText.length).map { i -> Pair(i + 1, fullText[i].toString()) }
-            }
-            val frozenCharsHolder = remember { object { var list: List<Pair<Int, String>> = emptyList() } }
-            val visibleChars = if (state.reselectActive && frozenCharsHolder.list.isNotEmpty()) {
-                frozenCharsHolder.list
+            if (isFloating) {
+                Spacer(modifier = Modifier.height(2.dp))
             } else {
-                liveVisibleChars.also { frozenCharsHolder.list = it }
-            }
-
-            LazyRow(
-                modifier = Modifier.weight(1f),
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                contentPadding = PaddingValues(end = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                itemsIndexed(visibleChars, key = { _, pair -> pair.first }) { _, (endOffset, ch) ->
-                    if (ch.isBlank()) {
-                        Spacer(modifier = Modifier.width(6.dp))
-                    } else {
-                        var chipRootCenter by remember { mutableStateOf(Offset.Zero) }
+                // Docked bottom footer strip aligned with Android's system IME footer bar:
+                // Left (start = 52.dp, right beside system `⌄` hide-keyboard chevron, below-left of `,`): 忘 / EN toggle!
+                // Right (end = 52.dp, left of system `⌨` switch-IME icon): ⤢ Float toggle + ⚙ Settings!
+                val footerHeight = if (navBarBottomDp > 34.dp) navBarBottomDp else 34.dp
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(footerHeight),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(start = 52.dp, top = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val modeLabel = when (state.mode) {
+                            ActivationMode.ACTIVE -> "忘 / EN"
+                            ActivationMode.INACTIVE -> "EN / 忘"
+                            ActivationMode.BYPASSED -> "🔒 EN"
+                        }
                         Box(
                             modifier = Modifier
-                                .onGloballyPositioned { coords ->
-                                    val b = coords.boundsInRoot()
-                                    chipRootCenter = Offset(b.center.x, b.center.y)
-                                }
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(palette.chipBg)
-                                .pointerInput(endOffset) {
-                                    awaitEachGesture {
-                                        val down = awaitPointerEvent().changes.firstOrNull { it.changedToDownIgnoreConsumed() }
-                                            ?: return@awaitEachGesture
-                                        down.consume()
-
-                                        var openedViaHold = false
-                                        var hasDragged = false
-                                        var lastHover: Int? = null
-                                        val holdJob = scope.launch {
-                                            delay(150)
-                                            openedViaHold = true
-                                            currentOnTapHaptic()
-                                            currentCallbacks.onOpenReselect(
-                                                caretOffset = endOffset,
-                                                anchorX = chipRootCenter.x,
-                                                anchorY = (chipRootCenter.y - liftAnchorOffsetPx).coerceAtLeast(120f),
-                                            )
-                                        }
-
-                                        try {
-                                            while (true) {
-                                                val ev = awaitPointerEvent()
-                                                val chg = ev.changes.firstOrNull { it.id == down.id } ?: break
-                                                val rootPos = Offset(
-                                                    chipRootCenter.x - size.width / 2f + chg.position.x,
-                                                    chipRootCenter.y - size.height / 2f + chg.position.y,
-                                                )
-
-                                                if (chg.changedToUpIgnoreConsumed()) {
-                                                    holdJob.cancel()
-                                                    chg.consume()
-                                                    if (openedViaHold) {
-                                                        if (!hasDragged && lastHover == null) {
-                                                            // Held & released without moving -> keep Honeycomb open for tap-to-select!
-                                                            currentCallbacks.onPreviewCandidate(null)
-                                                        } else {
-                                                            val hitAtUp = HoneycombLayoutEngine.hitTest(
-                                                                rootPos.x,
-                                                                rootPos.y,
-                                                                currentCells,
-                                                            )
-                                                            val releaseCandidate = when {
-                                                                hitAtUp?.isCenter == true -> null
-                                                                hitAtUp != null -> hitAtUp.candidateIndex
-                                                                else -> lastHover
-                                                            }
-                                                            if (releaseCandidate != null) {
-                                                                currentOnTapHaptic()
-                                                                currentCallbacks.onSelectCandidate(releaseCandidate)
-                                                            } else if (hitAtUp?.isCenter == true) {
-                                                                currentCallbacks.onCancelPreview()
-                                                            } else {
-                                                                currentCallbacks.onPreviewCandidate(null)
-                                                            }
-                                                        }
-                                                    } else {
-                                                        // Quick tap -> open Honeycomb in Tap-to-Select mode (uses on-screen cursor if available!)
-                                                        currentOnTapHaptic()
-                                                        currentCallbacks.onOpenReselect(
-                                                            caretOffset = endOffset,
-                                                            anchorX = null,
-                                                            anchorY = null,
-                                                        )
-                                                    }
-                                                    break
-                                                }
-
-                                                if (!chg.pressed) {
-                                                    holdJob.cancel()
-                                                    if (openedViaHold) {
-                                                        currentCallbacks.onCancelPreview()
-                                                    }
-                                                    break
-                                                }
-
-                                                // If finger drags upward/outward > 18px, trigger hold-drag Honeycomb immediately!
-                                                val dragDist = (chg.position - down.position).getDistance()
-                                                if (dragDist > 18f) {
-                                                    hasDragged = true
-                                                }
-                                                if (!openedViaHold && dragDist > 18f) {
-                                                    holdJob.cancel()
-                                                    openedViaHold = true
-                                                    currentOnTapHaptic()
-                                                    currentCallbacks.onOpenReselect(
-                                                        caretOffset = endOffset,
-                                                        anchorX = chipRootCenter.x,
-                                                        anchorY = (chipRootCenter.y - liftAnchorOffsetPx).coerceAtLeast(120f),
-                                                    )
-                                                }
-
-                                                if (openedViaHold && hasDragged && currentReselectActive && currentCells.isNotEmpty()) {
-                                                    val hit = HoneycombLayoutEngine.hitTest(
-                                                        rootPos.x,
-                                                        rootPos.y,
-                                                        currentCells,
-                                                    )
-                                                    val nextHover = hit?.takeUnless { it.isCenter }?.candidateIndex
-                                                    if (nextHover != lastHover) {
-                                                        lastHover = nextHover
-                                                        currentOnTickHaptic()
-                                                        currentCallbacks.onPreviewCandidate(nextHover)
-                                                    }
-                                                }
-                                                chg.consume()
-                                            }
-                                        } finally {
-                                            holdJob.cancel()
-                                        }
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (state.mode == ActivationMode.ACTIVE) {
+                                        palette.accentBg.copy(alpha = 0.16f)
+                                    } else {
+                                        palette.chipBg
                                     }
+                                )
+                                .clickable(enabled = state.mode != ActivationMode.BYPASSED) {
+                                    tapHaptic()
+                                    callbacks.onToggleMode()
                                 }
-                                .padding(horizontal = 7.dp, vertical = 3.dp),
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = ch,
-                                color = palette.keyText,
-                                fontSize = 15.sp,
+                                text = modeLabel,
+                                color = if (state.mode == ActivationMode.ACTIVE) palette.accentBg else palette.hintText,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+
+                        if (state.openjevConnected && state.mode == ActivationMode.ACTIVE) {
+                            Text(
+                                text = "AI",
+                                color = Color(0xFF2EA043),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(end = 52.dp, top = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.chipBg)
+                                .clickable {
+                                    tapHaptic()
+                                    callbacks.onToggleFloatingKeyboard()
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "⤢",
+                                color = palette.hintText,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.chipBg)
+                                .clickable {
+                                    tapHaptic()
+                                    callbacks.onOpenSettings()
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "⚙",
+                                color = palette.hintText,
+                                fontSize = 12.sp,
                             )
                         }
                     }
                 }
-            }
-
-            if (state.ghostKey.isNotEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(palette.accentBg.copy(alpha = 0.16f))
-                        .padding(horizontal = 6.dp, vertical = 1.dp),
-                ) {
-                    Text(
-                        text = state.ghostKey,
-                        color = palette.accentBg,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.width(6.dp))
-
-            Text(
-                text = if (state.reselectActive) "✕" else "蜂巢",
-                color = if (state.hasUncertain || state.reselectActive) palette.accentBg else palette.hintText,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(palette.chipBg)
-                    .clickable {
-                        onTapHaptic()
-                        if (state.reselectActive) {
-                            callbacks.onCancelPreview()
-                        } else {
-                            callbacks.onOpenReselect(caretOffset = null, anchorX = null, anchorY = null)
-                        }
-                    }
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-            )
-        } else {
-            // Minimal whisper status (zero candidate clutter on Happy Path!)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                val badge = when (state.mode) {
-                    ActivationMode.ACTIVE -> if (state.engineReady) "忘 · ${state.schemeShortName}" else "忘 · 加载中"
-                    ActivationMode.INACTIVE -> "EN 直出"
-                    ActivationMode.BYPASSED -> "🔒 EN 安全旁路"
-                }
-                Text(
-                    text = badge,
-                    color = if (state.mode == ActivationMode.ACTIVE) palette.accentBg else palette.hintText,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-
-                if (state.ghostKey.isNotEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(palette.accentBg.copy(alpha = 0.16f))
-                            .padding(horizontal = 6.dp, vertical = 1.dp),
-                    ) {
-                        Text(
-                            text = state.ghostKey,
-                            color = palette.accentBg,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                }
-
-                if (state.openjevConnected) {
-                    Text(
-                        text = "AI",
-                        color = Color(0xFF2EA043),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    text = if (state.floatingKeyboard) "⤓ 停靠" else "⤢ 浮动",
-                    color = if (state.floatingKeyboard) palette.accentBg else palette.hintText,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(palette.chipBg)
-                        .clickable {
-                            onTapHaptic()
-                            callbacks.onToggleFloatingKeyboard()
-                        }
-                        .padding(horizontal = 7.dp, vertical = 3.dp),
-                )
-
-                Text(
-                    text = "⚙",
-                    color = palette.hintText,
-                    fontSize = 15.sp,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable {
-                            onTapHaptic()
-                            callbacks.onOpenSettings()
-                        }
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                )
             }
         }
     }
