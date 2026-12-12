@@ -58,6 +58,8 @@ import type {
 import { CaretIndicator, getRangeClientRect } from './caret-indicator';
 import {
   EditorAdapter,
+  collectAncestorShadowRoots,
+  getDeepActiveElement,
   isBareModifierKey,
   isBlockElement,
   isContentEditableElement,
@@ -702,7 +704,12 @@ function isDropdownExpanded(el: HTMLElement): boolean {
   if (el.getAttribute('aria-expanded') === 'true') return true;
   const role = el.getAttribute('role');
   if (role === 'combobox' && el.getAttribute('aria-controls')) {
-    const controlled = el.ownerDocument?.getElementById(el.getAttribute('aria-controls')!);
+    const ctrlId = el.getAttribute('aria-controls')!;
+    const root = el.getRootNode?.() as (Document | ShadowRoot) | undefined;
+    const controlled =
+      (root && typeof (root as Document).getElementById === 'function'
+        ? (root as Document).getElementById(ctrlId)
+        : null) ?? el.ownerDocument?.getElementById(ctrlId);
     if (controlled && controlled.getClientRects().length > 0) return true;
   }
   return false;
@@ -893,6 +900,8 @@ export class VoidInputController {
   private readonly debugEvents: string[] = [];
   private mounted = false;
   private listenersAttached = false;
+  private readonly attachedShadowRoots = new Set<ShadowRoot>();
+  private readonly seenFocusInEvents = new WeakSet<Event>();
 
   private readonly gdocsFetch?: typeof fetch;
   private gdocsIframeEl: HTMLIFrameElement | null = null;
@@ -1052,7 +1061,8 @@ export class VoidInputController {
 
     await this.stateManager.init(this.settings.defaultActive);
     if (!this.mounted) return;
-    this.refreshWebpageContextNow(this.doc.activeElement);
+    const initialActive = getDeepActiveElement(this.doc);
+    this.refreshWebpageContextNow(initialActive);
 
     // Attach DOM listeners in capture phase so we intercept cleanly before host frameworks
     this.doc.addEventListener('focusin', this.onFocusIn, true);
@@ -1076,8 +1086,12 @@ export class VoidInputController {
     }
     this.listenersAttached = true;
 
-    if (this.editorAdapter.isEditableElement(this.doc.activeElement) && !this.isGoogleDocsBlocked(this.doc.activeElement)) {
-      this.handleElementFocused(this.doc.activeElement);
+    if (initialActive && !this.isEventInsideVoidInputUi(initialActive)) {
+      this.attachShadowRootListeners(initialActive);
+    }
+
+    if (this.editorAdapter.isEditableElement(initialActive) && !this.isGoogleDocsBlocked(initialActive)) {
+      this.handleElementFocused(initialActive);
     }
 
     this.initGoogleDocsBridgeIfNeeded();
@@ -1114,8 +1128,15 @@ export class VoidInputController {
       chrome.storage.onChanged.removeListener(this.onStorageChanged);
     }
 
+    for (const sr of this.attachedShadowRoots) {
+      sr.removeEventListener('focusin', this.onFocusIn as EventListener, true);
+      sr.removeEventListener('focusout', this.onFocusOut as EventListener, true);
+    }
+    this.attachedShadowRoots.clear();
+
     this.caretIndicator.destroy();
     this.reselectBar.destroy();
+    this.editorAdapter.cleanupHighlightStyles();
   }
 
   private readonly onGdocsIframeLoad = (): void => {
@@ -1213,11 +1234,12 @@ export class VoidInputController {
     iframeDoc.addEventListener('keydown', this.onKeyDown, true);
     iframeDoc.addEventListener('keyup', this.onKeyUp, true);
 
+    const iframeActive = getDeepActiveElement(iframeDoc);
     if (
       target &&
-      (iframeDoc.activeElement === target ||
-        (iframeDoc.activeElement && target.contains(iframeDoc.activeElement)) ||
-        this.doc.activeElement === iframe)
+      (iframeActive === target ||
+        (iframeActive && target.contains(iframeActive)) ||
+        getDeepActiveElement(this.doc) === iframe)
     ) {
       this.handleElementFocused(target);
     }
@@ -1276,7 +1298,7 @@ export class VoidInputController {
   }
 
   refreshContextNow(): void {
-    this.refreshWebpageContextNow(this.activeElement ?? this.doc.activeElement);
+    this.refreshWebpageContextNow(this.activeElement ?? getDeepActiveElement(this.doc));
   }
 
   private touchMode = false;
@@ -1293,7 +1315,7 @@ export class VoidInputController {
     });
     this.decoder.setHotwords(this.hotwords);
     if (this.mounted) {
-      this.refreshWebpageContextNow(this.activeElement ?? this.doc.activeElement);
+      this.refreshWebpageContextNow(this.activeElement ?? getDeepActiveElement(this.doc));
     }
   }
 
@@ -2634,11 +2656,61 @@ export class VoidInputController {
     return false;
   }
 
+  private pruneDisconnectedShadowRoots(): void {
+    for (const sr of this.attachedShadowRoots) {
+      if (!sr.host?.isConnected) {
+        sr.removeEventListener('focusin', this.onFocusIn as EventListener, true);
+        sr.removeEventListener('focusout', this.onFocusOut as EventListener, true);
+        this.attachedShadowRoots.delete(sr);
+      }
+    }
+  }
+
+  private attachShadowRootListeners(node: Node): void {
+    this.pruneDisconnectedShadowRoots();
+    for (const sr of collectAncestorShadowRoots(node)) {
+      if (this.attachedShadowRoots.has(sr)) {
+        continue;
+      }
+      this.attachedShadowRoots.add(sr);
+      sr.addEventListener('focusin', this.onFocusIn as EventListener, true);
+      sr.addEventListener('focusout', this.onFocusOut as EventListener, true);
+    }
+  }
+
+  private attachShadowRootListenersForEvent(e: Event, path?: EventTarget[]): void {
+    const effectivePath =
+      path ?? (typeof e.composedPath === 'function' ? e.composedPath() : undefined);
+    if (this.isEventInsideVoidInputUi(e.target, effectivePath)) {
+      return;
+    }
+    this.pruneDisconnectedShadowRoots();
+    if (effectivePath) {
+      for (const item of effectivePath) {
+        if (item && typeof item === 'object' && 'nodeType' in item) {
+          const node = item as Node;
+          if (node.nodeType === 11 && 'host' in node) {
+            const sr = node as ShadowRoot;
+            if (!this.attachedShadowRoots.has(sr)) {
+              this.attachedShadowRoots.add(sr);
+              sr.addEventListener('focusin', this.onFocusIn as EventListener, true);
+              sr.addEventListener('focusout', this.onFocusOut as EventListener, true);
+            }
+          }
+        }
+      }
+    }
+    if (e.target && typeof e.target === 'object' && 'nodeType' in e.target) {
+      this.attachShadowRootListeners(e.target as Node);
+    }
+  }
+
   private handleElementFocused(el: HTMLElement): void {
     if (this.isGoogleDocsBlocked(el)) {
       return;
     }
     const host = this.editorAdapter.getHostElement(el);
+    this.attachShadowRootListeners(host);
     const role = host.getAttribute('role');
     this.lastFocusedAt = Date.now();
     this.lastEditorMeta = {
@@ -2663,6 +2735,12 @@ export class VoidInputController {
   }
 
   private readonly onFocusIn = (e: FocusEvent): void => {
+    if (this.seenFocusInEvents.has(e)) {
+      return;
+    }
+    this.seenFocusInEvents.add(e);
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : undefined;
+    this.attachShadowRootListenersForEvent(e, path);
     const target = this.resolveEditableTargetFromEvent(e);
     if (target) {
       this.handleElementFocused(target);
@@ -2695,14 +2773,46 @@ export class VoidInputController {
       return;
     }
     const related = e.relatedTarget as Node | null;
-    if (
-      related &&
-      this.activeElement &&
-      (related === this.activeElement ||
+    if (related && this.activeElement) {
+      if (
+        related === this.activeElement ||
         this.activeElement.contains(related) ||
-        this.isEventInsideVoidInputUi(related))
-    ) {
-      return;
+        this.isEventInsideVoidInputUi(related)
+      ) {
+        return;
+      }
+      // When focus moves within a shadow-hosted editor, document-level FocusEvent
+      // retargets relatedTarget to the enclosing shadow host.
+      const relatedEl = related.nodeType === 1 ? (related as Element) : null;
+      if (
+        relatedEl?.shadowRoot &&
+        collectAncestorShadowRoots(this.activeElement).some((sr) => sr.host === relatedEl)
+      ) {
+        const deepActive = getDeepActiveElement(this.doc);
+        if (
+          deepActive &&
+          (deepActive === this.activeElement || this.activeElement.contains(deepActive))
+        ) {
+          return;
+        }
+        const expectedActive = this.activeElement;
+        if (typeof queueMicrotask === 'function') {
+          queueMicrotask(() => {
+            if (!this.mounted || this.activeElement !== expectedActive) return;
+            const settled = getDeepActiveElement(this.doc);
+            if (
+              settled &&
+              (settled === expectedActive ||
+                expectedActive.contains(settled) ||
+                this.isEventInsideVoidInputUi(settled))
+            ) {
+              return;
+            }
+            this.clearActiveFocusSession();
+          });
+          return;
+        }
+      }
     }
     this.clearActiveFocusSession();
   };
@@ -3657,7 +3767,10 @@ export class VoidInputController {
             predecodedSpanPriors: undefined,
           };
 
-      if (decision.trackInClause) {
+      if (
+        decision.trackInClause &&
+        (posNow || (this.activeClause && this.isCaretAtActiveClauseEnd(target)))
+      ) {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation?.();
@@ -3685,6 +3798,12 @@ export class VoidInputController {
 
     // 8. Alphabetic keystrokes -> 0ms Layer 1 direct stream!
     if (isLetterKey(e.key)) {
+      if (
+        !this.editorAdapter.getTextAndCaret(target) &&
+        !this.editorAdapter.getSelectionInfo(target)
+      ) {
+        return;
+      }
       if (this.previewSession) {
         this.confirmPreviewSession();
       }

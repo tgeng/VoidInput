@@ -1,6 +1,7 @@
 import { DEFAULT_SETTINGS } from '../shared/constants';
 import { getSiteState, loadSettings, setSiteState } from '../shared/storage';
 import type { ActivationMode, AppScopeKey, ToggleHotkey } from '../shared/types';
+import { getDeepActiveElement } from './editor-adapter';
 
 export type ScopeLocation = Pick<
   Location,
@@ -143,6 +144,24 @@ export function computeAppScopeKey(
   return origin;
 }
 
+function closestAcrossShadow(el: Element, selector: string): Element | null {
+  let cur: Element | null = el;
+  const visited = new Set<Element>();
+  while (cur && !visited.has(cur)) {
+    visited.add(cur);
+    const matched = cur.closest?.(selector) ?? null;
+    if (matched) {
+      return matched;
+    }
+    const root = cur.getRootNode?.();
+    if (!root || root.nodeType !== 11) {
+      break;
+    }
+    cur = (root as ShadowRoot).host ?? null;
+  }
+  return null;
+}
+
 /**
  * Layer 3 temporary field-level security / non-text / terminal bypass check.
  * Note: `<input type="search">` intentionally stays ACTIVE.
@@ -152,8 +171,8 @@ export function isBypassedField(el: Element | null): boolean {
     return false;
   }
 
-  // Explicit opt-out on element or ancestor
-  const ignored = el.closest?.('[data-voidinput-ignore]');
+  // Explicit opt-out on element or ancestor (including across ShadowRoot hosts)
+  const ignored = closestAcrossShadow(el, '[data-voidinput-ignore]');
   if (ignored && ignored.getAttribute('data-voidinput-ignore') !== 'false') {
     return true;
   }
@@ -177,7 +196,8 @@ export function isBypassedField(el: Element | null): boolean {
   if (
     el.classList?.contains('xterm') ||
     el.classList?.contains('xterm-helper-textarea') ||
-    el.closest?.(
+    closestAcrossShadow(
+      el,
       '.xterm, .xterm-screen, .xterm-viewport, [data-terminal="true"], [role="terminal"]'
     )
   ) {
@@ -361,7 +381,7 @@ export class AppStateManager {
    */
   getEffectiveMode(
     activeElement: Element | null = typeof document !== 'undefined'
-      ? document.activeElement
+      ? getDeepActiveElement(document)
       : null
   ): ActivationMode {
     if (!this._active) {

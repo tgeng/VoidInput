@@ -343,16 +343,359 @@ function findMisplacedInsertionOffset(
   return bestIdx;
 }
 
-function getSelectionInHost(
-  host: HTMLElement,
-  sel: Selection | null
-): { anchorNode: Node; anchorOffset: number } | null {
-  if (!sel || sel.rangeCount === 0) return null;
-  const range = sel.getRangeAt(0);
-  if (range.startContainer !== host && !host.contains(range.startContainer)) {
+function isShadowRootNode(node: Node | null | undefined): node is ShadowRoot {
+  if (!node || node.nodeType !== 11) {
+    return false;
+  }
+  const sr = node as ShadowRoot;
+  return Boolean(sr.host && typeof sr.host === 'object');
+}
+
+function isNodeInHost(host: HTMLElement, node: Node | null | undefined): boolean {
+  return Boolean(node && (node === host || host.contains(node)));
+}
+
+function getDocumentSelection(doc: Document | null | undefined): Selection | null {
+  return doc?.getSelection?.() ?? doc?.defaultView?.getSelection?.() ?? null;
+}
+
+export function getDeepActiveElement(doc: Document | null | undefined): Element | null {
+  let active: Element | null = doc?.activeElement ?? null;
+  if (!active?.shadowRoot) {
+    return active;
+  }
+  const visited = new Set<Element>();
+  while (active && !visited.has(active)) {
+    visited.add(active);
+    const shadowActive: Element | null = active.shadowRoot?.activeElement ?? null;
+    if (!shadowActive || shadowActive === active) {
+      break;
+    }
+    active = shadowActive;
+  }
+  return active;
+}
+
+export function collectAncestorShadowRoots(node: Node | null | undefined): ShadowRoot[] {
+  if (!node) {
+    return [];
+  }
+  const firstRoot = node.getRootNode?.();
+  if (!isShadowRootNode(firstRoot)) {
+    return [];
+  }
+  const roots: ShadowRoot[] = [firstRoot];
+  const visited = new Set<Node>([node, firstRoot]);
+  let cur: Node | null | undefined = firstRoot.host;
+  while (cur && !visited.has(cur)) {
+    visited.add(cur);
+    const root = cur.getRootNode?.();
+    if (!isShadowRootNode(root) || visited.has(root)) {
+      break;
+    }
+    visited.add(root);
+    roots.push(root);
+    cur = root.host;
+  }
+  return roots;
+}
+
+export function getSelectionForNode(node: Node | null | undefined): Selection | null {
+  if (!node) {
     return null;
   }
-  return { anchorNode: range.startContainer, anchorOffset: range.startOffset };
+  const doc = node.nodeType === 9 ? (node as Document) : node.ownerDocument;
+  const root = node.getRootNode?.();
+  if (isShadowRootNode(root)) {
+    const srWithSel = root as ShadowRoot & { getSelection?: () => Selection | null };
+    if (typeof srWithSel.getSelection === 'function') {
+      try {
+        const srSel = srWithSel.getSelection();
+        if (srSel) {
+          return srSel;
+        }
+      } catch {
+        // Fall back to document Selection below
+      }
+    }
+  }
+  return getDocumentSelection(doc);
+}
+
+type SelectionWithComposed = Selection & {
+  getComposedRanges?: (...args: unknown[]) => StaticRange[];
+  direction?: string;
+};
+
+function callGetComposedRanges(
+  sel: SelectionWithComposed,
+  shadowRoots: ShadowRoot[]
+): StaticRange[] | undefined {
+  if (typeof sel.getComposedRanges !== 'function') {
+    return undefined;
+  }
+  try {
+    return sel.getComposedRanges({ shadowRoots });
+  } catch {
+    if (shadowRoots.length > 0) {
+      try {
+        return sel.getComposedRanges(...shadowRoots);
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+}
+
+export interface HostSelectionRange {
+  sel: Selection;
+  range: Range;
+  isCollapsed: boolean;
+  focusNode: Node | null;
+  focusOffset: number;
+  anchorNode: Node | null;
+  anchorOffset: number;
+}
+
+export function getSelectionRangeForHost(
+  host: HTMLElement,
+  opts?: { requireEndInHost?: boolean }
+): HostSelectionRange | null {
+  const doc = host.ownerDocument;
+  if (!doc) {
+    return null;
+  }
+  const requireEnd = Boolean(opts?.requireEndInHost);
+
+  const primarySel = getSelectionForNode(host);
+  if (primarySel && primarySel.rangeCount > 0) {
+    const range = primarySel.getRangeAt(0);
+    const startInHost = isNodeInHost(host, range.startContainer);
+    const endInHost = !requireEnd || isNodeInHost(host, range.endContainer);
+    if (startInHost && endInHost) {
+      const isCollapsed =
+        typeof primarySel.isCollapsed === 'boolean'
+          ? primarySel.isCollapsed && range.collapsed
+          : range.collapsed;
+      const focusInHost = isNodeInHost(host, primarySel.focusNode);
+      const anchorInHost = isNodeInHost(host, primarySel.anchorNode);
+      return {
+        sel: primarySel,
+        range,
+        isCollapsed,
+        focusNode: focusInHost ? primarySel.focusNode : range.endContainer,
+        focusOffset: focusInHost ? primarySel.focusOffset : range.endOffset,
+        anchorNode: anchorInHost ? primarySel.anchorNode : range.startContainer,
+        anchorOffset: anchorInHost ? primarySel.anchorOffset : range.startOffset,
+      };
+    }
+  }
+
+  const docSel = getDocumentSelection(doc) as SelectionWithComposed | null;
+  if (docSel) {
+    const shadowRoots = collectAncestorShadowRoots(host);
+    if (shadowRoots.length > 0) {
+      const composed = callGetComposedRanges(docSel, shadowRoots);
+      if (composed && composed.length > 0) {
+        const sr = composed[0];
+        const startInHost = isNodeInHost(host, sr.startContainer);
+        const endInHost = !requireEnd || isNodeInHost(host, sr.endContainer);
+        if (startInHost && endInHost) {
+          try {
+            const liveRange = doc.createRange();
+            liveRange.setStart(sr.startContainer, sr.startOffset);
+            liveRange.setEnd(sr.endContainer, sr.endOffset);
+            const isCollapsed = liveRange.collapsed;
+            const isBackward = docSel.direction === 'backward';
+            const anchorInHost = isNodeInHost(host, docSel.anchorNode);
+            const focusInHost = isNodeInHost(host, docSel.focusNode);
+            const anchorNode = anchorInHost
+              ? docSel.anchorNode
+              : isBackward
+                ? liveRange.endContainer
+                : liveRange.startContainer;
+            const anchorOffset = anchorInHost
+              ? docSel.anchorOffset
+              : isBackward
+                ? liveRange.endOffset
+                : liveRange.startOffset;
+            const focusNode = focusInHost
+              ? docSel.focusNode
+              : isBackward
+                ? liveRange.startContainer
+                : liveRange.endContainer;
+            const focusOffset = focusInHost
+              ? docSel.focusOffset
+              : isBackward
+                ? liveRange.startOffset
+                : liveRange.endOffset;
+            return {
+              sel: docSel,
+              range: liveRange,
+              isCollapsed,
+              focusNode,
+              focusOffset,
+              anchorNode,
+              anchorOffset,
+            };
+          } catch {
+            return null;
+          }
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function rangesHaveSameBounds(a: Range, b: Range): boolean {
+  return (
+    a.startContainer === b.startContainer &&
+    a.startOffset === b.startOffset &&
+    a.endContainer === b.endContainer &&
+    a.endOffset === b.endOffset
+  );
+}
+
+function selectionAppliedToHost(
+  sel: Selection,
+  host: HTMLElement,
+  shadowRoots: ShadowRoot[],
+  allowRetargetedAncestor = false
+): boolean {
+  if (sel.rangeCount === 0) {
+    return false;
+  }
+  const cur = sel.getRangeAt(0);
+  if (isNodeInHost(host, cur.startContainer) && isNodeInHost(host, cur.endContainer)) {
+    return true;
+  }
+  const selWithComposed = sel as SelectionWithComposed;
+  if (shadowRoots.length > 0 && typeof selWithComposed.getComposedRanges === 'function') {
+    const composed = callGetComposedRanges(selWithComposed, shadowRoots);
+    if (
+      composed &&
+      composed.length > 0 &&
+      isNodeInHost(host, composed[0].startContainer) &&
+      isNodeInHost(host, composed[0].endContainer)
+    ) {
+      return true;
+    }
+  }
+  if (allowRetargetedAncestor && shadowRoots.length > 0) {
+    return shadowRoots.some(
+      (sr) => cur.startContainer === sr.host || sr.host.contains(cur.startContainer)
+    );
+  }
+  return false;
+}
+
+export function applyRangeToSelection(host: HTMLElement, range: Range): boolean {
+  const doc = host.ownerDocument;
+  if (!doc) {
+    return false;
+  }
+  const root = host.getRootNode?.();
+  const docSel = getDocumentSelection(doc);
+  if (!isShadowRootNode(root)) {
+    if (!docSel) {
+      return false;
+    }
+    try {
+      docSel.removeAllRanges();
+      docSel.addRange(range);
+      if (docSel.rangeCount > 0) {
+        const cur = docSel.getRangeAt(0);
+        if (isNodeInHost(host, cur.startContainer) && isNodeInHost(host, cur.endContainer)) {
+          return true;
+        }
+      }
+    } catch {
+      // Fall back to setBaseAndExtent below
+    }
+    if (typeof docSel.setBaseAndExtent === 'function') {
+      try {
+        docSel.setBaseAndExtent(
+          range.startContainer,
+          range.startOffset,
+          range.endContainer,
+          range.endOffset
+        );
+        return docSel.rangeCount > 0;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  const primarySel = getSelectionForNode(host);
+  const shadowRoots = collectAncestorShadowRoots(host);
+  const candidates: Selection[] = [];
+  if (primarySel) {
+    candidates.push(primarySel);
+  }
+  if (docSel && docSel !== primarySel) {
+    candidates.push(docSel);
+  }
+
+  for (let i = 0; i < candidates.length; i++) {
+    const sel = candidates[i];
+    const isLastCandidate = i === candidates.length - 1;
+    const canTryBaseAndExtent = typeof sel.setBaseAndExtent === 'function';
+    try {
+      sel.removeAllRanges();
+      sel.addRange(range);
+      if (
+        selectionAppliedToHost(
+          sel,
+          host,
+          shadowRoots,
+          isLastCandidate && sel === docSel && !canTryBaseAndExtent
+        )
+      ) {
+        return true;
+      }
+    } catch {
+      // Fall back to setBaseAndExtent or next Selection object
+    }
+    if (canTryBaseAndExtent) {
+      try {
+        sel.setBaseAndExtent(
+          range.startContainer,
+          range.startOffset,
+          range.endContainer,
+          range.endOffset
+        );
+        if (
+          selectionAppliedToHost(
+            sel,
+            host,
+            shadowRoots,
+            isLastCandidate && sel === docSel
+          )
+        ) {
+          return true;
+        }
+      } catch {
+        // Try next Selection candidate
+      }
+    }
+  }
+  return false;
+}
+
+function getSelectionInHost(
+  host: HTMLElement
+): { anchorNode: Node; anchorOffset: number } | null {
+  const selInfo = getSelectionRangeForHost(host);
+  if (!selInfo) return null;
+  return {
+    anchorNode: selInfo.range.startContainer,
+    anchorOffset: selInfo.range.startOffset,
+  };
 }
 
 function selectionRangeMatchesAsyncSnapshot(
@@ -390,6 +733,12 @@ function runWithInputProbe<T>(
       this.inputFired = false;
     },
   };
+  const isEventFromHost = (ev: Event): boolean => {
+    if (typeof ev.composedPath === 'function') {
+      return ev.composedPath().includes(host);
+    }
+    return true;
+  };
   const onBeforeInputCapture = (ev: Event): void => {
     probe.beforeInputFired = true;
     if (ev.defaultPrevented) {
@@ -401,25 +750,44 @@ function runWithInputProbe<T>(
       probe.beforeInputPrevented = true;
     }
   };
+  const onAncestorBeforeInputBubble = (ev: Event): void => {
+    if (!isEventFromHost(ev)) return;
+    if (ev.defaultPrevented) {
+      probe.beforeInputPrevented = true;
+    }
+  };
   const onInput = (): void => {
     probe.inputFired = true;
   };
+  const onAncestorInput = (ev: Event): void => {
+    if (!isEventFromHost(ev)) return;
+    probe.inputFired = true;
+  };
+  const shadowRoots = collectAncestorShadowRoots(host);
   const bubbleTarget: EventTarget = doc.defaultView ?? doc;
   host.addEventListener('beforeinput', onBeforeInputCapture, true);
   host.addEventListener('beforeinput', onBeforeInputBubble, false);
-  bubbleTarget.addEventListener('beforeinput', onBeforeInputBubble, false);
   host.addEventListener('input', onInput, true);
   host.addEventListener('input', onInput, false);
-  bubbleTarget.addEventListener('input', onInput, false);
+  bubbleTarget.addEventListener('beforeinput', onAncestorBeforeInputBubble, false);
+  bubbleTarget.addEventListener('input', onAncestorInput, false);
+  for (const sr of shadowRoots) {
+    sr.addEventListener('beforeinput', onAncestorBeforeInputBubble, false);
+    sr.addEventListener('input', onAncestorInput, false);
+  }
   try {
     return fn(probe);
   } finally {
     host.removeEventListener('beforeinput', onBeforeInputCapture, true);
     host.removeEventListener('beforeinput', onBeforeInputBubble, false);
-    bubbleTarget.removeEventListener('beforeinput', onBeforeInputBubble, false);
     host.removeEventListener('input', onInput, true);
     host.removeEventListener('input', onInput, false);
-    bubbleTarget.removeEventListener('input', onInput, false);
+    bubbleTarget.removeEventListener('beforeinput', onAncestorBeforeInputBubble, false);
+    bubbleTarget.removeEventListener('input', onAncestorInput, false);
+    for (const sr of shadowRoots) {
+      sr.removeEventListener('beforeinput', onAncestorBeforeInputBubble, false);
+      sr.removeEventListener('input', onAncestorInput, false);
+    }
   }
 }
 
@@ -457,6 +825,7 @@ function dispatchCancelableBeforeInput(
     ...(isPureDelete ? {} : { data: replacement }),
     bubbles: true,
     cancelable: true,
+    composed: true,
     ...(targetRanges ? { targetRanges } : {}),
   };
   let biEvent: InputEvent;
@@ -571,10 +940,9 @@ function runBeforeInputAndExecCommandSteps(
 
 function resolveTargetBlockAnchor(
   host: HTMLElement,
-  sel: Selection | null,
   targetBlock: HTMLElement
 ): { localAnchor: Node | null; localOffset: number } {
-  const selPos = getSelectionInHost(host, sel);
+  const selPos = getSelectionInHost(host);
   if (!selPos) {
     return { localAnchor: null, localOffset: 0 };
   }
@@ -631,7 +999,6 @@ function resolveHostChildTargetBlock(
 
 function resolveBlockContext(
   host: HTMLElement,
-  sel: Selection | null,
   targetBlock?: HTMLElement | null
 ): ResolvedBlockAnchor {
   if (
@@ -639,10 +1006,10 @@ function resolveBlockContext(
     targetBlock.isConnected &&
     (targetBlock === host || host.contains(targetBlock))
   ) {
-    const { localAnchor, localOffset } = resolveTargetBlockAnchor(host, sel, targetBlock);
+    const { localAnchor, localOffset } = resolveTargetBlockAnchor(host, targetBlock);
     return { block: targetBlock, localAnchor, localOffset };
   }
-  const selPos = getSelectionInHost(host, sel);
+  const selPos = getSelectionInHost(host);
   return resolveBlockAndAnchor(host, selPos?.anchorNode ?? null, selPos?.anchorOffset);
 }
 
@@ -929,8 +1296,7 @@ export function resolveContentEditableDomRange(
   }
 
   const host = getContentEditableHost(el) ?? el;
-  const sel = doc.getSelection?.() ?? doc.defaultView?.getSelection?.() ?? null;
-  const { block, localAnchor, localOffset } = resolveBlockContext(host, sel, targetBlock);
+  const { block, localAnchor, localOffset } = resolveBlockContext(host, targetBlock);
 
   const { units } = collectContentUnitsWithCaret(
     block,
@@ -978,6 +1344,7 @@ function dispatchSafeInputEvent(
         new InputEventCtor('input', {
           bubbles: true,
           cancelable: false,
+          composed: true,
           inputType,
           ...(inputType === 'deleteContentBackward' ? {} : { data }),
         })
@@ -987,21 +1354,49 @@ function dispatchSafeInputEvent(
       // Fallback to generic Event below
     }
   }
-  target.dispatchEvent(new Event('input', { bubbles: true }));
+  target.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
 }
 
-function ensureHighlightStyleInjected(doc: Document): void {
-  if (doc.getElementById(HIGHLIGHT_STYLE_ID)) {
-    return;
-  }
-  const styleEl = doc.createElement('style');
-  styleEl.id = HIGHLIGHT_STYLE_ID;
-  styleEl.textContent = `::highlight(${UNCERTAIN_HIGHLIGHT_NAME}) {
+const HIGHLIGHT_STYLE_CSS = `::highlight(${UNCERTAIN_HIGHLIGHT_NAME}) {
   text-decoration: underline dotted rgba(99, 102, 241, 0.8);
   text-underline-offset: 3px;
   background-color: rgba(99, 102, 241, 0.08);
 }`;
-  (doc.head ?? doc.documentElement)?.appendChild(styleEl);
+const injectedHighlightShadowRoots = new WeakSet<ShadowRoot>();
+
+function ensureHighlightStyleInjected(
+  doc: Document,
+  target?: Node,
+  trackedStyles?: Set<HTMLStyleElement>
+): void {
+  if (trackedStyles) {
+    for (const tracked of trackedStyles) {
+      if (!tracked.isConnected) {
+        trackedStyles.delete(tracked);
+      }
+    }
+  }
+  if (!doc.getElementById(HIGHLIGHT_STYLE_ID)) {
+    const styleEl = doc.createElement('style');
+    styleEl.id = HIGHLIGHT_STYLE_ID;
+    styleEl.textContent = HIGHLIGHT_STYLE_CSS;
+    (doc.head ?? doc.documentElement)?.appendChild(styleEl);
+    trackedStyles?.add(styleEl);
+  }
+  const root = target?.getRootNode?.();
+  if (isShadowRootNode(root)) {
+    const existing = root.getElementById?.(HIGHLIGHT_STYLE_ID) ?? null;
+    if (existing) {
+      injectedHighlightShadowRoots.add(root);
+    } else if (!injectedHighlightShadowRoots.has(root)) {
+      const shadowStyleEl = doc.createElement('style');
+      shadowStyleEl.id = HIGHLIGHT_STYLE_ID;
+      shadowStyleEl.textContent = HIGHLIGHT_STYLE_CSS;
+      root.appendChild(shadowStyleEl);
+      injectedHighlightShadowRoots.add(root);
+      trackedStyles?.add(shadowStyleEl);
+    }
+  }
 }
 
 function normalizeNbsp(text: string): string {
@@ -1079,27 +1474,24 @@ export class EditorAdapter {
     if (isInputOrTextarea(el) || !isContentEditableElement(el)) {
       return null;
     }
-    const doc = el.ownerDocument;
     const host = getContentEditableHost(el) ?? el;
-    const sel = doc?.getSelection?.() ?? doc?.defaultView?.getSelection?.() ?? null;
-    if (sel && sel.rangeCount > 0) {
-      const range = sel.getRangeAt(0);
-      if (range.startContainer === host || host.contains(range.startContainer)) {
-        const pending = EditorAdapter.getPendingAsyncFlush(host);
-        if (
-          pending?.selectionCleared &&
-          selectionRangeMatchesAsyncSnapshot(range, pending.asyncSelectionRange)
-        ) {
-          return pending.block.isConnected ? pending.block : host;
-        }
-        const useFocus =
-          !sel.isCollapsed &&
-          sel.focusNode &&
-          (sel.focusNode === host || host.contains(sel.focusNode));
-        const anchorNode = useFocus ? sel.focusNode! : range.startContainer;
-        const anchorOffset = useFocus ? sel.focusOffset : range.startOffset;
-        return getActiveBlockContainer(host, anchorNode, anchorOffset);
+    const selInfo = getSelectionRangeForHost(host);
+    if (selInfo) {
+      const { range, isCollapsed, focusNode, focusOffset } = selInfo;
+      const pending = EditorAdapter.getPendingAsyncFlush(host);
+      if (
+        pending?.selectionCleared &&
+        selectionRangeMatchesAsyncSnapshot(range, pending.asyncSelectionRange)
+      ) {
+        return pending.block.isConnected ? pending.block : host;
       }
+      const useFocus =
+        !isCollapsed &&
+        focusNode &&
+        (focusNode === host || host.contains(focusNode));
+      const anchorNode = useFocus ? focusNode! : range.startContainer;
+      const anchorOffset = useFocus ? focusOffset : range.startOffset;
+      return getActiveBlockContainer(host, anchorNode, anchorOffset);
     }
     return getActiveBlockContainer(host, el, 0);
   }
@@ -1127,20 +1519,12 @@ export class EditorAdapter {
       };
     }
 
-    const doc = el.ownerDocument;
     const host = getContentEditableHost(el) ?? el;
-    const sel = doc?.getSelection?.() ?? doc?.defaultView?.getSelection?.() ?? null;
-    if (!sel || sel.rangeCount === 0) {
+    const selInfo = getSelectionRangeForHost(host, { requireEndInHost: true });
+    if (!selInfo) {
       return null;
     }
-    const range = sel.getRangeAt(0);
-    const startInHost =
-      range.startContainer === host || host.contains(range.startContainer);
-    const endInHost =
-      range.endContainer === host || host.contains(range.endContainer);
-    if (!startInHost || !endInHost) {
-      return null;
-    }
+    const { range } = selInfo;
 
     const pending = EditorAdapter.getPendingAsyncFlush(host);
     if (
@@ -1260,9 +1644,7 @@ export class EditorAdapter {
       (targetBlock === host || host.contains(targetBlock))
         ? targetBlock
         : EditorAdapter.getActiveBlock(el) ?? host;
-    const doc = el.ownerDocument;
-    const sel = doc?.getSelection?.() ?? doc?.defaultView?.getSelection?.() ?? null;
-    const { localAnchor, localOffset } = resolveTargetBlockAnchor(host, sel, block);
+    const { localAnchor, localOffset } = resolveTargetBlockAnchor(host, block);
     const collected = collectContentUnitsWithCaret(
       block,
       localAnchor,
@@ -1291,31 +1673,30 @@ export class EditorAdapter {
 
     const doc = el.ownerDocument;
     const host = getContentEditableHost(el) ?? el;
-    const sel = doc?.getSelection?.() ?? doc?.defaultView?.getSelection?.() ?? null;
+    const selInfo = getSelectionRangeForHost(host);
 
-    if (sel && sel.rangeCount > 0) {
-      const range = sel.getRangeAt(0);
-      if (range.startContainer === host || host.contains(range.startContainer)) {
-        const useFocus =
-          !sel.isCollapsed &&
-          sel.focusNode &&
-          (sel.focusNode === host || host.contains(sel.focusNode));
-        const anchorNode = useFocus ? sel.focusNode! : range.startContainer;
-        const anchorOffset = useFocus ? sel.focusOffset : range.startOffset;
-        const resolved = resolveBlockAndAnchor(host, anchorNode, anchorOffset);
-        const collected = collectContentUnitsWithCaret(
-          resolved.block,
-          resolved.localAnchor,
-          resolved.localOffset,
-          false,
-          host
-        );
-        return { text: collected.text, caretOffset: collected.caretOffset };
-      }
+    if (selInfo) {
+      const { range, isCollapsed, focusNode, focusOffset } = selInfo;
+      const useFocus =
+        !isCollapsed &&
+        focusNode &&
+        (focusNode === host || host.contains(focusNode));
+      const anchorNode = useFocus ? focusNode! : range.startContainer;
+      const anchorOffset = useFocus ? focusOffset : range.startOffset;
+      const resolved = resolveBlockAndAnchor(host, anchorNode, anchorOffset);
+      const collected = collectContentUnitsWithCaret(
+        resolved.block,
+        resolved.localAnchor,
+        resolved.localOffset,
+        false,
+        host
+      );
+      return { text: collected.text, caretOffset: collected.caretOffset };
     }
 
-    if (doc?.activeElement === host || host.contains(doc?.activeElement ?? null)) {
-      const resolved = resolveBlockAndAnchor(host, doc?.activeElement ?? host, 0);
+    const deepActive = getDeepActiveElement(doc);
+    if (deepActive === host || host.contains(deepActive)) {
+      const resolved = resolveBlockAndAnchor(host, deepActive ?? host, 0);
       const collected = collectContentUnitsWithCaret(
         resolved.block,
         null,
@@ -1445,19 +1826,21 @@ export class EditorAdapter {
     }
 
     const host = selInfo.host;
-    const sel = doc.getSelection?.() ?? doc.defaultView?.getSelection?.() ?? null;
-    if (!sel) return false;
+    const hasSelApi = Boolean(getSelectionForNode(host) ?? getDocumentSelection(doc));
+    if (!hasSelApi) return false;
 
     const scheduledGen = bumpHostEditGen(host);
-    if (doc.activeElement !== host && !host.contains(doc.activeElement)) {
+    const deepActiveInit = getDeepActiveElement(doc);
+    if (deepActiveInit !== host && !host.contains(deepActiveInit)) {
       host.focus?.({ preventScroll: true });
     }
 
     const range = selInfo.domRange;
-    if (sel.rangeCount === 0 || sel.getRangeAt(0) !== range) {
-      sel.removeAllRanges();
-      sel.addRange(range);
-      doc.dispatchEvent(new Event('selectionchange'));
+    const curSelInfo = getSelectionRangeForHost(host, { requireEndInHost: true });
+    if (!curSelInfo || !rangesHaveSameBounds(curSelInfo.range, range)) {
+      if (applyRangeToSelection(host, range)) {
+        doc.dispatchEvent(new Event('selectionchange'));
+      }
     }
 
     const startBlock = selInfo.block;
@@ -1494,13 +1877,13 @@ export class EditorAdapter {
       ) {
         postBlock = host.children[startBlockIndex] as HTMLElement;
       } else {
-        postBlock = resolveBlockContext(host, sel).block;
+        postBlock = resolveBlockContext(host).block;
       }
       if (
         postBlock === host &&
         collectContentUnitsWithCaret(host, null, 0, false, host).text === ''
       ) {
-        const childResolved = resolveBlockContext(host, sel).block;
+        const childResolved = resolveBlockContext(host).block;
         if (childResolved && childResolved !== host && host.contains(childResolved)) {
           postBlock = childResolved;
         }
@@ -1568,9 +1951,9 @@ export class EditorAdapter {
       const caretRange = doc.createRange();
       caretRange.setStart(caretPos.node, caretPos.offset);
       caretRange.collapse(true);
-      sel.removeAllRanges();
-      sel.addRange(caretRange);
-      doc.dispatchEvent(new Event('selectionchange'));
+      if (applyRangeToSelection(host, caretRange)) {
+        doc.dispatchEvent(new Event('selectionchange'));
+      }
     };
 
     if (!applied && synchronousMismatch) {
@@ -1803,7 +2186,8 @@ export class EditorAdapter {
 
       const verifyAfterMultiBlockFlush = (): boolean => {
         if (hostEditGen.get(host) !== scheduledGen) return true;
-        if (doc.activeElement !== host && !host.contains(doc.activeElement)) return true;
+        const deepActiveNow = getDeepActiveElement(doc);
+        if (deepActiveNow !== host && !host.contains(deepActiveNow)) return true;
         const curHostText = normalizeNbsp(host.textContent ?? '');
         if (curHostText === beforeHostText && startBlock.isConnected && endBlock.isConnected) {
           return false;
@@ -1924,7 +2308,7 @@ export class EditorAdapter {
       }
 
       const scheduledInputGen = bumpHostEditGen(el);
-      if (doc.activeElement !== el) {
+      if (getDeepActiveElement(doc) !== el) {
         el.focus?.({ preventScroll: true });
       }
 
@@ -2015,7 +2399,7 @@ export class EditorAdapter {
         queueMicrotask(() => {
           if (
             hostEditGen.get(el) === scheduledInputGen &&
-            doc.activeElement === el &&
+            getDeepActiveElement(doc) === el &&
             el.value === expectedValue &&
             (el.selectionStart !== targetCaret || el.selectionEnd !== targetCaret)
           ) {
@@ -2035,8 +2419,7 @@ export class EditorAdapter {
     }
 
     const host = getContentEditableHost(el) ?? el;
-    const sel = doc.getSelection?.() ?? doc.defaultView?.getSelection?.() ?? null;
-    const preQueueSelPos = getSelectionInHost(host, sel);
+    const preQueueSelPos = getSelectionInHost(host);
     const preQueueResolvedBlock = preQueueSelPos
       ? resolveBlockAndAnchor(host, preQueueSelPos.anchorNode, preQueueSelPos.anchorOffset).block
       : null;
@@ -2175,11 +2558,19 @@ export class EditorAdapter {
 
     const scheduledGen = bumpHostEditGen(host);
 
-    if (doc.activeElement !== host && !host.contains(doc.activeElement)) {
+    const deepActiveInit = getDeepActiveElement(doc);
+    if (deepActiveInit !== host && !host.contains(deepActiveInit)) {
       host.focus?.({ preventScroll: true });
     }
 
-    const selPos = getSelectionInHost(host, sel);
+    const hasSelApi = Boolean(getSelectionForNode(host) ?? getDocumentSelection(doc));
+    const curSelInfo = getSelectionRangeForHost(host);
+    const selPos = curSelInfo
+      ? {
+          anchorNode: curSelInfo.range.startContainer,
+          anchorOffset: curSelInfo.range.startOffset,
+        }
+      : null;
     const selResolvedBlock = selPos
       ? resolveBlockAndAnchor(host, selPos.anchorNode, selPos.anchorOffset).block
       : null;
@@ -2191,7 +2582,7 @@ export class EditorAdapter {
       start,
       end
     );
-    const { block, localAnchor, localOffset } = resolveBlockContext(host, sel, effectiveTargetBlock);
+    const { block, localAnchor, localOffset } = resolveBlockContext(host, effectiveTargetBlock);
 
     const hasExplicitDifferentTargetBlock =
       targetBlock !== undefined &&
@@ -2216,8 +2607,8 @@ export class EditorAdapter {
           ).caretOffset
         : 0;
     const savedOutsideRange =
-      hasExplicitDifferentTargetBlock && sel && sel.rangeCount > 0
-        ? sel.getRangeAt(0).cloneRange()
+      hasExplicitDifferentTargetBlock && curSelInfo
+        ? curSelInfo.range.cloneRange()
         : null;
     const savedOutsideStartNode = savedOutsideRange?.startContainer ?? null;
     const targetBlockIndex =
@@ -2272,21 +2663,22 @@ export class EditorAdapter {
     );
 
     if (diffStart === diffEnd && diffReplacement.length === 0) {
-      if (sel && selInsideTargetBlock) {
+      if (hasSelApi && selInsideTargetBlock) {
         const curCaret = beforeCollected.caretOffset;
+        const liveSel = getSelectionRangeForHost(host);
         if (
-          sel.rangeCount === 0 ||
+          !liveSel ||
           localAnchor === null ||
-          !sel.isCollapsed ||
+          !liveSel.isCollapsed ||
           curCaret !== targetCaret
         ) {
           const caretPos = resolveOffsetPosition(units, block, targetCaret, false);
           const caretRange = doc.createRange();
           caretRange.setStart(caretPos.node, caretPos.offset);
           caretRange.collapse(true);
-          sel.removeAllRanges();
-          sel.addRange(caretRange);
-          doc.dispatchEvent(new Event('selectionchange'));
+          if (applyRangeToSelection(host, caretRange)) {
+            doc.dispatchEvent(new Event('selectionchange'));
+          }
         }
       }
       return true;
@@ -2307,17 +2699,16 @@ export class EditorAdapter {
     // Avoid unnecessary selection churn when selection is already collapsed at exact insertion offset
     const alreadyCollapsedAtInsert =
       diffStart === diffEnd &&
-      sel !== null &&
-      sel.rangeCount > 0 &&
-      sel.isCollapsed &&
+      curSelInfo !== null &&
+      curSelInfo.isCollapsed &&
       selInsideTargetBlock &&
       localAnchor !== null &&
       beforeCollected.caretOffset === diffStart;
 
-    if (sel && !alreadyCollapsedAtInsert) {
-      sel.removeAllRanges();
-      sel.addRange(range);
-      doc.dispatchEvent(new Event('selectionchange'));
+    if (hasSelApi && !alreadyCollapsedAtInsert) {
+      if (applyRangeToSelection(host, range)) {
+        doc.dispatchEvent(new Event('selectionchange'));
+      }
     }
 
     const isPureDelete = diffReplacement === '' && diffStart < diffEnd;
@@ -2361,9 +2752,9 @@ export class EditorAdapter {
       if (block.isConnected) {
         postBlock = block;
         ({ localAnchor: postLocalAnchor, localOffset: postLocalOffset } =
-          resolveTargetBlockAnchor(host, sel, postBlock));
+          resolveTargetBlockAnchor(host, postBlock));
       } else {
-        const postResolved = resolveBlockContext(host, sel);
+        const postResolved = resolveBlockContext(host);
         postBlock = postResolved.block;
         postLocalAnchor = postResolved.localAnchor;
         postLocalOffset = postResolved.localOffset;
@@ -2383,7 +2774,7 @@ export class EditorAdapter {
         afterText === '' &&
         afterText !== expectedText
       ) {
-        const curResolved = resolveBlockContext(host, sel);
+        const curResolved = resolveBlockContext(host);
         if (
           curResolved.block &&
           curResolved.block !== host &&
@@ -2429,9 +2820,9 @@ export class EditorAdapter {
     let liveBlock: HTMLElement = dispatchOutcome.liveBlock;
 
     const restoreCaretOnBlock = (targetEl: HTMLElement, forceWhenNotApplied = true): void => {
-      if (!sel) return;
+      if (!hasSelApi) return;
       const { localAnchor: targetLocalAnchor, localOffset: targetLocalOffset } =
-        resolveTargetBlockAnchor(host, sel, targetEl);
+        resolveTargetBlockAnchor(host, targetEl);
       const inTarget = targetLocalAnchor !== null;
       const curCollected = collectContentUnitsWithCaret(
         targetEl,
@@ -2448,7 +2839,13 @@ export class EditorAdapter {
         }
       }
       const actualCaret = inTarget ? curCollected.caretOffset : -1;
-      if ((forceWhenNotApplied && !applied) || !sel.isCollapsed || actualCaret !== targetCaret) {
+      const liveSel = getSelectionRangeForHost(host);
+      if (
+        (forceWhenNotApplied && !applied) ||
+        !liveSel ||
+        !liveSel.isCollapsed ||
+        actualCaret !== targetCaret
+      ) {
         const caretPos = resolveOffsetPosition(
           updatedUnits,
           targetEl,
@@ -2458,16 +2855,16 @@ export class EditorAdapter {
         const caretRange = doc.createRange();
         caretRange.setStart(caretPos.node, caretPos.offset);
         caretRange.collapse(true);
-        sel.removeAllRanges();
-        sel.addRange(caretRange);
-        doc.dispatchEvent(new Event('selectionchange'));
+        if (applyRangeToSelection(host, caretRange)) {
+          doc.dispatchEvent(new Event('selectionchange'));
+        }
       }
     };
 
     let outsideRestored = false;
     const restoreSavedOutside = (): void => {
       outsideRestored = true;
-      if (!sel) return;
+      if (!hasSelApi) return;
       if (
         savedOutsideRange &&
         savedOutsideRange.startContainer.isConnected &&
@@ -2476,9 +2873,9 @@ export class EditorAdapter {
         (savedOutsideRange.startContainer === host ||
           host.contains(savedOutsideRange.startContainer))
       ) {
-        sel.removeAllRanges();
-        sel.addRange(savedOutsideRange);
-        doc.dispatchEvent(new Event('selectionchange'));
+        if (applyRangeToSelection(host, savedOutsideRange)) {
+          doc.dispatchEvent(new Event('selectionchange'));
+        }
         return;
       }
       if (savedOutsideBlockIndex >= 0 && savedOutsideBlockIndex < host.children.length) {
@@ -2494,17 +2891,17 @@ export class EditorAdapter {
           const r = doc.createRange();
           r.setStart(pos.node, pos.offset);
           r.collapse(true);
-          sel.removeAllRanges();
-          sel.addRange(r);
-          doc.dispatchEvent(new Event('selectionchange'));
+          if (applyRangeToSelection(host, r)) {
+            doc.dispatchEvent(new Event('selectionchange'));
+          }
         }
       }
     };
 
     if (!applied && synchronousMismatch) {
-      if (savedOutsideRange && sel) {
+      if (savedOutsideRange && hasSelApi) {
         restoreSavedOutside();
-      } else if (sel && selInsideTargetBlock) {
+      } else if (hasSelApi && selInsideTargetBlock) {
         restoreCaretOnBlock(liveBlock);
       }
       return false;
@@ -2575,9 +2972,9 @@ export class EditorAdapter {
       }
     };
 
-    if (savedOutsideRange && sel && !asyncFrameworkPending) {
+    if (savedOutsideRange && hasSelApi && !asyncFrameworkPending) {
       restoreSavedOutside();
-    } else if (sel && !asyncFrameworkPending) {
+    } else if (hasSelApi && !asyncFrameworkPending) {
       // Verify actual caret position inside liveBlock so caret never jumps back to a previous word,
       // EXCEPT synchronously when an async editor framework (Lexical/Slate) intercepted beforeinput
       // and has not flushed its DOM update yet (touching Selection against stale DOM pulls caret back).
@@ -2588,7 +2985,7 @@ export class EditorAdapter {
     // the caret is at `targetCaret` (or restore selection in an external block after commit).
     const isOutOfBandEdit = targetCaret !== diffStart + diffReplacement.length;
     if (
-      sel &&
+      hasSelApi &&
       (savedOutsideRange
         ? asyncFrameworkPending
         : selInsideTargetBlock && (isOutOfBandEdit || asyncFrameworkPending)) &&
@@ -2622,10 +3019,11 @@ export class EditorAdapter {
           return;
         }
         if (hostEditGen.get(host) === scheduledGen) {
+          const deepActiveNow = getDeepActiveElement(doc);
           if (
             savedOutsideRange &&
             !outsideRestored &&
-            (doc.activeElement === host || host.contains(doc.activeElement))
+            (deepActiveNow === host || host.contains(deepActiveNow))
           ) {
             restoreSavedOutside();
           }
@@ -2658,13 +3056,14 @@ export class EditorAdapter {
 
       const verifyCaretAfterFlush = (): boolean => {
         if (hostEditGen.get(host) !== scheduledGen) return true;
-        if (doc.activeElement !== host && !host.contains(doc.activeElement)) return true;
+        const deepActiveNow = getDeepActiveElement(doc);
+        if (deepActiveNow !== host && !host.contains(deepActiveNow)) return true;
         let microBlock = liveBlock;
         let microLocalAnchor: Node | null;
         let microLocalOffset = 0;
         if (liveBlock.isConnected) {
           ({ localAnchor: microLocalAnchor, localOffset: microLocalOffset } =
-            resolveTargetBlockAnchor(host, sel, liveBlock));
+            resolveTargetBlockAnchor(host, liveBlock));
         } else {
           const fallbackBlock =
             hasExplicitDifferentTargetBlock &&
@@ -2677,9 +3076,9 @@ export class EditorAdapter {
           if (fallbackBlock) {
             microBlock = fallbackBlock;
             ({ localAnchor: microLocalAnchor, localOffset: microLocalOffset } =
-              resolveTargetBlockAnchor(host, sel, fallbackBlock));
+              resolveTargetBlockAnchor(host, fallbackBlock));
           } else {
-            const microResolved = resolveBlockContext(host, sel);
+            const microResolved = resolveBlockContext(host);
             microBlock = microResolved.block;
             microLocalAnchor = microResolved.localAnchor;
             microLocalOffset = microResolved.localOffset;
@@ -2703,7 +3102,7 @@ export class EditorAdapter {
           liveBlock.isConnected &&
           microText !== expectedText
         ) {
-          const curResolved = resolveBlockContext(host, sel).block;
+          const curResolved = resolveBlockContext(host).block;
           if (
             curResolved &&
             curResolved !== liveBlock &&
@@ -2711,7 +3110,7 @@ export class EditorAdapter {
             (liveBlock === host || liveBlock.contains(curResolved)) &&
             EditorAdapter.getBlockText(host, liveBlock) === ''
           ) {
-            const resolvedAnchor = resolveTargetBlockAnchor(host, sel, curResolved);
+            const resolvedAnchor = resolveTargetBlockAnchor(host, curResolved);
             const resolvedCollected = collectContentUnitsWithCaret(
               curResolved,
               resolvedAnchor.localAnchor,
@@ -2871,7 +3270,8 @@ export class EditorAdapter {
   static updateUncertainHighlights(
     el: HTMLElement,
     ranges: TextRange[],
-    targetBlock?: HTMLElement | null
+    targetBlock?: HTMLElement | null,
+    trackedStyles?: Set<HTMLStyleElement>
   ): void {
     const cssAny = (typeof CSS !== 'undefined' ? CSS : undefined) as
       | { highlights?: HighlightRegistryLike }
@@ -2902,11 +3302,10 @@ export class EditorAdapter {
       return;
     }
 
-    ensureHighlightStyleInjected(doc);
-
     const host = getContentEditableHost(el) ?? el;
-    const sel = doc.getSelection?.() ?? doc.defaultView?.getSelection?.() ?? null;
-    const { block, localAnchor, localOffset } = resolveBlockContext(host, sel, targetBlock);
+    ensureHighlightStyleInjected(doc, host, trackedStyles);
+
+    const { block, localAnchor, localOffset } = resolveBlockContext(host, targetBlock);
 
     const { units } = collectContentUnitsWithCaret(
       block,
@@ -3036,11 +3435,33 @@ export class EditorAdapter {
     );
   }
 
+  private readonly trackedHighlightStyles = new Set<HTMLStyleElement>();
+
   updateUncertainHighlights(
     el: HTMLElement,
     ranges: TextRange[],
     targetBlock?: HTMLElement | null
   ): void {
-    EditorAdapter.updateUncertainHighlights(el, ranges, targetBlock);
+    EditorAdapter.updateUncertainHighlights(
+      el,
+      ranges,
+      targetBlock,
+      this.trackedHighlightStyles
+    );
+  }
+
+  cleanupHighlightStyles(): void {
+    const cssAny = (typeof CSS !== 'undefined' ? CSS : undefined) as
+      | { highlights?: HighlightRegistryLike }
+      | undefined;
+    cssAny?.highlights?.delete(UNCERTAIN_HIGHLIGHT_NAME);
+    for (const styleEl of this.trackedHighlightStyles) {
+      const root = styleEl.getRootNode?.();
+      if (isShadowRootNode(root)) {
+        injectedHighlightShadowRoots.delete(root);
+      }
+      styleEl.remove();
+    }
+    this.trackedHighlightStyles.clear();
   }
 }

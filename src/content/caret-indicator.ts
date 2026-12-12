@@ -1,5 +1,6 @@
 import type { ActivationMode, CaretIndicatorStyle } from '../shared/types';
 import {
+  getSelectionRangeForHost,
   isContentEditableElement,
   resolveContentEditableDomRange,
 } from './editor-adapter';
@@ -229,99 +230,97 @@ export function getCaretClientRect(el: Element): DOMRect | null {
     return null;
   }
 
-  const sel = doc.getSelection?.() ?? win?.getSelection?.() ?? null;
-  if (sel && sel.rangeCount > 0) {
-    const range = sel.getRangeAt(0);
-    if (range.startContainer === el || el.contains(range.startContainer)) {
-      const collapsed = range.cloneRange();
+  const selInfo = getSelectionRangeForHost(htmlEl);
+  if (selInfo) {
+    const { range, isCollapsed, focusNode, focusOffset } = selInfo;
+    const collapsed = range.cloneRange();
+    if (
+      !isCollapsed &&
+      focusNode &&
+      (focusNode === el || el.contains(focusNode))
+    ) {
+      collapsed.setStart(focusNode, focusOffset);
+      collapsed.collapse(true);
+    } else {
+      collapsed.collapse(false);
+    }
+
+    const clientRects = Array.from(collapsed.getClientRects?.() ?? []);
+    const validCollapsedRect = clientRects.find((r) => r.height > 0);
+    if (validCollapsedRect) {
+      return makeDOMRect(
+        validCollapsedRect.left,
+        validCollapsedRect.top,
+        validCollapsedRect.width,
+        validCollapsedRect.height
+      );
+    }
+
+    const rangeRect = collapsed.getBoundingClientRect?.();
+    if (rangeRect && rangeRect.height > 0) {
+      return makeDOMRect(
+        rangeRect.left,
+        rangeRect.top,
+        rangeRect.width,
+        rangeRect.height
+      );
+    }
+
+    // Empty-paragraph / <br>-adjacent fallback (read-only, zero DOM mutation)
+    if (collapsed.startContainer.nodeType === 1) {
+      const container = collapsed.startContainer as Element;
+      const padded = getElementPaddedRect(container);
+      const offset = collapsed.startOffset;
+      const childAt = container.childNodes[offset] ?? null;
       if (
-        !sel.isCollapsed &&
-        sel.focusNode &&
-        (sel.focusNode === el || el.contains(sel.focusNode))
+        childAt &&
+        childAt.nodeType === 1 &&
+        (childAt as Element).tagName.toUpperCase() === 'BR'
       ) {
-        collapsed.setStart(sel.focusNode, sel.focusOffset);
-        collapsed.collapse(true);
-      } else {
-        collapsed.collapse(false);
-      }
-
-      const clientRects = Array.from(collapsed.getClientRects?.() ?? []);
-      const validCollapsedRect = clientRects.find((r) => r.height > 0);
-      if (validCollapsedRect) {
-        return makeDOMRect(
-          validCollapsedRect.left,
-          validCollapsedRect.top,
-          validCollapsedRect.width,
-          validCollapsedRect.height
-        );
-      }
-
-      const rangeRect = collapsed.getBoundingClientRect?.();
-      if (rangeRect && rangeRect.height > 0) {
-        return makeDOMRect(
-          rangeRect.left,
-          rangeRect.top,
-          rangeRect.width,
-          rangeRect.height
-        );
-      }
-
-      // Empty-paragraph / <br>-adjacent fallback (read-only, zero DOM mutation)
-      if (collapsed.startContainer.nodeType === 1) {
-        const container = collapsed.startContainer as Element;
-        const padded = getElementPaddedRect(container);
-        const offset = collapsed.startOffset;
-        const childAt = container.childNodes[offset] ?? null;
-        if (
-          childAt &&
-          childAt.nodeType === 1 &&
-          (childAt as Element).tagName.toUpperCase() === 'BR'
-        ) {
-          const brRect = (childAt as Element).getBoundingClientRect?.();
-          if (brRect && brRect.height > 0) {
-            return makeDOMRect(brRect.left, brRect.top, 0, brRect.height);
-          }
+        const brRect = (childAt as Element).getBoundingClientRect?.();
+        if (brRect && brRect.height > 0) {
+          return makeDOMRect(brRect.left, brRect.top, 0, brRect.height);
         }
-        const prevChild = offset > 0 ? container.childNodes[offset - 1] ?? null : null;
-        if (
-          prevChild &&
-          prevChild.nodeType === 1 &&
-          (prevChild as Element).tagName.toUpperCase() === 'BR'
-        ) {
-          const prevBrRect = (prevChild as Element).getBoundingClientRect?.();
-          if (prevBrRect && prevBrRect.height > 0) {
-            return makeDOMRect(
-              padded.left,
-              prevBrRect.bottom,
-              0,
-              prevBrRect.height || padded.height
-            );
-          }
-        }
-        return padded;
       }
+      const prevChild = offset > 0 ? container.childNodes[offset - 1] ?? null : null;
+      if (
+        prevChild &&
+        prevChild.nodeType === 1 &&
+        (prevChild as Element).tagName.toUpperCase() === 'BR'
+      ) {
+        const prevBrRect = (prevChild as Element).getBoundingClientRect?.();
+        if (prevBrRect && prevBrRect.height > 0) {
+          return makeDOMRect(
+            padded.left,
+            prevBrRect.bottom,
+            0,
+            prevBrRect.height || padded.height
+          );
+        }
+      }
+      return padded;
+    }
 
-      const containerEl = collapsed.startContainer.parentElement;
-      if (containerEl) {
-        const padded = getElementPaddedRect(containerEl);
-        const prevSib = collapsed.startContainer.previousSibling;
-        if (
-          prevSib &&
-          prevSib.nodeType === 1 &&
-          (prevSib as Element).tagName.toUpperCase() === 'BR'
-        ) {
-          const prevBrRect = (prevSib as Element).getBoundingClientRect?.();
-          if (prevBrRect && prevBrRect.height > 0) {
-            return makeDOMRect(
-              padded.left,
-              prevBrRect.bottom,
-              0,
-              prevBrRect.height || padded.height
-            );
-          }
+    const containerEl = collapsed.startContainer.parentElement;
+    if (containerEl) {
+      const padded = getElementPaddedRect(containerEl);
+      const prevSib = collapsed.startContainer.previousSibling;
+      if (
+        prevSib &&
+        prevSib.nodeType === 1 &&
+        (prevSib as Element).tagName.toUpperCase() === 'BR'
+      ) {
+        const prevBrRect = (prevSib as Element).getBoundingClientRect?.();
+        if (prevBrRect && prevBrRect.height > 0) {
+          return makeDOMRect(
+            padded.left,
+            prevBrRect.bottom,
+            0,
+            prevBrRect.height || padded.height
+          );
         }
-        return padded;
       }
+      return padded;
     }
   }
 
@@ -806,9 +805,10 @@ export class CaretIndicator {
         this.ghostEl.style.color = '#1f2328';
       } else {
         let styleTarget: Element = el;
-        if (el instanceof HTMLElement && el.isContentEditable) {
-          const sel = win?.getSelection?.();
-          const anchorNode = sel?.anchorNode;
+        const tag = el.tagName.toUpperCase();
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && isContentEditableElement(el as HTMLElement)) {
+          const selInfo = getSelectionRangeForHost(el as HTMLElement);
+          const anchorNode = selInfo?.anchorNode ?? selInfo?.range.startContainer ?? null;
           const anchorEl =
             anchorNode && anchorNode.nodeType === 1
               ? (anchorNode as Element)
@@ -818,13 +818,20 @@ export class CaretIndicator {
           }
         }
         const cs = win?.getComputedStyle?.(styleTarget);
-        if (cs) {
-          this.ghostEl.style.fontFamily = cs.fontFamily || 'inherit';
-          this.ghostEl.style.fontSize = cs.fontSize || '14px';
-          this.ghostEl.style.fontWeight = cs.fontWeight || '400';
-          this.ghostEl.style.lineHeight = cs.lineHeight || '1.2';
-          this.ghostEl.style.letterSpacing = cs.letterSpacing || 'normal';
-          this.ghostEl.style.color = cs.color || 'inherit';
+        const fallbackCs = styleTarget !== el ? win?.getComputedStyle?.(el) : null;
+        if (cs || fallbackCs) {
+          this.ghostEl.style.fontFamily =
+            cs?.fontFamily || fallbackCs?.fontFamily || 'inherit';
+          this.ghostEl.style.fontSize =
+            cs?.fontSize || fallbackCs?.fontSize || '14px';
+          this.ghostEl.style.fontWeight =
+            cs?.fontWeight || fallbackCs?.fontWeight || '400';
+          this.ghostEl.style.lineHeight =
+            cs?.lineHeight || fallbackCs?.lineHeight || '1.2';
+          this.ghostEl.style.letterSpacing =
+            cs?.letterSpacing || fallbackCs?.letterSpacing || 'normal';
+          this.ghostEl.style.color =
+            cs?.color || fallbackCs?.color || 'inherit';
         }
       }
       const ghostLeft = Math.max(2, Math.min(rect.left + 1, vw - 24));
