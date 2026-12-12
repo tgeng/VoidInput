@@ -276,6 +276,16 @@ export interface RescoreRequest {
   spanCandidates?: RescoreSpanCandidate[];
   /** When true, skip Pass 1 span re-segmentation and run only Pass 2 per-slot polish */
   skipSpanResegment?: boolean;
+  /**
+   * When true, run a history-free full-sentence stabilize convergence pass:
+   * ignores prior streaming `aiPass2Verified`/`isSettledAiSegment` skip flags,
+   * covers all unlocked multi-option slots in batches (no 16-slot truncation),
+   * runs iterative neighbor convergence (up to `maxIterations`), and evaluates
+   * coupled adjacent low-confidence pairs jointly.
+   */
+  stabilizeMode?: boolean;
+  /** Maximum Pass-2 coordinate-ascent iterations inside a single OpenJev job (default 3) */
+  maxIterations?: number;
   settings: Pick<VoidInputSettings, 'aiBackend' | 'ollamaUrl' | 'ollamaModel'> &
     Partial<
       Pick<
@@ -318,6 +328,12 @@ export interface RescoreResponse {
   confirmations?: RescoreConfirmation[];
   /** True when Pass 2 per-slot rescoring was chained in-flight after Pass 1 span patches */
   pass2Chained?: boolean;
+  /** True when this response came from a history-free full-sentence stabilize pass */
+  stabilized?: boolean;
+  /** Number of Pass-2 refinement iterations executed in this job */
+  iterationsRun?: number;
+  /** Number of coupled adjacent 2-slot joint pairs evaluated in this job */
+  jointPairsEvaluated?: number;
   /** True when this request was aborted because a newer request superseded it */
   aborted?: boolean;
 }

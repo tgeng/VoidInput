@@ -10,12 +10,17 @@ import type {
 } from '../shared/types';
 import { rescoreHeuristically } from './heuristic-rescorer';
 import {
+  applyPatchesToRequestInMemory,
   applySpanPatchesToRequest,
-  buildOpenJevRequest,
+  buildOpenJevJointPairRequest,
+  buildOpenJevRequestForSlots,
   buildOpenJevSpanRequest,
+  getOpenJevTargetSlotBatches,
   getOpenJevTargetSlots,
-  parseOpenJevResponseWithConfirmations,
+  parseOpenJevJointPairResponse,
+  parseOpenJevResponseDetailed,
   parseOpenJevSpanResponse,
+  type OpenJevSlotTelemetry,
 } from './openjev';
 import {
   buildRescorePrompt,
@@ -378,6 +383,9 @@ type OpenJevRunResult =
       spanPatches: RescoreSpanPatch[];
       confirmations: RescoreConfirmation[];
       pass2Chained?: boolean;
+      stabilized?: boolean;
+      iterationsRun?: number;
+      jointPairsEvaluated?: number;
     }
   | { aborted: true }
   | null;
@@ -733,6 +741,280 @@ export class SemanticRescorer {
     }
   }
 
+  /**
+   * Run Pass-2 OpenJev direct-readout with:
+   * 1. Full-sentence batched slot coverage (no 16-slot silent truncation on long sentences),
+   * 2. Multi-step neighbor-propagated coordinate ascent (up to `maxIterations`, default 3)
+   *    with 2-cycle oscillation detection, and
+   * 3. Coupled adjacent 2-slot joint scoring (`2 × 2 = 4` options) to escape local optima
+   *    and settle oscillating or mutually low-confidence adjacent pairs.
+   *
+   * Returns a single deduplicated diff against `baseReq.segments` (zero intermediate DOM flicker).
+   */
+  private async runIterativeOpenJevPass2(
+    baseReq: RescoreRequest,
+    baseUrl: string,
+    model: string,
+    minConfidence: number,
+    broadenToMultiAlt: boolean,
+    externalSignal?: AbortSignal
+  ): Promise<
+    | {
+        aborted?: false;
+        patches: RescorePatch[];
+        confirmations: RescoreConfirmation[];
+        iterationsRun: number;
+        jointPairsEvaluated: number;
+      }
+    | { aborted: true }
+    | null
+  > {
+    const isStabilize = Boolean(baseReq.stabilizeMode);
+    const maxIterations = Math.max(1, Math.min(4, baseReq.maxIterations ?? (isStabilize ? 3 : 1)));
+
+    let workingReq: RescoreRequest = {
+      ...baseReq,
+      segments: baseReq.segments.map((s) => ({ ...s, alternatives: [...s.alternatives] })),
+    };
+
+    const baseTextById = new Map<string, string>();
+    const slotHistory = new Map<string, Set<string>>();
+    for (const seg of baseReq.segments) {
+      baseTextById.set(seg.id, seg.text);
+      slotHistory.set(seg.id, new Set([seg.text]));
+    }
+
+    const oscillatingSlotIds = new Set<string>();
+    const latestPatchInfo = new Map<string, { confidence?: number; reason?: string }>();
+    const latestConfirmConf = new Map<string, number>();
+    const telemetryMap = new Map<string, OpenJevSlotTelemetry>();
+
+    let iterationsRun = 0;
+    let jointPairsEvaluated = 0;
+
+    // Iteration 1: full-sentence batched evaluation (chunked into <=16-slot batches)
+    const initialBatches = getOpenJevTargetSlotBatches(workingReq, broadenToMultiAlt, {
+      ignoreSettled: isStabilize,
+    });
+    if (initialBatches.length === 0) {
+      return { patches: [], confirmations: [], iterationsRun: 0, jointPairsEvaluated: 0 };
+    }
+
+    iterationsRun = 1;
+    const iter1Changed = new Set<number>();
+    let sawAnySuccessfulBatch = false;
+
+    for (let bIdx = 0; bIdx < initialBatches.length; bIdx++) {
+      // Refresh slot references from latest workingReq so Batch 2+ sees Batch 1 updates
+      const batchSlots = initialBatches[bIdx].map((slot) => ({
+        seg: workingReq.segments[slot.index],
+        index: slot.index,
+        options: slot.options,
+      }));
+      const payload = buildOpenJevRequestForSlots(workingReq, model, batchSlots);
+      if (!payload) continue;
+
+      const post = await this.postOpenJev(baseUrl, payload, externalSignal);
+      if (post === null) {
+        if (!sawAnySuccessfulBatch) return null;
+        break;
+      }
+      if ('aborted' in post && post.aborted) return { aborted: true };
+
+      const detailed = parseOpenJevResponseDetailed(post.data, workingReq, minConfidence, {
+        ignoreHysteresis: isStabilize,
+      });
+      if (!detailed) {
+        if (!sawAnySuccessfulBatch) return null;
+        break;
+      }
+      sawAnySuccessfulBatch = true;
+
+      for (const [id, tel] of detailed.telemetry) {
+        telemetryMap.set(id, tel);
+      }
+      for (const p of detailed.patches) {
+        latestPatchInfo.set(p.segmentId, { confidence: p.confidence, reason: p.reason });
+        slotHistory.get(p.segmentId)?.add(p.newText);
+      }
+      for (const c of detailed.confirmations) {
+        latestConfirmConf.set(c.segmentId, c.confidence);
+      }
+
+      const applied = applyPatchesToRequestInMemory(
+        workingReq,
+        detailed.patches,
+        detailed.confirmations
+      );
+      workingReq = applied.nextReq;
+      for (const idx of applied.changedIndices) {
+        iter1Changed.add(idx);
+      }
+    }
+
+    if (!sawAnySuccessfulBatch) {
+      return { patches: [], confirmations: [], iterationsRun: 0, jointPairsEvaluated: 0 };
+    }
+
+    // Iterations 2..maxIterations: neighbor-window propagation with 2-cycle oscillation guard
+    let prevChanged = iter1Changed;
+    while (prevChanged.size > 0 && iterationsRun < maxIterations) {
+      const neighborIndexSet = new Set<number>();
+      for (const cIdx of prevChanged) {
+        const lo = Math.max(0, cIdx - 3);
+        const hi = Math.min(workingReq.segments.length - 1, cIdx + 3);
+        for (let k = lo; k <= hi; k++) {
+          if (k === cIdx) continue; // Only re-evaluate neighbors whose prefix/suffix actually changed
+          const segK = workingReq.segments[k];
+          if (segK.userLocked || segK.lang === 'raw' || oscillatingSlotIds.has(segK.id)) {
+            continue;
+          }
+          neighborIndexSet.add(k);
+        }
+      }
+      if (neighborIndexSet.size === 0) break;
+
+      const neighborBatches = getOpenJevTargetSlotBatches(workingReq, broadenToMultiAlt, {
+        ignoreSettled: true,
+        targetIndexSet: neighborIndexSet,
+      });
+      if (neighborBatches.length === 0) break;
+
+      iterationsRun += 1;
+      const nextChanged = new Set<number>();
+      let batchFailed = false;
+
+      for (let bIdx = 0; bIdx < neighborBatches.length; bIdx++) {
+        const batchSlots = neighborBatches[bIdx].map((slot) => ({
+          seg: workingReq.segments[slot.index],
+          index: slot.index,
+          options: slot.options,
+        }));
+        const payload = buildOpenJevRequestForSlots(workingReq, model, batchSlots);
+        if (!payload) continue;
+
+        const post = await this.postOpenJev(baseUrl, payload, externalSignal);
+        if (post === null) {
+          batchFailed = true;
+          break;
+        }
+        if ('aborted' in post && post.aborted) return { aborted: true };
+
+        const detailed = parseOpenJevResponseDetailed(post.data, workingReq, minConfidence, {
+          ignoreHysteresis: true,
+        });
+        if (!detailed) {
+          batchFailed = true;
+          break;
+        }
+
+        for (const [id, tel] of detailed.telemetry) {
+          telemetryMap.set(id, tel);
+        }
+
+        // Detect 2-cycle oscillation (A -> B -> A): block blind bounce-back and defer to joint scoring / tie-break
+        const acceptedPatches: RescorePatch[] = [];
+        for (const p of detailed.patches) {
+          const visited = slotHistory.get(p.segmentId);
+          if (visited && visited.has(p.newText)) {
+            oscillatingSlotIds.add(p.segmentId);
+            continue;
+          }
+          visited?.add(p.newText);
+          latestPatchInfo.set(p.segmentId, { confidence: p.confidence, reason: p.reason });
+          acceptedPatches.push(p);
+        }
+        for (const c of detailed.confirmations) {
+          latestConfirmConf.set(c.segmentId, c.confidence);
+        }
+
+        const applied = applyPatchesToRequestInMemory(
+          workingReq,
+          acceptedPatches,
+          detailed.confirmations
+        );
+        workingReq = applied.nextReq;
+        for (const idx of applied.changedIndices) {
+          nextChanged.add(idx);
+        }
+      }
+
+      if (batchFailed) break;
+      prevChanged = nextChanged;
+    }
+
+    // Pillar 3: Coupled adjacent 2-slot joint scoring for mutually low-confidence or oscillating pairs
+    if (maxIterations >= 2) {
+      const jointBuilt = buildOpenJevJointPairRequest(
+        workingReq,
+        model,
+        telemetryMap,
+        oscillatingSlotIds
+      );
+      if (jointBuilt) {
+        const jointPost = await this.postOpenJev(baseUrl, jointBuilt.payload, externalSignal);
+        if (jointPost && 'aborted' in jointPost && jointPost.aborted) {
+          return { aborted: true };
+        }
+        if (jointPost !== null) {
+          jointPairsEvaluated = jointBuilt.pairMetas.length;
+          const jointParsed = parseOpenJevJointPairResponse(
+            jointPost.data,
+            workingReq,
+            jointBuilt.pairMetas,
+            minConfidence
+          );
+          if (jointParsed) {
+            for (const p of jointParsed.patches) {
+              latestPatchInfo.set(p.segmentId, { confidence: p.confidence, reason: p.reason });
+            }
+            for (const c of jointParsed.confirmations) {
+              latestConfirmConf.set(c.segmentId, c.confidence);
+            }
+            const applied = applyPatchesToRequestInMemory(
+              workingReq,
+              jointParsed.patches,
+              jointParsed.confirmations
+            );
+            workingReq = applied.nextReq;
+          }
+        }
+      }
+    }
+
+    // Build clean deduplicated diff against baseReq.segments
+    const finalPatches: RescorePatch[] = [];
+    const finalConfirmations: RescoreConfirmation[] = [];
+    for (const seg of workingReq.segments) {
+      const origText = baseTextById.get(seg.id);
+      if (origText !== undefined && seg.text !== origText) {
+        const info = latestPatchInfo.get(seg.id);
+        finalPatches.push({
+          segmentId: seg.id,
+          newText: seg.text,
+          reason: info?.reason ?? 'openjev-direct-readout',
+          ...(info?.confidence !== undefined ? { confidence: info.confidence } : {}),
+        });
+      } else {
+        const conf = latestConfirmConf.get(seg.id);
+        if (conf !== undefined) {
+          finalConfirmations.push({
+            segmentId: seg.id,
+            text: seg.text,
+            confidence: conf,
+          });
+        }
+      }
+    }
+
+    return {
+      patches: finalPatches,
+      confirmations: finalConfirmations,
+      iterationsRun,
+      jointPairsEvaluated,
+    };
+  }
+
   private async executeOpenJevJob(
     req: RescoreRequest,
     bypassCooldown: boolean,
@@ -768,64 +1050,80 @@ export class SemanticRescorer {
           const applied = applySpanPatchesToRequest(req, spanPatches);
           if (applied) {
             if (!applied.hasUnenrichedReplacement) {
-              const pass2Payload = buildOpenJevRequest(applied.nextReq, model, broadenToMultiAlt);
-              if (pass2Payload) {
-                const pass2Post = await this.postOpenJev(baseUrl, pass2Payload, externalSignal);
-                if (pass2Post !== null) {
-                  if ('aborted' in pass2Post && pass2Post.aborted) {
-                    return { aborted: true };
-                  }
-                  const parsedPass2 = parseOpenJevResponseWithConfirmations(
-                    pass2Post.data,
-                    applied.nextReq,
-                    minConfidence
-                  );
-                  if (parsedPass2) {
-                    return {
-                      patches: parsedPass2.patches,
-                      spanPatches: applied.appliedSpans,
-                      confirmations: parsedPass2.confirmations,
-                      pass2Chained: true,
-                    };
-                  }
+              const pass2Res = await this.runIterativeOpenJevPass2(
+                applied.nextReq,
+                baseUrl,
+                model,
+                minConfidence,
+                broadenToMultiAlt,
+                externalSignal
+              );
+              if (pass2Res !== null) {
+                if ('aborted' in pass2Res && pass2Res.aborted) {
+                  return { aborted: true };
                 }
-                return {
-                  patches: [],
-                  spanPatches: applied.appliedSpans,
-                  confirmations: [],
-                  pass2Chained: false,
-                };
+                if (pass2Res.iterationsRun > 0) {
+                  return {
+                    patches: pass2Res.patches,
+                    spanPatches: applied.appliedSpans,
+                    confirmations: pass2Res.confirmations,
+                    pass2Chained: true,
+                    ...(req.stabilizeMode ? { stabilized: true } : {}),
+                    iterationsRun: pass2Res.iterationsRun,
+                    jointPairsEvaluated: pass2Res.jointPairsEvaluated,
+                  };
+                }
+                if (applied.hasRichAlternatives) {
+                  return {
+                    patches: [],
+                    spanPatches: applied.appliedSpans,
+                    confirmations: [],
+                    pass2Chained: true,
+                    ...(req.stabilizeMode ? { stabilized: true } : {}),
+                    iterationsRun: 0,
+                    jointPairsEvaluated: 0,
+                  };
+                }
               }
-              if (applied.hasRichAlternatives) {
-                return {
-                  patches: [],
-                  spanPatches: applied.appliedSpans,
-                  confirmations: [],
-                  pass2Chained: true,
-                };
-              }
+              return {
+                patches: [],
+                spanPatches: applied.appliedSpans,
+                confirmations: [],
+                pass2Chained: false,
+                ...(req.stabilizeMode ? { stabilized: true } : {}),
+              };
             }
             return {
               patches: [],
               spanPatches: applied.appliedSpans,
               confirmations: [],
               pass2Chained: false,
+              ...(req.stabilizeMode ? { stabilized: true } : {}),
             };
           }
         }
       }
     }
 
-    // Pass 2 (or standalone when boundaries are already optimal): per-slot multi-option homophone polish
-    const payload = buildOpenJevRequest(req, model, broadenToMultiAlt);
-    if (!payload) return { patches: [], spanPatches: [], confirmations: [] };
-
-    const pass2Post = await this.postOpenJev(baseUrl, payload, externalSignal);
-    if (pass2Post === null) return null;
-    if ('aborted' in pass2Post && pass2Post.aborted) return { aborted: true };
-    const parsed = parseOpenJevResponseWithConfirmations(pass2Post.data, req, minConfidence);
-    if (!parsed) return null;
-    return { patches: parsed.patches, spanPatches: [], confirmations: parsed.confirmations };
+    // Pass 2 (or standalone when boundaries are already optimal): iterative multi-slot + joint polish
+    const pass2Res = await this.runIterativeOpenJevPass2(
+      req,
+      baseUrl,
+      model,
+      minConfidence,
+      broadenToMultiAlt,
+      externalSignal
+    );
+    if (pass2Res === null) return null;
+    if ('aborted' in pass2Res && pass2Res.aborted) return { aborted: true };
+    return {
+      patches: pass2Res.patches,
+      spanPatches: [],
+      confirmations: pass2Res.confirmations,
+      ...(req.stabilizeMode ? { stabilized: true } : {}),
+      iterationsRun: pass2Res.iterationsRun,
+      jointPairsEvaluated: pass2Res.jointPairsEvaluated,
+    };
   }
 
   async rescore(
@@ -845,14 +1143,17 @@ export class SemanticRescorer {
     }
     const preference = req.settings?.aiBackend ?? 'auto';
     const hasSpans = !req.skipSpanResegment && Boolean(req.spanCandidates?.length);
+    const hasOpenJevSlots =
+      getOpenJevTargetSlots(req, true, { ignoreSettled: Boolean(req.stabilizeMode) }).length > 0;
 
     if (preference === 'openjev') {
-      if (!hasSpans && getOpenJevTargetSlots(req, true).length === 0) {
+      if (!hasSpans && !hasOpenJevSlots) {
         return {
           requestId: req.requestId,
           backendUsed: 'openjev',
           latencyMs: Math.max(0, Math.round(performance.now() - start)),
           patches: [],
+          ...(req.stabilizeMode ? { stabilized: true } : {}),
         };
       }
       const openjevRes = await this.runOpenJev(req, true, true, signal, queueKey);
@@ -876,6 +1177,13 @@ export class SemanticRescorer {
             ? { confirmations: openjevRes.confirmations }
             : {}),
           ...(openjevRes.pass2Chained !== undefined ? { pass2Chained: openjevRes.pass2Chained } : {}),
+          ...(openjevRes.stabilized ? { stabilized: true } : {}),
+          ...(openjevRes.iterationsRun !== undefined
+            ? { iterationsRun: openjevRes.iterationsRun }
+            : {}),
+          ...(openjevRes.jointPairsEvaluated !== undefined
+            ? { jointPairsEvaluated: openjevRes.jointPairsEvaluated }
+            : {}),
         };
       }
       return {
@@ -893,7 +1201,7 @@ export class SemanticRescorer {
     const autoCanTryOpenJev =
       preference === 'auto' && openjevConfigured && !isOpenJevInCooldown(openjevBaseUrl);
 
-    if (autoCanTryOpenJev && (hasSpans || getOpenJevTargetSlots(req, true).length > 0)) {
+    if (autoCanTryOpenJev && (hasSpans || hasOpenJevSlots)) {
       const openjevRes = await this.runOpenJev(req, false, true, signal, queueKey);
       if (openjevRes !== null) {
         if ('aborted' in openjevRes && openjevRes.aborted) {
@@ -915,6 +1223,13 @@ export class SemanticRescorer {
             ? { confirmations: openjevRes.confirmations }
             : {}),
           ...(openjevRes.pass2Chained !== undefined ? { pass2Chained: openjevRes.pass2Chained } : {}),
+          ...(openjevRes.stabilized ? { stabilized: true } : {}),
+          ...(openjevRes.iterationsRun !== undefined
+            ? { iterationsRun: openjevRes.iterationsRun }
+            : {}),
+          ...(openjevRes.jointPairsEvaluated !== undefined
+            ? { jointPairsEvaluated: openjevRes.jointPairsEvaluated }
+            : {}),
         };
       }
     }

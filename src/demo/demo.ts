@@ -468,12 +468,14 @@ export async function initDemo(): Promise<void> {
       return;
     }
 
+    const doc = telemetryClause.ownerDocument;
+    if (!doc) return;
     telemetryClause.textContent = '';
     clause.segments.forEach((seg, idx) => {
       if (idx > 0) {
-        telemetryClause.appendChild(document.createTextNode(' | '));
+        telemetryClause.appendChild(doc.createTextNode(' | '));
       }
-      const span = document.createElement('span');
+      const span = doc.createElement('span');
       span.textContent = seg.text;
       if (seg.uncertain && !seg.userLocked) {
         span.className = 'telemetry-seg-uncertain';
@@ -481,7 +483,7 @@ export async function initDemo(): Promise<void> {
       telemetryClause.appendChild(span);
     });
     if (clause.ghostKey) {
-      telemetryClause.appendChild(document.createTextNode(` [+${clause.ghostKey}]`));
+      telemetryClause.appendChild(doc.createTextNode(` [+${clause.ghostKey}]`));
     }
   }
 

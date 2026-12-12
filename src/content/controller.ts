@@ -123,6 +123,12 @@ export interface ActiveClause {
   learningDirty?: boolean;
   /** Last learnings committed from THIS clause so subsequent re-edits rewind intermediate drafts */
   lastCommittedLearnings?: EditedClauseLearnItem[];
+  /** True when an earlier mid-sentence AI rescore ran before more characters were appended */
+  hadIntermediateAiRescore?: boolean;
+  /** Token stream length at the time of the most recent AI rescore application */
+  lastAiRescoreRawLen?: number;
+  /** Clause revision that already completed a history-free full-sentence stabilize pass */
+  stabilizedAtRevision?: number;
   /** True while Backspace is shrinking an English word so accidental 2-letter Xiaohe decodes keep 1-char deletion */
   shrunkFromEnglish?: boolean;
   /** Timestamp of the most recent keystroke targeting this specific clause */
@@ -475,6 +481,8 @@ export interface VoidInputControllerOptions {
   gdocsFetch?: typeof fetch;
   /** Serialize and coalesce OpenJev rescore jobs per clause at concurrency 1 (default true; set false only in concurrent mock tests) */
   serializeOpenJevQueue?: boolean;
+  /** Optional debounce delay (ms) before running a history-free Clean-Base Stabilize sweep after slow typing (default max(420, rescoreDelayMs * 2 + 120)) */
+  stabilizeDelayMs?: number;
 }
 
 function isLetterKey(key: string): boolean {
@@ -864,6 +872,8 @@ export class VoidInputController {
   private readonly crossClausePunctRetried = new WeakSet<ActiveClause>();
   private readonly crossClauseRightRetried = new WeakSet<ActiveClause>();
   private readonly serializeOpenJevQueueOpt: boolean;
+  private readonly stabilizeDelayMsOpt?: number;
+  private stabilizeTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly maxControllerRescoreQueueSize = 24;
   private rescoreQueueInFlight = false;
   private rescoreQueueCurrentClause: ActiveClause | null = null;
@@ -877,6 +887,7 @@ export class VoidInputController {
     targetRevision: number;
     skipSpanResegment: boolean;
     allowFollowUp: boolean;
+    stabilizeCleanBase?: boolean;
   }> = [];
   private lastEditorMeta: { tag: string; isContentEditable: boolean } | null = null;
   private readonly debugEvents: string[] = [];
@@ -901,6 +912,7 @@ export class VoidInputController {
     this.customTransport = options.rescoreTransport;
     this.gdocsFetch = options.gdocsFetch;
     this.serializeOpenJevQueueOpt = options.serializeOpenJevQueue ?? true;
+    this.stabilizeDelayMsOpt = options.stabilizeDelayMs;
     if (options.uiContainers) {
       for (const el of options.uiContainers) {
         if (el) {
@@ -1729,6 +1741,10 @@ export class VoidInputController {
     if (this.rescoreTimer !== null) {
       clearTimeout(this.rescoreTimer);
       this.rescoreTimer = null;
+    }
+    if (this.stabilizeTimer !== null) {
+      clearTimeout(this.stabilizeTimer);
+      this.stabilizeTimer = null;
     }
     if (this.idlePatchTimer !== null) {
       clearTimeout(this.idlePatchTimer);
@@ -5925,6 +5941,17 @@ export class VoidInputController {
     const canUsePrecomputed = Boolean(precomputed) && !hadPending;
 
     clause.revision += 1;
+    if (this.stabilizeTimer !== null) {
+      clearTimeout(this.stabilizeTimer);
+      this.stabilizeTimer = null;
+    }
+    const streamLenNow = getTokenStreamText(clause.tokens).length;
+    if (
+      clause.lastAiRescoreRawLen !== undefined &&
+      streamLenNow > clause.lastAiRescoreRawLen
+    ) {
+      clause.hadIntermediateAiRescore = true;
+    }
     const spanPriors = canUsePrecomputed
       ? precomputed!.spanPriors
       : this.getSpanPriorsForClause(clause);
@@ -6337,6 +6364,10 @@ export class VoidInputController {
       clearTimeout(this.rescoreTimer);
       this.rescoreTimer = null;
     }
+    if (this.stabilizeTimer !== null) {
+      clearTimeout(this.stabilizeTimer);
+      this.stabilizeTimer = null;
+    }
     // Run an independent final async Layer 2 rescore for the committed clause so subsequent
     // typing in a new clause (e.g. after `_` or `.`) does not cancel disambiguation.
     if (this.clauseHasLayer2Targets(committed)) {
@@ -6346,6 +6377,25 @@ export class VoidInputController {
           this.enqueueLayer2Rescore(committed, targetRev);
         }
       }, Math.min(20, this.settings.rescoreDelayMs));
+    }
+    // If this committed clause experienced mid-sentence streaming AI overrides before finishing,
+    // schedule a background Clean-Base Stabilize sweep so fast typing and slow typing converge identically.
+    if (
+      committed.hadIntermediateAiRescore &&
+      committed.stabilizedAtRevision !== committed.revision &&
+      this.isOpenJevLikelyActive() &&
+      committed.segments.length >= 2
+    ) {
+      const targetRev = committed.revision;
+      const delay =
+        this.stabilizeDelayMsOpt ?? Math.max(420, this.settings.rescoreDelayMs * 2 + 120);
+      const timer = setTimeout(() => {
+        this.followUpTimers.delete(timer);
+        if (!this.mounted || !this.isClauseTracked(committed)) return;
+        if (committed.revision !== targetRev || committed.stabilizedAtRevision === targetRev) return;
+        this.enqueueLayer2Rescore(committed, targetRev, false, false, true);
+      }, delay);
+      this.followUpTimers.add(timer);
     }
   }
 
@@ -6368,15 +6418,28 @@ export class VoidInputController {
     clause: ActiveClause,
     targetRevision: number,
     skipSpanResegment = false,
-    allowFollowUp = true
+    allowFollowUp = true,
+    stabilizeCleanBase = false
   ): void {
     if (!this.mounted) return;
     if (!this.serializeOpenJevQueueOpt || !this.isOpenJevLikelyActive()) {
-      void this.executeLayer2Rescore(clause, targetRevision, skipSpanResegment, allowFollowUp);
+      void this.executeLayer2Rescore(
+        clause,
+        targetRevision,
+        skipSpanResegment,
+        allowFollowUp,
+        stabilizeCleanBase
+      );
       return;
     }
 
-    const nextJob = { clause, targetRevision, skipSpanResegment, allowFollowUp };
+    const nextJob = {
+      clause,
+      targetRevision,
+      skipSpanResegment,
+      allowFollowUp,
+      stabilizeCleanBase,
+    };
     const existingIdx = this.rescoreJobQueue.findIndex((item) => item.clause === clause);
     if (existingIdx >= 0) {
       this.rescoreJobQueue[existingIdx] = nextJob;
@@ -6411,7 +6474,8 @@ export class VoidInputController {
             job.clause,
             job.targetRevision,
             job.skipSpanResegment,
-            job.allowFollowUp
+            job.allowFollowUp,
+            Boolean(job.stabilizeCleanBase)
           );
         } catch {
           // Keep serialized queue flowing on unexpected transport error
@@ -6450,6 +6514,10 @@ export class VoidInputController {
       clearTimeout(this.rescoreTimer);
       this.rescoreTimer = null;
     }
+    if (this.stabilizeTimer !== null) {
+      clearTimeout(this.stabilizeTimer);
+      this.stabilizeTimer = null;
+    }
 
     if (!this.clauseHasLayer2Targets(clause)) return;
 
@@ -6462,11 +6530,374 @@ export class VoidInputController {
     }, delay);
   }
 
+  /**
+   * Schedule a history-free Clean-Base Stabilize sweep for a clause that experienced
+   * intermediate mid-sentence AI rescores (slow typing), so its converged final text
+   * matches fast typing bit-for-bit without mid-typing DOM flicker.
+   */
+  private scheduleStabilizeRescore(clause: ActiveClause): void {
+    if (!this.mounted || !this.isOpenJevLikelyActive()) return;
+    if (!clause.hadIntermediateAiRescore) return;
+    if (clause.stabilizedAtRevision === clause.revision) return;
+    if (clause.ghostKey || clause.segments.length < 2) return;
+    if (this.previewSession?.clause === clause) return;
+
+    if (this.stabilizeTimer !== null) {
+      clearTimeout(this.stabilizeTimer);
+      this.stabilizeTimer = null;
+    }
+
+    const delay =
+      this.stabilizeDelayMsOpt ?? Math.max(420, this.settings.rescoreDelayMs * 2 + 120);
+    const targetRevision = clause.revision;
+
+    this.stabilizeTimer = setTimeout(() => {
+      this.stabilizeTimer = null;
+      if (!this.mounted || !this.isClauseTracked(clause)) return;
+      if (clause.revision !== targetRevision) return;
+      if (clause.stabilizedAtRevision === targetRevision) return;
+      if (clause.ghostKey || this.previewSession?.clause === clause) return;
+      this.enqueueLayer2Rescore(clause, targetRevision, false, false, true);
+    }, delay);
+  }
+
+  /**
+   * Decode `clause.tokens` strictly in memory using ONLY `userLocked` / `pinnedChars`
+   * manual constraints (zero intermediate AI overrides), producing the exact same
+   * history-free Layer 1 base that fast typing sees.
+   */
+  private computeCleanBaseForStabilize(clause: ActiveClause): {
+    segments: DecodedSegment[];
+    spans: RenderedSpan[];
+    spanCandidates: RescoreRequest['spanCandidates'];
+  } {
+    const curRanges = computeSegmentStreamRanges(clause.tokens, clause.segments);
+    const userLockedPriors: AiSpanPrior[] = [];
+    const pinnedMetaByRange = new Map<
+      string,
+      { userLocked: boolean; pinnedChars?: Record<number, string> }
+    >();
+
+    if (curRanges) {
+      for (const r of curRanges) {
+        const seg = clause.segments[r.segIndex];
+        if (!seg) continue;
+        const hasPinned = Boolean(seg.pinnedChars && Object.keys(seg.pinnedChars).length > 0);
+        if (!seg.userLocked && !hasPinned) continue;
+        const lang: 'zh' | 'en' | 'punct' =
+          seg.lang === 'punct' ? 'punct' : seg.lang === 'en' ? 'en' : 'zh';
+        userLockedPriors.push({
+          start: r.rawStart,
+          end: r.rawEnd,
+          raw: seg.raw,
+          text: seg.text,
+          lang,
+          confidence: 1,
+          userLocked: true,
+          ...(seg.canonicalRaw ? { canonicalRaw: seg.canonicalRaw } : {}),
+          ...(seg.isOneDrop ? { isOneDrop: true } : {}),
+        });
+        pinnedMetaByRange.set(`${r.rawStart}:${r.rawEnd}:${seg.raw.toLowerCase()}`, {
+          userLocked: Boolean(seg.userLocked),
+          ...(hasPinned ? { pinnedChars: { ...seg.pinnedChars! } } : {}),
+        });
+      }
+    }
+
+    const decoded = this.decoder.decodeClause(clause.tokens, {
+      autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
+      autoPunctuation: this.settings.autoPunctuation,
+      preferEnglish: this.isClauseContinuingAsciiGlue(clause),
+      preferEnglishAfterSpace: Boolean(clause.preferEnglishAfterSpace),
+      preferAsciiDotSuffix: this.shouldPreferAsciiDotSuffix(clause),
+      spanPriors: userLockedPriors,
+      finalizeTrailing: !clause.ghostKey,
+    });
+
+    const cleanRanges = computeSegmentStreamRanges(clause.tokens, decoded);
+    if (cleanRanges) {
+      for (const r of cleanRanges) {
+        const seg = decoded[r.segIndex];
+        const meta = pinnedMetaByRange.get(`${r.rawStart}:${r.rawEnd}:${r.raw.toLowerCase()}`);
+        if (meta) {
+          if (meta.userLocked) {
+            seg.userLocked = true;
+            seg.uncertain = false;
+          }
+          if (meta.pinnedChars) {
+            seg.pinnedChars = { ...meta.pinnedChars };
+          }
+        }
+      }
+    }
+    for (let i = 0; i < decoded.length; i++) {
+      const seg = decoded[i];
+      const lockedText = clause.lockedChoices.get(`${i}:${seg.raw}`);
+      if (lockedText) {
+        seg.text = lockedText;
+        if (seg.lang !== 'punct') {
+          seg.lang = /^[\x00-\x7F]+$/.test(lockedText) ? 'en' : 'zh';
+        }
+        seg.userLocked = true;
+        seg.uncertain = false;
+        if (!seg.alternatives.includes(lockedText)) {
+          seg.alternatives.unshift(lockedText);
+        }
+        seg.selectedIndex = seg.alternatives.indexOf(lockedText);
+      }
+    }
+
+    const rendered = renderSegmentsWithSpans(decoded, this.settings.autoSpaceCjkLatin);
+    const spanCandidates = this.decoder.buildChineseSpanCandidates(decoded);
+    return {
+      segments: decoded,
+      spans: rendered.spans,
+      spanCandidates,
+    };
+  }
+
+  /**
+   * Apply a history-free Stabilize OpenJev response onto `cleanBase.segments` purely in memory,
+   * and atomically update the DOM ONLY if the converged text actually differs from screen.
+   */
+  private applyStabilizedCleanBaseResponse(
+    clause: ActiveClause,
+    cleanBase: { segments: DecodedSegment[]; spans: RenderedSpan[] },
+    res: RescoreResponse,
+    targetRevision: number,
+    minConfidence: number
+  ): void {
+    if (!this.mounted || !this.isClauseTracked(clause)) return;
+    if (clause.revision !== targetRevision) return;
+    if (this.previewSession?.clause === clause) return;
+
+    const nextSegments: DecodedSegment[] = cleanBase.segments.map((s) => ({
+      ...s,
+      alternatives: [...s.alternatives],
+      ...(s.dictPhrases ? { dictPhrases: [...s.dictPhrases] } : {}),
+      ...(s.pinnedChars ? { pinnedChars: { ...s.pinnedChars } } : {}),
+      ...(s.syllables ? { syllables: [...s.syllables] } : {}),
+    }));
+
+    const clearConf = Math.max(minConfidence, AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD);
+
+    // 1. Apply Pass-1 span re-segmentation patches onto cleanBase in memory
+    if (res.spanPatches && res.spanPatches.length > 0) {
+      const sortedSpans = [...res.spanPatches].sort((a, b) => b.startSegIndex - a.startSegIndex);
+      let lastTouchedStart = Infinity;
+      for (const sp of sortedSpans) {
+        if (
+          sp.startSegIndex < 0 ||
+          sp.endSegIndex >= nextSegments.length ||
+          sp.startSegIndex > sp.endSegIndex ||
+          sp.endSegIndex >= lastTouchedStart
+        ) {
+          continue;
+        }
+        let hasLockedOrPinned = false;
+        let origRaw = '';
+        let origText = '';
+        for (let k = sp.startSegIndex; k <= sp.endSegIndex; k++) {
+          const seg = nextSegments[k];
+          if (seg.userLocked || (seg.pinnedChars && Object.keys(seg.pinnedChars).length > 0)) {
+            hasLockedOrPinned = true;
+            break;
+          }
+          origRaw += seg.raw;
+          origText += seg.text;
+        }
+        if (hasLockedOrPinned || !sp.newText || sp.newText === origText) continue;
+
+        const firstSpaceBefore = nextSegments[sp.startSegIndex].spaceBefore;
+        const validBreakdown =
+          Array.isArray(sp.newSegments) &&
+          sp.newSegments.length > 0 &&
+          sp.newSegments.map((s) => s.text).join('') === sp.newText &&
+          sp.newSegments.map((s) => s.raw).join('').toLowerCase() === origRaw.toLowerCase();
+        const rawItems: SpanSegmentBreakdownItem[] = validBreakdown
+          ? sp.newSegments!
+          : [{ raw: origRaw, text: sp.newText }];
+        const items = normalizeSpanPatchItems(
+          rawItems,
+          this.decoder.getShuangpinAdapter().usesSemicolon
+        );
+        const outerLeftSeg = sp.startSegIndex > 0 ? nextSegments[sp.startSegIndex - 1] : undefined;
+        const outerRightSeg =
+          sp.endSegIndex + 1 < nextSegments.length ? nextSegments[sp.endSegIndex + 1] : undefined;
+        const replacementSegs: DecodedSegment[] = items.map((item, idx) => {
+          const leftNeighbor =
+            idx > 0 ? items[idx - 1] : outerLeftSeg?.lang === 'zh' ? outerLeftSeg : undefined;
+          const rightNeighbor =
+            idx + 1 < items.length
+              ? items[idx + 1]
+              : outerRightSeg?.lang === 'zh'
+                ? outerRightSeg
+                : undefined;
+          const seg = this.decoder.buildDecodedSegmentFromRawText(
+            `seg-st-${sp.startSegIndex}-${idx}`,
+            item.raw,
+            item.text,
+            idx === 0 ? firstSpaceBefore : false,
+            {
+              preferredAlts: item.alternatives,
+              leftRaw: leftNeighbor?.canonicalRaw ?? leftNeighbor?.raw,
+              leftText: leftNeighbor?.text,
+              rightRaw: rightNeighbor?.canonicalRaw ?? rightNeighbor?.raw,
+              rightText: rightNeighbor?.text,
+              canonicalRaw: item.canonicalRaw,
+              isOneDrop: item.isOneDrop,
+            }
+          );
+          seg.patched = true;
+          seg.aiResolved = true;
+          seg.aiPass2Verified = Boolean(res.pass2Chained);
+          seg.aiConfidence = sp.confidence;
+          seg.uncertain =
+            seg.alternatives.length > 1 &&
+            (sp.confidence === undefined || sp.confidence < clearConf);
+          return seg;
+        });
+        nextSegments.splice(
+          sp.startSegIndex,
+          sp.endSegIndex - sp.startSegIndex + 1,
+          ...replacementSegs
+        );
+        lastTouchedStart = sp.startSegIndex;
+      }
+      for (let i = 0; i < nextSegments.length; i++) {
+        nextSegments[i].id = `seg-${i}`;
+      }
+    }
+
+    // 2. Apply Pass-2 per-slot & joint-pair patches (0% hallucination + userLocked safe)
+    const segById = new Map<string, { seg: DecodedSegment; index: number }>();
+    for (let i = 0; i < nextSegments.length; i++) {
+      segById.set(nextSegments[i].id, { seg: nextSegments[i], index: i });
+    }
+    for (const patch of res.patches) {
+      const hit = segById.get(patch.segmentId);
+      if (!hit) continue;
+      const { seg } = hit;
+      if (seg.userLocked || (seg.pinnedChars && Object.keys(seg.pinnedChars).length > 0)) continue;
+      if (!seg.alternatives.includes(patch.newText)) continue;
+      seg.text = patch.newText;
+      if (seg.lang !== 'punct') {
+        seg.lang = /^[\x00-\x7F]+$/.test(patch.newText) ? 'en' : 'zh';
+      }
+      seg.selectedIndex = seg.alternatives.indexOf(patch.newText);
+      seg.patched = true;
+      seg.aiResolved = true;
+      seg.aiPass2Verified = true;
+      seg.aiConfidence = patch.confidence;
+      seg.uncertain =
+        seg.uncertain && (patch.confidence === undefined || patch.confidence < clearConf);
+    }
+
+    // 3. Apply confirmations
+    for (const conf of res.confirmations ?? []) {
+      const hit = segById.get(conf.segmentId);
+      if (!hit) continue;
+      const { seg } = hit;
+      if (seg.userLocked || seg.text !== conf.text) continue;
+      seg.aiResolved = true;
+      seg.aiPass2Verified = true;
+      seg.aiConfidence = conf.confidence;
+      seg.uncertain = seg.uncertain && conf.confidence < AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD;
+    }
+
+    // 4. Refresh right-context metadata and rebuild clean aiOverrides
+    const convergedOverrides: AiSpanOverride[] = [];
+    const convergedRanges = computeSegmentStreamRanges(clause.tokens, nextSegments);
+    for (let i = 0; i < nextSegments.length; i++) {
+      const seg = nextSegments[i];
+      if (!seg.aiResolved) continue;
+      const rightLen = countRightNonPunctChars(nextSegments, i);
+      seg.aiHadRightContext = rightLen > 0;
+      seg.aiRightContextLen = rightLen;
+      const r = convergedRanges?.[i];
+      if (r && !seg.userLocked && (seg.lang === 'zh' || seg.lang === 'en' || seg.lang === 'punct')) {
+        upsertAiOverride(convergedOverrides, {
+          rawStart: r.rawStart,
+          rawEnd: r.rawEnd,
+          raw: seg.raw,
+          text: seg.text,
+          lang: seg.lang,
+          confidence: seg.aiConfidence,
+          pass2Verified: Boolean(seg.aiPass2Verified),
+          hadRightContext: rightLen > 0,
+          rightContextLen: rightLen,
+          uncertain: seg.uncertain,
+          sourceRevision: targetRevision,
+          ...(seg.lang === 'zh' && seg.canonicalRaw ? { canonicalRaw: seg.canonicalRaw } : {}),
+          ...(seg.lang === 'zh' && seg.isOneDrop ? { isOneDrop: true } : {}),
+        });
+      }
+    }
+    markSingleOptionSegmentsVerified(nextSegments, this.settings.pinyinScheme);
+    persistSingleOptionZhOverrides(
+      nextSegments,
+      convergedRanges,
+      convergedOverrides,
+      targetRevision,
+      this.settings.pinyinScheme
+    );
+
+    const rendered = renderSegmentsWithSpans(nextSegments, this.settings.autoSpaceCjkLatin);
+    const finalText = clause.trailingSpace ? `${rendered.text} ` : rendered.text;
+
+    // Zero-flicker check: if converged text already matches what is on screen, update metadata only!
+    if (finalText === clause.renderedText) {
+      clause.segments = nextSegments;
+      clause.spans = rendered.spans;
+      clause.aiOverrides = convergedOverrides;
+      clause.stabilizedAtRevision = clause.revision;
+      clause.hadIntermediateAiRescore = false;
+      clause.lastAiRescoreRawLen = getTokenStreamText(clause.tokens).length;
+      this.updateHighlightsForElement(clause.element);
+      return;
+    }
+
+    // Converged text differs from stale slow-typing text -> atomically reconcile DOM once!
+    const currentBlock = this.editorAdapter.getActiveBlock(clause.element);
+    const isInClauseBlock =
+      !clause.blockElement || (clause.blockElement ?? null) === currentBlock;
+    const pos = isInClauseBlock ? this.editorAdapter.getTextAndCaret(clause.element) : null;
+    const blockText = isInClauseBlock
+      ? pos?.text ?? null
+      : this.editorAdapter.getBlockText(clause.element, clause.blockElement);
+    if (blockText !== null && !this.ensureClauseSyncedWithDom(clause, blockText)) return;
+
+    const currentCaret = pos?.caretOffset ?? clause.anchorOffset + clause.renderedLength;
+    const prevEnd = clause.anchorOffset + clause.renderedLength;
+    const delta = finalText.length - clause.renderedLength;
+    let nextCaret: number;
+    if (currentCaret < clause.anchorOffset) {
+      nextCaret = currentCaret;
+    } else if (currentCaret >= prevEnd) {
+      nextCaret = currentCaret + delta;
+    } else {
+      nextCaret = Math.max(
+        clause.anchorOffset,
+        Math.min(clause.anchorOffset + finalText.length, currentCaret + delta)
+      );
+    }
+
+    this.suppressSelectionSyncUntil = Date.now() + 80;
+    const ok = this.writeClauseToDom(clause, nextSegments, rendered.spans, finalText, nextCaret);
+    if (ok) {
+      clause.aiOverrides = convergedOverrides;
+      clause.stabilizedAtRevision = clause.revision;
+      clause.hadIntermediateAiRescore = false;
+      clause.lastAiRescoreRawLen = getTokenStreamText(clause.tokens).length;
+    }
+  }
+
   private async executeLayer2Rescore(
     clause: ActiveClause,
     targetRevision: number,
     skipSpanResegment = false,
-    allowFollowUp = true
+    allowFollowUp = true,
+    stabilizeCleanBase = false
   ): Promise<void> {
     if (!this.mounted || clause.revision !== targetRevision) return;
     if (!this.isClauseTracked(clause) || this.isGoogleDocsBlocked(clause.element)) return;
@@ -6501,7 +6932,30 @@ export class VoidInputController {
         ? blockText.slice(Math.max(0, clause.anchorOffset - 220), clause.anchorOffset)
         : '';
 
-    const hasUncertainTailSlot = clause.segments.some(
+    const openjevLikelyActive =
+      this.settings.aiBackend === 'openjev' ||
+      this.lastBackendUsed === 'openjev' ||
+      (this.settings.aiBackend === 'auto' && Boolean(this.settings.openjevUrl));
+
+    // When running a Clean-Base Stabilize sweep (slow typing convergence), compute the
+    // history-free Layer 1 base + userLocked priors strictly in memory (zero DOM churn).
+    const cleanBase =
+      stabilizeCleanBase && openjevLikelyActive
+        ? this.computeCleanBaseForStabilize(clause)
+        : null;
+    const evalSegments = cleanBase ? cleanBase.segments : clause.segments;
+    const evalSpans = cleanBase ? cleanBase.spans : clause.spans;
+
+    // Fast typing (no intermediate AI rescore yet) is ALREADY on its Clean Base -> run
+    // full stabilize convergence immediately on the very first OpenJev pass!
+    const isAlreadyCleanBase =
+      openjevLikelyActive &&
+      !skipSpanResegment &&
+      !clause.hadIntermediateAiRescore &&
+      clause.aiOverrides.length === 0;
+    const useStabilizeMode = Boolean(cleanBase || isAlreadyCleanBase);
+
+    const hasUncertainTailSlot = evalSegments.some(
       (s, idx) =>
         !s.userLocked &&
         (s.uncertain ||
@@ -6511,7 +6965,7 @@ export class VoidInputController {
           (Boolean(clause.retriedWithRightContext) &&
             s.alternatives.length > 1 &&
             (s.aiHadRightContext !== true || !s.aiPass2Verified))) &&
-        !clause.segments
+        !evalSegments
           .slice(idx + 1)
           .some((other) => other.lang !== 'punct' && other.lang !== 'raw' && other.text.trim().length > 0)
     );
@@ -6528,18 +6982,14 @@ export class VoidInputController {
       }
     }
 
-    const openjevLikelyActive =
-      this.settings.aiBackend === 'openjev' ||
-      this.lastBackendUsed === 'openjev' ||
-      (this.settings.aiBackend === 'auto' && Boolean(this.settings.openjevUrl));
-
-    const spanCandidates =
-      openjevLikelyActive && !skipSpanResegment
+    const spanCandidates = cleanBase
+      ? cleanBase.spanCandidates
+      : openjevLikelyActive && !skipSpanResegment
         ? this.decoder.buildChineseSpanCandidates(clause.segments)
         : undefined;
 
     const reqTokensSnapshot = clause.tokens.map((t) => ({ kind: t.kind, raw: t.raw }));
-    const reqSegRanges = computeSegmentStreamRanges(reqTokensSnapshot, clause.segments);
+    const reqSegRanges = computeSegmentStreamRanges(reqTokensSnapshot, evalSegments);
     const minConfidence =
       this.settings.openjevMinConfidence ?? DEFAULT_SETTINGS.openjevMinConfidence;
 
@@ -6554,8 +7004,8 @@ export class VoidInputController {
       ...(this.hotwords.topHotwords && this.hotwords.topHotwords.length > 0
         ? { hotwords: this.hotwords.topHotwords }
         : {}),
-      segments: clause.segments.map((s, segIdx) => {
-        const span = clause.spans[segIdx];
+      segments: evalSegments.map((s, segIdx) => {
+        const span = evalSpans[segIdx];
         const gluedCodeLower =
           s.lang === 'en' &&
           s.raw === s.raw.toLowerCase() &&
@@ -6599,6 +7049,7 @@ export class VoidInputController {
       }),
       ...(spanCandidates && spanCandidates.length > 0 ? { spanCandidates } : {}),
       ...(skipSpanResegment ? { skipSpanResegment: true } : {}),
+      ...(useStabilizeMode ? { stabilizeMode: true } : {}),
       settings: {
         aiBackend: this.settings.aiBackend,
         openjevUrl: this.settings.openjevUrl,
@@ -6619,8 +7070,39 @@ export class VoidInputController {
     const confCount = res.confirmations?.length ?? 0;
     this.logDebug(
       'layer2Res',
-      `backend=${res.backendUsed} ms=${res.latencyMs} patches=${res.patches.length} spanPatches=${spanPatchCount} confs=${confCount} pass=${skipSpanResegment ? 2 : 1}`
+      `backend=${res.backendUsed} ms=${res.latencyMs} patches=${res.patches.length} spanPatches=${spanPatchCount} confs=${confCount} pass=${skipSpanResegment ? 2 : 1}${useStabilizeMode ? ' stabilize=1' : ''}`
     );
+
+    // Clean-Base Stabilize response path: apply in memory against cleanBase only when the
+    // OpenJev rescorer actually executed a stabilize convergence pass (res.stabilized === true).
+    if (cleanBase) {
+      if (res.backendUsed === 'openjev' && res.stabilized === true && clause.revision === targetRevision) {
+        this.applyStabilizedCleanBaseResponse(clause, cleanBase, res, targetRevision, minConfidence);
+      }
+      return;
+    }
+
+    if (res.backendUsed === 'openjev') {
+      clause.lastAiRescoreRawLen = getTokenStreamText(reqTokensSnapshot).length;
+      if (useStabilizeMode && clause.revision === targetRevision) {
+        clause.stabilizedAtRevision = clause.revision;
+        clause.hadIntermediateAiRescore = false;
+      }
+    }
+
+    const maybeScheduleSlowTypingStabilize = (): void => {
+      if (
+        res.backendUsed === 'openjev' &&
+        clause.revision === targetRevision &&
+        clause.hadIntermediateAiRescore &&
+        clause.stabilizedAtRevision !== clause.revision &&
+        this.activeClause === clause &&
+        !clause.ghostKey
+      ) {
+        this.scheduleStabilizeRescore(clause);
+      }
+    };
+
     if (res.patches.length === 0 && spanPatchCount === 0 && confCount === 0) {
       if (res.backendUsed === 'openjev') {
         if (clause.revision === targetRevision && this.previewSession?.clause !== clause) {
@@ -6639,6 +7121,7 @@ export class VoidInputController {
           if (marked || persisted) {
             this.updateHighlightsForElement(clause.element);
           }
+          maybeScheduleSlowTypingStabilize();
         } else if (
           clause.revision > targetRevision &&
           this.activeClause === clause &&
@@ -6706,6 +7189,7 @@ export class VoidInputController {
           evalTrailingContext: trailingContext,
         }
       );
+      maybeScheduleSlowTypingStabilize();
       return;
     }
 
@@ -6734,6 +7218,7 @@ export class VoidInputController {
           evalTrailingContext: trailingContext,
         }
       );
+      maybeScheduleSlowTypingStabilize();
     } else {
       this.enqueuePendingPatch({
         clause,
@@ -7367,6 +7852,15 @@ export class VoidInputController {
         if (!item) continue;
         this.pendingPatches.delete(clause);
         this.applyPendingQueueItem(item);
+        if (
+          item.backendUsed === 'openjev' &&
+          clause.hadIntermediateAiRescore &&
+          clause.stabilizedAtRevision !== clause.revision &&
+          this.activeClause === clause &&
+          !clause.ghostKey
+        ) {
+          this.scheduleStabilizeRescore(clause);
+        }
       }
 
       if (this.pendingPatches.size > 0 && Number.isFinite(minRemaining)) {

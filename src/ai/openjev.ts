@@ -220,17 +220,37 @@ export function hasMeaningfulTrailingContext(trailing?: string): boolean {
   return CJK_RE.test(trailing) || trailingNonPunctCharCount(trailing) >= 2;
 }
 
+export interface OpenJevTargetSlot {
+  seg: RescoreSegmentInput;
+  index: number;
+  options: string[];
+}
+
+export interface OpenJevTargetSlotOptions {
+  /** When true, ignore prior streaming `aiPass2Verified`/`isSettledAiSegment` skip checks */
+  ignoreSettled?: boolean;
+  /** Optional whitelist of segment indices (used for neighbor-focused Iterations 2..3) */
+  targetIndexSet?: ReadonlySet<number>;
+  /** Optional hard cap on returned slots (defaults to MAX_OPENJEV_SLOTS; pass Infinity for full-sentence batching) */
+  maxSlots?: number;
+}
+
 /**
  * Collect candidate slots for OpenJev System One direct-readout.
  * Uses all unlocked uncertain segments with >= 2 clean options; when `broadenToMultiAlt`
  * is true (OpenJev active), also includes unlocked non-punct Chinese/bilingual segments
- * with >= 2 real options (up to MAX_OPENJEV_SLOTS prioritized by ambiguity) so OpenJev
+ * with >= 2 real options (up to `maxSlots`, default MAX_OPENJEV_SLOTS) so OpenJev
  * can catch confident Layer 1 homophone misses without timing out on long sentences.
  */
 export function getOpenJevTargetSlots(
   req: RescoreRequest,
-  broadenToMultiAlt = false
-): Array<{ seg: RescoreSegmentInput; index: number; options: string[] }> {
+  broadenToMultiAlt = false,
+  slotOptions?: OpenJevTargetSlotOptions
+): OpenJevTargetSlot[] {
+  const ignoreSettled = Boolean(slotOptions?.ignoreSettled ?? req.stabilizeMode);
+  const targetIndexSet = slotOptions?.targetIndexSet;
+  const maxSlots = slotOptions?.maxSlots ?? MAX_OPENJEV_SLOTS;
+
   const uncertainIds = new Set(
     getAmbiguousSegments(req, { includeCasingOnlyEn: true }).map((s) => s.id)
   );
@@ -245,6 +265,7 @@ export function getOpenJevTargetSlots(
   const hasTrailingRight = hasMeaningfulTrailingContext(req.trailingContext);
 
   for (let i = 0; i < req.segments.length; i++) {
+    if (targetIndexSet && !targetIndexSet.has(i)) continue;
     const seg = req.segments[i];
     if (seg.userLocked || seg.lang === 'raw') continue;
 
@@ -266,22 +287,25 @@ export function getOpenJevTargetSlots(
         : hasTrailingRight);
     if (seg.lang === 'punct' && !seg.uncertain && !canRetryPunctWithRight) continue;
     const isHomograph = isBilingualHomographRaw(seg.raw, scheme);
-    const settledViaTrailing =
-      !hasFollowingContentSeg &&
-      tailChars >= 2 &&
-      !seg.uncertain &&
-      seg.aiPass2Verified === true &&
-      (seg.aiConfidence ?? 0) >= 0.85 &&
-      seg.aiHadRightContext === true &&
-      (!isHomograph ||
-        ((seg.aiRightContextLen ?? 0) >= 5 && (seg.aiConfidence ?? 0) >= 0.90)) &&
-      (seg.aiRightContextLen ?? tailChars) >= 2 &&
-      currentRightChars <= (seg.aiRightContextLen ?? currentRightChars);
-    if (
-      settledViaTrailing ||
-      isSettledAiSegment(seg, i, req.segments.length, req.segments, scheme)
-    ) {
-      continue;
+
+    if (!ignoreSettled) {
+      const settledViaTrailing =
+        !hasFollowingContentSeg &&
+        tailChars >= 2 &&
+        !seg.uncertain &&
+        seg.aiPass2Verified === true &&
+        (seg.aiConfidence ?? 0) >= 0.85 &&
+        seg.aiHadRightContext === true &&
+        (!isHomograph ||
+          ((seg.aiRightContextLen ?? 0) >= 5 && (seg.aiConfidence ?? 0) >= 0.90)) &&
+        (seg.aiRightContextLen ?? tailChars) >= 2 &&
+        currentRightChars <= (seg.aiRightContextLen ?? currentRightChars);
+      if (
+        settledViaTrailing ||
+        isSettledAiSegment(seg, i, req.segments.length, req.segments, scheme)
+      ) {
+        continue;
+      }
     }
 
     const isUncertain = uncertainIds.has(seg.id);
@@ -299,7 +323,8 @@ export function getOpenJevTargetSlots(
       isHomograph ||
       isBroadCandidate ||
       isRevisableAiWithRightContext ||
-      canRetryPunctWithRight
+      canRetryPunctWithRight ||
+      (targetIndexSet !== undefined && seg.lang !== 'punct')
     ) {
       // Priority: 0 = uncertain/homograph, 1 = 2-char zh phrase (often compositional), 2 = single-char zh, 3 = other
       // Defer already Pass-2-verified slots with right context behind unverified / newly-contexted slots.
@@ -317,7 +342,7 @@ export function getOpenJevTargetSlots(
       const hasRightGrowth =
         currentRightChars > prevRightChars || (!seg.aiHadRightContext && currentRightChars > 0);
       const priority =
-        seg.aiPass2Verified && seg.aiHadRightContext
+        !ignoreSettled && seg.aiPass2Verified && seg.aiHadRightContext
           ? hasRightGrowth
             ? basePriority + 2
             : basePriority + 4
@@ -326,9 +351,9 @@ export function getOpenJevTargetSlots(
     }
   }
 
-  if (candidates.length > MAX_OPENJEV_SLOTS) {
+  if (Number.isFinite(maxSlots) && candidates.length > maxSlots) {
     candidates.sort((a, b) => a.priority - b.priority || b.index - a.index);
-    candidates.length = MAX_OPENJEV_SLOTS;
+    candidates.length = maxSlots;
     candidates.sort((a, b) => a.index - b.index);
   }
 
@@ -336,16 +361,35 @@ export function getOpenJevTargetSlots(
 }
 
 /**
- * Build a TypeSafe Jev / OpenJev `/v1/systemone` request payload.
- * Wire-compatible with external OpenJev servers (`razorback16/openjev`, TypeSafe Jev)
- * while supplying `prefix`/`suffix` per slot for zero-generation shared-prefix logprob readout.
+ * Collect ALL eligible OpenJev slots in natural left-to-right order and partition them
+ * into batches of at most `MAX_OPENJEV_SLOTS` (16), eliminating arbitrary slot truncation
+ * on long fast-typed sentences.
  */
-export function buildOpenJevRequest(
+export function getOpenJevTargetSlotBatches(
+  req: RescoreRequest,
+  broadenToMultiAlt = false,
+  slotOptions?: Omit<OpenJevTargetSlotOptions, 'maxSlots'>
+): OpenJevTargetSlot[][] {
+  const allSlots = getOpenJevTargetSlots(req, broadenToMultiAlt, {
+    ...slotOptions,
+    maxSlots: Number.POSITIVE_INFINITY,
+  });
+  if (allSlots.length === 0) return [];
+  const batches: OpenJevTargetSlot[][] = [];
+  for (let i = 0; i < allSlots.length; i += MAX_OPENJEV_SLOTS) {
+    batches.push(allSlots.slice(i, i + MAX_OPENJEV_SLOTS));
+  }
+  return batches;
+}
+
+/**
+ * Build a TypeSafe Jev / OpenJev `/v1/systemone` request payload for an explicit list of slots.
+ */
+export function buildOpenJevRequestForSlots(
   req: RescoreRequest,
   model: string,
-  broadenToMultiAlt = false
+  slots: OpenJevTargetSlot[]
 ): OpenJevSystemOneRequest | null {
-  const slots = getOpenJevTargetSlots(req, broadenToMultiAlt);
   if (slots.length === 0) return null;
 
   const slotIdSet = new Set(slots.map((s) => s.seg.id));
@@ -450,16 +494,57 @@ export function buildOpenJevRequest(
 }
 
 /**
- * Parse an OpenJev / TypeSafe Jev `/v1/systemone` (or `/v1/decisions`) response
- * with strict 0%-hallucination validation and calibrated confidence gating.
+ * Build a TypeSafe Jev / OpenJev `/v1/systemone` request payload.
+ * Wire-compatible with external OpenJev servers (`razorback16/openjev`, TypeSafe Jev)
+ * while supplying `prefix`/`suffix` per slot for zero-generation shared-prefix logprob readout.
  */
-export function parseOpenJevResponse(
+export function buildOpenJevRequest(
+  req: RescoreRequest,
+  model: string,
+  broadenToMultiAlt = false
+): OpenJevSystemOneRequest | null {
+  const slots = getOpenJevTargetSlots(req, broadenToMultiAlt);
+  return buildOpenJevRequestForSlots(req, model, slots);
+}
+
+export interface OpenJevSlotTelemetry {
+  segmentId: string;
+  index: number;
+  chosen: string;
+  confidence?: number;
+  currentProb?: number;
+  top1?: string;
+  top1Prob?: number;
+  top2?: string;
+  top2Prob?: number;
+  probabilities?: Record<string, number>;
+}
+
+export interface OpenJevParseOptions {
+  /** When true, bypass prior streaming Pass-2 hysteresis (used in history-free stabilize / iterative neighbor sweeps) */
+  ignoreHysteresis?: boolean;
+}
+
+export interface OpenJevDetailedParseResult {
+  patches: RescorePatch[];
+  confirmations: RescoreConfirmation[];
+  telemetry: Map<string, OpenJevSlotTelemetry>;
+}
+
+/**
+ * Parse an OpenJev / TypeSafe Jev `/v1/systemone` (or `/v1/decisions`) response
+ * with strict 0%-hallucination validation, calibrated confidence gating, and
+ * per-slot probability telemetry for iterative refinement & joint pair scoring.
+ */
+export function parseOpenJevResponseDetailed(
   rawJson: unknown,
   req: RescoreRequest,
   minConfidence = 0.55,
-  outConfirmations?: RescoreConfirmation[]
-): RescorePatch[] | null {
+  parseOptions?: OpenJevParseOptions
+): OpenJevDetailedParseResult | null {
   if (!rawJson || typeof rawJson !== 'object') return null;
+
+  const ignoreHysteresis = Boolean(parseOptions?.ignoreHysteresis ?? req.stabilizeMode);
 
   const obj = rawJson as Record<string, unknown>;
   const answersMap =
@@ -474,6 +559,8 @@ export function parseOpenJevResponse(
   }
 
   const patches: RescorePatch[] = [];
+  const confirmations: RescoreConfirmation[] = [];
+  const telemetry = new Map<string, OpenJevSlotTelemetry>();
   let sawAnyValidAnswerObj = false;
 
   for (const [segId, rawAnswer] of Object.entries(answersMap)) {
@@ -484,6 +571,7 @@ export function parseOpenJevResponse(
     let chosen: string | null = null;
     let confidence: number | undefined;
     let currentProb: number | undefined;
+    let probabilities: Record<string, number> | undefined;
 
     if (typeof rawAnswer === 'string') {
       chosen = rawAnswer;
@@ -502,28 +590,61 @@ export function parseOpenJevResponse(
         chosen = candidate;
         sawAnyValidAnswerObj = true;
       }
+      if (a.probabilities && typeof a.probabilities === 'object') {
+        probabilities = a.probabilities;
+      }
       if (typeof a.confidence === 'number' && Number.isFinite(a.confidence)) {
         confidence = a.confidence;
-      } else if (candidate && a.probabilities && typeof a.probabilities[candidate] === 'number') {
-        confidence = a.probabilities[candidate];
+      } else if (candidate && probabilities && typeof probabilities[candidate] === 'number') {
+        confidence = probabilities[candidate];
       }
-      if (a.probabilities && typeof a.probabilities[seg.text] === 'number') {
-        currentProb = a.probabilities[seg.text];
+      if (probabilities && typeof probabilities[seg.text] === 'number') {
+        currentProb = probabilities[seg.text];
       }
     }
 
     if (!chosen) continue;
     if (seg.userLocked) continue; // NEVER overwrite user-locked words
     if (!seg.alternatives.includes(chosen)) continue; // 0% hallucination guard
-    if (chosen === seg.text) {
-      if (outConfirmations) {
-        const topProb = confidence ?? currentProb ?? minConfidence;
-        outConfirmations.push({
-          segmentId: segId,
-          text: chosen,
-          confidence: Math.round(topProb * 1000) / 1000,
-        });
+
+    // Record top-2 option telemetry strictly inside seg.alternatives
+    let top1: string | undefined = chosen;
+    let top1Prob: number | undefined = confidence;
+    let top2: string | undefined;
+    let top2Prob: number | undefined;
+    if (probabilities) {
+      const ranked = Object.entries(probabilities)
+        .filter(([opt, p]) => seg.alternatives.includes(opt) && typeof p === 'number' && Number.isFinite(p))
+        .sort((a, b) => b[1] - a[1]);
+      if (ranked.length >= 1) {
+        top1 = ranked[0][0];
+        top1Prob = ranked[0][1];
       }
+      if (ranked.length >= 2) {
+        top2 = ranked[1][0];
+        top2Prob = ranked[1][1];
+      }
+    }
+    telemetry.set(segId, {
+      segmentId: segId,
+      index: segIndex,
+      chosen,
+      confidence,
+      currentProb,
+      top1,
+      top1Prob,
+      top2,
+      top2Prob,
+      probabilities,
+    });
+
+    if (chosen === seg.text) {
+      const topProb = confidence ?? currentProb ?? minConfidence;
+      confirmations.push({
+        segmentId: segId,
+        text: chosen,
+        confidence: Math.round(topProb * 1000) / 1000,
+      });
       continue;
     }
 
@@ -552,7 +673,7 @@ export function parseOpenJevResponse(
     // Oscillation hysteresis: once a slot was Pass-2 verified, require stronger evidence to flip
     // when right-hand context has not grown since the prior Pass-2 decision (never lock unanchored
     // bilingual homographs against cross-language flips once right-hand context arrives).
-    if (seg.aiPass2Verified === true && !bypassHomographHysteresis) {
+    if (!ignoreHysteresis && seg.aiPass2Verified === true && !bypassHomographHysteresis) {
       const hysteresisMin = Math.max(minConfidence, AI_HYSTERESIS_MIN_CONFIDENCE);
       if (confidence === undefined) {
         if (seg.aiHadRightContext && !hasRightGrowth) continue;
@@ -652,7 +773,25 @@ export function parseOpenJevResponse(
     return null;
   }
 
-  return patches;
+  return { patches, confirmations, telemetry };
+}
+
+/**
+ * Parse an OpenJev / TypeSafe Jev `/v1/systemone` (or `/v1/decisions`) response
+ * with strict 0%-hallucination validation and calibrated confidence gating.
+ */
+export function parseOpenJevResponse(
+  rawJson: unknown,
+  req: RescoreRequest,
+  minConfidence = 0.55,
+  outConfirmations?: RescoreConfirmation[]
+): RescorePatch[] | null {
+  const detailed = parseOpenJevResponseDetailed(rawJson, req, minConfidence);
+  if (!detailed) return null;
+  if (outConfirmations) {
+    outConfirmations.push(...detailed.confirmations);
+  }
+  return detailed.patches;
 }
 
 export function parseOpenJevResponseWithConfirmations(
@@ -660,10 +799,9 @@ export function parseOpenJevResponseWithConfirmations(
   req: RescoreRequest,
   minConfidence = 0.55
 ): { patches: RescorePatch[]; confirmations: RescoreConfirmation[] } | null {
-  const confirmations: RescoreConfirmation[] = [];
-  const patches = parseOpenJevResponse(rawJson, req, minConfidence, confirmations);
-  if (patches === null) return null;
-  return { patches, confirmations };
+  const detailed = parseOpenJevResponseDetailed(rawJson, req, minConfidence);
+  if (!detailed) return null;
+  return { patches: detailed.patches, confirmations: detailed.confirmations };
 }
 
 /**
@@ -1093,3 +1231,459 @@ export function applySpanPatchesToRequest(
     appliedSpans: appliedSpans.reverse(),
   };
 }
+
+/**
+ * Apply Pass-2 patches & confirmations onto a cloned `RescoreRequest` in memory
+ * so subsequent batches, neighbor iterations, and joint pair scoring see the freshly
+ * corrected `prefix` and `suffix` context without touching the DOM.
+ */
+export function applyPatchesToRequestInMemory(
+  req: RescoreRequest,
+  patches: RescorePatch[],
+  confirmations?: RescoreConfirmation[]
+): { nextReq: RescoreRequest; changedIndices: Set<number> } {
+  const nextSegments: RescoreSegmentInput[] = req.segments.map((s) => ({
+    ...s,
+    alternatives: [...s.alternatives],
+  }));
+  const segIndexById = new Map<string, number>();
+  for (let i = 0; i < nextSegments.length; i++) {
+    segIndexById.set(nextSegments[i].id, i);
+  }
+
+  const changedIndices = new Set<number>();
+  for (const patch of patches) {
+    const idx = segIndexById.get(patch.segmentId);
+    if (idx === undefined) continue;
+    const seg = nextSegments[idx];
+    if (seg.userLocked) continue;
+    if (!seg.alternatives.includes(patch.newText)) continue;
+    if (seg.text !== patch.newText) {
+      seg.text = patch.newText;
+      if (seg.lang !== 'punct') {
+        seg.lang = /^[\x00-\x7F]+$/.test(patch.newText) ? 'en' : 'zh';
+      }
+      changedIndices.add(idx);
+    }
+    seg.aiResolved = true;
+    seg.aiPass2Verified = true;
+    if (patch.confidence !== undefined) {
+      seg.aiConfidence = patch.confidence;
+    }
+  }
+
+  if (confirmations) {
+    for (const conf of confirmations) {
+      const idx = segIndexById.get(conf.segmentId);
+      if (idx === undefined) continue;
+      const seg = nextSegments[idx];
+      if (seg.userLocked || seg.text !== conf.text) continue;
+      seg.aiResolved = true;
+      seg.aiPass2Verified = true;
+      seg.aiConfidence = conf.confidence;
+    }
+  }
+
+  const tailChars = trailingNonPunctCharCount(req.trailingContext);
+  for (let i = 0; i < nextSegments.length; i++) {
+    const seg = nextSegments[i];
+    if (!seg.aiResolved) continue;
+    const hasFollowing = nextSegments
+      .slice(i + 1)
+      .some((s) => s.lang !== 'punct' && s.lang !== 'raw' && s.text.trim().length > 0);
+    const rightChars = countRightNonPunctChars(nextSegments, i) + (hasFollowing ? 0 : tailChars);
+    seg.aiHadRightContext = rightChars > 0;
+    seg.aiRightContextLen = rightChars;
+  }
+
+  return {
+    nextReq: {
+      ...req,
+      segments: nextSegments,
+    },
+    changedIndices,
+  };
+}
+
+const MAX_JOINT_PAIRS = 4;
+
+export interface OpenJevJointPairMeta {
+  pairId: string;
+  leftIndex: number;
+  rightIndex: number;
+  leftSegId: string;
+  rightSegId: string;
+  currentJoined: string;
+  optionMap: Map<string, [string, string]>;
+}
+
+function pickTop2OptionsForJoint(
+  seg: RescoreSegmentInput,
+  scheme: InputSchemeId,
+  tel?: OpenJevSlotTelemetry
+): string[] {
+  const clean = cleanOptionsForSlot(seg, scheme);
+  if (clean.length < 2) return clean;
+  const out: string[] = [seg.text];
+  const rankedAlts: string[] = [];
+  if (tel?.probabilities) {
+    for (const [opt] of Object.entries(tel.probabilities).sort((a, b) => b[1] - a[1])) {
+      if (opt !== seg.text && clean.includes(opt) && !rankedAlts.includes(opt)) {
+        rankedAlts.push(opt);
+      }
+    }
+  }
+  if (tel?.top1 && tel.top1 !== seg.text && clean.includes(tel.top1) && !rankedAlts.includes(tel.top1)) {
+    rankedAlts.unshift(tel.top1);
+  }
+  if (tel?.top2 && tel.top2 !== seg.text && clean.includes(tel.top2) && !rankedAlts.includes(tel.top2)) {
+    rankedAlts.push(tel.top2);
+  }
+  for (const opt of clean) {
+    if (opt !== seg.text && !rankedAlts.includes(opt)) {
+      rankedAlts.push(opt);
+    }
+  }
+  if (rankedAlts.length > 0) {
+    out.push(rankedAlts[0]);
+  }
+  return out;
+}
+
+/**
+ * Build a wire-compatible `/v1/systemone` request scoring coupled adjacent 2-slot pairs
+ * (`2 × 2 = 4` joint options) so OpenJev can escape local optima where neither single-slot
+ * coordinate-ascent flip wins alone, and cleanly resolve adjacent oscillating slots.
+ */
+export function buildOpenJevJointPairRequest(
+  req: RescoreRequest,
+  model: string,
+  telemetryMap: ReadonlyMap<string, OpenJevSlotTelemetry>,
+  oscillatingSlotIds?: ReadonlySet<string>
+): { payload: OpenJevSystemOneRequest; pairMetas: OpenJevJointPairMeta[] } | null {
+  if (req.segments.length < 2) return null;
+  const scheme: InputSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
+
+  interface CandidatePair {
+    leftIndex: number;
+    rightIndex: number;
+    priority: number;
+    meta: OpenJevJointPairMeta;
+    options: string[];
+  }
+
+  const candidates: CandidatePair[] = [];
+  for (let i = 0; i < req.segments.length - 1; i++) {
+    const segA = req.segments[i];
+    const segB = req.segments[i + 1];
+    if (segA.userLocked || segB.userLocked) continue;
+    if (segA.lang === 'punct' || segA.lang === 'raw' || segB.lang === 'punct' || segB.lang === 'raw') {
+      continue;
+    }
+
+    const telA = telemetryMap.get(segA.id);
+    const telB = telemetryMap.get(segB.id);
+    const isOscillating = Boolean(
+      oscillatingSlotIds?.has(segA.id) || oscillatingSlotIds?.has(segB.id)
+    );
+
+    const probA = telA?.top1Prob ?? telA?.confidence;
+    const probB = telB?.top1Prob ?? telB?.confidence;
+    const marginA =
+      telA?.top1Prob !== undefined && telA?.top2Prob !== undefined
+        ? telA.top1Prob - telA.top2Prob
+        : probA !== undefined
+          ? probA - (1 - probA)
+          : 1;
+    const marginB =
+      telB?.top1Prob !== undefined && telB?.top2Prob !== undefined
+        ? telB.top1Prob - telB.top2Prob
+        : probB !== undefined
+          ? probB - (1 - probB)
+          : 1;
+
+    const aAmbiguous = probA !== undefined && (probA < 0.85 || marginA < 0.45);
+    const bAmbiguous = probB !== undefined && (probB < 0.85 || marginB < 0.45);
+    const coupledLowConfidence =
+      aAmbiguous && bAmbiguous && Math.min(probA!, probB!) < 0.82;
+
+    if (!isOscillating && !coupledLowConfidence) continue;
+
+    const optsA = pickTop2OptionsForJoint(segA, scheme, telA);
+    const optsB = pickTop2OptionsForJoint(segB, scheme, telB);
+    if (optsA.length < 2 || optsB.length < 2) continue;
+
+    const optionMap = new Map<string, [string, string]>();
+    const options: string[] = [];
+    const currentJoined = joinSegmentsNatural(
+      [segA.text, segB.text],
+      [false, segB.spaceBefore],
+      [false, false]
+    );
+    optionMap.set(currentJoined, [segA.text, segB.text]);
+    options.push(currentJoined);
+
+    for (const a of optsA) {
+      for (const b of optsB) {
+        if (a === segA.text && b === segB.text) continue;
+        const joined = joinSegmentsNatural(
+          [a, b],
+          [false, segB.spaceBefore],
+          [false, false]
+        );
+        if (!optionMap.has(joined)) {
+          optionMap.set(joined, [a, b]);
+          options.push(joined);
+        }
+      }
+    }
+    if (options.length < 2) continue;
+
+    const minProb = Math.min(probA ?? 0.5, probB ?? 0.5);
+    const priority = (isOscillating ? -10 : 0) + minProb;
+    candidates.push({
+      leftIndex: i,
+      rightIndex: i + 1,
+      priority,
+      options,
+      meta: {
+        pairId: `joint:${i}:${i + 1}`,
+        leftIndex: i,
+        rightIndex: i + 1,
+        leftSegId: segA.id,
+        rightSegId: segB.id,
+        currentJoined,
+        optionMap,
+      },
+    });
+  }
+
+  if (candidates.length === 0) return null;
+
+  // Greedily pick non-overlapping highest-priority pairs (up to MAX_JOINT_PAIRS)
+  candidates.sort((a, b) => a.priority - b.priority || a.leftIndex - b.leftIndex);
+  const selected: CandidatePair[] = [];
+  const usedIndices = new Set<number>();
+  for (const cand of candidates) {
+    if (selected.length >= MAX_JOINT_PAIRS) break;
+    if (usedIndices.has(cand.leftIndex) || usedIndices.has(cand.rightIndex)) continue;
+    usedIndices.add(cand.leftIndex);
+    usedIndices.add(cand.rightIndex);
+    selected.push(cand);
+  }
+  if (selected.length === 0) return null;
+  selected.sort((a, b) => a.leftIndex - b.leftIndex);
+
+  const pairByLeft = new Map<number, CandidatePair>();
+  for (const p of selected) pairByLeft.set(p.leftIndex, p);
+
+  const renderedParts: string[] = [];
+  const renderedSpaces: Array<boolean | undefined> = [];
+  const renderedPuncts: boolean[] = [];
+  for (let i = 0; i < req.segments.length; i++) {
+    const p = pairByLeft.get(i);
+    if (p) {
+      renderedParts.push(`[${p.meta.pairId}]`);
+      renderedSpaces.push(req.segments[i].spaceBefore);
+      renderedPuncts.push(false);
+      i++; // skip rightIndex
+    } else {
+      renderedParts.push(req.segments[i].text);
+      renderedSpaces.push(req.segments[i].spaceBefore);
+      renderedPuncts.push(req.segments[i].lang === 'punct');
+    }
+  }
+  const normTrailing = normalizeTrailingContext(req.trailingContext);
+  let sentenceWithPlaceholders = joinSegmentsNatural(renderedParts, renderedSpaces, renderedPuncts);
+  if (normTrailing) {
+    sentenceWithPlaceholders = sentenceWithPlaceholders
+      ? `${sentenceWithPlaceholders}${normTrailing}`
+      : normTrailing.trimStart();
+  }
+  const { state, left } = formatOpenJevState(req, sentenceWithPlaceholders);
+
+  const questions: Record<string, OpenJevChoiceQuestion> = {};
+  for (const cand of selected) {
+    const leftSegs = req.segments.slice(0, cand.leftIndex);
+    const rightSegs = req.segments.slice(cand.rightIndex + 1);
+    const clausePrefix = joinSegmentsNatural(
+      leftSegs.map((s) => s.text),
+      leftSegs.map((s) => s.spaceBefore),
+      leftSegs.map((s) => s.lang === 'punct')
+    );
+    const fullPrefix = left ? joinSegmentsNatural([left, clausePrefix]) : clausePrefix;
+    const rawSuffix = joinSegmentsNatural(
+      rightSegs.map((s) => s.text),
+      rightSegs.map((s) => s.spaceBefore),
+      rightSegs.map((s) => s.lang === 'punct')
+    );
+    const prefixHasAsciiTail =
+      fullPrefix.length > 0 && ASCII_WORD_RE.test(fullPrefix[fullPrefix.length - 1]);
+    const combinedSuffix =
+      rightSegs.length > 0
+        ? normTrailing
+          ? `${rawSuffix}${normTrailing}`
+          : rawSuffix
+        : normTrailing.trimStart();
+    const firstRightIsPunctNoSpace =
+      rightSegs.length > 0 &&
+      rightSegs[0].lang === 'punct' &&
+      rightSegs[0].spaceBefore !== true;
+    const suffixHasAsciiHead =
+      !firstRightIsPunctNoSpace &&
+      combinedSuffix.length > 0 &&
+      /^[A-Za-z0-9_]/.test(combinedSuffix[0]);
+
+    questions[cand.meta.pairId] = {
+      type: 'choice',
+      instructions: `Pick the most natural joint Chinese/English phrase for [${cand.meta.pairId}] in this input sentence.`,
+      options: cand.options,
+      prefix: prefixHasAsciiTail ? `${fullPrefix} ` : fullPrefix,
+      suffix: suffixHasAsciiHead ? ` ${combinedSuffix}` : combinedSuffix,
+      current: cand.meta.currentJoined,
+    };
+  }
+
+  return {
+    payload: {
+      model,
+      state,
+      questions,
+      ...(req.clauseId ? { clause_id: req.clauseId } : {}),
+    },
+    pairMetas: selected.map((s) => s.meta),
+  };
+}
+
+/**
+ * Parse a 2-slot joint scoring `/v1/systemone` response into strictly validated
+ * individual `RescorePatch` and `RescoreConfirmation` entries (0% hallucination).
+ */
+export function parseOpenJevJointPairResponse(
+  rawJson: unknown,
+  req: RescoreRequest,
+  pairMetas: OpenJevJointPairMeta[],
+  minConfidence = 0.55
+): { patches: RescorePatch[]; confirmations: RescoreConfirmation[] } | null {
+  if (!rawJson || typeof rawJson !== 'object') return null;
+
+  const obj = rawJson as Record<string, unknown>;
+  const answersMap =
+    (obj.answers && typeof obj.answers === 'object' ? (obj.answers as Record<string, unknown>) : null) ??
+    (obj.results && typeof obj.results === 'object' ? (obj.results as Record<string, unknown>) : null) ??
+    obj;
+
+  const metaById = new Map<string, OpenJevJointPairMeta>();
+  for (const m of pairMetas) metaById.set(m.pairId, m);
+
+  const patches: RescorePatch[] = [];
+  const confirmations: RescoreConfirmation[] = [];
+  let sawAnyValidAnswer = false;
+
+  for (const [pairId, rawAnswer] of Object.entries(answersMap)) {
+    const meta = metaById.get(pairId);
+    if (!meta) continue;
+    const segA = req.segments[meta.leftIndex];
+    const segB = req.segments[meta.rightIndex];
+    if (!segA || !segB || segA.userLocked || segB.userLocked) continue;
+
+    let chosen: string | null = null;
+    let confidence: number | undefined;
+    let currentProb: number | undefined;
+
+    if (typeof rawAnswer === 'string') {
+      chosen = rawAnswer;
+      sawAnyValidAnswer = true;
+    } else if (rawAnswer && typeof rawAnswer === 'object') {
+      const a = rawAnswer as OpenJevChoiceAnswer;
+      const candidate =
+        typeof a.answer === 'string'
+          ? a.answer
+          : typeof a.choice === 'string'
+            ? a.choice
+            : typeof a.value === 'string'
+              ? a.value
+              : null;
+      if (candidate !== null) {
+        chosen = candidate;
+        sawAnyValidAnswer = true;
+      }
+      if (typeof a.confidence === 'number' && Number.isFinite(a.confidence)) {
+        confidence = a.confidence;
+      } else if (candidate && a.probabilities && typeof a.probabilities[candidate] === 'number') {
+        confidence = a.probabilities[candidate];
+      }
+      if (a.probabilities && typeof a.probabilities[meta.currentJoined] === 'number') {
+        currentProb = a.probabilities[meta.currentJoined];
+      }
+    }
+
+    if (!chosen) continue;
+    const pairTexts = meta.optionMap.get(chosen);
+    if (!pairTexts) continue; // 0% hallucination guard
+    const [optA, optB] = pairTexts;
+    if (!segA.alternatives.includes(optA) || !segB.alternatives.includes(optB)) continue;
+
+    if (optA === segA.text && optB === segB.text) {
+      const confVal = Math.round((confidence ?? currentProb ?? minConfidence) * 1000) / 1000;
+      confirmations.push({ segmentId: segA.id, text: segA.text, confidence: confVal });
+      confirmations.push({ segmentId: segB.id, text: segB.text, confidence: confVal });
+      continue;
+    }
+
+    // Protect verified multi-char dictionary phrases against non-dictionary replacements
+    const breaksA =
+      optA !== segA.text &&
+      segA.lang === 'zh' &&
+      [...segA.text].length >= 2 &&
+      segA.isDictPhrase === true &&
+      !(segA.dictPhrases?.includes(optA));
+    const breaksB =
+      optB !== segB.text &&
+      segB.lang === 'zh' &&
+      [...segB.text].length >= 2 &&
+      segB.isDictPhrase === true &&
+      !(segB.dictPhrases?.includes(optB));
+    if ((breaksA || breaksB) && (confidence ?? 0) < 0.95) continue;
+
+    const effectiveMin = Math.max(minConfidence, 0.60);
+    const strongRelativeWin =
+      confidence !== undefined &&
+      currentProb !== undefined &&
+      currentProb > 0 &&
+      confidence >= 0.48 &&
+      confidence >= currentProb * 2.2;
+    if (confidence !== undefined && confidence < effectiveMin && !strongRelativeWin) continue;
+
+    const roundedConf =
+      confidence !== undefined ? Math.round(confidence * 1000) / 1000 : undefined;
+
+    if (optA !== segA.text) {
+      patches.push({
+        segmentId: segA.id,
+        newText: optA,
+        reason: 'openjev-joint-pair',
+        ...(roundedConf !== undefined ? { confidence: roundedConf } : {}),
+      });
+    } else if (roundedConf !== undefined) {
+      confirmations.push({ segmentId: segA.id, text: segA.text, confidence: roundedConf });
+    }
+
+    if (optB !== segB.text) {
+      patches.push({
+        segmentId: segB.id,
+        newText: optB,
+        reason: 'openjev-joint-pair',
+        ...(roundedConf !== undefined ? { confidence: roundedConf } : {}),
+      });
+    } else if (roundedConf !== undefined) {
+      confirmations.push({ segmentId: segB.id, text: segB.text, confidence: roundedConf });
+    }
+  }
+
+  if (!sawAnyValidAnswer && Object.keys(answersMap).length > 0 && !obj.answers && !obj.results) {
+    return null;
+  }
+  return { patches, confirmations };
+}
+
