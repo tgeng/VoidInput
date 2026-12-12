@@ -6,6 +6,7 @@ import android.content.res.Configuration
 import android.graphics.Rect
 import android.inputmethodservice.InputMethodService
 import android.os.Build
+import android.os.SystemClock
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.UnderlineSpan
@@ -71,6 +72,14 @@ class VoidInputImeService :
     private var currentPackageName: String? = null
     private var currentEditorInfo: EditorInfo? = null
     private var rescoreJob: Job? = null
+    private var selectionReselectJob: Job? = null
+
+    /** Guard timestamps & flags so onUpdateSelection only fires on deliberate user taps */
+    private var inputStartedAtMs: Long = 0L
+    private var lastInternalEditAtMs: Long = 0L
+    private var isApplyingEngineEdit: Boolean = false
+    private var honeycombFollowsCursor: Boolean = false
+    private var reselectOpenedAtMs: Long = 0L
 
     private val prefsChangeListener =
         SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
@@ -213,12 +222,134 @@ class VoidInputImeService :
             cursorAnchorInfo.matrix?.mapPoints(pts)
             cursorScreenX = pts[0]
             cursorScreenY = pts[1]
+
+            // If Honeycomb just opened from a tap before CursorAnchorInfo arrived, snap anchor smoothly!
+            if (uiState.reselectActive &&
+                honeycombFollowsCursor &&
+                uiState.hoveredCandidateIndex == null &&
+                !isApplyingEngineEdit
+            ) {
+                val now = SystemClock.uptimeMillis()
+                val needsAnchor = uiState.honeycombAnchorX == null || (now - reselectOpenedAtMs) <= 260L
+                if (needsAnchor && (now - lastInternalEditAtMs) >= SelectionTapGuard.INTERNAL_EDIT_ECHO_WINDOW_MS) {
+                    val (cx, cy) = resolveCursorAnchorInImeWindow()
+                    if (cx != null && cy != null) {
+                        uiState = uiState.copy(
+                            honeycombAnchorX = cx,
+                            honeycombAnchorY = cy,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onUpdateSelection(
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int,
+    ) {
+        super.onUpdateSelection(
+            oldSelStart,
+            oldSelEnd,
+            newSelStart,
+            newSelEnd,
+            candidatesStart,
+            candidatesEnd,
+        )
+
+        val now = SystemClock.uptimeMillis()
+        if (!SelectionTapGuard.shouldTriggerTapReselect(
+                modeActive = uiState.mode == ActivationMode.ACTIVE,
+                engineReady = engine.isInitialized,
+                isApplyingEngineEdit = isApplyingEngineEdit,
+                oldSelStart = oldSelStart,
+                oldSelEnd = oldSelEnd,
+                newSelStart = newSelStart,
+                newSelEnd = newSelEnd,
+                nowMs = now,
+                inputStartedAtMs = inputStartedAtMs,
+                lastInternalEditAtMs = lastInternalEditAtMs,
+            )
+        ) {
+            return
+        }
+
+        // Request immediate CursorAnchorInfo so Honeycomb anchors right on the tapped character
+        currentInputConnection?.requestCursorUpdates(
+            InputConnection.CURSOR_UPDATE_IMMEDIATE or InputConnection.CURSOR_UPDATE_MONITOR
+        )
+
+        selectionReselectJob?.cancel()
+        selectionReselectJob = serviceScope.launch {
+            delay(40)
+            if (!isActive || uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) {
+                return@launch
+            }
+            val nowAfterDelay = SystemClock.uptimeMillis()
+            if (isApplyingEngineEdit ||
+                (nowAfterDelay - lastInternalEditAtMs) < SelectionTapGuard.INTERNAL_EDIT_ECHO_WINDOW_MS
+            ) {
+                return@launch
+            }
+
+            val inActiveComposing = candidatesStart >= 0 &&
+                candidatesEnd > candidatesStart &&
+                newSelStart in candidatesStart..candidatesEnd &&
+                uiState.composingText.isNotEmpty()
+
+            if (inActiveComposing) {
+                val caretInClause = (newSelStart - candidatesStart).coerceIn(0, uiState.composingText.length)
+                val snap = engine.openReselect(caretOffset = caretInClause, force = true)
+                honeycombFollowsCursor = snap.reselectActive
+                if (snap.reselectActive) {
+                    reselectOpenedAtMs = SystemClock.uptimeMillis()
+                }
+                applySnapshotToInputConnection(snap, allowRescore = false)
+                return@launch
+            }
+
+            val ic = currentInputConnection ?: return@launch
+            if (uiState.hasActiveClause) {
+                isApplyingEngineEdit = true
+                lastInternalEditAtMs = SystemClock.uptimeMillis()
+                try {
+                    ic.finishComposingText()
+                } finally {
+                    lastInternalEditAtMs = SystemClock.uptimeMillis()
+                    isApplyingEngineEdit = false
+                }
+                engine.clearComposingKeepHistory()
+                uiState = uiState.copy(
+                    ghostKey = "",
+                    composingText = "",
+                    hasActiveClause = false,
+                    hasUncertain = false,
+                )
+            }
+
+            val before = ic.getTextBeforeCursor(40, 0)?.toString().orEmpty()
+            val after = ic.getTextAfterCursor(20, 0)?.toString().orEmpty()
+            val snap = engine.openReselectForCommittedText(before, after)
+            honeycombFollowsCursor = snap.reselectActive
+            if (snap.reselectActive) {
+                reselectOpenedAtMs = SystemClock.uptimeMillis()
+                applySnapshotToInputConnection(snap, allowRescore = false)
+            } else {
+                dismissReselectUiIfNeeded()
+            }
         }
     }
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
         OpenJevLocalEngine.cancelIdleUnload()
+        inputStartedAtMs = SystemClock.uptimeMillis()
+        selectionReselectJob?.cancel()
+        honeycombFollowsCursor = false
         currentEditorInfo = attribute
         currentPackageName = attribute?.packageName
         cursorScreenX = null
@@ -357,6 +488,8 @@ class VoidInputImeService :
     override fun onFinishInput() {
         super.onFinishInput()
         rescoreJob?.cancel()
+        selectionReselectJob?.cancel()
+        honeycombFollowsCursor = false
         OpenJevLocalEngine.cancelInFlight()
         flushSpatialCalibration()
         serviceScope.launch {
@@ -381,6 +514,7 @@ class VoidInputImeService :
     override fun onDestroy() {
         prefs.unregisterChangeListener(prefsChangeListener)
         rescoreJob?.cancel()
+        selectionReselectJob?.cancel()
         OpenJevLocalEngine.unload()
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
@@ -397,6 +531,8 @@ class VoidInputImeService :
             return super.onKeyDown(keyCode, event)
         }
         if (event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) {
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
+            dismissReselectUiIfNeeded()
             commitActiveSyncHint()
             return super.onKeyDown(keyCode, event)
         }
@@ -423,6 +559,16 @@ class VoidInputImeService :
         if (keyCode == KeyEvent.KEYCODE_ENTER && uiState.hasActiveClause) {
             keyboardCallbacks.onEnter()
             return true
+        }
+        if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
+            keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ||
+            keyCode == KeyEvent.KEYCODE_DPAD_UP ||
+            keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
+            keyCode == KeyEvent.KEYCODE_DEL ||
+            keyCode == KeyEvent.KEYCODE_FORWARD_DEL
+        ) {
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
+            dismissReselectUiIfNeeded()
         }
         return super.onKeyDown(keyCode, event)
     }
@@ -527,6 +673,22 @@ class VoidInputImeService :
         return if (valid) Pair(localX, localY) else Pair(null, null)
     }
 
+    private fun dismissReselectUiIfNeeded() {
+        selectionReselectJob?.cancel()
+        honeycombFollowsCursor = false
+        if (uiState.reselectActive) {
+            uiState = uiState.copy(
+                reselectActive = false,
+                reselectCenterText = "",
+                reselectOptions = emptyList(),
+                hoveredCandidateIndex = null,
+                honeycombAnchorX = null,
+                honeycombAnchorY = null,
+            )
+            window?.window?.decorView?.requestLayout()
+        }
+    }
+
     private fun applySnapshotToInputConnection(
         snap: EngineSnapshot,
         overrideAnchorX: Float? = null,
@@ -535,10 +697,34 @@ class VoidInputImeService :
         allowRescore: Boolean = true,
     ) {
         val ic = currentInputConnection
-        if (ic != null) {
+        val hadComposingText = uiState.composingText.isNotEmpty()
+        val committedEdit = snap.committedEdit
+        val commitText = snap.commitText
+        val shouldClearComposing =
+            hadComposingText &&
+                snap.composingText.isEmpty() &&
+                commitText == null &&
+                committedEdit == null &&
+                snap.handled
+        val needsIcEdit =
+            committedEdit != null ||
+                commitText != null ||
+                snap.composingText.isNotEmpty() ||
+                shouldClearComposing
+
+        if (ic != null && needsIcEdit) {
+            isApplyingEngineEdit = true
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
             ic.beginBatchEdit()
             try {
-                val commitText = snap.commitText
+                if (committedEdit != null) {
+                    if (committedEdit.deleteBefore > 0 || committedEdit.deleteAfter > 0) {
+                        ic.deleteSurroundingText(committedEdit.deleteBefore, committedEdit.deleteAfter)
+                    }
+                    if (committedEdit.insertText.isNotEmpty()) {
+                        ic.commitText(committedEdit.insertText, 1)
+                    }
+                }
                 if (commitText != null) {
                     ic.commitText(commitText, 1)
                 }
@@ -557,11 +743,13 @@ class VoidInputImeService :
                         }
                     }
                     ic.setComposingText(spannable, 1)
-                } else if (commitText == null && snap.handled) {
+                } else if (shouldClearComposing) {
                     ic.setComposingText("", 1)
                 }
             } finally {
                 ic.endBatchEdit()
+                lastInternalEditAtMs = SystemClock.uptimeMillis()
+                isApplyingEngineEdit = false
             }
         }
 
@@ -572,6 +760,7 @@ class VoidInputImeService :
         val nextAnchorX: Float?
         val nextAnchorY: Float?
         if (!snap.reselectActive) {
+            honeycombFollowsCursor = false
             nextAnchorX = null
             nextAnchorY = null
         } else if (preserveAnchor) {
@@ -682,6 +871,8 @@ class VoidInputImeService :
             padY: Float,
             isSplit: Boolean,
         ) {
+            dismissReselectUiIfNeeded()
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
             val wasShift = uiState.shiftOnce
             if (wasShift) {
                 uiState = uiState.copy(shiftOnce = false)
@@ -699,12 +890,15 @@ class VoidInputImeService :
                 if (snap.handled) {
                     applySnapshotToInputConnection(snap)
                 } else {
+                    lastInternalEditAtMs = SystemClock.uptimeMillis()
                     currentInputConnection?.commitText(primaryKey, 1)
                 }
             }
         }
 
         override fun onSymbol(ch: String) {
+            dismissReselectUiIfNeeded()
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
             flushSpatialCalibration()
             if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) {
                 currentInputConnection?.commitText(ch, 1)
@@ -720,12 +914,15 @@ class VoidInputImeService :
                     if (committed.handled) {
                         applySnapshotToInputConnection(committed)
                     }
+                    lastInternalEditAtMs = SystemClock.uptimeMillis()
                     currentInputConnection?.commitText(ch, 1)
                 }
             }
         }
 
         override fun onSpace() {
+            dismissReselectUiIfNeeded()
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
             flushSpatialCalibration()
             if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) {
                 currentInputConnection?.commitText(" ", 1)
@@ -736,12 +933,15 @@ class VoidInputImeService :
                 if (snap.handled) {
                     applySnapshotToInputConnection(snap)
                 } else {
+                    lastInternalEditAtMs = SystemClock.uptimeMillis()
                     currentInputConnection?.commitText(" ", 1)
                 }
             }
         }
 
         override fun onBackspace() {
+            dismissReselectUiIfNeeded()
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
             if (recentWordTaps.isNotEmpty()) {
                 recentWordTaps.removeAt(recentWordTaps.lastIndex)
             }
@@ -754,20 +954,28 @@ class VoidInputImeService :
                 if (snap.handled) {
                     applySnapshotToInputConnection(snap)
                 } else {
+                    lastInternalEditAtMs = SystemClock.uptimeMillis()
                     sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
                 }
             }
         }
 
         override fun onEnter() {
+            val hadReselect = uiState.reselectActive
+            dismissReselectUiIfNeeded()
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
             flushSpatialCalibration()
             val ic = currentInputConnection ?: return
             serviceScope.launch {
+                if (hadReselect && !uiState.hasActiveClause && engine.isInitialized) {
+                    engine.closeReselect()
+                }
                 if (uiState.hasActiveClause && engine.isInitialized) {
                     val committed = engine.commit(preserveSpace = false)
                     applySnapshotToInputConnection(committed)
                 }
 
+                lastInternalEditAtMs = SystemClock.uptimeMillis()
                 val editorInfo = currentEditorInfo
                 val actionId = (editorInfo?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
                 val handledByEditorAction = when (uiState.enterAction) {
@@ -792,6 +1000,16 @@ class VoidInputImeService :
         }
 
         override fun onShiftTap() {
+            if (uiState.reselectActive) {
+                dismissReselectUiIfNeeded()
+                serviceScope.launch {
+                    if (engine.isInitialized) {
+                        engine.closeReselect()
+                    }
+                }
+                uiState = uiState.copy(shiftOnce = true)
+                return
+            }
             if (uiState.mode == ActivationMode.ACTIVE &&
                 uiState.hasActiveClause &&
                 !uiState.shiftOnce &&
@@ -805,11 +1023,17 @@ class VoidInputImeService :
 
         override fun onToggleMode() {
             if (uiState.mode == ActivationMode.BYPASSED) return
+            val hadReselect = uiState.reselectActive
+            dismissReselectUiIfNeeded()
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
             flushSpatialCalibration()
             val nextActive = uiState.mode != ActivationMode.ACTIVE
             prefs.setAppActive(currentPackageName, nextActive)
 
             serviceScope.launch {
+                if (hadReselect && !uiState.hasActiveClause && engine.isInitialized) {
+                    engine.closeReselect()
+                }
                 if (!nextActive && engine.isInitialized) {
                     val committed = engine.commit(preserveSpace = false)
                     applySnapshotToInputConnection(committed)
@@ -822,6 +1046,14 @@ class VoidInputImeService :
         }
 
         override fun onToggleLayer() {
+            if (uiState.reselectActive) {
+                dismissReselectUiIfNeeded()
+                serviceScope.launch {
+                    if (engine.isInitialized) {
+                        engine.closeReselect()
+                    }
+                }
+            }
             val next = if (uiState.layer == KeyboardLayer.ALPHA) {
                 KeyboardLayer.SYMBOLS
             } else {
@@ -830,10 +1062,32 @@ class VoidInputImeService :
             uiState = uiState.copy(layer = next, shiftOnce = false)
         }
 
+        override fun onToggleSymbolPage() {
+            if (uiState.reselectActive) {
+                dismissReselectUiIfNeeded()
+                serviceScope.launch {
+                    if (engine.isInitialized) {
+                        engine.closeReselect()
+                    }
+                }
+            }
+            val next = if (uiState.layer == KeyboardLayer.SYMBOLS) {
+                KeyboardLayer.SYMBOLS_EXT
+            } else {
+                KeyboardLayer.SYMBOLS
+            }
+            uiState = uiState.copy(layer = next, shiftOnce = false)
+        }
+
         override fun onOpenReselect(caretOffset: Int?, anchorX: Float?, anchorY: Float?) {
             if (!engine.isInitialized) return
+            selectionReselectJob?.cancel()
             serviceScope.launch {
                 val snap = engine.openReselect(caretOffset = caretOffset, force = true)
+                honeycombFollowsCursor = snap.reselectActive && (anchorX == null || anchorY == null)
+                if (snap.reselectActive) {
+                    reselectOpenedAtMs = SystemClock.uptimeMillis()
+                }
                 applySnapshotToInputConnection(
                     snap = snap,
                     overrideAnchorX = anchorX,
@@ -887,12 +1141,19 @@ class VoidInputImeService :
         }
 
         override fun onMoveCursor(delta: Int) {
+            val hadReselect = uiState.reselectActive
+            dismissReselectUiIfNeeded()
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
             flushSpatialCalibration()
             serviceScope.launch {
+                if (hadReselect && !uiState.hasActiveClause && engine.isInitialized) {
+                    engine.closeReselect()
+                }
                 if (uiState.hasActiveClause && engine.isInitialized) {
                     val committed = engine.commit(preserveSpace = false)
                     applySnapshotToInputConnection(committed)
                 }
+                lastInternalEditAtMs = SystemClock.uptimeMillis()
                 val keyCode = if (delta < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
                 sendDownUpKeyEvents(keyCode)
             }
@@ -911,6 +1172,37 @@ class VoidInputImeService :
                 window?.window?.decorView?.requestLayout()
             }
         }
+    }
+}
+
+internal object SelectionTapGuard {
+    const val START_INPUT_GRACE_MS = 220L
+    const val INTERNAL_EDIT_ECHO_WINDOW_MS = 180L
+
+    fun shouldTriggerTapReselect(
+        modeActive: Boolean,
+        engineReady: Boolean,
+        isApplyingEngineEdit: Boolean,
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        nowMs: Long,
+        inputStartedAtMs: Long,
+        lastInternalEditAtMs: Long,
+    ): Boolean {
+        if (!modeActive || !engineReady || isApplyingEngineEdit) return false
+        // Ignore text-selection drags or invalid carets
+        if (newSelStart < 0 || newSelStart != newSelEnd) return false
+        // Ignore initial input focus (oldSelStart == -1 or right after onStartInput)
+        if (oldSelStart < 0 || (nowMs - inputStartedAtMs) < START_INPUT_GRACE_MS) return false
+        // Ignore collapsing an existing highlighted selection (e.g. dismissing copy/paste handles)
+        if (oldSelStart != oldSelEnd) return false
+        // Ignore echoes triggered by VoidInput's own InputConnection edits / Backspace / Space / Arrows
+        if ((nowMs - lastInternalEditAtMs) < INTERNAL_EDIT_ECHO_WINDOW_MS) return false
+        // Ignore no-op callbacks where caret did not move
+        if (oldSelStart == newSelStart) return false
+        return true
     }
 }
 

@@ -64,11 +64,22 @@ export interface AndroidReselectItem {
   priority: number;
 }
 
+export interface AndroidCommittedEdit {
+  /** UTF-16 characters to delete immediately before the current caret */
+  deleteBefore: number;
+  /** UTF-16 characters to delete immediately after the current caret */
+  deleteAfter: number;
+  /** Replacement text to commit at the caret (caret lands immediately after insertText) */
+  insertText: string;
+}
+
 export interface AndroidEngineSnapshot {
   /** Current composing text to pass to InputConnection.setComposingText() */
   composingText: string;
   /** Optional text that should be committed immediately via InputConnection.commitText() */
   commitText?: string;
+  /** Optional targeted in-place replacement on already-committed host text (for tap-to-reselect) */
+  committedEdit?: AndroidCommittedEdit;
   /** Whether the keystroke was consumed by the engine (if false, Android handles native key) */
   handled: boolean;
   /** Pending odd Xiaohe key (displayed subtly in status bar without churning InputConnection) */
@@ -106,6 +117,29 @@ interface ActiveAndroidClause {
   resolvedLastRaw?: string;
 }
 
+interface CommittedClauseRecord {
+  renderedText: string;
+  segments: DecodedSegment[];
+  spans: RenderedSpan[];
+}
+
+interface CommittedReselectTarget {
+  /** Unchanged text before the editable replacement window inside baseRenderedText */
+  prefixBeforeWindow: string;
+  /** Unchanged text after the editable replacement window inside baseRenderedText */
+  suffixAfterWindow: string;
+  /** Original window text before any preview edits */
+  origWindowText: string;
+  /** Currently displayed window text in host editor */
+  curWindowText: string;
+  /** UTF-16 chars of curWindowText before current caret */
+  curBefore: number;
+  /** UTF-16 chars of curWindowText after current caret */
+  curAfter: number;
+  /** Optional reference into committedHistory so confirmed edits update history in place */
+  historyRef?: CommittedClauseRecord;
+}
+
 interface ReselectState {
   centerText: string;
   options: ReselectOption[];
@@ -115,6 +149,7 @@ interface ReselectState {
   baseSpans: RenderedSpan[];
   baseRenderedText: string;
   dirty: boolean;
+  committedTarget?: CommittedReselectTarget;
 }
 
 const DEFAULT_ANDROID_SETTINGS: AndroidEngineSettings = {
@@ -165,12 +200,15 @@ function rebuildTokensFromSegments(segs: DecodedSegment[]): ClauseToken[] {
  * + Bayesian SpatialTouchDecoder + Honeycomb Radial Reselect support.
  */
 export class AndroidVoidInputEngine {
+  private static readonly MAX_COMMITTED_HISTORY = 20;
+
   private lexicon: LexiconData | null = null;
   private decoder: JointDecoder | null = null;
   private userLexicon = new UserLexicon();
   private settings: AndroidEngineSettings = { ...DEFAULT_ANDROID_SETTINGS };
   private clause: ActiveAndroidClause | null = null;
   private reselect: ReselectState | null = null;
+  private committedHistory: CommittedClauseRecord[] = [];
   private userLexiconDirty = false;
   private lastRescoreReq: RescoreRequest | null = null;
   private lastLeftContext = '';
@@ -194,6 +232,7 @@ export class AndroidVoidInputEngine {
     });
     this.clause = null;
     this.reselect = null;
+    this.committedHistory = [];
     this.userLexiconDirty = false;
     this.lastRescoreReq = null;
     this.lastLeftContext = '';
@@ -206,6 +245,7 @@ export class AndroidVoidInputEngine {
     if (scheme !== prevScheme) {
       this.clause = null;
       this.reselect = null;
+      this.committedHistory = [];
       this.lastRescoreReq = null;
     }
     this.userLexicon.setScheme(scheme);
@@ -219,6 +259,23 @@ export class AndroidVoidInputEngine {
   exportUserLexicon(): UserLexiconData {
     this.userLexiconDirty = false;
     return this.userLexicon.exportData();
+  }
+
+  private recordCommittedClause(clause: ActiveAndroidClause | null): void {
+    if (!clause || clause.segments.length === 0) return;
+    const trimmedText = clause.renderedText.trimEnd();
+    if (!trimmedText) return;
+    this.committedHistory.push({
+      renderedText: trimmedText,
+      segments: cloneSegments(clause.segments),
+      spans: clause.spans.map((sp) => ({ ...sp })),
+    });
+    if (this.committedHistory.length > AndroidVoidInputEngine.MAX_COMMITTED_HISTORY) {
+      this.committedHistory.splice(
+        0,
+        this.committedHistory.length - AndroidVoidInputEngine.MAX_COMMITTED_HISTORY
+      );
+    }
   }
 
   private ensureClause(): ActiveAndroidClause {
@@ -335,7 +392,8 @@ export class AndroidVoidInputEngine {
 
   private buildSnapshot(
     handled: boolean,
-    commitText?: string
+    commitText?: string,
+    committedEdit?: AndroidCommittedEdit
   ): AndroidEngineSnapshot {
     const c = this.clause;
     const uncertainRanges: [number, number][] = [];
@@ -394,6 +452,7 @@ export class AndroidVoidInputEngine {
     return {
       composingText: c?.renderedText ?? '',
       commitText,
+      committedEdit,
       handled,
       ghostKey: c?.ghostKey ?? '',
       uncertainRanges,
@@ -495,6 +554,7 @@ export class AndroidVoidInputEngine {
 
     if (lastTok && lastTok.kind === 'space') {
       const committed = `${this.clause.renderedText.trimEnd()} `;
+      this.recordCommittedClause(this.clause);
       this.clause = null;
       return this.buildSnapshot(true, committed);
     }
@@ -566,6 +626,7 @@ export class AndroidVoidInputEngine {
 
     if (this.clause && this.clause.renderedText.length > 0) {
       const committed = `${this.clause.renderedText.trimEnd()}${outPunct}`;
+      this.recordCommittedClause(this.clause);
       this.clause = null;
       this.lastRescoreReq = null;
       this.lastLeftContext = '';
@@ -645,15 +706,36 @@ export class AndroidVoidInputEngine {
     const text = preserveSpace
       ? this.clause.renderedText
       : this.clause.renderedText.trimEnd();
+    this.recordCommittedClause(this.clause);
     this.clause = null;
     this.lastRescoreReq = null;
     this.lastLeftContext = '';
     return this.buildSnapshot(true, text);
   }
 
+  /**
+   * Finish the active composing clause in engine memory while retaining its exact
+   * decoded segments inside committedHistory (used when user taps outside composing
+   * onto already-committed text).
+   */
+  clearComposingKeepHistory(): AndroidEngineSnapshot {
+    if (this.clause) {
+      if (this.clause.ghostKey) {
+        this.flushGhostKey();
+      }
+      this.recordCommittedClause(this.clause);
+    }
+    this.clause = null;
+    this.reselect = null;
+    this.lastRescoreReq = null;
+    this.lastLeftContext = '';
+    return this.buildSnapshot(false);
+  }
+
   reset(): AndroidEngineSnapshot {
     this.clause = null;
     this.reselect = null;
+    this.committedHistory = [];
     this.lastRescoreReq = null;
     this.lastLeftContext = '';
     return this.buildSnapshot(true);
@@ -685,7 +767,7 @@ export class AndroidVoidInputEngine {
       const sp = c.spans[i];
       if (caret >= sp.start && caret <= sp.end) {
         targetSegIdx = i;
-        charOffsetInSeg = Math.max(0, caret - sp.start - 1);
+        charOffsetInSeg = Math.max(0, caret - sp.start);
         break;
       }
     }
@@ -724,27 +806,242 @@ export class AndroidVoidInputEngine {
   }
 
   /**
-   * Live-preview candidate `optionIndex` while the user drags their finger across
-   * Honeycomb hex cells (updates composingText live without locking until release!).
+   * Open Honeycomb candidate picker for already-committed text around the tapped caret
+   * (`textBefore` immediately left of caret, `textAfter` immediately right of caret).
+   * Tries exact recently-committed VoidInput clauses first (preserving original Xiaohe /
+   * Shuangpin keys), then falls back to stateless `JointDecoder.synthesizeClauseFromDom`
+   * for arbitrary older, pasted, or pre-existing text.
    */
-  previewCandidate(optionIndex: number): AndroidEngineSnapshot {
-    if (!this.clause || !this.reselect) {
-      return this.buildSnapshot(false);
-    }
-    const opt = this.reselect.options[optionIndex];
-    if (!opt) {
+  openReselectForCommittedText(
+    textBefore: string,
+    textAfter: string
+  ): AndroidEngineSnapshot {
+    if (!this.decoder) {
+      this.reselect = null;
       return this.buildSnapshot(false);
     }
 
-    const nextSegments = cloneSegments(this.reselect.baseSegments);
+    const safeBefore = textBefore ?? '';
+    const safeAfter = textAfter ?? '';
+    const leftCh = safeBefore.length > 0 ? safeBefore[safeBefore.length - 1] : '';
+    const rightCh = safeAfter.length > 0 ? safeAfter[0] : '';
+    const isWordChar = (ch: string): boolean =>
+      ch.length === 1 && /[\u4e00-\u9fffA-Za-z]/.test(ch);
+    const hasLeftWord = isWordChar(leftCh);
+    const hasRightWord = isWordChar(rightCh);
+
+    if (!hasLeftWord && !hasRightWord) {
+      this.reselect = null;
+      return this.buildSnapshot(false);
+    }
+
+    const combined = safeBefore + safeAfter;
+    const caret = safeBefore.length;
+
+    let baseSegments: DecodedSegment[] | null = null;
+    let baseSpans: RenderedSpan[] | null = null;
+    let baseRenderedText = '';
+    let relCaret = 0;
+    let targetSegIdx = -1;
+    let charOffsetInSeg = 0;
+    let historyRef: CommittedClauseRecord | undefined;
+
+    const resolveTargetInSpans = (
+      spans: RenderedSpan[],
+      segments: DecodedSegment[],
+      caretPos: number,
+      preferLeft: boolean
+    ): { segIdx: number; charOffset: number } | null => {
+      if (preferLeft) {
+        for (let i = 0; i < spans.length; i++) {
+          const sp = spans[i];
+          if (caretPos > sp.start && caretPos <= sp.end) {
+            if (segments[i]?.lang !== 'punct') {
+              return { segIdx: i, charOffset: Math.max(0, caretPos - sp.start) };
+            }
+          }
+        }
+      }
+      for (let i = 0; i < spans.length; i++) {
+        const sp = spans[i];
+        if (caretPos >= sp.start && caretPos < sp.end) {
+          if (segments[i]?.lang !== 'punct') {
+            return { segIdx: i, charOffset: Math.max(0, caretPos - sp.start) };
+          }
+        }
+      }
+      if (!preferLeft) {
+        for (let i = 0; i < spans.length; i++) {
+          const sp = spans[i];
+          if (caretPos > sp.start && caretPos <= sp.end) {
+            if (segments[i]?.lang !== 'punct') {
+              return { segIdx: i, charOffset: Math.max(0, caretPos - sp.start) };
+            }
+          }
+        }
+      }
+      return null;
+    };
+
+    // Pass 1: Match recently committed VoidInput clauses (prefer longest match, tie-break newest)
+    let bestHistMatch: {
+      rec: CommittedClauseRecord;
+      startPos: number;
+      resolved: { segIdx: number; charOffset: number };
+    } | null = null;
+
+    for (let h = this.committedHistory.length - 1; h >= 0; h--) {
+      const rec = this.committedHistory[h];
+      const needle = rec.renderedText;
+      if (!needle) continue;
+      if (bestHistMatch && needle.length <= bestHistMatch.rec.renderedText.length) {
+        continue;
+      }
+
+      let searchFrom = 0;
+      while (searchFrom <= combined.length - needle.length) {
+        const pos = combined.indexOf(needle, searchFrom);
+        if (pos < 0) break;
+        const inRange = hasLeftWord
+          ? pos < caret && caret <= pos + needle.length
+          : pos <= caret && caret < pos + needle.length;
+        if (inRange) {
+          const resolved = resolveTargetInSpans(
+            rec.spans,
+            rec.segments,
+            caret - pos,
+            hasLeftWord
+          );
+          if (resolved) {
+            bestHistMatch = { rec, startPos: pos, resolved };
+            break;
+          }
+        }
+        searchFrom = pos + 1;
+      }
+    }
+
+    if (bestHistMatch) {
+      baseSegments = cloneSegments(bestHistMatch.rec.segments);
+      baseSpans = bestHistMatch.rec.spans.map((sp) => ({ ...sp }));
+      baseRenderedText = bestHistMatch.rec.renderedText;
+      relCaret = caret - bestHistMatch.startPos;
+      targetSegIdx = bestHistMatch.resolved.segIdx;
+      charOffsetInSeg = bestHistMatch.resolved.charOffset;
+      historyRef = bestHistMatch.rec;
+    } else {
+      // Pass 2: Stateless reverse lookup on arbitrary/older/pasted host text
+      const synth = this.decoder.synthesizeClauseFromDom(combined, caret, {
+        preferRight: !hasLeftWord,
+      });
+      if (synth && synth.segments.length > 0) {
+        const resolved = resolveTargetInSpans(
+          synth.spans,
+          synth.segments,
+          synth.relCaret,
+          hasLeftWord
+        );
+        if (resolved) {
+          baseSegments = cloneSegments(synth.segments);
+          baseSpans = synth.spans.map((sp) => ({ ...sp }));
+          baseRenderedText = synth.renderedText;
+          relCaret = synth.relCaret;
+          targetSegIdx = resolved.segIdx;
+          charOffsetInSeg = resolved.charOffset;
+        }
+      }
+    }
+
+    if (!baseSegments || !baseSpans || targetSegIdx < 0) {
+      this.reselect = null;
+      return this.buildSnapshot(false);
+    }
+
+    const seg = baseSegments[targetSegIdx];
+    if (!seg || seg.lang === 'punct') {
+      this.reselect = null;
+      return this.buildSnapshot(false);
+    }
+
+    const slot = this.decoder.getSlotMachineCandidatesForClause(
+      baseSegments,
+      targetSegIdx,
+      charOffsetInSeg,
+      undefined,
+      { preferRight: !hasLeftWord }
+    );
+
+    if (slot.options.length <= 1) {
+      this.reselect = null;
+      return this.buildSnapshot(false);
+    }
+
+    let minStartSeg = baseSegments.length;
+    let maxEndSeg = -1;
+    for (const opt of slot.options) {
+      if (opt.startSegIndex < minStartSeg) minStartSeg = opt.startSegIndex;
+      if (opt.endSegIndex > maxEndSeg) maxEndSeg = opt.endSegIndex;
+    }
+    if (minStartSeg > maxEndSeg || minStartSeg < 0 || maxEndSeg >= baseSegments.length) {
+      this.reselect = null;
+      return this.buildSnapshot(false);
+    }
+
+    // Include adjacent CJK-Latin auto-space boundaries inside the replacement window
+    // so switching between Chinese and English cleanly adds/removes boundary spaces!
+    const windowStart = minStartSeg > 0 ? baseSpans[minStartSeg - 1].end : 0;
+    const windowEnd =
+      maxEndSeg + 1 < baseSegments.length
+        ? baseSpans[maxEndSeg + 1].start
+        : baseRenderedText.length;
+
+    const prefixBeforeWindow = baseRenderedText.slice(0, windowStart);
+    const suffixAfterWindow = baseRenderedText.slice(windowEnd);
+    const origWindowText = baseRenderedText.slice(windowStart, windowEnd);
+    const clampedRelCaret = Math.max(windowStart, Math.min(relCaret, windowEnd));
+
+    const centerOpt = slot.options[slot.centerIndex];
+    const centerText = centerOpt?.text || seg.text;
+
+    this.reselect = {
+      centerText,
+      options: slot.options,
+      selectedIndex: slot.centerIndex,
+      centerIndex: slot.centerIndex,
+      baseSegments,
+      baseSpans,
+      baseRenderedText,
+      dirty: false,
+      committedTarget: {
+        prefixBeforeWindow,
+        suffixAfterWindow,
+        origWindowText,
+        curWindowText: origWindowText,
+        curBefore: clampedRelCaret - windowStart,
+        curAfter: windowEnd - clampedRelCaret,
+        historyRef,
+      },
+    };
+    return this.buildSnapshot(true);
+  }
+
+  private buildReplacementResult(
+    baseSegments: DecodedSegment[],
+    opt: ReselectOption,
+    isInitial: boolean
+  ): {
+    nextSegments: DecodedSegment[];
+    replacementSeg: DecodedSegment;
+    rendered: ReturnType<typeof renderSegmentsWithSpans>;
+  } | null {
+    const nextSegments = cloneSegments(baseSegments);
     const firstReplaced = nextSegments[opt.startSegIndex];
     if (!firstReplaced) {
-      return this.buildSnapshot(false);
+      return null;
     }
 
     const chosenLang: DecodedSegment['lang'] =
       opt.kind === 'en' ? 'en' : opt.kind === 'raw' ? 'raw' : 'zh';
-    const isInitial = optionIndex === this.reselect.centerIndex;
     const replacementSeg: DecodedSegment = {
       ...firstReplaced,
       raw: opt.raw,
@@ -765,21 +1062,79 @@ export class AndroidVoidInputEngine {
       nextSegments,
       this.settings.autoSpaceCjkLatin
     );
+    return { nextSegments, replacementSeg, rendered };
+  }
 
-    this.clause.segments = nextSegments;
-    this.clause.spans = rendered.spans;
-    this.clause.renderedText = this.clause.trailingSpace
-      ? `${rendered.text} `
-      : rendered.text;
+  private extractCommittedWindowText(
+    target: CommittedReselectTarget,
+    nextFullText: string
+  ): string {
+    const prefix = target.prefixBeforeWindow;
+    const suffix = target.suffixAfterWindow;
+    if (
+      nextFullText.startsWith(prefix) &&
+      nextFullText.endsWith(suffix) &&
+      nextFullText.length >= prefix.length + suffix.length
+    ) {
+      return nextFullText.slice(prefix.length, nextFullText.length - suffix.length);
+    }
+    return nextFullText;
+  }
+
+  /**
+   * Live-preview candidate `optionIndex` while the user drags their finger across
+   * Honeycomb hex cells (updates composingText or emits targeted committedEdit live
+   * without locking until release!).
+   */
+  previewCandidate(optionIndex: number): AndroidEngineSnapshot {
+    if (!this.reselect) {
+      return this.buildSnapshot(false);
+    }
+    const target = this.reselect.committedTarget;
+    if (!target && !this.clause) {
+      return this.buildSnapshot(false);
+    }
+    const opt = this.reselect.options[optionIndex];
+    if (!opt) {
+      return this.buildSnapshot(false);
+    }
+
+    const isInitial = optionIndex === this.reselect.centerIndex;
+    const built = this.buildReplacementResult(this.reselect.baseSegments, opt, isInitial);
+    if (!built) {
+      return this.buildSnapshot(false);
+    }
 
     this.reselect.selectedIndex = optionIndex;
     this.reselect.dirty = !isInitial;
+
+    if (target) {
+      const nextWindowText = this.extractCommittedWindowText(target, built.rendered.text);
+      let edit: AndroidCommittedEdit | undefined;
+      if (nextWindowText !== target.curWindowText) {
+        edit = {
+          deleteBefore: target.curBefore,
+          deleteAfter: target.curAfter,
+          insertText: nextWindowText,
+        };
+        target.curWindowText = nextWindowText;
+        target.curBefore = nextWindowText.length;
+        target.curAfter = 0;
+      }
+      return this.buildSnapshot(true, undefined, edit);
+    }
+
+    this.clause!.segments = built.nextSegments;
+    this.clause!.spans = built.rendered.spans;
+    this.clause!.renderedText = this.clause!.trailingSpace
+      ? `${built.rendered.text} `
+      : built.rendered.text;
     return this.buildSnapshot(true);
   }
 
   /** Confirm and lock the currently previewed Honeycomb candidate on finger release. */
   confirmPreview(): AndroidEngineSnapshot {
-    if (!this.clause || !this.reselect) {
+    if (!this.reselect || (!this.clause && !this.reselect.committedTarget)) {
       return this.buildSnapshot(false);
     }
     const idx = this.reselect.selectedIndex;
@@ -790,21 +1145,40 @@ export class AndroidVoidInputEngine {
     return this.selectCandidate(idx);
   }
 
-  /** Cancel live Honeycomb preview and restore the pre-drag composing text cleanly. */
+  /** Cancel live Honeycomb preview and restore the pre-drag text cleanly. */
   cancelPreview(): AndroidEngineSnapshot {
-    if (!this.clause || !this.reselect) {
-      this.reselect = null;
+    if (!this.reselect) {
       return this.buildSnapshot(true);
     }
-    this.clause.segments = cloneSegments(this.reselect.baseSegments);
-    this.clause.spans = this.reselect.baseSpans.map((sp) => ({ ...sp }));
-    this.clause.renderedText = this.reselect.baseRenderedText;
+    const target = this.reselect.committedTarget;
+    if (target) {
+      let edit: AndroidCommittedEdit | undefined;
+      if (target.curWindowText !== target.origWindowText) {
+        edit = {
+          deleteBefore: target.curBefore,
+          deleteAfter: target.curAfter,
+          insertText: target.origWindowText,
+        };
+      }
+      this.reselect = null;
+      return this.buildSnapshot(true, undefined, edit);
+    }
+
+    if (this.clause) {
+      this.clause.segments = cloneSegments(this.reselect.baseSegments);
+      this.clause.spans = this.reselect.baseSpans.map((sp) => ({ ...sp }));
+      this.clause.renderedText = this.reselect.baseRenderedText;
+    }
     this.reselect = null;
     return this.buildSnapshot(true);
   }
 
   selectCandidate(optionIndex: number): AndroidEngineSnapshot {
-    if (!this.clause || !this.reselect) {
+    if (!this.reselect) {
+      return this.buildSnapshot(false);
+    }
+    const target = this.reselect.committedTarget;
+    if (!target && !this.clause) {
       return this.buildSnapshot(false);
     }
     const opt = this.reselect.options[optionIndex];
@@ -812,55 +1186,57 @@ export class AndroidVoidInputEngine {
       return this.buildSnapshot(false);
     }
 
-    const nextSegments = cloneSegments(this.reselect.baseSegments);
-    const firstReplaced = nextSegments[opt.startSegIndex];
-    if (!firstReplaced) {
+    const built = this.buildReplacementResult(this.reselect.baseSegments, opt, false);
+    if (!built) {
       return this.buildSnapshot(false);
     }
+    const { nextSegments, replacementSeg, rendered } = built;
 
-    const chosenLang: DecodedSegment['lang'] =
-      opt.kind === 'en' ? 'en' : opt.kind === 'raw' ? 'raw' : 'zh';
-    const replacementSeg: DecodedSegment = {
-      ...firstReplaced,
-      raw: opt.raw,
-      text: opt.replacementText,
-      lang: chosenLang,
-      alternatives: Array.from(
-        new Set([opt.replacementText, ...firstReplaced.alternatives, opt.raw])
-      ),
-      selectedIndex: 0,
-      uncertain: false,
-      userLocked: true,
-    };
-
-    const removeCount = opt.endSegIndex - opt.startSegIndex + 1;
-    nextSegments.splice(opt.startSegIndex, removeCount, replacementSeg);
-
-    const rendered = renderSegmentsWithSpans(
-      nextSegments,
-      this.settings.autoSpaceCjkLatin
-    );
-
-    this.clause.segments = nextSegments;
-    this.clause.spans = rendered.spans;
-    this.clause.renderedText = this.clause.trailingSpace
-      ? `${rendered.text} `
-      : rendered.text;
-    this.clause.tokens = rebuildTokensFromSegments(nextSegments);
-    this.clause.lastWordTouchStream = [];
-    this.clause.lockedChoices.set(
-      `${opt.startSegIndex}:${replacementSeg.raw}`,
-      replacementSeg.text
-    );
-    this.clause.revision += 1;
-
-    if (replacementSeg.raw && replacementSeg.text) {
+    const learnRaw = (opt.learnRaw || replacementSeg.raw).toLowerCase();
+    const learnText = opt.learnText || replacementSeg.text;
+    if (learnRaw && learnText) {
+      this.userLexicon.recordSelection(learnRaw, learnText);
+      this.userLexiconDirty = true;
+    }
+    if (opt.extraLearn?.raw && opt.extraLearn.text) {
       this.userLexicon.recordSelection(
-        replacementSeg.raw.toLowerCase(),
-        replacementSeg.text
+        opt.extraLearn.raw.toLowerCase(),
+        opt.extraLearn.text
       );
       this.userLexiconDirty = true;
     }
+
+    if (target) {
+      const nextWindowText = this.extractCommittedWindowText(target, rendered.text);
+      let edit: AndroidCommittedEdit | undefined;
+      if (nextWindowText !== target.curWindowText) {
+        edit = {
+          deleteBefore: target.curBefore,
+          deleteAfter: target.curAfter,
+          insertText: nextWindowText,
+        };
+      }
+      if (target.historyRef) {
+        target.historyRef.segments = nextSegments;
+        target.historyRef.spans = rendered.spans;
+        target.historyRef.renderedText = rendered.text;
+      }
+      this.reselect = null;
+      return this.buildSnapshot(true, undefined, edit);
+    }
+
+    this.clause!.segments = nextSegments;
+    this.clause!.spans = rendered.spans;
+    this.clause!.renderedText = this.clause!.trailingSpace
+      ? `${rendered.text} `
+      : rendered.text;
+    this.clause!.tokens = rebuildTokensFromSegments(nextSegments);
+    this.clause!.lastWordTouchStream = [];
+    this.clause!.lockedChoices.set(
+      `${opt.startSegIndex}:${replacementSeg.raw}`,
+      replacementSeg.text
+    );
+    this.clause!.revision += 1;
 
     this.reselect = null;
     return this.buildSnapshot(true);
@@ -1099,11 +1475,17 @@ const rpc = {
   commit(preserveSpace = false): string {
     return JSON.stringify(engine.commit(preserveSpace));
   },
+  clearComposingKeepHistory(): string {
+    return JSON.stringify(engine.clearComposingKeepHistory());
+  },
   reset(): string {
     return JSON.stringify(engine.reset());
   },
   openReselect(caretOffset?: number, force = true): string {
     return JSON.stringify(engine.openReselect(caretOffset, force));
+  },
+  openReselectForCommittedText(textBefore = '', textAfter = ''): string {
+    return JSON.stringify(engine.openReselectForCommittedText(textBefore, textAfter));
   },
   previewCandidate(optionIndex: number): string {
     return JSON.stringify(engine.previewCandidate(optionIndex));

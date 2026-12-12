@@ -1,6 +1,7 @@
 package com.voidinput.android
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -125,5 +126,159 @@ class SpatialAndHoneycombTest {
         )
         assertNotNull(hitAtRelease)
         assertEquals(targetCell.candidateIndex, hitAtRelease?.candidateIndex)
+    }
+
+    @Test
+    fun selectionTapGuardFiltersFocusEchoesAndSelectionsWhileAllowingDeliberateTaps() {
+        val baseNow = 5000L
+        val startedLongAgo = 1000L
+        val editedLongAgo = 2000L
+
+        // 1. Deliberate user tap from caret 10 -> caret 3: MUST trigger!
+        assertTrue(
+            SelectionTapGuard.shouldTriggerTapReselect(
+                modeActive = true,
+                engineReady = true,
+                isApplyingEngineEdit = false,
+                oldSelStart = 10,
+                oldSelEnd = 10,
+                newSelStart = 3,
+                newSelEnd = 3,
+                nowMs = baseNow,
+                inputStartedAtMs = startedLongAgo,
+                lastInternalEditAtMs = editedLongAgo,
+            )
+        )
+
+        // 2. Initial input focus (oldSelStart == -1 or within START_INPUT_GRACE_MS): MUST ignore
+        assertFalse(
+            SelectionTapGuard.shouldTriggerTapReselect(
+                modeActive = true,
+                engineReady = true,
+                isApplyingEngineEdit = false,
+                oldSelStart = -1,
+                oldSelEnd = -1,
+                newSelStart = 5,
+                newSelEnd = 5,
+                nowMs = baseNow,
+                inputStartedAtMs = startedLongAgo,
+                lastInternalEditAtMs = editedLongAgo,
+            )
+        )
+        assertFalse(
+            SelectionTapGuard.shouldTriggerTapReselect(
+                modeActive = true,
+                engineReady = true,
+                isApplyingEngineEdit = false,
+                oldSelStart = 5,
+                oldSelEnd = 5,
+                newSelStart = 2,
+                newSelEnd = 2,
+                nowMs = baseNow,
+                inputStartedAtMs = baseNow - 100L,
+                lastInternalEditAtMs = editedLongAgo,
+            )
+        )
+
+        // 3. Internal edit echo (isApplyingEngineEdit or within INTERNAL_EDIT_ECHO_WINDOW_MS): MUST ignore
+        assertFalse(
+            SelectionTapGuard.shouldTriggerTapReselect(
+                modeActive = true,
+                engineReady = true,
+                isApplyingEngineEdit = true,
+                oldSelStart = 10,
+                oldSelEnd = 10,
+                newSelStart = 3,
+                newSelEnd = 3,
+                nowMs = baseNow,
+                inputStartedAtMs = startedLongAgo,
+                lastInternalEditAtMs = editedLongAgo,
+            )
+        )
+        assertFalse(
+            SelectionTapGuard.shouldTriggerTapReselect(
+                modeActive = true,
+                engineReady = true,
+                isApplyingEngineEdit = false,
+                oldSelStart = 10,
+                oldSelEnd = 10,
+                newSelStart = 9,
+                newSelEnd = 9,
+                nowMs = baseNow,
+                inputStartedAtMs = startedLongAgo,
+                lastInternalEditAtMs = baseNow - 80L,
+            )
+        )
+
+        // 4. Text selection drag (newSelStart != newSelEnd) or collapsing selection (oldSelStart != oldSelEnd): MUST ignore
+        assertFalse(
+            SelectionTapGuard.shouldTriggerTapReselect(
+                modeActive = true,
+                engineReady = true,
+                isApplyingEngineEdit = false,
+                oldSelStart = 2,
+                oldSelEnd = 2,
+                newSelStart = 2,
+                newSelEnd = 6,
+                nowMs = baseNow,
+                inputStartedAtMs = startedLongAgo,
+                lastInternalEditAtMs = editedLongAgo,
+            )
+        )
+        assertFalse(
+            SelectionTapGuard.shouldTriggerTapReselect(
+                modeActive = true,
+                engineReady = true,
+                isApplyingEngineEdit = false,
+                oldSelStart = 2,
+                oldSelEnd = 6,
+                newSelStart = 2,
+                newSelEnd = 2,
+                nowMs = baseNow,
+                inputStartedAtMs = startedLongAgo,
+                lastInternalEditAtMs = editedLongAgo,
+            )
+        )
+
+        // 5. Inactive mode or unchanged caret: MUST ignore
+        assertFalse(
+            SelectionTapGuard.shouldTriggerTapReselect(
+                modeActive = false,
+                engineReady = true,
+                isApplyingEngineEdit = false,
+                oldSelStart = 10,
+                oldSelEnd = 10,
+                newSelStart = 3,
+                newSelEnd = 3,
+                nowMs = baseNow,
+                inputStartedAtMs = startedLongAgo,
+                lastInternalEditAtMs = editedLongAgo,
+            )
+        )
+        assertFalse(
+            SelectionTapGuard.shouldTriggerTapReselect(
+                modeActive = true,
+                engineReady = true,
+                isApplyingEngineEdit = false,
+                oldSelStart = 3,
+                oldSelEnd = 3,
+                newSelStart = 3,
+                newSelEnd = 3,
+                nowMs = baseNow,
+                inputStartedAtMs = startedLongAgo,
+                lastInternalEditAtMs = editedLongAgo,
+            )
+        )
+    }
+
+    @Test
+    fun gboardEnglishSymbolLayoutMatchesBothPagesExactly() {
+        assertEquals(listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"), GBOARD_SYMBOL_P1_ROW_1)
+        assertEquals(listOf("@", "#", "$", "_", "&", "-", "+", "(", ")", "/"), GBOARD_SYMBOL_P1_ROW_2)
+        assertEquals(listOf("*", "\"", "'", ":", ";", "!", "?"), GBOARD_SYMBOL_P1_ROW_3)
+
+        assertEquals(listOf("~", "`", "|", "•", "√", "π", "÷", "×", "¶", "∆"), GBOARD_SYMBOL_P2_ROW_1)
+        assertEquals(listOf("£", "¢", "€", "¥", "^", "°", "=", "{", "}", "\\"), GBOARD_SYMBOL_P2_ROW_2)
+        assertEquals(listOf("%", "©", "®", "™", "✓", "[", "]"), GBOARD_SYMBOL_P2_ROW_3)
     }
 }

@@ -180,12 +180,32 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
 
     // Re-open, preview, and confirm on finger release
     const reopened = engine.openReselect(2, true);
+    expect(reopened.reselectCenterText).toBe('好');
     const alt2 = reopened.reselectOptions.find((o) => !o.isCurrent)!;
     engine.previewCandidate(alt2.index);
     const confirmed = engine.confirmPreview();
     expect(confirmed.reselectActive).toBe(false);
     expect(confirmed.composingText).toBe(alt2.replacementText);
     expect(confirmed.userLexiconDirty).toBe(true);
+  });
+
+  it('targets the exact character tapped in the whisper strip without off-by-one shift across every position', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon);
+
+    // Type "今天天气" (4 chars across 2 two-char words)
+    for (const ch of 'jbtmtmqi') {
+      engine.onLetter(ch);
+    }
+    const snap = engine.onLetter('a');
+    engine.onBackspace(); // clear ghost key 'a'
+    expect(snap.composingText).toBe('今天天气');
+
+    // Whisper strip passes endOffset = i + 1 (1..4) for each char index i (0..3)
+    expect(engine.openReselect(1, true).reselectCenterText).toBe('今');
+    expect(engine.openReselect(2, true).reselectCenterText).toBe('天');
+    expect(engine.openReselect(3, true).reselectCenterText).toBe('天');
+    expect(engine.openReselect(4, true).reselectCenterText).toBe('气');
   });
 
   it('applies aggressive QWERTY-aware English spell-check on touchscreen (3-4 char, 5-char neighbor, >=6 char edit-2) without hurting Chinese or desktop', () => {
@@ -345,6 +365,140 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     const offlinePatched = directEngine.rescoreOffline('', 'Android');
     expect(offlinePatched).not.toBeNull();
     expect(offlinePatched!.composingText).toContain('和');
+  });
+
+  it('opens Honeycomb on already-committed text via committedHistory with live preview, cancel, confirm, and length-changing replacement', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon);
+
+    // Helper simulating Android InputConnection.deleteSurroundingText + commitText
+    const applyEdit = (
+      doc: { text: string; caret: number },
+      edit?: { deleteBefore: number; deleteAfter: number; insertText: string }
+    ) => {
+      if (!edit) return;
+      const start = Math.max(0, doc.caret - edit.deleteBefore);
+      const end = Math.min(doc.text.length, doc.caret + edit.deleteAfter);
+      doc.text = doc.text.slice(0, start) + edit.insertText + doc.text.slice(end);
+      doc.caret = start + edit.insertText.length;
+    };
+
+    // Type "我们用 React。" and commit via punctuation
+    for (const ch of 'womfysreact') {
+      engine.onLetter(ch);
+    }
+    const punctCommit = engine.onPunctuation('.');
+    expect(punctCommit.commitText).toBe('我们用 React。');
+
+    const doc = { text: punctCommit.commitText!, caret: 2 }; // Tap between "我们" and "用 React。"
+
+    // Open Honeycomb on committed "们" (uses exact committedHistory with original Xiaohe keys!)
+    const opened = engine.openReselectForCommittedText(
+      doc.text.slice(0, doc.caret),
+      doc.text.slice(doc.caret)
+    );
+    expect(opened.reselectActive).toBe(true);
+    expect(opened.committedEdit).toBeUndefined();
+    expect(opened.reselectCenterText).toBe('们');
+    expect(opened.reselectOptions.length).toBeGreaterThan(2);
+
+    // Live-preview an alternate candidate, then cancel -> host text restored verbatim!
+    const alt = opened.reselectOptions.find((o) => !o.isCurrent && o.text !== '们')!;
+    expect(alt).toBeDefined();
+    const previewed = engine.previewCandidate(alt.index);
+    expect(previewed.reselectActive).toBe(true);
+    expect(previewed.committedEdit).toBeDefined();
+    applyEdit(doc, previewed.committedEdit);
+    expect(doc.text).not.toBe('我们用 React。');
+    expect(doc.text.endsWith('用 React。')).toBe(true);
+
+    const canceled = engine.cancelPreview();
+    expect(canceled.reselectActive).toBe(false);
+    expect(canceled.committedEdit).toBeDefined();
+    applyEdit(doc, canceled.committedEdit);
+    expect(doc.text).toBe('我们用 React。');
+
+    // Re-open on committed "React" (index 9, right before "。"), preview + confirm
+    doc.caret = 9;
+    const openedEn = engine.openReselectForCommittedText(
+      doc.text.slice(0, doc.caret),
+      doc.text.slice(doc.caret)
+    );
+    expect(openedEn.reselectActive).toBe(true);
+    const lowerReact = openedEn.reselectOptions.find(
+      (o) => !o.isCurrent && o.replacementText.toLowerCase() === 'react'
+    );
+    const chosenTarget = lowerReact ?? openedEn.reselectOptions.find((o) => !o.isCurrent)!;
+    const prevEn = engine.previewCandidate(chosenTarget.index);
+    applyEdit(doc, prevEn.committedEdit);
+    const confirmed = engine.confirmPreview();
+    // Already previewed -> no duplicate committedEdit emitted!
+    expect(confirmed.committedEdit).toBeUndefined();
+    expect(confirmed.reselectActive).toBe(false);
+    expect(confirmed.userLexiconDirty).toBe(true);
+    expect(doc.text).toContain(chosenTarget.replacementText);
+    expect(doc.text.endsWith('。')).toBe(true);
+  });
+
+  it('supports stateless tap-to-reselect on arbitrary pre-existing text and ignores whitespace/punctuation positions', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon);
+
+    // Never typed in this engine: pre-existing Chinese text
+    const preText = '昨天天气真好';
+    const openedZh = engine.openReselectForCommittedText(preText.slice(0, 2), preText.slice(2));
+    expect(openedZh.reselectActive).toBe(true);
+    expect(openedZh.reselectCenterText).toBe('天');
+    expect(openedZh.reselectOptions.length).toBeGreaterThan(2);
+
+    const altZh = openedZh.reselectOptions.find((o) => !o.isCurrent && o.kind === 'zh')!;
+    const sel = engine.selectCandidate(altZh.index);
+    expect(sel.reselectActive).toBe(false);
+    expect(sel.committedEdit).toBeDefined();
+    expect(sel.userLexiconDirty).toBe(true);
+
+    // Pre-existing English typo word -> spell suggestions available on tap!
+    const enText = 'I like reavt very much';
+    const openedEn = engine.openReselectForCommittedText(enText.slice(0, 12), enText.slice(12));
+    expect(openedEn.reselectActive).toBe(true);
+    expect(
+      openedEn.reselectOptions.some((o) => o.replacementText.toLowerCase() === 'react')
+    ).toBe(true);
+
+    // Trailing punctuation, whitespace, digits, or empty field must NOT trigger Honeycomb
+    expect(engine.openReselectForCommittedText('你好。', '').reselectActive).toBe(false);
+    expect(engine.openReselectForCommittedText('你好 ', '').reselectActive).toBe(false);
+    expect(engine.openReselectForCommittedText('12345', '').reselectActive).toBe(false);
+    expect(engine.openReselectForCommittedText('', '').reselectActive).toBe(false);
+  });
+
+  it('dismisses committed Honeycomb in 1 tap on Backspace or Letter (Plan A zero-friction typing) and preserves composing via clearComposingKeepHistory', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon);
+
+    // Active composing clause saved into committedHistory when user taps away
+    for (const ch of 'nihc') {
+      engine.onLetter(ch);
+    }
+    const cleared = engine.clearComposingKeepHistory();
+    expect(cleared.handled).toBe(false);
+    expect(cleared.composingText).toBe('');
+
+    // Tapping back on "你好" finds it in committedHistory
+    const opened = engine.openReselectForCommittedText('你好', '');
+    expect(opened.reselectActive).toBe(true);
+
+    // 1-tap Backspace while committed Honeycomb is open: closes Honeycomb AND returns handled=false for native KEYCODE_DEL
+    const afterBs = engine.onBackspace();
+    expect(afterBs.handled).toBe(false);
+    expect(afterBs.reselectActive).toBe(false);
+
+    // Re-open, then 1-tap Letter 'w': closes Honeycomb AND starts composing 'w' immediately
+    expect(engine.openReselectForCommittedText('你好', '').reselectActive).toBe(true);
+    const afterLetter = engine.onLetter('w', '你好');
+    expect(afterLetter.handled).toBe(true);
+    expect(afterLetter.reselectActive).toBe(false);
+    expect(afterLetter.ghostKey).toBe('w');
   });
 });
 

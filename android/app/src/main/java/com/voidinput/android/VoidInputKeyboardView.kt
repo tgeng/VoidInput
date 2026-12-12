@@ -78,9 +78,14 @@ private val ALPHA_ROW_1 = listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p
 private val ALPHA_ROW_2 = listOf("a", "s", "d", "f", "g", "h", "j", "k", "l")
 private val ALPHA_ROW_3 = listOf("z", "x", "c", "v", "b", "n", "m")
 
-private val SYMBOL_ROW_1 = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
-private val SYMBOL_ROW_2 = listOf("，", "。", "？", "！", "；", "：", "、", "(", ")")
-private val SYMBOL_ROW_3 = listOf("@", "#", "-", "_", "/", "\"", "'", ".")
+// Exact Gboard English (US) symbol keyboard layout — Page 1 (?123) & Page 2 (=\<)
+internal val GBOARD_SYMBOL_P1_ROW_1 = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
+internal val GBOARD_SYMBOL_P1_ROW_2 = listOf("@", "#", "$", "_", "&", "-", "+", "(", ")", "/")
+internal val GBOARD_SYMBOL_P1_ROW_3 = listOf("*", "\"", "'", ":", ";", "!", "?")
+
+internal val GBOARD_SYMBOL_P2_ROW_1 = listOf("~", "`", "|", "•", "√", "π", "÷", "×", "¶", "∆")
+internal val GBOARD_SYMBOL_P2_ROW_2 = listOf("£", "¢", "€", "¥", "^", "°", "=", "{", "}", "\\")
+internal val GBOARD_SYMBOL_P2_ROW_3 = listOf("%", "©", "®", "™", "✓", "[", "]")
 
 interface KeyboardCallbacks {
     fun onSpatialLetter(
@@ -97,6 +102,7 @@ interface KeyboardCallbacks {
     fun onShiftTap()
     fun onToggleMode()
     fun onToggleLayer()
+    fun onToggleSymbolPage()
     fun onOpenReselect(caretOffset: Int? = null, anchorX: Float? = null, anchorY: Float? = null)
     fun onPreviewCandidate(index: Int?)
     fun onConfirmPreview()
@@ -192,12 +198,12 @@ fun VoidInputImeRootView(
         if (!state.reselectActive || state.reselectOptions.isEmpty() || rootWidthPx <= 0f || rootHeightPx <= 0f) {
             emptyList()
         } else {
+            val overlayHeightPx = (rootHeightPx - keyboardHeightPx).coerceAtLeast(hexRadiusPx * 4f)
             val defaultAnchorX = rootWidthPx * 0.5f
-            val defaultAnchorY = (rootHeightPx - keyboardHeightPx - hexRadiusPx * 2.5f)
+            val defaultAnchorY = (overlayHeightPx - hexRadiusPx * 2.5f)
                 .coerceAtLeast(hexRadiusPx * 2.5f)
             val anchorX = state.honeycombAnchorX ?: defaultAnchorX
             val anchorY = state.honeycombAnchorY ?: defaultAnchorY
-            val overlayMaxH = (rootHeightPx - keyboardHeightPx * 0.35f).coerceAtLeast(hexRadiusPx * 5f)
 
             HoneycombLayoutEngine.buildCells(
                 centerText = state.reselectCenterText,
@@ -205,7 +211,7 @@ fun VoidInputImeRootView(
                 anchorX = anchorX,
                 anchorY = anchorY,
                 viewportWidth = rootWidthPx,
-                viewportHeight = overlayMaxH,
+                viewportHeight = overlayHeightPx,
                 baseRadiusPx = hexRadiusPx,
             )
         }
@@ -248,8 +254,18 @@ fun VoidInputImeRootView(
                 )
             }
 
-            // Floating Honeycomb Radial Candidate Overlay (appears above/around target char!)
+            // Floating Honeycomb Radial Candidate Overlay bounded STRICTLY above the docked keyboard
+            // so letters, Backspace, Space, and symbols remain 100% directly interactive in 1 tap!
             if (state.reselectActive && honeycombCells.isNotEmpty()) {
+                val overlayHeightPx = (rootHeightPx - keyboardHeightPx).coerceAtLeast(0f)
+                val overlayModifier = if (overlayHeightPx > 0f) {
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .fillMaxWidth()
+                        .height(with(density) { overlayHeightPx.toDp() })
+                } else {
+                    Modifier.fillMaxSize()
+                }
                 HoneycombRadialOverlay(
                     cells = honeycombCells,
                     hoveredCandidateIndex = state.hoveredCandidateIndex,
@@ -275,6 +291,7 @@ fun VoidInputImeRootView(
                     onDismiss = {
                         callbacks.onCancelPreview()
                     },
+                    modifier = overlayModifier,
                 )
             }
         }
@@ -538,10 +555,15 @@ fun VoidInputKeyboardView(
                     }
                 }
             } else {
-                // Symbol / Number layer
+                // Exact Gboard English (US) Symbol / Number keyboard — Page 1 (?123) & Page 2 (=\<)
+                val isExtSymbols = state.layer == KeyboardLayer.SYMBOLS_EXT
+                val row1 = if (isExtSymbols) GBOARD_SYMBOL_P2_ROW_1 else GBOARD_SYMBOL_P1_ROW_1
+                val row2 = if (isExtSymbols) GBOARD_SYMBOL_P2_ROW_2 else GBOARD_SYMBOL_P1_ROW_2
+                val row3 = if (isExtSymbols) GBOARD_SYMBOL_P2_ROW_3 else GBOARD_SYMBOL_P1_ROW_3
+
                 SplitableSymbolRow(
-                    leftKeys = SYMBOL_ROW_1.subList(0, 5),
-                    rightKeys = SYMBOL_ROW_1.subList(5, 10),
+                    leftKeys = row1.subList(0, 5),
+                    rightKeys = row1.subList(5, 10),
                     isSplit = isSplit,
                     centerGap = centerGap,
                     keyHeight = keyHeight,
@@ -552,8 +574,8 @@ fun VoidInputKeyboardView(
                     },
                 )
                 SplitableSymbolRow(
-                    leftKeys = SYMBOL_ROW_2.subList(0, 5),
-                    rightKeys = SYMBOL_ROW_2.subList(5, 9),
+                    leftKeys = row2.subList(0, 5),
+                    rightKeys = row2.subList(5, 10),
                     isSplit = isSplit,
                     centerGap = centerGap,
                     keyHeight = keyHeight,
@@ -568,7 +590,18 @@ fun VoidInputKeyboardView(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    SYMBOL_ROW_3.subList(0, 4).forEach { sym ->
+                    FuncKey(
+                        label = if (isExtSymbols) "?123" else "=\\<",
+                        bg = palette.funcKeyBg,
+                        fg = palette.keyText,
+                        height = keyHeight,
+                        modifier = Modifier.weight(1.45f),
+                        onClick = {
+                            tapHaptic()
+                            callbacks.onToggleSymbolPage()
+                        },
+                    )
+                    row3.subList(0, 4).forEach { sym ->
                         FuncKey(
                             label = sym,
                             bg = palette.keyBg,
@@ -584,7 +617,7 @@ fun VoidInputKeyboardView(
                     if (isSplit) {
                         Spacer(modifier = Modifier.width(centerGap))
                     }
-                    SYMBOL_ROW_3.subList(4, 8).forEach { sym ->
+                    row3.subList(4, 7).forEach { sym ->
                         FuncKey(
                             label = sym,
                             bg = palette.keyBg,
@@ -609,14 +642,15 @@ fun VoidInputKeyboardView(
                 }
             }
 
-            // Bottom row: 123/ABC · 忘/EN · ， · Space (cursor swipe!) · 。 · Enter
+            // Bottom row: ?123/ABC · 忘/EN · ,/< · Space (cursor swipe!) · ./> · Enter
+            val isExtSymbols = state.layer == KeyboardLayer.SYMBOLS_EXT
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 FuncKey(
-                    label = if (state.layer == KeyboardLayer.ALPHA) "123" else "ABC",
+                    label = if (state.layer == KeyboardLayer.ALPHA) "?123" else "ABC",
                     bg = palette.funcKeyBg,
                     fg = palette.keyText,
                     height = keyHeight,
@@ -644,14 +678,19 @@ fun VoidInputKeyboardView(
                 )
 
                 FuncKey(
-                    label = if (state.mode == ActivationMode.ACTIVE) "，" else ",",
+                    label = when {
+                        isExtSymbols -> "<"
+                        state.layer == KeyboardLayer.SYMBOLS -> ","
+                        state.mode == ActivationMode.ACTIVE -> "，"
+                        else -> ","
+                    },
                     bg = palette.funcKeyBg,
                     fg = palette.keyText,
                     height = keyHeight,
                     modifier = Modifier.weight(0.9f),
                     onClick = {
                         tapHaptic()
-                        callbacks.onSymbol(",")
+                        callbacks.onSymbol(if (isExtSymbols) "<" else ",")
                     },
                 )
 
@@ -671,14 +710,19 @@ fun VoidInputKeyboardView(
                 )
 
                 FuncKey(
-                    label = if (state.mode == ActivationMode.ACTIVE) "。" else ".",
+                    label = when {
+                        isExtSymbols -> ">"
+                        state.layer == KeyboardLayer.SYMBOLS -> "."
+                        state.mode == ActivationMode.ACTIVE -> "。"
+                        else -> "."
+                    },
                     bg = palette.funcKeyBg,
                     fg = palette.keyText,
                     height = keyHeight,
                     modifier = Modifier.weight(0.9f),
                     onClick = {
                         tapHaptic()
-                        callbacks.onSymbol(".")
+                        callbacks.onSymbol(if (isExtSymbols) ">" else ".")
                     },
                 )
 

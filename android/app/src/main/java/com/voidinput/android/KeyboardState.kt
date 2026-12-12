@@ -12,6 +12,7 @@ enum class ActivationMode {
 enum class KeyboardLayer {
     ALPHA,
     SYMBOLS,
+    SYMBOLS_EXT,
 }
 
 enum class EnterAction(val label: String) {

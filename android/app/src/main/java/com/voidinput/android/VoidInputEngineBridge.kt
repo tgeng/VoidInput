@@ -10,9 +10,16 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
 
+data class CommittedEditOp(
+    val deleteBefore: Int,
+    val deleteAfter: Int,
+    val insertText: String,
+)
+
 data class EngineSnapshot(
     val composingText: String = "",
     val commitText: String? = null,
+    val committedEdit: CommittedEditOp? = null,
     val handled: Boolean = false,
     val ghostKey: String = "",
     val uncertainRanges: List<IntRange> = emptyList(),
@@ -173,6 +180,9 @@ class VoidInputEngineBridge(private val context: Context) {
     suspend fun commit(preserveSpace: Boolean = false): EngineSnapshot =
         callSnapshot("VoidInputEngine.commit($preserveSpace)")
 
+    suspend fun clearComposingKeepHistory(): EngineSnapshot =
+        callSnapshot("VoidInputEngine.clearComposingKeepHistory()")
+
     suspend fun reset(): EngineSnapshot =
         callSnapshot("VoidInputEngine.reset()")
 
@@ -180,6 +190,13 @@ class VoidInputEngineBridge(private val context: Context) {
         val arg = caretOffset?.toString() ?: "undefined"
         return callSnapshot("VoidInputEngine.openReselect($arg, $force)")
     }
+
+    suspend fun openReselectForCommittedText(
+        textBefore: String,
+        textAfter: String,
+    ): EngineSnapshot = callSnapshot(
+        "VoidInputEngine.openReselectForCommittedText(${JSONObject.quote(textBefore)}, ${JSONObject.quote(textAfter)})"
+    )
 
     suspend fun previewCandidate(index: Int): EngineSnapshot =
         callSnapshot("VoidInputEngine.previewCandidate($index)")
@@ -301,6 +318,16 @@ class VoidInputEngineBridge(private val context: Context) {
         } else {
             null
         }
+        val committedEditObj = obj.optJSONObject("committedEdit")
+        val committedEdit = if (committedEditObj != null) {
+            CommittedEditOp(
+                deleteBefore = committedEditObj.optInt("deleteBefore", 0).coerceAtLeast(0),
+                deleteAfter = committedEditObj.optInt("deleteAfter", 0).coerceAtLeast(0),
+                insertText = committedEditObj.optString("insertText", ""),
+            )
+        } else {
+            null
+        }
         val resolvedRaw = if (obj.has("resolvedLastRaw") && !obj.isNull("resolvedLastRaw")) {
             obj.optString("resolvedLastRaw")
         } else {
@@ -310,6 +337,7 @@ class VoidInputEngineBridge(private val context: Context) {
         return EngineSnapshot(
             composingText = obj.optString("composingText", ""),
             commitText = commitVal,
+            committedEdit = committedEdit,
             handled = obj.optBoolean("handled", false),
             ghostKey = obj.optString("ghostKey", ""),
             uncertainRanges = ranges,
