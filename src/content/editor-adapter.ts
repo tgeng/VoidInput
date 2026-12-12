@@ -1064,7 +1064,7 @@ export class EditorAdapter {
 
   static getHostElement(el: HTMLElement): HTMLElement {
     if (isGoogleDocsInputElement(el)) {
-      return el;
+      return (el.closest?.('[contenteditable="true"]') as HTMLElement | null) ?? el;
     }
     if (isInputOrTextarea(el)) {
       return el;

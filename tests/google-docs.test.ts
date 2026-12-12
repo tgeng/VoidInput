@@ -31,12 +31,8 @@ interface SimulatedKixEngine {
   text: string;
   caret: number;
   selectionStart: number | null;
-  compActive: boolean;
-  compStart: number;
-  compText: string;
-  compositionStartCount: number;
-  compositionUpdateCount: number;
-  compositionEndCount: number;
+  keypressCount: number;
+  pasteCount: number;
   syntheticBackspaces: number;
 }
 
@@ -136,12 +132,8 @@ function createGoogleDocsHarness(opts?: {
     text: '',
     caret: 0,
     selectionStart: null,
-    compActive: false,
-    compStart: 0,
-    compText: '',
-    compositionStartCount: 0,
-    compositionUpdateCount: 0,
-    compositionEndCount: 0,
+    keypressCount: 0,
+    pasteCount: 0,
     syntheticBackspaces: 0,
   };
 
@@ -153,53 +145,28 @@ function createGoogleDocsHarness(opts?: {
     kix.selectionStart = null;
   };
 
-  // Simulate Kix's execCommand('insertText') hook inside the hidden iframe
+  // Real Google Docs Kix returns false from iframeDoc.execCommand('insertText') and ignores untrusted composition* events.
   (iframeDoc as Document & { execCommand?: (cmd: string, ui?: boolean, val?: string) => boolean }).execCommand =
-    (cmd: string, _ui?: boolean, val?: string): boolean => {
-      if (cmd === 'insertText' && typeof val === 'string') {
-        insertAtKixSelection(val);
-        return true;
-      }
-      return false;
-    };
+    (): boolean => false;
 
-  // Bubble-phase Kix listeners (exactly how Google Docs consumes events that VoidInput lets through or synthesizes)
-  target.addEventListener('compositionstart', () => {
-    kix.compositionStartCount += 1;
-    kix.compActive = true;
-    kix.compStart = kix.caret;
-    kix.compText = '';
+  // Real Kix consumes `keypress` with `charCode` / `keyCode` for BMP text (preserving all spaces)
+  target.addEventListener('keypress', (ev) => {
+    const kev = ev as KeyboardEvent;
+    const cp = kev.charCode || kev.keyCode || (kev.key?.length === 1 ? kev.key.codePointAt(0) : 0);
+    if (cp && cp > 0) {
+      kix.keypressCount += 1;
+      insertAtKixSelection(String.fromCodePoint(cp));
+    }
   });
 
-  target.addEventListener('compositionupdate', (ev) => {
-    kix.compositionUpdateCount += 1;
-    const data = (ev as CompositionEvent).data ?? '';
-    if (!kix.compActive) {
-      kix.compActive = true;
-      kix.compStart = kix.caret;
-      kix.compText = '';
+  // Real Kix consumes `paste` (`ClipboardEvent` with `DataTransfer`) — used for non-BMP fallback
+  target.addEventListener('paste', (ev) => {
+    const cev = ev as ClipboardEvent;
+    const text = cev.clipboardData?.getData('text/plain') ?? '';
+    if (text) {
+      kix.pasteCount += 1;
+      insertAtKixSelection(text);
     }
-    kix.text =
-      kix.text.slice(0, kix.compStart) +
-      data +
-      kix.text.slice(kix.compStart + kix.compText.length);
-    kix.compText = data;
-    kix.caret = kix.compStart + data.length;
-  });
-
-  target.addEventListener('compositionend', (ev) => {
-    kix.compositionEndCount += 1;
-    const data = (ev as CompositionEvent).data ?? kix.compText;
-    if (kix.compActive) {
-      kix.text =
-        kix.text.slice(0, kix.compStart) +
-        data +
-        kix.text.slice(kix.compStart + kix.compText.length);
-      kix.caret = kix.compStart + data.length;
-    }
-    kix.compActive = false;
-    kix.compStart = 0;
-    kix.compText = '';
   });
 
   target.addEventListener('keydown', (ev) => {
@@ -383,9 +350,8 @@ describe('Google Docs Canvas Native Support (v0.3.7)', () => {
       text: '我们用 React',
       caretOffset: '我们用 React'.length,
     });
-    // Composition fast path should be used with zero synthetic Backspaces during normal forward typing!
-    expect(harness.kix.compositionStartCount).toBeGreaterThanOrEqual(1);
-    expect(harness.kix.compositionUpdateCount).toBeGreaterThanOrEqual(3);
+    // Real Google Docs Kix accepts keypress(charCode) + Shift+ArrowLeft overwrite with zero synthetic Backspaces!
+    expect(harness.kix.keypressCount).toBeGreaterThanOrEqual(5);
     expect(harness.kix.syntheticBackspaces).toBe(0);
   });
 
@@ -689,9 +655,9 @@ describe('Google Docs Canvas Native Support (v0.3.7)', () => {
     expect(harness.kix.text).toBe('你好');
   });
 
-  it('defaults enableGoogleDocs to false across DEFAULT_SETTINGS and storage helpers', async () => {
-    expect(DEFAULT_SETTINGS.enableGoogleDocs).toBe(false);
-    expect((await loadSettings()).enableGoogleDocs).toBe(false);
+  it('defaults enableGoogleDocs to true across DEFAULT_SETTINGS and storage helpers', async () => {
+    expect(DEFAULT_SETTINGS.enableGoogleDocs).toBe(true);
+    expect((await loadSettings()).enableGoogleDocs).toBe(true);
 
     const store: Record<string, unknown> = {};
     const prevChrome = (globalThis as { chrome?: unknown }).chrome;
@@ -707,15 +673,15 @@ describe('Google Docs Canvas Native Support (v0.3.7)', () => {
     };
     try {
       const initial = await loadSettings();
-      expect(initial.enableGoogleDocs).toBe(false);
-
-      const enabled = await saveSettings({ enableGoogleDocs: true });
-      expect(enabled.enableGoogleDocs).toBe(true);
-      expect((await loadSettings()).enableGoogleDocs).toBe(true);
+      expect(initial.enableGoogleDocs).toBe(true);
 
       const disabled = await saveSettings({ enableGoogleDocs: false });
       expect(disabled.enableGoogleDocs).toBe(false);
       expect((await loadSettings()).enableGoogleDocs).toBe(false);
+
+      const enabled = await saveSettings({ enableGoogleDocs: true });
+      expect(enabled.enableGoogleDocs).toBe(true);
+      expect((await loadSettings()).enableGoogleDocs).toBe(true);
     } finally {
       (globalThis as { chrome?: unknown }).chrome = prevChrome;
     }
@@ -728,7 +694,7 @@ describe('Google Docs Canvas Native Support (v0.3.7)', () => {
     controller = new VoidInputController({
       doc: document,
       lexicon,
-      settings: { defaultActive: true, rescoreDelayMs: 30 },
+      settings: { defaultActive: true, enableGoogleDocs: false, rescoreDelayMs: 30 },
       idlePatchWindowMs: 10,
       gdocsFetch: gdocsFetch as unknown as typeof fetch,
     });
@@ -763,7 +729,7 @@ describe('Google Docs Canvas Native Support (v0.3.7)', () => {
     controller = new VoidInputController({
       doc: document,
       lexicon,
-      settings: { defaultActive: true, rescoreDelayMs: 50 },
+      settings: { defaultActive: true, enableGoogleDocs: false, rescoreDelayMs: 50 },
       idlePatchWindowMs: 10,
       gdocsFetch: gdocsFetch as unknown as typeof fetch,
     });

@@ -281,19 +281,28 @@ export async function fetchGoogleDocPlainText(
 }
 
 interface GoogleDocsShadowState {
-  /** Virtual committed + live-composing text for the current uninterrupted paragraph */
+  /** Virtual committed text for the current uninterrupted paragraph */
   text: string;
-  /** Virtual caret offset within `text` (0..text.length) */
+  /** Virtual caret offset within `text` (UTF-16 index, 0..text.length) */
   caretOffset: number;
-  /** Active synthetic IME composition tracking (prevents Undo stack fragmentation in Docs) */
-  compActive: boolean;
-  compStart: number;
-  compText: string;
   /** Rolling tail of recently typed text in this Docs session (feeds OpenJev recentContext) */
   sessionHistory: string;
 }
 
-const COMMIT_BOUNDARY_TAIL_RE = /[\s,.!?;:，。！？；：、（）()[\]{}"'“”‘’]$/;
+function countCodePoints(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i++;
+      }
+    }
+    count++;
+  }
+  return count;
+}
 
 function computeMinimalDiff(
   prev: string,
@@ -304,6 +313,13 @@ function computeMinimalDiff(
   while (prefix < minLen && prev[prefix] === next[prefix]) {
     prefix++;
   }
+  // Never split a UTF-16 surrogate pair across the prefix boundary
+  if (prefix > 0 && prefix < prev.length && prefix < next.length) {
+    const prevLead = prev.charCodeAt(prefix - 1);
+    if (prevLead >= 0xd800 && prevLead <= 0xdbff) {
+      prefix--;
+    }
+  }
   let suffix = 0;
   while (
     suffix < prev.length - prefix &&
@@ -311,6 +327,13 @@ function computeMinimalDiff(
     prev[prev.length - 1 - suffix] === next[next.length - 1 - suffix]
   ) {
     suffix++;
+  }
+  // Never split a UTF-16 surrogate pair across the suffix boundary
+  if (suffix > 0) {
+    const prevTrail = prev.charCodeAt(prev.length - suffix);
+    if (prevTrail >= 0xdc00 && prevTrail <= 0xdfff) {
+      suffix--;
+    }
   }
   return {
     diffStart: prefix,
@@ -333,15 +356,17 @@ function getKeyCode(key: string): { code: string; keyCode: number } {
 }
 
 /**
- * Virtual Shadow-Buffer + Composition-First adapter for Google Docs Canvas (`docs-texteventtarget-iframe`).
+ * Virtual Shadow-Buffer + Keypress/Keydown adapter for Google Docs Canvas (`docs-texteventtarget-iframe`).
  *
  * Bridges VoidInput's exact `(text, caretOffset)` + `replaceRange(start, end, replacement, targetCaret)`
  * contract onto Google Docs' hidden `contenteditable` event target:
- * - Happy Path live typing uses synthetic `compositionstart` / `compositionupdate` / `compositionend`
- *   so Google Docs renders smooth live Xiaohe decoding with ZERO Backspace churn and clean `Ctrl+Z`.
+ * - Real Google Docs Kix ignores untrusted synthetic `composition*` events and returns `false` from
+ *   `iframeDoc.execCommand('insertText')`, whereas it accepts `keypress` (`charCode` / `keyCode` / `which`)
+ *   and `keydown` (`Backspace` / `ArrowLeft` / `ArrowRight` / `Shift+ArrowLeft`) directly from Chrome MV3's
+ *   isolated world without stripping spaces or touching the user's clipboard.
+ * - Non-BMP characters (e.g. emoji, `cp > 0xFFFF`) fall back to `ClipboardEvent('paste')` with `DataTransfer`.
  * - Out-of-band Layer 2 OpenJev patches and Slot-Machine edits translate minimal diffs into atomic
- *   synthetic `ArrowLeft`/`ArrowRight` + `Shift+ArrowLeft` + `insertText` mutations while keeping
- *   the caret accurately restored.
+ *   `ArrowLeft`/`ArrowRight` + `Shift+ArrowLeft` + `keypress` mutations while accurately restoring the caret.
  */
 export class GoogleDocsShadowAdapter {
   private readonly states = new WeakMap<HTMLElement, GoogleDocsShadowState>();
@@ -352,9 +377,6 @@ export class GoogleDocsShadowAdapter {
       state = {
         text: '',
         caretOffset: 0,
-        compActive: false,
-        compStart: 0,
-        compText: '',
         sessionHistory: '',
       };
       this.states.set(el, state);
@@ -381,19 +403,9 @@ export class GoogleDocsShadowAdapter {
       : combined;
   }
 
-  /** Commit any active synthetic composition cleanly into Google Docs' Canvas. */
-  commitComposition(el: HTMLElement): void {
-    const state = this.states.get(el);
-    if (!state || !state.compActive) return;
-
-    const committedData = state.compText;
-    state.compActive = false;
-    state.compStart = 0;
-    state.compText = '';
-
-    this.dispatchCompositionEvent(el, 'compositionend', committedData);
-    this.dispatchInputEvent(el, 'insertFromComposition', committedData, false);
-    this.clearHiddenTargetDom(el);
+  /** No-op: every edit is committed directly to Google Docs Canvas via keypress/keydown. */
+  commitComposition(_el: HTMLElement): void {
+    // Intentionally empty: Kix ignores synthetic composition* events, so edits are already committed.
   }
 
   /**
@@ -401,17 +413,9 @@ export class GoogleDocsShadowAdapter {
    * navigates vertically with ArrowUp/ArrowDown, or runs Ctrl+Z/Ctrl+V) while archiving
    * previously typed text into `sessionHistory` for OpenJev context.
    */
-  resetShadowState(el: HTMLElement, commitActiveComp = true): void {
+  resetShadowState(el: HTMLElement, _commitActiveComp = true): void {
     const state = this.states.get(el);
     if (!state) return;
-
-    if (commitActiveComp && state.compActive) {
-      this.commitComposition(el);
-    } else {
-      state.compActive = false;
-      state.compStart = 0;
-      state.compText = '';
-    }
 
     if (state.text.trim()) {
       const merged = `${state.sessionHistory} ${state.text}`.replace(/\s+/g, ' ').trim();
@@ -453,13 +457,20 @@ export class GoogleDocsShadowAdapter {
     }
 
     if (key === 'ArrowLeft') {
-      if (state.compActive) this.commitComposition(el);
       if (shiftKey) {
         this.resetShadowState(el, false);
         return false;
       }
       if (state.caretOffset > 0) {
-        state.caretOffset -= 1;
+        let step = 1;
+        if (state.caretOffset >= 2) {
+          const prevTrail = state.text.charCodeAt(state.caretOffset - 1);
+          const prevLead = state.text.charCodeAt(state.caretOffset - 2);
+          if (prevTrail >= 0xdc00 && prevTrail <= 0xdfff && prevLead >= 0xd800 && prevLead <= 0xdbff) {
+            step = 2;
+          }
+        }
+        state.caretOffset -= step;
         return true;
       }
       this.resetShadowState(el, false);
@@ -467,13 +478,20 @@ export class GoogleDocsShadowAdapter {
     }
 
     if (key === 'ArrowRight') {
-      if (state.compActive) this.commitComposition(el);
       if (shiftKey) {
         this.resetShadowState(el, false);
         return false;
       }
       if (state.caretOffset < state.text.length) {
-        state.caretOffset += 1;
+        let step = 1;
+        if (state.caretOffset + 1 < state.text.length) {
+          const lead = state.text.charCodeAt(state.caretOffset);
+          const trail = state.text.charCodeAt(state.caretOffset + 1);
+          if (lead >= 0xd800 && lead <= 0xdbff && trail >= 0xdc00 && trail <= 0xdfff) {
+            step = 2;
+          }
+        }
+        state.caretOffset += step;
         return true;
       }
       this.resetShadowState(el, false);
@@ -481,11 +499,18 @@ export class GoogleDocsShadowAdapter {
     }
 
     if (key === 'Backspace') {
-      if (state.compActive) this.commitComposition(el);
       if (state.caretOffset > 0) {
+        let step = 1;
+        if (state.caretOffset >= 2) {
+          const prevTrail = state.text.charCodeAt(state.caretOffset - 1);
+          const prevLead = state.text.charCodeAt(state.caretOffset - 2);
+          if (prevTrail >= 0xdc00 && prevTrail <= 0xdfff && prevLead >= 0xd800 && prevLead <= 0xdbff) {
+            step = 2;
+          }
+        }
         state.text =
-          state.text.slice(0, state.caretOffset - 1) + state.text.slice(state.caretOffset);
-        state.caretOffset -= 1;
+          state.text.slice(0, state.caretOffset - step) + state.text.slice(state.caretOffset);
+        state.caretOffset -= step;
         return true;
       }
       this.resetShadowState(el, false);
@@ -493,10 +518,17 @@ export class GoogleDocsShadowAdapter {
     }
 
     if (key === 'Delete') {
-      if (state.compActive) this.commitComposition(el);
       if (state.caretOffset < state.text.length) {
+        let step = 1;
+        if (state.caretOffset + 1 < state.text.length) {
+          const lead = state.text.charCodeAt(state.caretOffset);
+          const trail = state.text.charCodeAt(state.caretOffset + 1);
+          if (lead >= 0xd800 && lead <= 0xdbff && trail >= 0xdc00 && trail <= 0xdfff) {
+            step = 2;
+          }
+        }
         state.text =
-          state.text.slice(0, state.caretOffset) + state.text.slice(state.caretOffset + 1);
+          state.text.slice(0, state.caretOffset) + state.text.slice(state.caretOffset + step);
         return true;
       }
       this.resetShadowState(el, false);
@@ -522,7 +554,6 @@ export class GoogleDocsShadowAdapter {
 
     // Native pass-through printable char (digits, ASCII punctuation, spaces outside active clause)
     if (key.length === 1) {
-      if (state.compActive) this.commitComposition(el);
       state.text =
         state.text.slice(0, state.caretOffset) + key + state.text.slice(state.caretOffset);
       state.caretOffset += 1;
@@ -554,99 +585,33 @@ export class GoogleDocsShadowAdapter {
 
     if (expectedText === state.text) {
       if (targetCaret !== state.caretOffset) {
-        if (state.compActive) this.commitComposition(el);
-        this.moveCanvasCaret(el, targetCaret - state.caretOffset);
+        this.moveCanvasCaretByOffsets(el, state.text, state.caretOffset, targetCaret);
         state.caretOffset = targetCaret;
       }
       return true;
     }
 
-    const { diffStart, oldLen, diffReplacement } = computeMinimalDiff(state.text, expectedText);
-
-    // Path A1: Start a fresh live IME composition at the caret (smooth typing, zero undo churn!)
-    if (
-      !state.compActive &&
-      oldLen === 0 &&
-      diffStart === state.caretOffset &&
-      diffReplacement.length > 0 &&
-      targetCaret === diffStart + diffReplacement.length &&
-      !COMMIT_BOUNDARY_TAIL_RE.test(diffReplacement)
-    ) {
-      state.compActive = true;
-      state.compStart = diffStart;
-      state.compText = diffReplacement;
-      state.text = expectedText;
-      state.caretOffset = targetCaret;
-
-      this.dispatchCompositionEvent(el, 'compositionstart', '');
-      this.dispatchCompositionEvent(el, 'compositionupdate', diffReplacement);
-      this.setHiddenTargetText(el, diffReplacement);
-      this.dispatchInputEvent(el, 'insertCompositionText', diffReplacement, true);
-      return true;
-    }
-
-    // Path A2: Continue or finalize an active live IME composition cleanly in place
-    if (state.compActive) {
-      const compEnd = state.compStart + state.compText.length;
-      const editInsideComp =
-        diffStart >= state.compStart &&
-        diffStart + oldLen <= compEnd &&
-        targetCaret === expectedText.length &&
-        compEnd === state.text.length;
-
-      if (editInsideComp) {
-        const nextCompText = expectedText.slice(state.compStart);
-        state.text = expectedText;
-        state.caretOffset = targetCaret;
-
-        if (nextCompText.length === 0) {
-          state.compActive = false;
-          state.compStart = 0;
-          state.compText = '';
-          this.dispatchCompositionEvent(el, 'compositionupdate', '');
-          this.dispatchCompositionEvent(el, 'compositionend', '');
-          this.clearHiddenTargetDom(el);
-          return true;
-        }
-
-        state.compText = nextCompText;
-        this.dispatchCompositionEvent(el, 'compositionupdate', nextCompText);
-        this.setHiddenTargetText(el, nextCompText);
-        this.dispatchInputEvent(el, 'insertCompositionText', nextCompText, true);
-
-        // Auto-finalize composition cleanly when ending on space or boundary punctuation
-        if (COMMIT_BOUNDARY_TAIL_RE.test(diffReplacement)) {
-          this.commitComposition(el);
-        }
-        return true;
-      }
-
-      // Edit touches outside active composition (e.g., Layer 2 patching earlier word or backspacing past comp):
-      // finalize current composition first so committed Canvas text matches `state.text`!
-      this.commitComposition(el);
-    }
-
-    // Path B: Atomic Canvas mutation on committed text (supports out-of-band Layer 2 patches,
-    // Backspace, and Slot-Machine previews anywhere inside the active shadow paragraph!)
     const committedDiff = computeMinimalDiff(state.text, expectedText);
     const editEnd = committedDiff.diffStart + committedDiff.oldLen;
 
     // 1. Move Canvas caret to end of the span being replaced/deleted
     if (state.caretOffset !== editEnd) {
-      this.moveCanvasCaret(el, editEnd - state.caretOffset);
+      this.moveCanvasCaretByOffsets(el, state.text, state.caretOffset, editEnd);
       state.caretOffset = editEnd;
     }
 
-    // 2. Replace or delete `oldLen` chars before caret
+    // 2. Replace or delete the minimal diff span directly on Google Docs Canvas
     if (committedDiff.oldLen > 0) {
+      const oldSpan = state.text.slice(committedDiff.diffStart, editEnd);
+      const oldSteps = countCodePoints(oldSpan);
       if (committedDiff.diffReplacement.length > 0) {
-        // Select `oldLen` chars leftward with Shift+ArrowLeft, then insert replacement atomically
-        for (let i = 0; i < committedDiff.oldLen; i++) {
+        // Select `oldSteps` characters leftward with Shift+ArrowLeft, then overwrite via keypress
+        for (let i = 0; i < oldSteps; i++) {
           this.dispatchSyntheticKey(el, 'ArrowLeft', true);
         }
         this.insertCommittedText(el, committedDiff.diffReplacement);
       } else {
-        for (let i = 0; i < committedDiff.oldLen; i++) {
+        for (let i = 0; i < oldSteps; i++) {
           this.dispatchSyntheticKey(el, 'Backspace', false);
         }
       }
@@ -660,47 +625,84 @@ export class GoogleDocsShadowAdapter {
 
     // 3. Restore Canvas caret back to `targetCaret` (e.g. after patching an earlier word!)
     if (targetCaret !== caretAfterInsert) {
-      this.moveCanvasCaret(el, targetCaret - caretAfterInsert);
+      this.moveCanvasCaretByOffsets(el, expectedText, caretAfterInsert, targetCaret);
       state.caretOffset = targetCaret;
     }
 
     return true;
   }
 
-  private moveCanvasCaret(el: HTMLElement, delta: number): void {
-    if (delta === 0) return;
-    const key = delta < 0 ? 'ArrowLeft' : 'ArrowRight';
-    const steps = Math.abs(delta);
+  private moveCanvasCaretByOffsets(
+    el: HTMLElement,
+    text: string,
+    fromOffset: number,
+    toOffset: number
+  ): void {
+    if (fromOffset === toOffset) return;
+    const movingLeft = toOffset < fromOffset;
+    const slice = movingLeft ? text.slice(toOffset, fromOffset) : text.slice(fromOffset, toOffset);
+    const steps = countCodePoints(slice);
+    const key = movingLeft ? 'ArrowLeft' : 'ArrowRight';
     for (let i = 0; i < steps; i++) {
       this.dispatchSyntheticKey(el, key, false);
     }
   }
 
+  /**
+   * Insert text directly into Google Docs Canvas via `keypress` (`charCode`/`keyCode`/`which`).
+   * - Preserves leading/trailing/multiple spaces (unlike `ClipboardEvent('paste')`, which Google Docs trims).
+   * - Works directly from Chrome MV3's isolated world without touching the user's clipboard.
+   * - Falls back to `ClipboardEvent('paste')` only for non-BMP characters (e.g. emoji, `cp > 0xFFFF`).
+   */
   private insertCommittedText(el: HTMLElement, text: string): void {
     if (!text) return;
-    const doc = el.ownerDocument;
-
-    // Try native execCommand('insertText') first (Google Docs' Kix target intercepts this via beforeinput/input)
-    let inserted = false;
-    try {
-      if (typeof doc.execCommand === 'function') {
-        inserted = doc.execCommand('insertText', false, text);
+    for (const ch of text) {
+      const cp = ch.codePointAt(0);
+      if (cp === undefined) continue;
+      if (cp > 0xffff) {
+        this.dispatchSyntheticPaste(el, ch);
+      } else {
+        this.dispatchSyntheticKeyPress(el, ch, cp);
       }
+    }
+  }
+
+  private dispatchSyntheticKeyPress(el: HTMLElement, ch: string, codePoint: number): void {
+    const win = el.ownerDocument?.defaultView;
+    const KeyEventCtor = win?.KeyboardEvent ?? KeyboardEvent;
+    const ev = new KeyEventCtor('keypress', {
+      key: ch,
+      charCode: codePoint,
+      keyCode: codePoint,
+      which: codePoint,
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+    });
+    syntheticGoogleDocsEvents.add(ev);
+    el.dispatchEvent(ev);
+  }
+
+  private dispatchSyntheticPaste(el: HTMLElement, text: string): void {
+    const win = el.ownerDocument?.defaultView;
+    const DataTransferCtor = win?.DataTransfer ?? (typeof DataTransfer !== 'undefined' ? DataTransfer : null);
+    const ClipboardEventCtor =
+      win?.ClipboardEvent ?? (typeof ClipboardEvent !== 'undefined' ? ClipboardEvent : null);
+    if (!DataTransferCtor || !ClipboardEventCtor) return;
+    try {
+      const dt = new DataTransferCtor();
+      dt.setData('text/plain', text);
+      const ev = new ClipboardEventCtor('paste', {
+        clipboardData: dt,
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+      });
+      syntheticGoogleDocsEvents.add(ev);
+      el.dispatchEvent(ev);
     } catch {
-      inserted = false;
+      // Ignore environments without synthetic ClipboardEvent support
     }
-
-    if (!inserted) {
-      // Fallback: atomic composition commit sequence (always honored by Google Docs Kix IME pipeline)
-      this.dispatchCompositionEvent(el, 'compositionstart', '');
-      this.dispatchCompositionEvent(el, 'compositionupdate', text);
-      this.setHiddenTargetText(el, text);
-      this.dispatchInputEvent(el, 'insertCompositionText', text, true);
-      this.dispatchCompositionEvent(el, 'compositionend', text);
-      this.dispatchInputEvent(el, 'insertFromComposition', text, false);
-    }
-
-    this.clearHiddenTargetDom(el);
   }
 
   private dispatchSyntheticKey(el: HTMLElement, key: string, shiftKey: boolean): void {
@@ -725,75 +727,6 @@ export class GoogleDocsShadowAdapter {
     const up = new KeyEventCtor('keyup', init);
     syntheticGoogleDocsEvents.add(up);
     el.dispatchEvent(up);
-  }
-
-  private dispatchCompositionEvent(
-    el: HTMLElement,
-    type: 'compositionstart' | 'compositionupdate' | 'compositionend',
-    data: string
-  ): void {
-    const win = el.ownerDocument?.defaultView;
-    const CompCtor = win?.CompositionEvent ?? (typeof CompositionEvent !== 'undefined' ? CompositionEvent : null);
-    let ev: Event;
-    if (CompCtor) {
-      ev = new CompCtor(type, { data, bubbles: true, cancelable: true, composed: true });
-    } else {
-      const EvCtor = win?.Event ?? Event;
-      ev = new EvCtor(type, { bubbles: true, cancelable: true, composed: true });
-      try {
-        Object.defineProperty(ev, 'data', { value: data });
-      } catch {
-        // Ignore readonly fallback
-      }
-    }
-    syntheticGoogleDocsEvents.add(ev);
-    el.dispatchEvent(ev);
-  }
-
-  private dispatchInputEvent(
-    el: HTMLElement,
-    inputType: string,
-    data: string,
-    isComposing: boolean
-  ): void {
-    const win = el.ownerDocument?.defaultView;
-    const InputCtor = win?.InputEvent ?? (typeof InputEvent !== 'undefined' ? InputEvent : null);
-    let ev: Event;
-    if (InputCtor) {
-      ev = new InputCtor('input', {
-        data,
-        inputType,
-        isComposing,
-        bubbles: true,
-        cancelable: false,
-        composed: true,
-      });
-    } else {
-      const EvCtor = win?.Event ?? Event;
-      ev = new EvCtor('input', { bubbles: true, cancelable: false, composed: true });
-    }
-    syntheticGoogleDocsEvents.add(ev);
-    el.dispatchEvent(ev);
-  }
-
-  private setHiddenTargetText(el: HTMLElement, text: string): void {
-    try {
-      if (el.textContent !== text) {
-        el.textContent = text;
-      }
-    } catch {
-      // Ignore DOM restrictions
-    }
-  }
-
-  private clearHiddenTargetDom(el: HTMLElement): void {
-    try {
-      if (el.textContent) {
-        el.textContent = '';
-      }
-    } catch {
-      // Ignore DOM restrictions
-    }
   }
 }
 
