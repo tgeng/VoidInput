@@ -12,6 +12,7 @@ import {
 import { SemanticRescorer, clearOpenJevHealthCache } from '../src/ai/rescorer';
 import { handleRuntimeMessage } from '../src/background/service-worker';
 import { VoidInputController } from '../src/content/controller';
+import { resetStatisticalBigramScales, setStatisticalBigramScales } from '../src/core/bigram';
 import { JointDecoder, renderSegmentsWithSpans, type ClauseToken } from '../src/core/decoder';
 import { DEFAULT_SETTINGS } from '../src/shared/constants';
 import type {
@@ -23,6 +24,35 @@ import type {
 } from '../src/shared/types';
 
 const lexicon = lexiconJson as unknown as LexiconData;
+
+// Shallow lexicon variant with pre-v0.9.14 复制/调试 weights so synthetic Pass-1 re-segmentation
+// plumbing tests (`直接颠覆纸条是` -> `直接点复制调试`) continue exercising the full Pass-1 -> Pass-2 pipeline.
+const legacyCollapseLexicon: LexiconData = {
+  ...lexicon,
+  phrases: {
+    ...lexicon.phrases,
+    fuvi: (lexicon.phrases.fuvi ?? []).map(([w, s]) => [w, w === '复制' ? 7.0 : s] as [string, number]),
+    tnui: (lexicon.phrases.tnui ?? []).map(([w, s]) => [w, w === '调试' ? 6.9 : s] as [string, number]),
+    diyige: [],
+  },
+};
+
+async function withNoStatBigrams<T>(fn: () => Promise<T>): Promise<T> {
+  setStatisticalBigramScales({
+    wordExact: 0,
+    wordTail: 0,
+    wordHead: 0,
+    charPmi1x1: 0,
+    charPmiBoundary: 0,
+    charNegPmi: 0,
+    bos: 0,
+  });
+  try {
+    return await fn();
+  } finally {
+    resetStatisticalBigramScales();
+  }
+}
 
 function tokenize(input: string): ClauseToken[] {
   const tokens: ClauseToken[] = [];
@@ -666,71 +696,72 @@ describe('VoidInputController persistent multi-round OpenJev feedback integratio
     expect(Object.keys(controller.getDecoder().getUserLexicon().exportData().unigrams)).toEqual([]);
   });
 
-  it('Scenario 2: persists Pass-1 span patch across subsequent keystrokes and still allows Pass-2 homophone polish', async () => {
-    const reqs: RescoreRequest[] = [];
-    controller = new VoidInputController({
-      doc: document,
-      lexicon,
-      idlePatchWindowMs: 5,
-      settings: {
-        defaultActive: true,
-        aiBackend: 'openjev',
-        openjevUrl: 'http://127.0.0.1:8765',
-        rescoreDelayMs: 10,
-      },
-      rescoreTransport: async (req) => {
-        reqs.push(req);
-        if (!req.skipSpanResegment && req.spanCandidates?.length) {
-          const sp = req.spanCandidates.find((s) => s.alternatives.includes('点复制调试'));
-          if (sp) {
+  it('Scenario 2: persists Pass-1 span patch across subsequent keystrokes and still allows Pass-2 homophone polish', () =>
+    withNoStatBigrams(async () => {
+      const reqs: RescoreRequest[] = [];
+      controller = new VoidInputController({
+        doc: document,
+        lexicon: legacyCollapseLexicon,
+        idlePatchWindowMs: 5,
+        settings: {
+          defaultActive: true,
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          rescoreDelayMs: 10,
+        },
+        rescoreTransport: async (req) => {
+          reqs.push(req);
+          if (!req.skipSpanResegment && req.spanCandidates?.length) {
+            const sp = req.spanCandidates.find((s) => s.alternatives.includes('点复制调试'));
+            if (sp) {
+              return {
+                requestId: req.requestId,
+                backendUsed: 'openjev',
+                latencyMs: 5,
+                patches: [],
+                spanPatches: [
+                  {
+                    spanId: sp.spanId,
+                    startSegIndex: sp.startSegIndex,
+                    endSegIndex: sp.endSegIndex,
+                    newText: '点复制调试',
+                    newSegments: sp.alternativeSegments?.['点复制调试'],
+                    confidence: 0.91,
+                  },
+                ],
+              };
+            }
+          }
+          // Pass 2 polishes '点' -> '电' (demonstrating Pass 1 remains Pass-2 revisable!)
+          const dmSeg = req.segments.find((s) => s.raw === 'dm' && s.text === '点');
+          if (dmSeg && dmSeg.alternatives.includes('电')) {
             return {
               requestId: req.requestId,
               backendUsed: 'openjev',
               latencyMs: 5,
-              patches: [],
-              spanPatches: [
-                {
-                  spanId: sp.spanId,
-                  startSegIndex: sp.startSegIndex,
-                  endSegIndex: sp.endSegIndex,
-                  newText: '点复制调试',
-                  newSegments: sp.alternativeSegments?.['点复制调试'],
-                  confidence: 0.91,
-                },
-              ],
+              patches: [{ segmentId: dmSeg.id, newText: '电', confidence: 0.89 }],
             };
           }
-        }
-        // Pass 2 polishes '点' -> '电' (demonstrating Pass 1 remains Pass-2 revisable!)
-        const dmSeg = req.segments.find((s) => s.raw === 'dm' && s.text === '点');
-        if (dmSeg && dmSeg.alternatives.includes('电')) {
-          return {
-            requestId: req.requestId,
-            backendUsed: 'openjev',
-            latencyMs: 5,
-            patches: [{ segmentId: dmSeg.id, newText: '电', confidence: 0.89 }],
-          };
-        }
-        return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
-      },
-    });
-    await controller.init();
+          return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] };
+        },
+      });
+      await controller.init();
 
-    const input = document.getElementById('single-input') as HTMLInputElement;
-    input.focus();
-    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      const input = document.getElementById('single-input') as HTMLInputElement;
+      input.focus();
+      input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
 
-    typeString(input, 'vijpdmfuvitnui');
-    expect(input.value).toBe('直接颠覆纸条是');
+      typeString(input, 'vijpdmfuvitnui');
+      expect(input.value).toBe('直接颠覆纸条是');
 
-    // Wait for Pass 1 then Pass 2
-    await waitFor(() => input.value === '直接电复制调试');
-    expect(input.value).toBe('直接电复制调试');
+      // Wait for Pass 1 then Pass 2
+      await waitFor(() => input.value === '直接电复制调试');
+      expect(input.value).toBe('直接电复制调试');
 
-    // Continue typing without space -> Pass-1 boundaries & Pass-2 polish stay intact!
-    typeString(input, 'womf');
-    expect(input.value).toBe('直接电复制调试我们');
-  });
+      // Continue typing without space -> Pass-1 boundaries & Pass-2 polish stay intact!
+      typeString(input, 'womf');
+      expect(input.value).toBe('直接电复制调试我们');
+    }));
 
   it('Scenario 3: Round-2 OpenJev sees Round-1 corrected text, triggers 1 bounded follow-up on neighbor patch, un-freezes settled slots when right context grows, and skips stagnant slots on commit', async () => {
     const mockMap = new Map<string, unknown>();
@@ -1502,68 +1533,69 @@ describe('VoidInputController persistent multi-round OpenJev feedback integratio
     expect(callCount).toBe(callsBeforeCommit2);
   });
 
-  it('Medium #8: skips in-flight span retention when any reqSegment in span is userLocked', async () => {
-    let resolveInFlight!: (res: RescoreResponse) => void;
-    let reqCount = 0;
+  it('Medium #8: skips in-flight span retention when any reqSegment in span is userLocked', () =>
+    withNoStatBigrams(async () => {
+      let resolveInFlight!: (res: RescoreResponse) => void;
+      let reqCount = 0;
 
-    controller = new VoidInputController({
-      doc: document,
-      lexicon,
-      idlePatchWindowMs: 5,
-      settings: {
-        defaultActive: true,
-        aiBackend: 'openjev',
-        openjevUrl: 'http://127.0.0.1:8765',
-        rescoreDelayMs: 25,
-      },
-      rescoreTransport: (req) => {
-        reqCount++;
-        if (reqCount === 1) {
-          return new Promise<RescoreResponse>((resolve) => {
-            resolveInFlight = resolve;
-          });
-        }
-        return Promise.resolve({ requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] });
-      },
-    });
-    await controller.init();
-
-    const input = document.getElementById('single-input') as HTMLInputElement;
-    input.focus();
-    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
-
-    typeString(input, 'vijpdmfuvitnui');
-    expect(input.value).toBe('直接颠覆纸条是');
-    controller.getActiveClause()!.segments[1].userLocked = true;
-
-    await waitFor(() => reqCount === 1);
-    typeString(input, 'womf');
-    expect(input.value).toBe('直接颠覆纸条是我们');
-
-    resolveInFlight({
-      requestId: 'inflight-locked-span',
-      backendUsed: 'openjev',
-      latencyMs: 10,
-      patches: [],
-      spanPatches: [
-        {
-          spanId: 'span:1..3',
-          startSegIndex: 1,
-          endSegIndex: 3,
-          newText: '点复制调试',
-          newSegments: [
-            { raw: 'dm', text: '点' },
-            { raw: 'fuvi', text: '复制' },
-            { raw: 'tnui', text: '调试' },
-          ],
-          confidence: 0.95,
+      controller = new VoidInputController({
+        doc: document,
+        lexicon: legacyCollapseLexicon,
+        idlePatchWindowMs: 5,
+        settings: {
+          defaultActive: true,
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          rescoreDelayMs: 25,
         },
-      ],
-    });
-    await new Promise((r) => setTimeout(r, 50));
-    expect(input.value).toBe('直接颠覆纸条是我们');
-    expect(controller.getActiveClause()!.aiOverrides).toEqual([]);
-  });
+        rescoreTransport: (req) => {
+          reqCount++;
+          if (reqCount === 1) {
+            return new Promise<RescoreResponse>((resolve) => {
+              resolveInFlight = resolve;
+            });
+          }
+          return Promise.resolve({ requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches: [] });
+        },
+      });
+      await controller.init();
+
+      const input = document.getElementById('single-input') as HTMLInputElement;
+      input.focus();
+      input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      typeString(input, 'vijpdmfuvitnui');
+      expect(input.value).toBe('直接颠覆纸条是');
+      controller.getActiveClause()!.segments[1].userLocked = true;
+
+      await waitFor(() => reqCount === 1);
+      typeString(input, 'womf');
+      expect(input.value).toBe('直接颠覆纸条是我们');
+
+      resolveInFlight({
+        requestId: 'inflight-locked-span',
+        backendUsed: 'openjev',
+        latencyMs: 10,
+        patches: [],
+        spanPatches: [
+          {
+            spanId: 'span:1..3',
+            startSegIndex: 1,
+            endSegIndex: 3,
+            newText: '点复制调试',
+            newSegments: [
+              { raw: 'dm', text: '点' },
+              { raw: 'fuvi', text: '复制' },
+              { raw: 'tnui', text: '调试' },
+            ],
+            confidence: 0.95,
+          },
+        ],
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(input.value).toBe('直接颠覆纸条是我们');
+      expect(controller.getActiveClause()!.aiOverrides).toEqual([]);
+    }));
 
   it('Low #12: rolls back staged aiOverrides when writeClauseToDom fails', async () => {
     let resolveInFlight!: (res: RescoreResponse) => void;
@@ -2231,11 +2263,12 @@ describe('VoidInputController persistent multi-round OpenJev feedback integratio
     expect(controller.getActiveClause()!.aiOverrides.find((o) => o.raw === 'code')?.text).toBe('code');
   });
 
-  it('Fix 5: handles pass2Chained single-round OpenJev responses (including bounded 1-round neighbor follow-up on chained Pass 2 patch) and flushes committed Clause 1 without idle starvation from Clause 2', async () => {
+  it('Fix 5: handles pass2Chained single-round OpenJev responses (including bounded 1-round neighbor follow-up on chained Pass 2 patch) and flushes committed Clause 1 without idle starvation from Clause 2', () =>
+    withNoStatBigrams(async () => {
     const reqs: RescoreRequest[] = [];
     controller = new VoidInputController({
       doc: document,
-      lexicon,
+      lexicon: legacyCollapseLexicon,
       idlePatchWindowMs: 250,
       settings: {
         defaultActive: true,
@@ -2315,7 +2348,7 @@ describe('VoidInputController persistent multi-round OpenJev feedback integratio
     const noPatchReqs: RescoreRequest[] = [];
     controller = new VoidInputController({
       doc: document,
-      lexicon,
+      lexicon: legacyCollapseLexicon,
       idlePatchWindowMs: 5,
       settings: {
         defaultActive: true,
@@ -2411,12 +2444,13 @@ describe('VoidInputController persistent multi-round OpenJev feedback integratio
     // Must flush immediately onto committed Clause 1 (well under 400ms!) despite fresh keystrokes on Clause 2
     await new Promise((r) => setTimeout(r, 25));
     expect(input.value).toBe('这个 code，你好');
-  });
+  }));
 
-  it('Finding #5 (Controller): never evicts hadRightContext=true Chinese override on phrase growth during re-decode', async () => {
+  it('Finding #5 (Controller): never evicts hadRightContext=true Chinese override on phrase growth during re-decode', () =>
+    withNoStatBigrams(async () => {
     controller = new VoidInputController({
       doc: document,
-      lexicon,
+      lexicon: legacyCollapseLexicon,
       idlePatchWindowMs: 5,
       settings: {
         defaultActive: true,
@@ -2462,9 +2496,10 @@ describe('VoidInputController persistent multi-round OpenJev feedback integratio
       text: '地',
       hadRightContext: true,
     });
-  });
+  }));
 
-  it('Finding #9: filters skipped overlapping spans in rescorer and falls back to standalone Pass 2 when pass2Chained spans misalign', async () => {
+  it('Finding #9: filters skipped overlapping spans in rescorer and falls back to standalone Pass 2 when pass2Chained spans misalign', () =>
+    withNoStatBigrams(async () => {
     // Part A: SemanticRescorer filters skipped overlapping span from res.spanPatches
     clearOpenJevHealthCache();
     const fetchMock = vi
@@ -2541,7 +2576,7 @@ describe('VoidInputController persistent multi-round OpenJev feedback integratio
     const reqs: RescoreRequest[] = [];
     controller = new VoidInputController({
       doc: document,
-      lexicon,
+      lexicon: legacyCollapseLexicon,
       idlePatchWindowMs: 5,
       settings: {
         defaultActive: true,
@@ -2604,7 +2639,7 @@ describe('VoidInputController persistent multi-round OpenJev feedback integratio
     await waitFor(() => reqs.some((r) => r.skipSpanResegment === true) && input.value === '直接电复制调试', 80, 15);
     expect(reqs.some((r) => r.skipSpanResegment === true)).toBe(true);
     expect(input.value).toBe('直接电复制调试');
-  });
+  }));
 });
 
 describe('Scraped English casing protection, OpenJev Pass 2 gatekeeping & aiOverrides persistence', () => {

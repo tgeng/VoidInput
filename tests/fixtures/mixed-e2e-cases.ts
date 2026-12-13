@@ -119,7 +119,7 @@ export const MIXED_E2E_CASES: MixedE2ECase[] = [
     id: 'daily-13',
     category: 'daily-mixed',
     typed: 'jev hvzidsgdig dev',
-    expected: 'jev 会自动改称 dev',
+    expected: 'jev 会自动改成 dev',
     baselinePassing: true,
     note: 'Preserves jev verbatim (no aggressive autocorrect to dev) and Space after Chinese switches cleanly to dev',
   },

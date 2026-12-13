@@ -1967,7 +1967,7 @@ describe('Batch 3 (v0.3.4): 2-Letter Scraped Hotword Protection & Stateless DOM 
     // Realistic secondEdgeScore against 1+1 lowers rare 2-char margins vs 0.99 saturation
     // while keeping high-frequency words confident (`uncertain: false`).
     const dawjSeg = lexDecoder.decodeClause(tokenize('dawjykwf'), {})[0];
-    expect(dawjSeg.text).toBe('大腕');
+    expect(dawjSeg.text).toBe('打完');
     expect(dawjSeg.confidence).toBeLessThan(0.85);
 
     for (const freqCode of ['lkwd', 'hcde', 'womf', 'wfti', 'yjvs', 'uhpk', 'ujiu']) {
@@ -2262,7 +2262,7 @@ describe('OOV English Decoding, Whole-Word ReselectBar Recovery, and aj->an Alia
     expect(localDecoder.decodeClause(tokenize('delik'))[0].lang).toBe('zh');
     for (const [raw, expected] of [
       ['deyuwhqr', '得鱼忘筌'],
-      ['diyige', '地一个'],
+      ['diyige', '第一个'],
       ['nidedaanuicode', '你的答案是错的'],
       ['debudc', '的不到'],
       ['delike', '的立刻'],

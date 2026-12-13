@@ -259,8 +259,8 @@ class VoidInputImeService :
         }
 
         val density = resources.displayMetrics.density
-        val halfCatcherW = (24f * density).toInt()
-        val halfCatcherH = (20f * density).toInt()
+        val halfCatcherW = (38f * density).toInt()
+        val halfCatcherH = (22f * density).toInt()
         val trackpadCatcherRadiusPx = (36f * density).toInt()
 
         fun buildCursorCatcherRect(maxBottomPx: Int): Rect? {
@@ -662,15 +662,19 @@ class VoidInputImeService :
                 if (uiState.reselectActive) {
                     dismissReselectUiIfNeeded()
                 }
-                currentInputConnection?.requestCursorUpdates(
-                    InputConnection.CURSOR_UPDATE_IMMEDIATE or InputConnection.CURSOR_UPDATE_MONITOR
-                )
+                requestRichCursorUpdates()
                 armCursorCatcher(durationMs = 500L)
             }
             SelectionTapAction.DOUBLE_TAP_COLLAPSED -> {
-                // Fallback when Tap 2 landed 1 char away from the 48x40dp catcher (or no CursorAnchorInfo)
+                // Fallback when Tap 2 landed outside the catcher (or no CursorAnchorInfo):
+                // if the caret sits right before whitespace/punctuation/end (common when tapping the right
+                // half of a word/sentence's last character), allow falling back to the char on the left.
+                val afterCh = currentInputConnection?.getTextAfterCursor(1, 0)?.toString()?.firstOrNull()
+                val boundaryFallback = afterCh == null ||
+                    afterCh.isWhitespace() ||
+                    !afterCh.isLetterOrDigit()
                 openHoneycombAtCurrentCursor(
-                    allowEndFallback = false,
+                    allowEndFallback = boundaryFallback,
                     knownSelStart = newSelStart,
                     knownCandidatesStart = candidatesStart,
                     knownCandidatesEnd = candidatesEnd,
@@ -679,10 +683,11 @@ class VoidInputImeService :
             SelectionTapAction.DOUBLE_TAP_WORD_SELECTED -> {
                 // Fallback when host EditText converted a fast double-tap into word selection:
                 // collapse selection back to the tapped char so copy/paste bar hides, then open Honeycomb!
-                val targetPos = if (lastTextTapSelStart in newSelStart until newSelEnd) {
-                    lastTextTapSelStart
-                } else {
-                    newSelStart
+                // If Tap 1 hit the right half of the word's final character, lastTextTapSelStart == newSelEnd -> pick newSelEnd - 1!
+                val targetPos = when {
+                    lastTextTapSelStart in newSelStart until newSelEnd -> lastTextTapSelStart
+                    lastTextTapSelStart == newSelEnd && newSelEnd > newSelStart -> newSelEnd - 1
+                    else -> newSelStart
                 }
                 val ic = currentInputConnection
                 if (ic != null) {
@@ -2148,14 +2153,86 @@ class VoidInputImeService :
             }
         }
 
-        override fun onOpenHoneycombFromCatcher(anchorX: Float?, anchorY: Float?) {
+        override fun onOpenHoneycombFromCatcher(
+            tapX: Float?,
+            tapY: Float?,
+            caretAnchorX: Float?,
+            caretAnchorY: Float?,
+        ) {
+            var resolvedSelStart = lastTextTapSelStart
+            var resolvedAnchorX = caretAnchorX ?: tapX
+            var resolvedAnchorY = caretAnchorY ?: tapY
+
+            if (tapX != null && tapY != null) {
+                val ic = currentInputConnection
+                val layout = buildLiveTrackpadTextLayout()
+                val beforeCh = ic?.getTextBeforeCursor(1, 0)?.toString()?.firstOrNull()
+                val afterCh = ic?.getTextAfterCursor(1, 0)?.toString()?.firstOrNull()
+                val resolution = DirectTapCharResolver.resolve(
+                    layout = layout,
+                    tapWindowX = tapX,
+                    tapWindowY = tapY,
+                    caretWindowX = caretAnchorX,
+                    fallbackHasCharLeft = beforeCh != null && !beforeCh.isWhitespace(),
+                    fallbackHasCharRight = afterCh != null && !afterCh.isWhitespace(),
+                    leftBiasThresholdPx = 3f * resources.displayMetrics.density,
+                )
+                resolvedAnchorX = resolution.anchorX
+                resolvedAnchorY = resolution.anchorY
+
+                if (resolution.needsCaretMove && ic != null) {
+                    isApplyingEngineEdit = true
+                    lastInternalEditAtMs = SystemClock.uptimeMillis()
+                    try {
+                        if (layout != null && resolution.targetOffset != null) {
+                            val targetOffset = resolution.targetOffset
+                            if (layout.hasAbsoluteOffsets) {
+                                ic.setSelection(targetOffset, targetOffset)
+                                resolvedSelStart = targetOffset
+                            } else {
+                                val delta = targetOffset - layout.caretOffset
+                                val steps = kotlin.math.abs(delta).coerceAtMost(8)
+                                val keyCode = if (delta < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+                                repeat(steps) { sendDownUpKeyEvents(keyCode) }
+                                if (resolvedSelStart >= 0) {
+                                    resolvedSelStart = (resolvedSelStart + delta).coerceAtLeast(0)
+                                }
+                            }
+                        } else if (resolution.shiftLeftByOne) {
+                            val ext = try {
+                                ic.getExtractedText(ExtractedTextRequest(), 0)
+                            } catch (_: Throwable) {
+                                null
+                            }
+                            if (ext != null && ext.selectionStart > 0) {
+                                val target = ext.selectionStart - 1
+                                ic.setSelection(target, target)
+                                resolvedSelStart = target
+                            } else if (resolvedSelStart > 0) {
+                                val target = resolvedSelStart - 1
+                                ic.setSelection(target, target)
+                                resolvedSelStart = target
+                            } else {
+                                sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_LEFT)
+                            }
+                        }
+                    } finally {
+                        lastInternalEditAtMs = SystemClock.uptimeMillis()
+                        isApplyingEngineEdit = false
+                    }
+                    if (resolvedSelStart >= 0) {
+                        lastTextTapSelStart = resolvedSelStart
+                    }
+                }
+            }
+
             openHoneycombAtCurrentCursor(
                 allowEndFallback = true,
-                knownSelStart = lastTextTapSelStart,
+                knownSelStart = resolvedSelStart,
                 knownCandidatesStart = lastTapCandidatesStart,
                 knownCandidatesEnd = lastTapCandidatesEnd,
-                overrideAnchorX = anchorX,
-                overrideAnchorY = anchorY,
+                overrideAnchorX = resolvedAnchorX,
+                overrideAnchorY = resolvedAnchorY,
             )
         }
     }

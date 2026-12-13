@@ -136,7 +136,12 @@ interface KeyboardCallbacks {
         startWindowY: Float,
         hoverTarget: TrackpadHoverTarget? = null,
     )
-    fun onOpenHoneycombFromCatcher(anchorX: Float? = null, anchorY: Float? = null)
+    fun onOpenHoneycombFromCatcher(
+        tapX: Float? = null,
+        tapY: Float? = null,
+        caretAnchorX: Float? = null,
+        caretAnchorY: Float? = null,
+    )
 }
 
 internal fun resolveIsSplitKeyboard(splitMode: SplitKeyboardMode, config: Configuration): Boolean =
@@ -864,8 +869,8 @@ fun VoidInputImeRootView(
             val latestHoneycombCells by rememberUpdatedState(honeycombCells)
             val latestCatcherX by rememberUpdatedState(state.cursorCatcherX)
             val latestCatcherY by rememberUpdatedState(state.cursorCatcherY)
-            val catcherHalfWPx = with(density) { 24.dp.toPx() }
-            val catcherHalfHPx = with(density) { 20.dp.toPx() }
+            val catcherHalfWPx = with(density) { 38.dp.toPx() }
+            val catcherHalfHPx = with(density) { 22.dp.toPx() }
             val catcherDragPx = with(density) { 14.dp.toPx() }
 
             val showCatcher = catcherGestureActive ||
@@ -886,8 +891,8 @@ fun VoidInputImeRootView(
                 Box(
                     modifier = Modifier
                         .offset { IntOffset(liveOriginX.roundToInt(), liveOriginY.roundToInt()) }
-                        .width(48.dp)
-                        .height(40.dp)
+                        .width(76.dp)
+                        .height(44.dp)
                         .pointerInput(Unit) {
                             awaitEachGesture {
                                 val down = awaitPointerEvent().changes.firstOrNull { it.changedToDownIgnoreConsumed() }
@@ -904,7 +909,14 @@ fun VoidInputImeRootView(
                                 if (hapticEnabled) {
                                     view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                                 }
-                                callbacks.onOpenHoneycombFromCatcher(anchorX, anchorY)
+                                val tapWindowX = lockedOrigX + down.position.x
+                                val tapWindowY = lockedOrigY + down.position.y
+                                callbacks.onOpenHoneycombFromCatcher(
+                                    tapX = tapWindowX,
+                                    tapY = tapWindowY,
+                                    caretAnchorX = anchorX,
+                                    caretAnchorY = anchorY,
+                                )
 
                                 val downAtMs = SystemClock.uptimeMillis()
                                 var dragged = false
@@ -1109,6 +1121,7 @@ fun VoidInputKeyboardView(
                                                 )
                                                 val primary = dist.firstOrNull()?.key
                                                 if (primary != null) {
+                                                    spatialModel.recordKeyTap(primary)
                                                     tapHaptic()
                                                     callbacks.onSpatialLetter(
                                                         primaryKey = primary,
@@ -2693,6 +2706,7 @@ private fun SplitHalfKeyboardContent(
                                             )
                                             val primary = dist.firstOrNull()?.key
                                             if (primary != null) {
+                                                spatialModel.recordKeyTap(primary)
                                                 tapHaptic()
                                                 callbacks.onSpatialLetter(
                                                     primaryKey = primary,

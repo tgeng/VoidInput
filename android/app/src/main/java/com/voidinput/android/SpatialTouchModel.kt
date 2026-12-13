@@ -57,9 +57,30 @@ class SpatialTouchModel {
         return obj.toString()
     }
 
+    @Volatile
+    private var lastTypedKey: String? = null
+    @Volatile
+    private var lastTypedAtMs: Long = 0L
+
+    fun recordKeyTap(key: String, nowMs: Long = System.currentTimeMillis()) {
+        lastTypedKey = key.lowercase()
+        lastTypedAtMs = nowMs
+    }
+
+    fun resetTapContext() {
+        lastTypedKey = null
+        lastTypedAtMs = 0L
+    }
+
     /**
      * Classify a touch coordinate `(x, y)` inside the alpha keypad surface into a ranked
      * Top-4 key distribution (sorted descending by normalized log-probability).
+     *
+     * Incorporates:
+     * 1. Per-key online EMA personal offset calibration (`compactOffsets` / `splitOffsets`).
+     * 2. Bigram-conditioned thumb-travel undershoot (Gboard-style: rapid same-hand transitions
+     *    consistently undershoot slightly toward `prevKey`).
+     * 3. Ergonomic per-row vertical thumb prior & wider reach tolerance on inner-split keys.
      */
     fun classifyTouch(
         x: Float,
@@ -67,19 +88,53 @@ class SpatialTouchModel {
         isSplit: Boolean,
         uppercase: Boolean = false,
         maxCandidates: Int = 4,
+        prevKey: String? = null,
+        nowMs: Long = System.currentTimeMillis(),
     ): List<TouchKeyProb> {
         if (keyGeometries.isEmpty()) return emptyList()
         val offsets = if (isSplit) splitOffsets else compactOffsets
+
+        // Resolve recent previous key for bigram-conditioned thumb-travel undershoot (<= 650ms)
+        val effectivePrevKey = prevKey?.lowercase()
+            ?: if (lastTypedKey != null && (nowMs - lastTypedAtMs) in 0L..650L) lastTypedKey else null
+        val prevGeom = effectivePrevKey?.let { keyGeometries[it] }
 
         val scored = ArrayList<TouchKeyProb>(keyGeometries.size)
         for ((keyLower, geom) in keyGeometries) {
             if (geom.width <= 1f || geom.height <= 1f) continue
             val personal = offsets[keyLower] ?: KeyOffset()
-            val muX = geom.centerX + personal.dx * geom.width
-            val muY = geom.centerY + personal.dy * geom.height
+            var muX = geom.centerX + personal.dx * geom.width
+            var muY = geom.centerY + personal.dy * geom.height
 
-            // Anisotropic Gaussian matching real thumb tap variance
-            val sigmaX = (geom.width * 0.44f).coerceAtLeast(10f)
+            // Subtle ergonomic row prior (top row tends to land slightly low; bottom row slightly high)
+            if (keyLower.length == 1) {
+                val ch = keyLower[0]
+                if (ch in TOP_ROW_KEYS) muY += geom.height * 0.035f
+                else if (ch in BOTTOM_ROW_KEYS) muY -= geom.height * 0.035f
+            }
+
+            // Bigram-conditioned thumb-travel undershoot for rapid same-hand transitions
+            if (prevGeom != null && prevGeom.key != geom.key) {
+                val sameHand = !isSplit || isSameHand(effectivePrevKey, keyLower)
+                if (sameHand) {
+                    val ddx = prevGeom.centerX - geom.centerX
+                    val ddy = prevGeom.centerY - geom.centerY
+                    val distKeys = kotlin.math.hypot(
+                        (ddx / geom.width).toDouble(),
+                        (ddy / geom.height).toDouble()
+                    ).toFloat()
+                    if (distKeys in 0.6f..4.8f) {
+                        val undershootX = (ddx / geom.width).coerceIn(-1.2f, 1.2f) * 0.075f * geom.width
+                        val undershootY = (ddy / geom.height).coerceIn(-1.0f, 1.0f) * 0.055f * geom.height
+                        muX += undershootX
+                        muY += undershootY
+                    }
+                }
+            }
+
+            // Anisotropic Gaussian matching real thumb tap variance (slightly wider reach on inner split keys)
+            val isInnerReach = isSplit && keyLower.length == 1 && keyLower[0] in SPLIT_INNER_KEYS
+            val sigmaX = (geom.width * if (isInnerReach) 0.48f else 0.44f).coerceAtLeast(10f)
             val sigmaY = (geom.height * 0.48f).coerceAtLeast(10f)
             val nx = (x - muX) / sigmaX
             val ny = (y - muY) / sigmaY
@@ -171,6 +226,18 @@ class SpatialTouchModel {
     }
 
     companion object {
+        private val TOP_ROW_KEYS = setOf('q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p')
+        private val BOTTOM_ROW_KEYS = setOf('z', 'x', 'c', 'v', 'b', 'n', 'm')
+        private val LEFT_HAND_KEYS = setOf('q', 'w', 'e', 'r', 't', 'a', 's', 'd', 'f', 'g', 'z', 'x', 'c', 'v', 'b')
+        private val SPLIT_INNER_KEYS = setOf('t', 'g', 'b', 'y', 'h', 'n')
+
+        internal fun isSameHand(a: String?, b: String?): Boolean {
+            if (a.isNullOrEmpty() || b.isNullOrEmpty()) return false
+            val ca = a[0].lowercaseChar()
+            val cb = b[0].lowercaseChar()
+            return (ca in LEFT_HAND_KEYS) == (cb in LEFT_HAND_KEYS)
+        }
+
         fun toJson(dist: List<TouchKeyProb>): String {
             val arr = JSONArray()
             for (item in dist) {

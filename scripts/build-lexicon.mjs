@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 import { pinyin, polyphonic, convert } from 'pinyin-pro';
 import { getShuangpinAdapter } from '../src/core/shuangpin.ts';
 
@@ -15,6 +16,8 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = resolve(__dirname, '..');
 const OUTPUT_PATH = resolve(ROOT_DIR, 'src/data/lexicon.generated.json');
 const ENGLISH_SUPPLEMENT_PATH = resolve(ROOT_DIR, 'src/data/english-supplement.txt');
+const ZH_BIGRAM_PATH = resolve(ROOT_DIR, 'src/data/zh-bigram.tsv.gz');
+const ZH_MODERN_WORDS_PATH = resolve(ROOT_DIR, 'src/data/zh-modern-words.tsv.gz');
 
 const BOOK_CHAR_TOTAL = 193504018;
 const MOVIE_CHAR_TOTAL = 46841097;
@@ -313,6 +316,8 @@ const CURATED_ZH_PHRASES = [
   ['扩展', 1.6e-5],
   ['组件', 1.6e-5],
   ['接口', 1.8e-5],
+  ['链接', 1.85e-4],
+  ['一下', 3.5e-4],
   ['框架', 1.8e-5],
   ['调试', 1.6e-5],
   ['部署', 1.8e-5],
@@ -917,6 +922,80 @@ function buildPhraseTable(simpChars, bookWordFreq, movieWordFreq, dictEntries = 
     }
   }
 
+  // Enrich with modern Simplified Chinese frequencies & everyday/tech vocabulary
+  // distilled from 120M+ chars of modern Chinese corpora (CC-BY-SA-4.0, see src/data/ATTRIBUTION.md).
+  if (existsSync(ZH_MODERN_WORDS_PATH)) {
+    const curatedSet = new Set(CURATED_ZH_PHRASES.map(([w]) => w));
+    // Build fast reverse lookup word -> list of entry refs currently in phrases
+    const wordToEntries = new Map();
+    for (const list of Object.values(phrases)) {
+      for (const item of list) {
+        let arr = wordToEntries.get(item[0]);
+        if (!arr) {
+          arr = [];
+          wordToEntries.set(item[0], arr);
+        }
+        arr.push(item);
+      }
+    }
+
+    const modernRaw = gunzipSync(readFileSync(ZH_MODERN_WORDS_PATH)).toString('utf8');
+    const EXCLUDED_MODERN_PHRASES = new Set([
+      '长句',
+      '裁掉',
+      '一个字',
+      '整句',
+      '德里克',
+      '每座',
+      '使我们',
+    ]);
+    let updatedCount = 0;
+    let addedCount = 0;
+    for (const line of modernRaw.split('\n')) {
+      if (!line) continue;
+      const parts = line.split('\t');
+      if (parts.length < 3) continue;
+      const word = parts[0];
+      const modernScore = Number(parts[1]) / 100;
+      const isExistingFlag = parts[2] === '1';
+      if (!Number.isFinite(modernScore)) continue;
+
+      const existingItems = wordToEntries.get(word);
+      if (existingItems && existingItems.length > 0) {
+        for (const item of existingItems) {
+          const oldScore = item[1];
+          if (curatedSet.has(word)) {
+            if (modernScore > oldScore) item[1] = round2(modernScore);
+          } else if (oldScore < 7.2 && modernScore >= 9.0) {
+            // Only lift severely outdated 2005 book words that are top-tier in modern Chinese
+            // (e.g. 账号 6.94 -> 8.25) without shifting PHRASE_BASELINE or 1-drop OOV thresholds.
+            item[1] = round2(0.45 * oldScore + 0.55 * modernScore);
+          }
+        }
+        updatedCount++;
+      } else if (
+        !isExistingFlag &&
+        !EXCLUDED_MODERN_PHRASES.has(word) &&
+        !(word.length >= 3 && (/[的了吗呢吧啊着是]$/.test(word) || /^(这个|那个|一个)/.test(word)))
+      ) {
+        const syllables = pinyin(word, { toneType: 'none', type: 'array', v: true });
+        if (!syllables || syllables.length !== word.length) continue;
+        const normalized = syllables.map(normalizePinyinSyllable);
+        const code = pinyinListToXiaohe(normalized);
+        if (!code) continue;
+        if (!phrases[code]) phrases[code] = [];
+        if (!phrases[code].some((item) => item[0] === word)) {
+          const safeNewScore = round2(Math.min(7.8, Math.max(4.4, modernScore - 0.5)));
+          phrases[code].push([word, safeNewScore]);
+          addedCount++;
+        }
+      }
+    }
+    console.log(
+      `[build-lexicon] Applied modern Chinese word frequencies: ${updatedCount} checked, ${addedCount} added.`
+    );
+  }
+
   // Explicit Xiaohe code overrides for polyphone phrases where pinyin-pro picks an alternate reading
   // (e.g. 重构 = chong gou -> isgz, not zhong gou -> vsgz) and core modern tech/daily phrases.
   const POLYPHONE_PHRASE_OVERRIDES = [
@@ -940,8 +1019,8 @@ function buildPhraseTable(simpChars, bookWordFreq, movieWordFreq, dictEntries = 
 
   for (const code of Object.keys(phrases)) {
     phrases[code].sort((a, b) => b[1] - a[1]);
-    if (phrases[code].length > 16) {
-      phrases[code] = phrases[code].slice(0, 16);
+    if (phrases[code].length > 24) {
+      phrases[code] = phrases[code].slice(0, 24);
     }
   }
 
@@ -1978,6 +2057,90 @@ function buildEnglishTable(subtlexEntries, phrases) {
     }
   }
 
+  // Programmer, Linux CLI, Git (worktree, reflog, bisect...), kernel/POSIX, DevOps, AI/LLM & mobile dev vocabulary.
+  // Automatically guarded against Xiaohe 2-letter / high-freq 4-letter Chinese phrase collisions.
+  const CURATED_PROGRAMMER_AND_LINUX_WORDS = [
+    // Git & software engineering workflow
+    'worktree', 'worktrees', 'reflog', 'bisect', 'cherrypick', 'submodule', 'submodules',
+    'monorepo', 'polyrepo', 'subagent', 'subagents', 'agentic', 'codebase', 'codebases',
+    'codemod', 'codemods', 'typecheck', 'typechecking', 'typechecker', 'hotfix', 'hotfixes',
+    'gitignore', 'gitconfig', 'gitattributes', 'dockerfile', 'dockerfiles', 'devcontainer',
+    'codespace', 'codespaces', 'dependabot', 'lockfile', 'lockfiles', 'toolchain', 'toolchains',
+    'changelog', 'changelogs', 'quickstart', 'walkthrough', 'backport', 'backported', 'backporting',
+    'workstream', 'workstreams', 'dogfood', 'dogfooding', 'rollout', 'rollouts', 'rollback', 'rollbacks',
+    'cutover', 'backfill', 'backfills', 'postmortem', 'postmortems', 'runbook', 'runbooks',
+    'playbook', 'playbooks', 'oncall', 'autoscaling', 'autoscale', 'sharding', 'sharded',
+    'failover', 'idempotent', 'idempotency', 'flamegraph', 'microbenchmark', 'repro', 'repros',
+    'reproducible', 'workaround', 'workarounds', 'tradeoff', 'tradeoffs', 'nitpick',
+    'lgtm', 'ptal', 'fyi', 'tldr', 'semver', 'dotfiles', 'makefile', 'justfile', 'tsconfig',
+    // Linux CLI commands & Unix utilities (3+ chars, plus Xiaohe-illegal 2-char commands like ls/cd/cp/rm/mv/df/ps/ln/wc/rg/jq/yq/fd/nc/ss/sh)
+    'ls', 'cd', 'cp', 'rm', 'mv', 'df', 'ps', 'ln', 'wc', 'rg', 'jq', 'yq', 'fd', 'nc', 'ss', 'sh',
+    'pwd', 'ssh', 'scp', 'sftp', 'gpg', 'awk', 'sed', 'cat', 'tar', 'gzip', 'gunzip', 'bzip', 'zstd', 'unzip',
+    'grep', 'egrep', 'fgrep', 'ripgrep', 'find', 'xargs', 'chmod', 'chown', 'chgrp', 'mkdir', 'rmdir',
+    'touch', 'head', 'tail', 'less', 'sort', 'uniq', 'diff', 'patch', 'comm', 'paste', 'tee', 'echo',
+    'printf', 'unalias', 'which', 'whereis', 'stat', 'lsof', 'fuser', 'pkill', 'pgrep', 'killall',
+    'nohup', 'renice', 'htop', 'btop', 'atop', 'iotop', 'vmstat', 'iostat', 'mpstat', 'dmesg',
+    'journalctl', 'systemctl', 'crontab', 'cron', 'tmux', 'rsync', 'curl', 'wget', 'httpie',
+    'netstat', 'ifconfig', 'iwconfig', 'traceroute', 'mtr', 'dig', 'nslookup', 'whois', 'netcat',
+    'socat', 'nmap', 'tcpdump', 'tshark', 'iptables', 'nftables', 'ufw', 'firewalld', 'openssl',
+    'sshpass', 'cksum', 'md5sum', 'sha256sum', 'sha512sum', 'cpio', 'mount', 'umount', 'lsblk',
+    'blkid', 'fdisk', 'parted', 'mkfs', 'fsck', 'uptime', 'uname', 'hostname', 'hostnamectl',
+    'timedatectl', 'localectl', 'whoami', 'passwd',
+    'sudo', 'visudo', 'chroot', 'strace', 'ltrace', 'gdb', 'lldb', 'valgrind', 'perf', 'objdump',
+    'readelf', 'hexdump', 'xxd', 'ldd', 'ldconfig', 'autoconf', 'automake', 'cmake', 'ninja', 'meson',
+    'gcc', 'clang', 'clangd', 'rustc', 'cargo', 'rustup', 'clippy', 'gofmt', 'pytest', 'mypy', 'ruff',
+    'poetry', 'conda', 'pnpm', 'yarn', 'bun', 'deno', 'esbuild', 'vite', 'vitest', 'tsc', 'eslint',
+    'prettier', 'biome', 'oxc', 'swc', 'dpkg', 'apt', 'dnf', 'yum', 'pacman', 'brew', 'homebrew',
+    'flatpak', 'appimage', 'fzf', 'bat', 'eza', 'zoxide', 'starship', 'direnv', 'neovim', 'nvim',
+    'emacs', 'nano', 'helix', 'zed', 'xclip', 'xsel', 'pbcopy', 'pbpaste', 'env', 'tty', 'eof',
+    'usr', 'etc', 'opt', 'mnt', 'srv', 'proc', 'sysroot',
+    // Kernel, POSIX, systems, low-level debugging & Linux distros
+    'disassembly', 'disassemble', 'disassembler', 'assembler', 'bytecode', 'opcode', 'opcodes',
+    'bootloader', 'firmware', 'microcode', 'coredump', 'stacktrace', 'callstack', 'perfetto',
+    'radare2', 'ghidra', 'asan', 'tsan', 'ubsan', 'msan', 'llvm', 'mlir', 'wasm', 'wasi',
+    'glibc', 'musl', 'libc', 'posix', 'syscall', 'syscalls', 'ioctl', 'epoll', 'kqueue', 'mmap', 'munmap',
+    'malloc', 'calloc', 'realloc', 'memcpy', 'memmove', 'memset', 'strlen', 'strcmp', 'strncmp',
+    'fprintf', 'sprintf', 'snprintf', 'stdin', 'stdout', 'stderr', 'argv', 'argc', 'errno',
+    'sigint', 'sigterm', 'sigkill', 'sigsegv', 'sighup', 'sigpipe', 'pthread', 'mutex', 'rwlock',
+    'semaphore', 'futex', 'spinlock', 'condvar', 'deadlock', 'livelock', 'segfault', 'oom',
+    'cgroup', 'cgroups', 'seccomp', 'selinux', 'apparmor', 'overlayfs', 'tmpfs', 'procfs', 'sysfs',
+    'btrfs', 'zfs', 'xfs', 'ntfs', 'exfat', 'nvme', 'pcie', 'acpi', 'uefi', 'grub', 'initramfs',
+    'vmlinuz', 'systemd', 'pipewire', 'pulseaudio', 'wayland', 'xorg', 'dbus', 'udev',
+    'distro', 'distros', 'ubuntu', 'debian', 'fedora', 'alpine', 'nixos', 'gentoo', 'centos', 'rhel',
+    'opensuse', 'wsl',
+    // Cloud, containers, databases & infra
+    'kubectl', 'kubectx', 'kubens', 'kustomize', 'minikube', 'podman', 'buildah', 'helm',
+    'terraform', 'tofu', 'ansible', 'vagrant', 'packer', 'nginx', 'caddy', 'haproxy', 'envoy', 'traefik',
+    'cloudflare', 'supabase', 'firestore', 'planetscale', 'turso', 'upstash', 'railway', 'netlify',
+    'tailscale', 'wireguard', 'ngrok', 'duckdb', 'clickhouse', 'valkey', 'memcached', 'pulsar', 'nats',
+    'rabbitmq', 'opensearch', 'milvus', 'qdrant', 'weaviate', 'pinecone', 'chromadb', 'parquet',
+    'jsonl', 'ndjson', 'ulid', 'nanoid', 'oidc', 'saml', 'rbac', 'abac', 'mtls', 'hmac', 'bcrypt', 'argon2',
+    // Modern AI / LLM / ML & Frontend / Mobile dev
+    'vllm', 'sglang', 'llamacpp', 'gguf', 'ggml', 'mlx', 'onnx', 'tensorrt', 'coreml', 'nnapi',
+    'qwen', 'deepseek', 'gemma', 'kimi', 'doubao', 'windsurf', 'antigravity', 'codex', 'anthropic',
+    'qlora', 'rlhf', 'grpo', 'kvcache', 'prefill', 'quantize', 'quantized', 'quantization',
+    'dequantize', 'tokenizer', 'tokenizers', 'tokenize', 'reranker', 'rerank', 'logprob', 'logprobs',
+    'fixpoint', 'holdout', 'ablation', 'ablations', 'eval', 'evals', 'turborepo', 'turbopack',
+    'shadcn', 'jotai', 'tanstack', 'trpc', 'drizzle', 'pydantic', 'fastapi', 'uvicorn',
+    'gunicorn', 'pytorch', 'worklet', 'shadowdom', 'tiptap', 'xterm', 'ghostty', 'wezterm', 'alacritty',
+    'keystroke', 'keystrokes', 'trackpad', 'touchpad', 'touchscreen', 'honeycomb', 'shuangpin',
+    'quanpin', 'xiaohe', 'gboard', 'quickjs', 'gradlew', 'jetpack', 'logcat', 'foldable', 'webview',
+  ];
+  for (const word of CURATED_PROGRAMMER_AND_LINUX_WORDS) {
+    const lower = word.toLowerCase();
+    // Never register 2-letter words that are valid Xiaohe syllables (strict Chinese protection)
+    if (lower.length === 2 && XIAOHE_ADAPTER.isValidPair(lower)) continue;
+    // Protect high-frequency 4-letter Chinese phrases unless already a curated/known English word
+    if (lower.length === 4 && !english[lower] && phrases[lower]?.[0]?.[1] >= 7.0) continue;
+    const minScore = lower.length === 2 ? 9.4 : 9.2;
+    const existing = english[lower];
+    if (!existing) {
+      english[lower] = [lower, minScore];
+    } else if (existing[1] < minScore) {
+      english[lower] = [existing[0], minScore];
+    }
+  }
+
   for (const [lower, canonical, minScore] of CURATED_BRANDS_AND_EVERYDAY_ENGLISH) {
     const existing = english[lower];
     const score = existing ? round2(Math.max(existing[1], minScore)) : minScore;
@@ -2022,7 +2185,14 @@ function main() {
   );
   const english = buildEnglishTable(subtlexEntries, phrases);
 
-  const lexicon = { chars, phrases, english };
+  let bigramPack;
+  if (existsSync(ZH_BIGRAM_PATH)) {
+    bigramPack = gunzipSync(readFileSync(ZH_BIGRAM_PATH)).toString('utf8');
+  }
+
+  const lexicon = bigramPack
+    ? { chars, phrases, english, bigramPack }
+    : { chars, phrases, english };
   const json = JSON.stringify(lexicon);
 
   mkdirSync(dirname(OUTPUT_PATH), { recursive: true });
@@ -2033,9 +2203,10 @@ function main() {
   const phraseEntries = Object.values(phrases).reduce((sum, list) => sum + list.length, 0);
   const enEntries = Object.keys(english).length;
   const sizeKB = (Buffer.byteLength(json, 'utf8') / 1024).toFixed(1);
+  const bigramKB = bigramPack ? (Buffer.byteLength(bigramPack, 'utf8') / 1024).toFixed(1) : '0.0';
 
   console.log(
-    `[build-lexicon] Built ${OUTPUT_PATH} (${sizeKB} KB) in ${elapsedMs}ms: ` +
+    `[build-lexicon] Built ${OUTPUT_PATH} (${sizeKB} KB, bigramPack=${bigramKB} KB) in ${elapsedMs}ms: ` +
       `${Object.keys(chars).length} char keys (${charEntries} entries, ${VALID_XIAOHE_CODES.size} valid Xiaohe syllables), ` +
       `${Object.keys(phrases).length} phrase keys (${phraseEntries} entries), ` +
       `${enEntries} English entries.`

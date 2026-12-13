@@ -671,12 +671,6 @@ describe('Shadow DOM standards support (v0.7.2)', () => {
         expect(caretRect!.left).toBe(140);
         expect(caretRect!.top).toBe(212);
 
-        // Uncertain CSS.highlights style injected once into innerShadowRoot (and doc.head), NOT into outer shadow roots!
-        expect(innerShadowRoot.querySelectorAll('#voidinput-highlight-style').length).toBe(1);
-        expect(shadowRoots[0].querySelector('#voidinput-highlight-style')).toBeNull();
-        expect(shadowRoots[1].querySelector('#voidinput-highlight-style')).toBeNull();
-        expect(document.getElementById('voidinput-highlight-style')).not.toBeNull();
-
         // getRangeClientRect resolves non-null rect inside Shadow DOM
         const rangeRect = getRangeClientRect(editor, 0, 1, paragraph);
         expect(rangeRect).not.toBeNull();
@@ -687,7 +681,19 @@ describe('Shadow DOM standards support (v0.7.2)', () => {
         fireKey(editor, '?');
         expect(paragraph.textContent).toBe('你好？');
 
-        // 3. Space + Backspace inside active clause
+        // 3. Uncertain segment ("ui" -> "是") injects CSS.highlights style once into innerShadowRoot (and doc.head), NOT outer shadow roots!
+        typeString(editor, 'ui');
+        expect(paragraph.textContent).toBe('你好？是');
+        expect(innerShadowRoot.querySelectorAll('#voidinput-highlight-style').length).toBe(1);
+        expect(shadowRoots[0].querySelector('#voidinput-highlight-style')).toBeNull();
+        expect(shadowRoots[1].querySelector('#voidinput-highlight-style')).toBeNull();
+        expect(document.getElementById('voidinput-highlight-style')).not.toBeNull();
+        // Remove '是' and continue with 'womf' -> '我们' (style tag must remain deduplicated!)
+        fireKey(editor, 'Backspace');
+        fireKey(editor, 'Backspace');
+        expect(paragraph.textContent).toBe('你好？');
+
+        // Space + Backspace inside active clause
         typeString(editor, 'womf');
         expect(paragraph.textContent).toBe('你好？我们');
         // Style tag must remain deduplicated (still length 1)

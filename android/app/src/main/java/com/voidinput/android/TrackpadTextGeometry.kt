@@ -807,3 +807,125 @@ internal class TrackpadLiftStabilizer {
         }
     }
 }
+
+/**
+ * Result of resolving a direct finger Tap-2 coordinate `(tapWindowX, tapWindowY)` inside the
+ * transparent Cursor Catcher back to the exact character the user tapped — removing the Android
+ * EditText left-half bias (where tapping the right half of character C places the caret at C+1).
+ */
+data class DirectTapResolution(
+    val targetOffset: Int? = null,
+    val needsCaretMove: Boolean = false,
+    val shiftLeftByOne: Boolean = false,
+    val anchorX: Float,
+    val anchorY: Float,
+    val resolvedByLayout: Boolean = false,
+)
+
+internal object DirectTapCharResolver {
+    fun resolve(
+        layout: TrackpadTextLayout?,
+        tapWindowX: Float,
+        tapWindowY: Float,
+        caretWindowX: Float?,
+        fallbackHasCharLeft: Boolean,
+        fallbackHasCharRight: Boolean,
+        leftBiasThresholdPx: Float,
+    ): DirectTapResolution {
+        if (layout != null && layout.lines.isNotEmpty()) {
+            // Find the line closest vertically to tapWindowY
+            val targetLine = layout.lines.minByOrNull { line ->
+                when {
+                    tapWindowY < line.top -> line.top - tapWindowY
+                    tapWindowY > line.bottom -> tapWindowY - line.bottom
+                    else -> 0f
+                }
+            }
+            if (targetLine != null && targetLine.chars.isNotEmpty()) {
+                val verticalDist = when {
+                    tapWindowY < targetLine.top -> targetLine.top - tapWindowY
+                    tapWindowY > targetLine.bottom -> tapWindowY - targetLine.bottom
+                    else -> 0f
+                }
+                val lineHeight = (targetLine.bottom - targetLine.top).coerceAtLeast(layout.lineHeightPx)
+                if (verticalDist <= lineHeight * 1.35f) {
+                    val nonWsChars = targetLine.chars.filter { !it.char.isWhitespace() }
+                    if (nonWsChars.isNotEmpty()) {
+                        // 1. Exact horizontal bounding-box containment [left, right):
+                        //    Works identically whether Tap 1 hit the left half OR right half of C!
+                        var hit: TrackedCharBox? = nonWsChars.firstOrNull { c ->
+                            tapWindowX >= c.left && tapWindowX < c.right
+                        }
+                        if (hit == null) {
+                            // Exact right edge of the last char on the line
+                            val lastNonWs = nonWsChars.last()
+                            if (tapWindowX == lastNonWs.right) {
+                                hit = lastNonWs
+                            }
+                        }
+                        if (hit == null) {
+                            // 2. Slightly outside a char (e.g. over an adjacent space or just past line start/end):
+                            //    Snap to the nearest non-whitespace character within reasonable touch reach.
+                            val nearest = nonWsChars.minByOrNull { c ->
+                                when {
+                                    tapWindowX < c.left -> c.left - tapWindowX
+                                    tapWindowX > c.right -> tapWindowX - c.right
+                                    else -> 0f
+                                }
+                            }
+                            if (nearest != null) {
+                                val edgeDist = when {
+                                    tapWindowX < nearest.left -> nearest.left - tapWindowX
+                                    tapWindowX > nearest.right -> tapWindowX - nearest.right
+                                    else -> 0f
+                                }
+                                val maxReach = (nearest.width * 0.9f).coerceAtLeast(leftBiasThresholdPx * 4f)
+                                if (edgeDist <= maxReach) {
+                                    hit = nearest
+                                }
+                            }
+                        }
+                        if (hit != null) {
+                            return DirectTapResolution(
+                                targetOffset = hit.offset,
+                                needsCaretMove = hit.offset != layout.caretOffset,
+                                shiftLeftByOne = false,
+                                anchorX = hit.centerX,
+                                anchorY = hit.centerY,
+                                resolvedByLayout = true,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback when full text layout / character boxes are unavailable:
+        // If Tap 1 hit the right half of character C, the caret landed on C's right edge (`caretWindowX`),
+        // so Tap 2 at the same finger position lands strictly LEFT of `caretWindowX`!
+        if (caretWindowX != null && fallbackHasCharLeft) {
+            val tappedLeftOfCaret = tapWindowX < caretWindowX - leftBiasThresholdPx
+            val atEndWithNoRightChar = !fallbackHasCharRight && tapWindowX <= caretWindowX + leftBiasThresholdPx * 2f
+            if (tappedLeftOfCaret || atEndWithNoRightChar) {
+                return DirectTapResolution(
+                    targetOffset = null,
+                    needsCaretMove = true,
+                    shiftLeftByOne = true,
+                    anchorX = tapWindowX,
+                    anchorY = tapWindowY,
+                    resolvedByLayout = false,
+                )
+            }
+        }
+
+        return DirectTapResolution(
+            targetOffset = layout?.caretOffset,
+            needsCaretMove = false,
+            shiftLeftByOne = false,
+            anchorX = caretWindowX ?: tapWindowX,
+            anchorY = tapWindowY,
+            resolvedByLayout = layout != null,
+        )
+    }
+}
+

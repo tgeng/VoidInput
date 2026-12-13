@@ -1022,6 +1022,126 @@ class SpatialAndHoneycombTest {
         assertEquals(365f, stableX, 0.5f)
         assertEquals(127f, stableY, 0.5f)
     }
+
+    @Test
+    fun directTapCharResolverTargetsExactCharRegardlessOfLeftOrRightHalfTap() {
+        val text = "今天天气很好"
+        // Caret landed at offset 2 (between '天' #1 and '天' #2) because Tap 1 hit the RIGHT half of char 1 ('天')!
+        // Char 0: [40, 90], Char 1: [90, 140], Char 2: [140, 190], ...
+        val layout = TrackpadTextLayoutBuilder.build(
+            fullText = text,
+            caretOffset = 2,
+            hasAbsoluteOffsets = true,
+            caretWindowX = 140f,
+            caretWindowY = 127f,
+            lineHeightPx = 54f,
+            visibleLineBoundsWindow = listOf(LineBoundsF(40f, 100f, 340f, 154f)),
+            viewportLeft = 40f,
+            viewportRight = 400f,
+            measureCharWidth = { 50f },
+        )
+
+        // Tap 2 lands at the SAME spot — right half of char 1 (X = 128f, inside [90, 140]):
+        // MUST shift caret left to offset 1 ('天' #1) and anchor Honeycomb at char 1's center (115f)!
+        val rightHalfHit = DirectTapCharResolver.resolve(
+            layout = layout,
+            tapWindowX = 128f,
+            tapWindowY = 127f,
+            caretWindowX = 140f,
+            fallbackHasCharLeft = true,
+            fallbackHasCharRight = true,
+            leftBiasThresholdPx = 9f,
+        )
+        assertTrue(rightHalfHit.resolvedByLayout)
+        assertEquals(1, rightHalfHit.targetOffset)
+        assertTrue(rightHalfHit.needsCaretMove)
+        assertEquals(115f, rightHalfHit.anchorX, 0.5f)
+
+        // Tap 2 lands on the LEFT half of char 2 (X = 152f, inside [140, 190]):
+        // Caret is already at offset 2 -> keeps offset 2 ('天' #2) without redundant caret move!
+        val leftHalfHit = DirectTapCharResolver.resolve(
+            layout = layout,
+            tapWindowX = 152f,
+            tapWindowY = 127f,
+            caretWindowX = 140f,
+            fallbackHasCharLeft = true,
+            fallbackHasCharRight = true,
+            leftBiasThresholdPx = 9f,
+        )
+        assertTrue(leftHalfHit.resolvedByLayout)
+        assertEquals(2, leftHalfHit.targetOffset)
+        assertFalse(leftHalfHit.needsCaretMove)
+        assertEquals(165f, leftHalfHit.anchorX, 0.5f)
+    }
+
+    @Test
+    fun directTapCharResolverHandlesRightHalfOfFinalCharAndLayoutlessFallback() {
+        val text = "今天很好"
+        // Tap 1 hit right half of '好' (offset 3, [190, 240]) -> caret landed at end (offset 4, X = 240f)
+        val layout = TrackpadTextLayoutBuilder.build(
+            fullText = text,
+            caretOffset = 4,
+            hasAbsoluteOffsets = true,
+            caretWindowX = 240f,
+            caretWindowY = 127f,
+            lineHeightPx = 54f,
+            visibleLineBoundsWindow = listOf(LineBoundsF(40f, 100f, 240f, 154f)),
+            viewportLeft = 40f,
+            viewportRight = 400f,
+            measureCharWidth = { 50f },
+        )
+
+        val endRightHalf = DirectTapCharResolver.resolve(
+            layout = layout,
+            tapWindowX = 228f,
+            tapWindowY = 127f,
+            caretWindowX = 240f,
+            fallbackHasCharLeft = true,
+            fallbackHasCharRight = false,
+            leftBiasThresholdPx = 9f,
+        )
+        assertEquals(3, endRightHalf.targetOffset)
+        assertTrue(endRightHalf.needsCaretMove)
+        assertEquals(215f, endRightHalf.anchorX, 0.5f)
+
+        // Without layout (host app omitted text/bounds): tapping left of caret shifts left by 1
+        val layoutlessLeftOfCaret = DirectTapCharResolver.resolve(
+            layout = null,
+            tapWindowX = 122f,
+            tapWindowY = 127f,
+            caretWindowX = 140f,
+            fallbackHasCharLeft = true,
+            fallbackHasCharRight = true,
+            leftBiasThresholdPx = 9f,
+        )
+        assertFalse(layoutlessLeftOfCaret.resolvedByLayout)
+        assertTrue(layoutlessLeftOfCaret.needsCaretMove)
+        assertTrue(layoutlessLeftOfCaret.shiftLeftByOne)
+    }
+
+    @Test
+    fun spatialTouchModelAppliesBigramThumbTravelUndershootPrior() {
+        val model = SpatialTouchModel()
+        // Row of 4 keys: e=[100], r=[200], t=[300], y=[400] (each width=100, height=100)
+        model.updateKeyGeometry(KeyGeometry("e", 100f, 100f, 100f, 100f))
+        model.updateKeyGeometry(KeyGeometry("r", 200f, 100f, 100f, 100f))
+        model.updateKeyGeometry(KeyGeometry("t", 300f, 100f, 100f, 100f))
+        model.updateKeyGeometry(KeyGeometry("y", 400f, 100f, 100f, 100f))
+
+        // Tap right on the midpoint between 'r' (200) and 't' (300) at X = 250f:
+        // If prevKey was 'e' (left, X = 100f), reaching right toward 't' undershoots slightly left toward 'e',
+        // making 't' more plausible than when prevKey was 'y' (right, X = 400f)!
+        val afterE = model.classifyTouch(250f, 100f, isSplit = false, prevKey = "e")
+        val afterY = model.classifyTouch(250f, 100f, isSplit = false, prevKey = "y")
+
+        val tProbAfterE = afterE.first { it.key == "t" }.logProb
+        val tProbAfterY = afterY.first { it.key == "t" }.logProb
+        val rProbAfterY = afterY.first { it.key == "r" }.logProb
+        val rProbAfterE = afterE.first { it.key == "r" }.logProb
+
+        assertTrue("Expected 't' to gain probability when traveling from left key 'e'", tProbAfterE > tProbAfterY)
+        assertTrue("Expected 'r' to gain probability when traveling from right key 'y'", rProbAfterY > rProbAfterE)
+    }
 }
 
 

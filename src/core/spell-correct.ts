@@ -194,6 +194,7 @@ export class EnglishSpellChecker {
   private readonly entries: LexiconWordEntry[] = [];
   private readonly exactMap = new Map<string, number>();
   private readonly deleteIndex = new Map<string, number[]>();
+  private deleteIndexBuilt = false;
   private readonly sortedLowers: string[] = [];
 
   private readonly hotwordMap = new Map<string, HotwordEntry>();
@@ -215,11 +216,24 @@ export class EnglishSpellChecker {
         this.sortedLowers.push(lower);
       }
 
+      id++;
+    }
+
+    this.sortedLowers.sort();
+  }
+
+  /**
+   * Lazily build tiered SymSpell delete index on first typo-correction query so cold startup
+   * stays under ~60ms on Chrome content scripts and Android QuickJS.
+   */
+  private ensureDeleteIndex(): void {
+    if (this.deleteIndexBuilt) return;
+    this.deleteIndexBuilt = true;
+    for (let id = 0; id < this.entries.length; id++) {
+      const { lower, freq } = this.entries[id];
       // Tiered SymSpell indexing:
-      // - All 60k+ words get O(1) exact lookup and O(log N) prefix protection so valid rare words are never mangled.
       // - Top common & curated modern/tech words (freq >= 7.2) get full edit-distance-2 typo correction.
-      // - Mid-frequency words (3.8 <= freq < 7.2) get fast edit-distance-1 typo correction
-      //   (which covers single insertions, deletions, substitutions, AND adjacent transpositions!).
+      // - Mid-frequency words (3.8 <= freq < 7.2) get fast edit-distance-1 typo correction.
       // - Tail specialized words (freq < 3.8) stay exact/prefix-only so typos never jump to obscure words.
       const maxDel =
         freq >= 7.2 ? (lower.length <= 3 ? 1 : 2) : freq >= 3.8 ? 1 : 0;
@@ -234,11 +248,7 @@ export class EnglishSpellChecker {
           bucket.push(id);
         }
       }
-
-      id++;
     }
-
-    this.sortedLowers.sort();
   }
 
   hasBaseWord(word: string): boolean {
@@ -439,7 +449,8 @@ export class EnglishSpellChecker {
           considerCandidate(hw ?? entry, Boolean(hw));
         }
 
-        // 3. Check delete bucket in base lexicon
+        // 3. Check delete bucket in base lexicon (lazily indexed on first typo query)
+        this.ensureDeleteIndex();
         const bucket = this.deleteIndex.get(del);
         if (bucket) {
           for (const id of bucket) {

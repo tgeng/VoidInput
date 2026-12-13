@@ -23,7 +23,7 @@ import type {
   ShuangpinSchemeId,
   SpanSegmentBreakdownItem,
 } from '../shared/types';
-import { scoreChineseBigram } from './bigram';
+import { initStatisticalBigrams, scoreChineseBigram, scoreChineseBos } from './bigram';
 import { getQuanpinIndex, type QuanpinIndex } from './quanpin';
 import { getShuangpinAdapter, type ShuangpinAdapter } from './shuangpin';
 import {
@@ -464,6 +464,7 @@ export class JointDecoder {
     options?: { pinyinScheme?: InputSchemeId; touchMode?: boolean } | InputSchemeId
   ) {
     this.lexicon = lexicon;
+    initStatisticalBigrams(lexicon.bigramPack);
     this.spellChecker = new EnglishSpellChecker(lexicon.english);
     const scheme = typeof options === 'string' ? options : options?.pinyinScheme;
     if (scheme) {
@@ -1925,7 +1926,7 @@ export class JointDecoder {
     const allowFaultTolerant = hasIllegal || (len >= 9 && len % 2 === 1);
     const evenLen = allowFaultTolerant || hasOddZhPrior ? len : len - (len % 2);
     const hasTrailingKey = !allowFaultTolerant && !hasOddZhPrior && len % 2 === 1;
-    const BEAM_WIDTH = 4;
+    const BEAM_WIDTH = 6;
     const TOP_CANDS_PER_EDGE = 4;
     const TOP_CHAR_CANDS_PER_EDGE = 8;
     const MAX_RAW_SKIPS = Math.min(5, Math.floor(len / 5) + 1);
@@ -2076,7 +2077,9 @@ export class JointDecoder {
                 prev.chosenText && prev.lang === 'zh'
                   ? scoreChineseBigram(prev.chosenText, cand.text) +
                     this.userLexicon.getBigramBoost(prev.chosenText, code2, cand.text)
-                  : 0;
+                  : pos === 0 && evenLen >= 4
+                    ? scoreChineseBos(cand.text)
+                    : 0;
               const edgeScore = cand.score - CHAR_BASELINE + joinPenalty + bigramBonus;
               let secondEdgeScore = edgeScore - 8.0;
               for (let cj = 0; cj < limit; cj++) {
@@ -2086,7 +2089,9 @@ export class JointDecoder {
                   prev.chosenText && prev.lang === 'zh'
                     ? scoreChineseBigram(prev.chosenText, altCand.text) +
                       this.userLexicon.getBigramBoost(prev.chosenText, code2, altCand.text)
-                    : 0;
+                    : pos === 0 && evenLen >= 4
+                      ? scoreChineseBos(altCand.text)
+                      : 0;
                 const altScore = altCand.score - CHAR_BASELINE + joinPenalty + altBigram;
                 if (altScore > secondEdgeScore) secondEdgeScore = altScore;
               }
@@ -2167,7 +2172,9 @@ export class JointDecoder {
               prev.chosenText && prev.lang === 'zh'
                 ? scoreChineseBigram(prev.chosenText, cand.text) +
                   this.userLexicon.getBigramBoost(prev.chosenText, phraseCode, cand.text)
-                : 0;
+                : pos === 0 && evenLen >= 4
+                  ? scoreChineseBos(cand.text)
+                  : 0;
             const edgeScore = cand.score - PHRASE_BASELINE + bonus + bigramBonus;
             let secondEdgeScore = edgeScore - 8.0;
             for (let cj = 0; cj < limit; cj++) {
@@ -2177,7 +2184,9 @@ export class JointDecoder {
                 prev.chosenText && prev.lang === 'zh'
                   ? scoreChineseBigram(prev.chosenText, altCand.text) +
                     this.userLexicon.getBigramBoost(prev.chosenText, phraseCode, altCand.text)
-                  : 0;
+                  : pos === 0 && evenLen >= 4
+                    ? scoreChineseBos(altCand.text)
+                    : 0;
               const altScore = altCand.score - PHRASE_BASELINE + bonus + altBigram;
               if (altScore > secondEdgeScore) secondEdgeScore = altScore;
             }
@@ -2233,7 +2242,7 @@ export class JointDecoder {
         matchedZhAtPos = true;
         const targetPos = pos + edgeLen;
         const charCount = edgeLen / 2;
-        const bonus = (charCount - 2) * MULTI_CHAR_BONUS;
+        const bonus = (charCount - 2) * MULTI_CHAR_BONUS + (charCount >= 4 ? 3.4 : 0.8);
         const limit = Math.min(TOP_CANDS_PER_EDGE, constructCands.length);
         for (const prev of curBeam) {
           for (let ci = 0; ci < limit; ci++) {
@@ -2267,8 +2276,95 @@ export class JointDecoder {
         }
       }
 
-      // 3. Fault-tolerant typo / phase-shift skip inside Chinese streams (keeps all surrounding Chinese intact!)
+      // 3. Fault-tolerant typo / phase-shift recovery inside Chinese streams (keeps all surrounding Chinese intact!)
       if (allowFaultTolerant) {
+        // 3a. QWERTY-Adjacent 1-Key Shuangpin Phrase Self-Healing (physical & touch keyboards):
+        //     When a 2- or 3-char slice has EXACTLY ONE illegal Xiaohe pair (e.g. "uursfa" -> "uurufa" 输入法,
+        //     "womfjmts" -> "womfjmtr" 今天), probe physically adjacent QWERTY keys for that illegal pair
+        //     and emit matching dictionary phrases with a modest typo penalty + uncertain flag for Layer 2.
+        const isGuardedEnWord =
+          len <= 10 &&
+          (this.spellChecker.hasBaseWord(lower) ||
+            this.spellChecker
+              .suggest(lower, 3)
+              .some((s) => s.distance <= 1 && s.freq >= 8.2));
+        if (!isGuardedEnWord) {
+          for (const edgeLen of [4, 6] as const) {
+            if (pos + edgeLen > evenLen || crossesAnyPrior(pos, pos + edgeLen)) continue;
+            const sliceLower = lower.slice(pos, pos + edgeLen);
+            let badOffset = -1;
+            let badCount = 0;
+            for (let k = 0; k < edgeLen; k += 2) {
+              if (!this.adapter.isValidPair(sliceLower.slice(k, k + 2))) {
+                badOffset = k;
+                badCount++;
+              }
+            }
+            if (badCount !== 1 || badOffset < 0) continue;
+
+            const targetPos = pos + edgeLen;
+            const charCount = edgeLen / 2;
+            const bonus = (charCount - 2) * MULTI_CHAR_BONUS;
+            const QWERTY_TYPO_PENALTY = -3.8;
+            const seenHealed = new Map<string, { cand: ScoredCandidate; healedCode: string }>();
+
+            for (const subIdx of [badOffset, badOffset + 1]) {
+              const origCh = sliceLower[subIdx];
+              const neighbors = getQwertyAdjacentKeys(origCh);
+              for (const nb of neighbors) {
+                if (!this.adapter.isValidCodeChar(nb)) continue;
+                const healedCode =
+                  sliceLower.slice(0, subIdx) + nb + sliceLower.slice(subIdx + 1);
+                if (!this.adapter.isValidPair(healedCode.slice(badOffset, badOffset + 2))) continue;
+                const phraseCands = this.getZhPhraseCandidates(healedCode);
+                if (phraseCands.length === 0) continue;
+                const topCand = phraseCands[0];
+                if (topCand.score < 7.5) continue;
+                const existing = seenHealed.get(topCand.text);
+                if (!existing || topCand.score > existing.cand.score) {
+                  seenHealed.set(topCand.text, { cand: topCand, healedCode });
+                }
+              }
+            }
+
+            if (seenHealed.size > 0) {
+              const healedList = Array.from(seenHealed.values())
+                .sort((a, b) => b.cand.score - a.cand.score)
+                .slice(0, 3);
+              const allCands = healedList.map((h) => h.cand);
+              for (const prev of curBeam) {
+                if (prev.skipCount >= MAX_RAW_SKIPS) continue;
+                for (const h of healedList) {
+                  const bigramBonus =
+                    prev.chosenText && prev.lang === 'zh'
+                      ? scoreChineseBigram(prev.chosenText, h.cand.text) +
+                        this.userLexicon.getBigramBoost(prev.chosenText, h.healedCode, h.cand.text)
+                      : pos === 0
+                        ? scoreChineseBos(h.cand.text)
+                        : 0;
+                  const edgeScore =
+                    h.cand.score - PHRASE_BASELINE + bonus + bigramBonus + QWERTY_TYPO_PENALTY;
+                  insertBeam(targetPos, {
+                    score: prev.score + edgeScore,
+                    prevNode: prev,
+                    prevPos: pos,
+                    sliceRaw: raw.slice(pos, targetPos),
+                    chosenText: h.cand.text,
+                    lang: 'zh',
+                    cands: allCands,
+                    edgeScore,
+                    // Mark uncertain so Layer 2 OpenJev & Honeycomb/Slot-Machine can confirm or swap
+                    secondEdgeScore: edgeScore - 0.5,
+                    zhCount: prev.zhCount + charCount,
+                    phraseCount: prev.phraseCount + 1,
+                    skipCount: prev.skipCount + 1,
+                  });
+                }
+              }
+            }
+          }
+        }
+
         for (const prev of curBeam) {
           if (prev.skipCount >= MAX_RAW_SKIPS) continue;
           // 1-char slip skip (handles missing/extra keystroke phase shift or trailing single key)
@@ -2664,7 +2760,7 @@ export class JointDecoder {
             for (const prev of cur) {
               const bg =
                 prev.lastText
-                  ? scoreChineseBigram(prev.lastText, pinned.text) +
+                  ? scoreChineseBigram(prev.lastText, pinned.text, true) +
                     this.userLexicon.getBigramBoost(prev.lastText, canonCode, pinned.text)
                   : 0;
               states[i + m].push({
@@ -2716,7 +2812,7 @@ export class JointDecoder {
                     for (const prev of cur) {
                       const bg =
                         prev.lastText
-                          ? scoreChineseBigram(prev.lastText, cand.text) +
+                          ? scoreChineseBigram(prev.lastText, cand.text, true) +
                             this.userLexicon.getBigramBoost(prev.lastText, expCode, cand.text)
                           : 0;
                       states[i + 1].push({
@@ -2760,7 +2856,7 @@ export class JointDecoder {
                 for (const prev of cur) {
                   const bg =
                     prev.lastText
-                      ? scoreChineseBigram(prev.lastText, cand.text) +
+                      ? scoreChineseBigram(prev.lastText, cand.text, true) +
                         this.userLexicon.getBigramBoost(prev.lastText, code2, cand.text)
                       : 0;
                   states[i + 1].push({
@@ -2827,7 +2923,7 @@ export class JointDecoder {
                 for (const prev of cur) {
                   const bg =
                     prev.lastText
-                      ? scoreChineseBigram(prev.lastText, cand.text) +
+                      ? scoreChineseBigram(prev.lastText, cand.text, true) +
                         this.userLexicon.getBigramBoost(prev.lastText, fullCanon, cand.text)
                       : 0;
                   states[i + m].push({
@@ -2873,7 +2969,7 @@ export class JointDecoder {
               for (const prev of cur) {
                 const bg =
                   prev.lastText
-                    ? scoreChineseBigram(prev.lastText, cand.text) +
+                    ? scoreChineseBigram(prev.lastText, cand.text, true) +
                       this.userLexicon.getBigramBoost(prev.lastText, fullCanon, cand.text)
                     : 0;
                 states[i + m].push({
@@ -2920,7 +3016,7 @@ export class JointDecoder {
       if (rightBoundaryText) {
         endStates = endStates.map((st) => ({
           ...st,
-          score: st.score + scoreChineseBigram(st.lastText, rightBoundaryText),
+          score: st.score + scoreChineseBigram(st.lastText, rightBoundaryText, true),
         }));
       }
       endStates.sort((a, b) => b.score - a.score);
@@ -3820,8 +3916,12 @@ export class JointDecoder {
     }
 
     // 2. Live trailing English prefix while user is mid-word (e.g. "th", "typescri", "gith", "goo", "de" after Chinese+Space)
+    //    Explicit Shift-typed ALL-CAPS acronyms (e.g. "DP", "UI", "GC") are complete acronyms, NOT lowercase prefixes (e.g. "dpkg").
+    const isExplicitAllCapsAcronym =
+      raw.length >= 2 && raw.length <= 5 && raw === raw.toUpperCase() && /^[A-Z]+$/.test(raw);
     const isPrefix =
-      this.isValidEnglishPrefix(lower) || this.isMorphologicalEnglishPrefix(lower);
+      !isExplicitAllCapsAcronym &&
+      (this.isValidEnglishPrefix(lower) || this.isMorphologicalEnglishPrefix(lower));
     const isKnownDotSuffix = preferDotSuffix && ASCII_DOT_SUFFIXES.has(lower);
     if (isTrailing && (isPrefix || isKnownDotSuffix)) {
       // When the user explicitly pressed Space right after Chinese (English-switch signal),
@@ -5123,6 +5223,9 @@ export class JointDecoder {
                   (other) => other !== p && other.start < subEnd && other.end > subStart
                 )
               ) {
+                continue;
+              }
+              if (/[A-Z]/.test(word.raw.slice(subStart, subEnd))) {
                 continue;
               }
               const subRaw = word.lower.slice(subStart, subEnd);
@@ -7757,7 +7860,7 @@ export class JointDecoder {
       for (const prev of cur) {
         for (const c of charCands) {
           const bg = prev.text
-            ? scoreChineseBigram(prev.text, c.text) * 2.0 +
+            ? scoreChineseBigram(prev.text, c.text, true) * 2.0 +
               this.userLexicon.getBigramBoost(prev.text, syl2, c.text)
             : 0;
           const ns = prev.score + (c.score - NB_CHAR_BASE) + (pos > 0 ? NB_JOIN_PEN : 0) + bg;
@@ -7797,7 +7900,7 @@ export class JointDecoder {
           for (const prev of cur) {
             for (const p of phraseCands) {
               const bg = prev.text
-                ? scoreChineseBigram(prev.text, p.text) +
+                ? scoreChineseBigram(prev.text, p.text, true) +
                   this.userLexicon.getBigramBoost(prev.text, sub, p.text)
                 : 0;
               const ns = prev.score + (p.score - NB_PHRASE_BASE) + bonus + bg;
@@ -7830,7 +7933,7 @@ export class JointDecoder {
             const pairText = t1 + t2;
             if (seenComp.has(pairText)) return;
             seenComp.add(pairText);
-            const bgPair = scoreChineseBigram(t1, t2);
+            const bgPair = scoreChineseBigram(t1, t2, true);
             const rankScore = s1 + s2 + bgPair * 4.0;
             const edgeScore = Math.min(compCap, s1 + s2 - 17.55 + bgPair * 4.0);
             compPairs.push({ text: pairText, c1: t1, c2: t2, rankScore, edgeScore });
@@ -7846,7 +7949,7 @@ export class JointDecoder {
           const full2 = this.getLexiconChars(syl2)?.slice(0, 32) ?? [];
           for (const [t1, s1] of full1) {
             for (const [t2, s2] of full2) {
-              if (scoreChineseBigram(t1, t2) > 0) {
+              if (scoreChineseBigram(t1, t2, true) > 0) {
                 pushCompPair(t1, s1, t2, s2);
               }
             }
@@ -7863,7 +7966,7 @@ export class JointDecoder {
           for (const prev of cur) {
             for (const cp of selectedComps) {
               const bg = prev.text
-                ? scoreChineseBigram(prev.text, cp.c1) +
+                ? scoreChineseBigram(prev.text, cp.c1, true) +
                   this.userLexicon.getBigramBoost(prev.text, syl1, cp.c1)
                 : 0;
               const ns = prev.score + (cp.edgeScore - NB_PHRASE_BASE) + bg;
@@ -9325,7 +9428,7 @@ export class JointDecoder {
           matchedPattern = true;
           for (const xy of xyCands) {
             const chars = [...xy.text];
-            if (chars.length === 2) {
+            if (chars.length === 2 && chars[0] !== '一') {
               addCand(`${chars[0]}不${xy.text}`, Math.min(11.4, Math.max(8.4, xy.score + 1.6)));
             }
           }
@@ -9339,7 +9442,7 @@ export class JointDecoder {
           matchedPattern = true;
           for (const xy of xyCands) {
             const chars = [...xy.text];
-            if (chars.length === 2) {
+            if (chars.length === 2 && chars[0] !== '一') {
               addCand(`${chars[0]}没${xy.text}`, Math.min(11.2, Math.max(8.2, xy.score + 1.5)));
             }
           }

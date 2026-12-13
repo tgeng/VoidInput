@@ -83,6 +83,8 @@ export interface LexiconData {
   phrases: Record<string, Array<[string, number]>>;
   /** lowercase English word -> [canonicalCase, logFreq] */
   english: Record<string, [string, number]>;
+  /** Compact grouped statistical Chinese word-pair + char-PMI bigram table */
+  bigramPack?: string;
 }
 
 export interface HotwordBundle {

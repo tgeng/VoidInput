@@ -404,7 +404,7 @@ describe('Numbers, Decimals, Brackets, Backticks & Coding E2E Suite', () => {
 
       typeKeysOnTextarea(hotTa, 'zd self.lock hzpddv');
       await new Promise((r) => setTimeout(r, 35));
-      expect(hotTa.value).toBe('在 self.lock 后派对');
+      expect(hotTa.value).toBe('在 self.lock 后排队');
 
       // Fix E.2: Prose comma after unit / English word in Chinese sentence converts to Chinese comma
       typeKeysOnTextarea(hotTa, 'tkdy 150ms,OpenJev kjdc');
@@ -413,7 +413,7 @@ describe('Numbers, Decimals, Brackets, Backticks & Coding E2E Suite', () => {
 
       typeKeysOnTextarea(hotTa, 'mwzo abort,hvzd');
       await new Promise((r) => setTimeout(r, 35));
-      expect(hotTa.value).toBe('没作 abort，会在');
+      expect(hotTa.value).toBe('没做 abort，会在');
 
       // Fix C: lowercase openjev-server stays lowercase even with OpenJev hotword; lowercase antvge doesn't hijack
       typeKeysOnTextarea(hotTa, 'openjev-server zd');

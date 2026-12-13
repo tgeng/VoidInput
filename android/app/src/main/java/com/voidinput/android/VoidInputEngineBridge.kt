@@ -87,9 +87,9 @@ class VoidInputEngineBridge(private val context: Context) {
 
         val settingsJson = buildEngineSettingsJson(settings, pageSummary = null)
 
-        val initCall = buildString {
+        val initCall = buildString(lexiconJson.length + 256) {
             append("VoidInputEngine.init(")
-            append(JSONObject.quote(lexiconJson))
+            append(lexiconJson)
             append(", ")
             append(if (userLexiconJson != null) JSONObject.quote(userLexiconJson) else "undefined")
             append(", ")

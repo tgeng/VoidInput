@@ -1333,6 +1333,50 @@ export class AndroidVoidInputEngine {
   }
 
   /**
+   * Recover the exact, semantic-free, pure nearest-key raw string tapped by the user
+   * for the space/punctuation-delimited word span starting at `wordStartSeg`.
+   * Even when `SpatialTouchDecoder` or English spell-correction rewrites `segment.raw`,
+   * `tokens` / `tokenTouchStreams` preserve the literal nearest-key sequence so users
+   * can ALWAYS carefully type any OOV word and pick it directly from Honeycomb!
+   */
+  private extractLiteralTokenForSpan(
+    baseSegments: DecodedSegment[],
+    wordStartSeg: number,
+    tokens?: ClauseToken[],
+    tokenTouchStreams?: (TouchKeyDistribution[] | null)[]
+  ): string | null {
+    if (!tokens || tokens.length === 0 || wordStartSeg < 0 || wordStartSeg >= baseSegments.length) {
+      return null;
+    }
+    let spanOrdinal = 0;
+    for (let i = 0; i < wordStartSeg; i++) {
+      const cur = baseSegments[i];
+      const next = baseSegments[i + 1];
+      if (cur.lang === 'punct') continue;
+      if (next && (next.lang === 'punct' || next.spaceBefore)) {
+        spanOrdinal++;
+      }
+    }
+    let wordTokIdx = -1;
+    let seenWords = 0;
+    for (let t = 0; t < tokens.length; t++) {
+      if (tokens[t].kind !== 'word') continue;
+      if (seenWords === spanOrdinal) {
+        wordTokIdx = t;
+        break;
+      }
+      seenWords++;
+    }
+    if (wordTokIdx < 0) return null;
+    const stream = tokenTouchStreams?.[wordTokIdx];
+    if (stream && stream.length > 0) {
+      const nearest = stream.map((d) => d[0]?.key ?? '').join('');
+      if (nearest) return nearest;
+    }
+    return tokens[wordTokIdx].raw || null;
+  }
+
+  /**
    * Expand Slot-Machine candidates with:
    * 1. Deeper same-sound homophones (up to 22 chars so organic Honeycomb can grow beyond 3 layers)
    * 2. Spatial nearby-key syllables (e.g. tap between `f` and `d` -> both `fa` AND `da` sectors!)
@@ -1437,12 +1481,16 @@ export class AndroidVoidInputEngine {
     const wordStartSeg = spanInfo?.startSegIndex ?? targetSegIdx;
     const wordEndSeg = spanInfo?.endSegIndex ?? targetSegIdx;
     const wordSpanRaw = spanInfo?.raw ?? seg.raw;
+    const literalSpanRaw =
+      this.extractLiteralTokenForSpan(baseSegments, wordStartSeg, tokens, tokenTouchStreams) ??
+      wordSpanRaw;
     const wordSpanText = baseSegments
       .slice(wordStartSeg, wordEndSeg + 1)
       .map((s) => s.text)
       .join('');
     const segRawLower = seg.raw.toLowerCase();
     const wordRawLower = wordSpanRaw.toLowerCase();
+    const literalLower = literalSpanRaw.toLowerCase();
     const isMultiSegSpan = wordEndSeg > wordStartSeg;
     const spanCharCount = [...wordSpanText].length;
     const hasExplicitSpaceBoundary = Boolean(
@@ -1459,6 +1507,8 @@ export class AndroidVoidInputEngine {
     );
     const isEligibleWholeSpanAscii =
       /^[A-Za-z][A-Za-z0-9_'-]{1,31}$/.test(wordSpanRaw) && wordSpanText !== wordSpanRaw;
+    const isEligibleLiteralAscii =
+      /^[A-Za-z][A-Za-z0-9_'-]{1,31}$/.test(literalSpanRaw) && wordSpanText !== literalSpanRaw;
 
     const options: ReselectOption[] = [];
     const optGroupIds: string[] = [];
@@ -1749,9 +1799,10 @@ export class AndroidVoidInputEngine {
       }
     }
 
-    // 2c. Whole-Span English Conversion & Space-Context Candidate Expansion:
-    // ALWAYS promote the full space-delimited raw English token (`[wordStartSeg..wordEndSeg]`)
-    // to Ring 1 Priority #1 so users NEVER have to convert Chinese characters to English one-by-one!
+    // 2c. Whole-Span English Conversion & Pure Nearest-Key (Semantic-Free) Literal Fallback:
+    // ALWAYS promote the exact pure nearest-key raw string (`literalSpanRaw`) — bypassing ALL
+    // semantic/spatial/dictionary rewrites — to Ring 1 Priority #1 so users can carefully tap
+    // out ANY OOV word (even completely unknown to the lexicon) and select it in 1 tap!
     const wholeSpanEnIndices: number[] = [];
     const recordWholeSpanEn = (idx: number) => {
       if (idx >= 0 && idx !== centerIndex && !wholeSpanEnIndices.includes(idx)) {
@@ -1759,21 +1810,23 @@ export class AndroidVoidInputEngine {
       }
     };
 
-    const shouldPromoteWholeSpan =
-      isEligibleWholeSpanAscii &&
-      (hasExplicitSpaceBoundary || wordSpanRaw.length <= 16 || this.lexicon?.english[wordRawLower] !== undefined);
-
-    if (shouldPromoteWholeSpan) {
-      const exactLex = this.lexicon?.english[wordRawLower];
-      const hasUserUppercase = /[A-Z]/.test(wordSpanRaw);
+    const promoteSpanAsciiForm = (
+      spanRaw: string,
+      spanLower: string,
+      isLiteralNearest: boolean
+    ) => {
+      const exactLex = this.lexicon?.english[spanLower];
+      const hasUserUppercase = /[A-Z]/.test(spanRaw);
       const primaryEnText = hasUserUppercase
-        ? wordSpanRaw
+        ? spanRaw
         : exactLex
           ? exactLex[0]
-          : wordRawLower;
-      const primaryKind: 'en' | 'raw' = exactLex || hasUserUppercase || hasExplicitSpaceBoundary ? 'en' : 'raw';
+          : spanLower;
+      const primaryKind: 'en' | 'raw' =
+        exactLex || hasUserUppercase || hasExplicitSpaceBoundary ? 'en' : 'raw';
+      const primaryBoost = isLiteralNearest ? 4 : 3;
 
-      // #1: Primary whole-span English form (canonical lexicon casing, user casing, or exact raw)
+      // #1: Primary whole-span form (exact user casing, canonical lexicon casing, or exact literal nearest-key)
       recordWholeSpanEn(
         pushOption(
           {
@@ -1781,22 +1834,23 @@ export class AndroidVoidInputEngine {
             replacementText: primaryEnText,
             startSegIndex: wordStartSeg,
             endSegIndex: wordEndSeg,
-            raw: wordSpanRaw,
+            raw: spanRaw,
             kind: primaryKind,
-            learnRaw: wordRawLower,
+            learnRaw: spanLower,
             learnText: primaryEnText,
           },
           'en',
           'EN',
-          3
+          primaryBoost
         )
       );
 
-      // #2: Distinct lowercase / TitleCase whole-span companion (e.g. "lego" alongside "Lego")
+      // #2: Distinct lowercase / TitleCase companion (e.g. "lego" alongside "Lego")
       const altCases: string[] = [];
-      if (wordRawLower !== primaryEnText) altCases.push(wordRawLower);
-      if (/^[a-z]/.test(wordRawLower)) {
-        const title = wordRawLower[0].toUpperCase() + wordRawLower.slice(1);
+      if (spanRaw !== primaryEnText) altCases.push(spanRaw);
+      if (spanLower !== primaryEnText && !altCases.includes(spanLower)) altCases.push(spanLower);
+      if (/^[a-z]/.test(spanLower)) {
+        const title = spanLower[0].toUpperCase() + spanLower.slice(1);
         if (title !== primaryEnText && !altCases.includes(title)) {
           altCases.push(title);
         }
@@ -1809,33 +1863,57 @@ export class AndroidVoidInputEngine {
               replacementText: altCase,
               startSegIndex: wordStartSeg,
               endSegIndex: wordEndSeg,
-              raw: wordSpanRaw,
-              kind: 'en',
-              learnRaw: wordRawLower,
+              raw: spanRaw,
+              kind: altCase === spanRaw && !exactLex ? 'raw' : 'en',
+              learnRaw: spanLower,
               learnText: altCase,
             },
             'en',
             'EN',
-            2
+            isLiteralNearest ? 3 : 2
           )
         );
       }
+    };
+
+    // Always promote pure nearest-key literal first whenever it is ASCII & differs from rendered text
+    const shouldPromoteLiteral = isEligibleLiteralAscii;
+    if (shouldPromoteLiteral) {
+      promoteSpanAsciiForm(literalSpanRaw, literalLower, true);
     }
 
-    // #3: Spell-checked English suggestions across the whole space-delimited span (and single segment if distinct)
+    const shouldPromoteWholeSpan =
+      isEligibleWholeSpanAscii &&
+      wordRawLower !== literalLower &&
+      (hasExplicitSpaceBoundary || wordSpanRaw.length <= 16 || this.lexicon?.english[wordRawLower] !== undefined);
+
+    if (shouldPromoteWholeSpan) {
+      promoteSpanAsciiForm(wordSpanRaw, wordRawLower, false);
+    }
+
+    // #3: Spell-checked English suggestions across the whole space-delimited span (literal nearest-key first!)
     const enMaxCands = hasSpaceContext ? 10 : 5;
     const probeRaws: Array<{ rawStr: string; startIdx: number; endIdx: number; boost: number }> = [];
-    if (/^[a-z]{2,20}$/.test(wordRawLower)) {
+    if (/^[a-z]{2,20}$/.test(literalLower)) {
       probeRaws.push({
-        rawStr: wordRawLower,
+        rawStr: literalLower,
         startIdx: wordStartSeg,
         endIdx: wordEndSeg,
         boost: 2,
       });
     }
+    if (wordRawLower !== literalLower && /^[a-z]{2,20}$/.test(wordRawLower)) {
+      probeRaws.push({
+        rawStr: wordRawLower,
+        startIdx: wordStartSeg,
+        endIdx: wordEndSeg,
+        boost: 1,
+      });
+    }
     if (
       !isMultiSegSpan &&
       segRawLower !== wordRawLower &&
+      segRawLower !== literalLower &&
       /^[a-z]{2,16}$/.test(segRawLower)
     ) {
       probeRaws.push({
@@ -1902,17 +1980,19 @@ export class AndroidVoidInputEngine {
       }
     }
 
-    // Expose 1-tap whole-span EN pill metadata whenever the target is non-English and belongs to
-    // a space-delimited (or multi-char) Chinese span with clean ASCII keystrokes!
+    // Expose 1-tap whole-span EN / literal pill metadata whenever:
+    // - the target belongs to a Chinese span with ASCII keystrokes, OR
+    // - the pure nearest-key literal differs from a spell-corrected / spatially rewritten English word!
     let wholeSpanEnIndex: number | undefined;
     let wholeSpanEnText: string | undefined;
     let wholeSpanAltEnIndex: number | undefined;
     let wholeSpanAltEnText: string | undefined;
     const spanContainsCjk = /[\u4e00-\u9fff]/.test(wordSpanText);
     const eligibleForWholeSpanPill =
-      spanContainsCjk &&
-      shouldPromoteWholeSpan &&
-      (hasExplicitSpaceBoundary || isMultiSegSpan || spanCharCount >= 2);
+      (spanContainsCjk &&
+        (shouldPromoteLiteral || shouldPromoteWholeSpan) &&
+        (hasExplicitSpaceBoundary || isMultiSegSpan || spanCharCount >= 2)) ||
+      (shouldPromoteLiteral && literalLower !== wordSpanText.toLowerCase());
     if (eligibleForWholeSpanPill && wholeSpanEnIndices.length > 0) {
       wholeSpanEnIndex = wholeSpanEnIndices[0];
       wholeSpanEnText =
@@ -2135,11 +2215,6 @@ export class AndroidVoidInputEngine {
       { preferRight }
     );
 
-    if (slot.options.length <= 1) {
-      this.reselect = null;
-      return this.buildSnapshot(false);
-    }
-
     const grouped = this.buildGroupedHoneycombOptions(
       c.segments,
       targetSegIdx,
@@ -2149,6 +2224,11 @@ export class AndroidVoidInputEngine {
       c.tokens,
       c.tokenTouchStreams
     );
+
+    if (grouped.options.length <= 1) {
+      this.reselect = null;
+      return this.buildSnapshot(false);
+    }
 
     const centerOpt = grouped.options[grouped.centerIndex];
     const centerText = centerOpt?.text || seg.text;
@@ -2336,11 +2416,6 @@ export class AndroidVoidInputEngine {
       { preferRight }
     );
 
-    if (slot.options.length <= 1) {
-      this.reselect = null;
-      return this.buildSnapshot(false);
-    }
-
     const grouped = this.buildGroupedHoneycombOptions(
       baseSegments,
       targetSegIdx,
@@ -2350,6 +2425,11 @@ export class AndroidVoidInputEngine {
       historyRef?.tokens,
       historyRef?.tokenTouchStreams
     );
+
+    if (grouped.options.length <= 1) {
+      this.reselect = null;
+      return this.buildSnapshot(false);
+    }
 
     let minStartSeg = baseSegments.length;
     let maxEndSeg = -1;
@@ -3867,8 +3947,11 @@ export class AndroidVoidInputEngine {
 const engine = new AndroidVoidInputEngine();
 
 const rpc = {
-  init(lexiconJson: string, userLexiconJson?: string, settingsJson?: string): string {
-    const lex = JSON.parse(lexiconJson) as LexiconData;
+  init(lexiconJson: string | LexiconData, userLexiconJson?: string, settingsJson?: string): string {
+    const lex =
+      typeof lexiconJson === 'string'
+        ? (JSON.parse(lexiconJson) as LexiconData)
+        : lexiconJson;
     const userLex = userLexiconJson ? (JSON.parse(userLexiconJson) as UserLexiconData) : null;
     const settings = settingsJson
       ? (JSON.parse(settingsJson) as Partial<AndroidEngineSettings>)
