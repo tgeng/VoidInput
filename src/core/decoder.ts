@@ -2275,7 +2275,13 @@ export class JointDecoder {
             !crossesAnyPrior(pos, pos + 1) &&
             (isFinalSingle ||
               !matchedZhAtPos ||
-              (pos >= 2 && pos + 3 <= evenLen && !this.adapter.hasIllegalPair(lower.slice(pos + 1, pos + 3))))
+              (pos === 0 &&
+                pos + 4 <= evenLen &&
+                this.adapter.hasIllegalPair(lower.slice(2, 4)) &&
+                !this.adapter.hasIllegalPair(lower.slice(1, 3))) ||
+              (pos >= 2 &&
+                pos + 3 <= evenLen &&
+                !this.adapter.hasIllegalPair(lower.slice(pos + 1, pos + 3))))
           ) {
             const ch = raw[pos];
             const pen = isFinalSingle && isTrailing ? TRAILING_RAW_PENALTY : RAW_SKIP_1_PENALTY;
@@ -2325,8 +2331,7 @@ export class JointDecoder {
       endNode.skipCount > 0 &&
       (endNode.zhCount < 2 ||
         endNode.zhCount < endNode.skipCount * 2 ||
-        (endNode.skipCount >= 2 &&
-          (endNode.phraseCount === 0 || endNode.zhCount < endNode.skipCount * 2 + 1)))
+        (endNode.skipCount >= 2 && endNode.phraseCount === 0))
     ) {
       return null;
     }
@@ -5412,14 +5417,15 @@ export class JointDecoder {
       if (
         enHyp?.isRawFallback &&
         !word.isTrailing &&
+        lower.length >= 9 &&
         lower.length % 2 === 1 &&
-        this.adapter.hasIllegalPair(lower) &&
         !preferEnglish &&
         !preferEnglishAfterSpace &&
         !/[A-Z]/.test(raw) &&
         !this.isCompoundEnglishWord(lower) &&
         !this.isMorphologicalEnglishWord(lower)
       ) {
+        const hasIllegal = this.adapter.hasIllegalPair(lower);
         const mixedHasDictPhrase = Boolean(
           mixedHyp?.segments.some(
             (s) =>
@@ -5428,8 +5434,24 @@ export class JointDecoder {
               this.getVerifiedDictPhraseInfo(s.raw.toLowerCase(), s.text).isDictPhrase === true
           )
         );
-        if (lower.length >= 11 || mixedHasDictPhrase) {
-          const longRawPenalty = (lower.length - 5) * -4.0;
+        const zhHasDictPhrase = Boolean(
+          zhHyp?.segments.some(
+            (s) =>
+              s.lang === 'zh' &&
+              [...s.text].length >= 2 &&
+              this.getVerifiedDictPhraseInfo(s.raw.toLowerCase(), s.text).isDictPhrase === true
+          )
+        );
+        const isNearEnglish =
+          lower.length <= 16 &&
+          this.spellChecker
+            .suggest(lower, 2)
+            .some((s) => s.distance === 1 || (lower.length >= 7 && s.freq >= 5.0));
+        if (!isNearEnglish && ((hasIllegal && lower.length >= 11) || mixedHasDictPhrase || zhHasDictPhrase)) {
+          // Match LIVE raw-fallback penalty baseline (-10.0 instead of -6.2) + length scaling
+          // so missing 1 keystroke in a Chinese sentence cleanly splits at the broken boundary
+          // instead of collapsing the entire sentence into unreadable lowercase ASCII!
+          const longRawPenalty = -3.8 + (lower.length - 5) * -4.5;
           const alreadyApplied = enHyp.longRawPenaltyApplied ?? 0;
           const delta = longRawPenalty - alreadyApplied;
           if (delta < 0) {
@@ -9204,7 +9226,7 @@ export class JointDecoder {
     return this.ensureCharToReadings().get(ch) ?? [];
   }
 
-  private getAllSchemeCodesForChar(ch: string): string[] {
+  getAllSchemeCodesForChar(ch: string): string[] {
     const canonCodes: string[] = [];
     const seen = new Set<string>();
     const addCode = (canonCode: string | null | undefined): void => {

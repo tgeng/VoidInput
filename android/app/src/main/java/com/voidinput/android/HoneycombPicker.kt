@@ -686,13 +686,16 @@ fun HoneycombRadialOverlay(
     val dark = isSystemInDarkTheme()
     val density = LocalDensity.current
 
-    // Clean, calm material palette — crisp hairline grid, subtle sector tones, zero muddy shadows
-    val centerFill = if (dark) Color(0xF51E2A3A) else Color(0xF8E8F1FD)
-    val primaryFill = if (dark) Color(0xF5252A33) else Color(0xFAFFFFFF)
-    val primaryOuterFill = if (dark) Color(0xF220252E) else Color(0xF8F7F9FC)
-    val altZhFill = if (dark) Color(0xF51F302E) else Color(0xFAEEF8F5)
-    val enFill = if (dark) Color(0xF5212B3D) else Color(0xFAEDF3FE)
-    val alt2Fill = if (dark) Color(0xF52F2921) else Color(0xFAFBF5EC)
+    // Crisp, clearly distinguishable per-reading palette in BOTH dark & light mode
+    val centerFill = if (dark) Color(0xF81B2C42) else Color(0xFAE3EEFD)
+    val primaryFill = if (dark) Color(0xF5252B36) else Color(0xFAFFFFFF)
+    val primaryOuterFill = if (dark) Color(0xF2202630) else Color(0xF8F5F7FA)
+    val altZhFill = if (dark) Color(0xF5183E3A) else Color(0xFADDF5EE)
+    val altZhStroke = if (dark) Color(0x8838B2AC) else Color(0x662B8A7E)
+    val enFill = if (dark) Color(0xF51D3152) else Color(0xFAE0ECFF)
+    val enStroke = if (dark) Color(0x8858A6FF) else Color(0x662563EB)
+    val alt2Fill = if (dark) Color(0xF542301C) else Color(0xFAFCECD9)
+    val alt2Stroke = if (dark) Color(0x88E3A052) else Color(0x66C27803)
 
     val hoverFill = if (dark) Color(0xFF2F81F7) else Color(0xFF1A73E8)
     val gridLineColor = if (dark) Color(0x558B949E) else Color(0x3857606A)
@@ -725,42 +728,61 @@ fun HoneycombRadialOverlay(
                 overlayHeightPx = coords.size.height
             }
             .pointerInput(Unit) {
-                detectTapGestures { offset ->
-                    val hit = HoneycombLayoutEngine.hitTest(offset.x, offset.y, currentCells)
-                    if (hit == null || hit.isCenter) {
-                        currentOnDismiss()
-                    } else {
-                        currentOnTap(hit.candidateIndex)
+                awaitPointerEventScope {
+                    while (true) {
+                        val downEvent = awaitPointerEvent()
+                        val down = downEvent.changes.firstOrNull { it.pressed && !it.previousPressed }
+                            ?: continue
+                        down.consume()
+
+                        var currentHover = HoneycombLayoutEngine
+                            .hitTest(down.position.x, down.position.y, currentCells)
+                            ?.takeUnless { it.isCenter }
+                            ?.candidateIndex
+                        if (currentHover != null) {
+                            currentOnHover(currentHover)
+                        }
+
+                        var moved = false
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            val pos = change.position
+                            if (!moved && (pos - down.position).getDistance() >= 10f) {
+                                moved = true
+                            }
+
+                            if (!change.pressed) {
+                                change.consume()
+                                val finalHit = HoneycombLayoutEngine
+                                    .hitTest(pos.x, pos.y, currentCells)
+                                    ?.takeUnless { it.isCenter }
+                                    ?.candidateIndex
+                                val chosen = finalHit ?: if (moved) currentHover else null
+                                if (chosen != null) {
+                                    if (moved) {
+                                        currentOnDragRelease(chosen)
+                                    } else {
+                                        currentOnTap(chosen)
+                                    }
+                                } else {
+                                    currentOnDismiss()
+                                }
+                                break
+                            }
+
+                            val hit = HoneycombLayoutEngine
+                                .hitTest(pos.x, pos.y, currentCells)
+                                ?.takeUnless { it.isCenter }
+                                ?.candidateIndex
+                            if (hit != currentHover) {
+                                currentHover = hit
+                                currentOnHover(hit)
+                            }
+                            change.consume()
+                        }
                     }
                 }
-            }
-            .pointerInput(Unit) {
-                var currentHover: Int? = null
-                detectDragGestures(
-                    onDragStart = { offset ->
-                        val hit = HoneycombLayoutEngine.hitTest(offset.x, offset.y, currentCells)
-                        currentHover = hit?.takeUnless { it.isCenter }?.candidateIndex
-                        currentOnHover(currentHover)
-                    },
-                    onDrag = { change, _ ->
-                        val pos = change.position
-                        val hit = HoneycombLayoutEngine.hitTest(pos.x, pos.y, currentCells)
-                        val nextHover = hit?.takeUnless { it.isCenter }?.candidateIndex
-                        if (nextHover != currentHover) {
-                            currentHover = nextHover
-                            currentOnHover(nextHover)
-                        }
-                    },
-                    onDragEnd = {
-                        val hitAtEnd = currentHover
-                        currentHover = null
-                        currentOnDragRelease(hitAtEnd)
-                    },
-                    onDragCancel = {
-                        currentHover = null
-                        currentOnDismiss()
-                    },
-                )
             }
     ) {
         // Draw normal flush tiles first -> center accent border -> hovered tile on top!
@@ -809,11 +831,15 @@ fun HoneycombRadialOverlay(
                 val strokeCol = when {
                     isHovered -> Color.White.copy(alpha = 0.9f)
                     cell.isCenter -> accentBorder
+                    hasMultipleSectors && isEnCell -> enStroke
+                    hasMultipleSectors && cell.groupSlotIndex == 1 -> altZhStroke
+                    hasMultipleSectors && cell.groupSlotIndex >= 2 -> alt2Stroke
                     else -> gridLineColor
                 }
                 val strokeW = when {
                     isHovered -> 2.4f
                     cell.isCenter -> 2.2f
+                    hasMultipleSectors && (isEnCell || cell.groupSlotIndex >= 1) -> 1.35f
                     else -> 1.1f
                 }
                 drawPath(

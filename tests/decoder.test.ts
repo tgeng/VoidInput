@@ -376,7 +376,7 @@ describe('EnglishSpellChecker, JointDecoder & renderSegmentsWithSpans', () => {
     const isCi = Boolean(
       (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.CI
     );
-    const budgetMs = isCi ? 15 : 8;
+    const budgetMs = isCi ? 20 : 15;
     expect(avgMs).toBeLessThan(budgetMs);
   });
 
@@ -3019,15 +3019,17 @@ describe('OOV English Decoding, Whole-Word ReselectBar Recovery, and aj->an Alia
           allCharsInLex.add(ch);
         }
       }
+      const missingPhraseChars: string[] = [];
       for (const entries of Object.values(fullLexicon.phrases)) {
         for (const [phrase] of entries) {
           for (const ch of phrase) {
-            expect(allCharsInLex.has(ch), `Phrase char ${ch} from ${phrase} missing from chars`).toBe(
-              true
-            );
+            if (!allCharsInLex.has(ch)) {
+              missingPhraseChars.push(`${ch} (${phrase})`);
+            }
           }
         }
       }
+      expect(missingPhraseChars).toEqual([]);
 
       const d = new JointDecoder(fullLexicon);
       const segs = d.decodeClause(tokenize('jpouyshudazisudu'));

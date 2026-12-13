@@ -526,4 +526,87 @@ class SpatialAndHoneycombTest {
         assertEquals(FloatingKeyboardLayout.MAX_SPLIT_EDGE_INSET_FRACTION, highClamped.offsetXFraction, 1e-4f)
         assertEquals(1f, highClamped.offsetYFraction, 1e-4f)
     }
+
+    @Test
+    fun selectionTapGuardRequiresDoubleTapAndIgnoresLongPressSelection() {
+        val t0 = 10_000L
+        val startedLongAgo = t0 - 2_000L
+        val editedLongAgo = t0 - 2_000L
+
+        // 1. Single tap moves cursor -> SINGLE_TAP (arms catcher, does NOT open Honeycomb!)
+        assertEquals(
+            SelectionTapAction.SINGLE_TAP,
+            SelectionTapGuard.classifySelectionChange(
+                modeActive = true,
+                engineReady = true,
+                isApplyingEngineEdit = false,
+                oldSelStart = 12,
+                oldSelEnd = 12,
+                newSelStart = 5,
+                newSelEnd = 5,
+                nowMs = t0,
+                inputStartedAtMs = startedLongAgo,
+                lastInternalEditAtMs = editedLongAgo,
+                lastTapSelStart = -1,
+                lastTapAtMs = 0L,
+            )
+        )
+
+        // 2. Fast double-tap triggering native word selection around offset 5 -> DOUBLE_TAP_WORD_SELECTED
+        assertEquals(
+            SelectionTapAction.DOUBLE_TAP_WORD_SELECTED,
+            SelectionTapGuard.classifySelectionChange(
+                modeActive = true,
+                engineReady = true,
+                isApplyingEngineEdit = false,
+                oldSelStart = 5,
+                oldSelEnd = 5,
+                newSelStart = 4,
+                newSelEnd = 6,
+                nowMs = t0 + 180L,
+                inputStartedAtMs = startedLongAgo,
+                lastInternalEditAtMs = editedLongAgo,
+                lastTapSelStart = 5,
+                lastTapAtMs = t0,
+            )
+        )
+
+        // 3. Long-press word selection (no recent prior tap at offset) -> IGNORE (preserves copy/paste!)
+        assertEquals(
+            SelectionTapAction.IGNORE,
+            SelectionTapGuard.classifySelectionChange(
+                modeActive = true,
+                engineReady = true,
+                isApplyingEngineEdit = false,
+                oldSelStart = 12,
+                oldSelEnd = 12,
+                newSelStart = 4,
+                newSelEnd = 6,
+                nowMs = t0 + 900L,
+                inputStartedAtMs = startedLongAgo,
+                lastInternalEditAtMs = editedLongAgo,
+                lastTapSelStart = 5,
+                lastTapAtMs = t0,
+            )
+        )
+
+        // 4. Second collapsed tap within 1 char & 620ms -> DOUBLE_TAP_COLLAPSED
+        assertEquals(
+            SelectionTapAction.DOUBLE_TAP_COLLAPSED,
+            SelectionTapGuard.classifySelectionChange(
+                modeActive = true,
+                engineReady = true,
+                isApplyingEngineEdit = false,
+                oldSelStart = 5,
+                oldSelEnd = 5,
+                newSelStart = 6,
+                newSelEnd = 6,
+                nowMs = t0 + 260L,
+                inputStartedAtMs = startedLongAgo,
+                lastInternalEditAtMs = editedLongAgo,
+                lastTapSelStart = 5,
+                lastTapAtMs = t0,
+            )
+        )
+    }
 }

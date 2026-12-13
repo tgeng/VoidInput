@@ -11,6 +11,7 @@ import android.os.SystemClock
 import android.text.InputType
 import android.text.SpannableString
 import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.text.style.UnderlineSpan
 import android.view.KeyEvent
 import android.view.View
@@ -77,13 +78,20 @@ class VoidInputImeService :
     private var rescoreJob: Job? = null
     private var committedRescoreJob: Job? = null
     private var selectionReselectJob: Job? = null
+    private var postTrackpadDisarmJob: Job? = null
+    private var cursorCatcherDisarmJob: Job? = null
 
-    /** Guard timestamps & flags so onUpdateSelection only fires on deliberate user taps */
+    /** Guard timestamps & flags so onUpdateSelection only fires on deliberate double-taps */
     private var inputStartedAtMs: Long = 0L
     private var lastInternalEditAtMs: Long = 0L
     private var isApplyingEngineEdit: Boolean = false
     private var honeycombFollowsCursor: Boolean = false
     private var reselectOpenedAtMs: Long = 0L
+    private var lastTextTapSelStart: Int = -1
+    private var lastTextTapAtMs: Long = 0L
+    private var lastTapCandidatesStart: Int = -1
+    private var lastTapCandidatesEnd: Int = -1
+    private var pendingCursorCatcherForTap: Boolean = false
 
     private val prefsChangeListener =
         SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
@@ -222,9 +230,26 @@ class VoidInputImeService :
      */
     override fun onComputeInsets(outInsets: Insets) {
         super.onComputeInsets(outInsets)
-        val decorHeight = window?.window?.decorView?.height ?: 0
+        val decorView = window?.window?.decorView ?: return
+        val decorHeight = decorView.height
+        val decorWidth = decorView.width
         if (decorHeight <= 0) {
             return
+        }
+
+        val density = resources.displayMetrics.density
+        val halfCatcherW = (24f * density).toInt()
+        val halfCatcherH = (20f * density).toInt()
+
+        fun buildCursorCatcherRect(maxBottomPx: Int): Rect? {
+            if (uiState.reselectActive) return null
+            val cx = uiState.cursorCatcherX?.toInt() ?: return null
+            val cy = uiState.cursorCatcherY?.toInt() ?: return null
+            val left = (cx - halfCatcherW).coerceIn(0, decorWidth)
+            val right = (cx + halfCatcherW).coerceIn(left, decorWidth)
+            val top = (cy - halfCatcherH).coerceIn(0, maxBottomPx)
+            val bottom = (cy + halfCatcherH).coerceIn(top, maxBottomPx)
+            return if (right > left && bottom > top) Rect(left, top, right, bottom) else null
         }
 
         if (isActiveFloatingMode()) {
@@ -240,6 +265,9 @@ class VoidInputImeService :
                         outInsets.touchableRegion.op(r, Region.Op.UNION)
                     }
                 }
+                buildCursorCatcherRect(decorHeight)?.let { r ->
+                    outInsets.touchableRegion.op(r, Region.Op.UNION)
+                }
             } else {
                 outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_CONTENT
             }
@@ -252,10 +280,170 @@ class VoidInputImeService :
         val keyboardTop = (decorHeight - measuredKeyboardHeightPx).coerceAtLeast(0)
         outInsets.contentTopInsets = keyboardTop
         outInsets.visibleTopInsets = keyboardTop
-        outInsets.touchableInsets = if (uiState.reselectActive) {
-            Insets.TOUCHABLE_INSETS_FRAME
+        if (uiState.reselectActive) {
+            outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_FRAME
         } else {
-            Insets.TOUCHABLE_INSETS_CONTENT
+            val catcherRect = buildCursorCatcherRect(keyboardTop)
+            if (catcherRect != null && decorWidth > 0) {
+                outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
+                outInsets.touchableRegion.set(0, keyboardTop, decorWidth, decorHeight)
+                outInsets.touchableRegion.op(catcherRect, Region.Op.UNION)
+            } else {
+                outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_CONTENT
+            }
+        }
+    }
+
+    private fun disarmTapCatchers(clearLastTap: Boolean = false) {
+        postTrackpadDisarmJob?.cancel()
+        postTrackpadDisarmJob = null
+        cursorCatcherDisarmJob?.cancel()
+        cursorCatcherDisarmJob = null
+        pendingCursorCatcherForTap = false
+        if (clearLastTap) {
+            lastTextTapSelStart = -1
+            lastTextTapAtMs = 0L
+        }
+        val changed = uiState.postTrackpadArmed ||
+            uiState.cursorCatcherX != null ||
+            uiState.cursorCatcherY != null
+        if (changed) {
+            uiState = uiState.copy(
+                postTrackpadArmed = false,
+                cursorCatcherX = null,
+                cursorCatcherY = null,
+            )
+            window?.window?.decorView?.requestLayout()
+        }
+    }
+
+    private fun armCursorCatcher(durationMs: Long) {
+        cursorCatcherDisarmJob?.cancel()
+        pendingCursorCatcherForTap = true
+        val (cx, cy) = resolveCursorAnchorInImeWindow()
+        if (cx != null && cy != null) {
+            uiState = uiState.copy(cursorCatcherX = cx, cursorCatcherY = cy)
+            window?.window?.decorView?.requestLayout()
+        }
+        cursorCatcherDisarmJob = serviceScope.launch {
+            delay(durationMs)
+            pendingCursorCatcherForTap = false
+            if (uiState.cursorCatcherX != null || uiState.cursorCatcherY != null) {
+                uiState = uiState.copy(cursorCatcherX = null, cursorCatcherY = null)
+                window?.window?.decorView?.requestLayout()
+            }
+        }
+    }
+
+    private fun armPostTrackpadWindow() {
+        if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) return
+        postTrackpadDisarmJob?.cancel()
+        uiState = uiState.copy(postTrackpadArmed = true)
+        currentInputConnection?.requestCursorUpdates(
+            InputConnection.CURSOR_UPDATE_IMMEDIATE or InputConnection.CURSOR_UPDATE_MONITOR
+        )
+        armCursorCatcher(durationMs = 680L)
+        postTrackpadDisarmJob = serviceScope.launch {
+            delay(680L)
+            if (uiState.postTrackpadArmed) {
+                uiState = uiState.copy(postTrackpadArmed = false)
+            }
+        }
+    }
+
+    private fun openHoneycombAtCurrentCursor(
+        allowEndFallback: Boolean,
+        knownSelStart: Int = -1,
+        knownCandidatesStart: Int = -1,
+        knownCandidatesEnd: Int = -1,
+        overrideAnchorX: Float? = null,
+        overrideAnchorY: Float? = null,
+    ) {
+        if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) return
+        disarmTapCatchers(clearLastTap = true)
+        currentInputConnection?.requestCursorUpdates(
+            InputConnection.CURSOR_UPDATE_IMMEDIATE or InputConnection.CURSOR_UPDATE_MONITOR
+        )
+
+        selectionReselectJob?.cancel()
+        selectionReselectJob = serviceScope.launch {
+            if (!isActive || uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) {
+                return@launch
+            }
+            val inActiveComposing = knownCandidatesStart >= 0 &&
+                knownCandidatesEnd > knownCandidatesStart &&
+                knownSelStart in knownCandidatesStart..knownCandidatesEnd &&
+                uiState.composingText.isNotEmpty()
+
+            if (inActiveComposing) {
+                val caretInClause = (knownSelStart - knownCandidatesStart).coerceIn(0, uiState.composingText.length)
+                val snap = engine.openReselect(
+                    caretOffset = caretInClause,
+                    force = true,
+                    allowEndFallback = allowEndFallback,
+                )
+                honeycombFollowsCursor = snap.reselectActive
+                if (snap.reselectActive) {
+                    reselectOpenedAtMs = SystemClock.uptimeMillis()
+                    applySnapshotToInputConnection(
+                        snap,
+                        overrideAnchorX = overrideAnchorX,
+                        overrideAnchorY = overrideAnchorY,
+                        allowRescore = false,
+                    )
+                } else {
+                    dismissReselectUiIfNeeded()
+                }
+                return@launch
+            }
+
+            val ic = currentInputConnection ?: return@launch
+            if (uiState.hasActiveClause) {
+                isApplyingEngineEdit = true
+                lastInternalEditAtMs = SystemClock.uptimeMillis()
+                try {
+                    if (uiState.ghostKey.isNotEmpty()) {
+                        if (uiState.composingText.isNotEmpty()) {
+                            ic.setComposingText(uiState.composingText, 1)
+                            ic.finishComposingText()
+                        } else {
+                            ic.setComposingText("", 1)
+                        }
+                    } else {
+                        ic.finishComposingText()
+                    }
+                } finally {
+                    lastInternalEditAtMs = SystemClock.uptimeMillis()
+                    isApplyingEngineEdit = false
+                }
+                engine.clearComposingKeepHistory()
+                lastAppliedUncertainRanges = emptyList()
+                uiState = uiState.copy(
+                    ghostKey = "",
+                    composingText = "",
+                    hasActiveClause = false,
+                    hasUncertain = false,
+                )
+            }
+
+            val before = ic.getTextBeforeCursor(40, 0)?.toString().orEmpty()
+            val after = ic.getTextAfterCursor(20, 0)?.toString().orEmpty()
+            val snap = engine.openReselectForCommittedText(
+                textBefore = before,
+                textAfter = if (allowEndFallback && after.isEmpty()) " " else after,
+            )
+            honeycombFollowsCursor = snap.reselectActive
+            if (snap.reselectActive) {
+                reselectOpenedAtMs = SystemClock.uptimeMillis()
+                applySnapshotToInputConnection(
+                    snap,
+                    overrideAnchorX = overrideAnchorX,
+                    overrideAnchorY = overrideAnchorY,
+                    allowRescore = false,
+                )
+            } else {
+                dismissReselectUiIfNeeded()
+            }
         }
     }
 
@@ -270,6 +458,17 @@ class VoidInputImeService :
             cursorAnchorInfo.matrix?.mapPoints(pts)
             cursorScreenX = pts[0]
             cursorScreenY = pts[1]
+
+            // Refresh armed 48x40dp cursor double-tap catcher with fresh post-Tap-1 coordinates
+            if (pendingCursorCatcherForTap && !uiState.reselectActive) {
+                val (cx, cy) = resolveCursorAnchorInImeWindow()
+                if (cx != null && cy != null &&
+                    (uiState.cursorCatcherX != cx || uiState.cursorCatcherY != cy)
+                ) {
+                    uiState = uiState.copy(cursorCatcherX = cx, cursorCatcherY = cy)
+                    window?.window?.decorView?.requestLayout()
+                }
+            }
 
             // If Honeycomb just opened from a tap before CursorAnchorInfo arrived, snap anchor smoothly!
             if (uiState.reselectActive &&
@@ -310,92 +509,73 @@ class VoidInputImeService :
         )
 
         val now = SystemClock.uptimeMillis()
-        if (!SelectionTapGuard.shouldTriggerTapReselect(
-                modeActive = uiState.mode == ActivationMode.ACTIVE,
-                engineReady = engine.isInitialized,
-                isApplyingEngineEdit = isApplyingEngineEdit,
-                oldSelStart = oldSelStart,
-                oldSelEnd = oldSelEnd,
-                newSelStart = newSelStart,
-                newSelEnd = newSelEnd,
-                nowMs = now,
-                inputStartedAtMs = inputStartedAtMs,
-                lastInternalEditAtMs = lastInternalEditAtMs,
-            )
-        ) {
-            return
-        }
-
-        // Request immediate CursorAnchorInfo so Honeycomb anchors right on the tapped character
-        currentInputConnection?.requestCursorUpdates(
-            InputConnection.CURSOR_UPDATE_IMMEDIATE or InputConnection.CURSOR_UPDATE_MONITOR
+        val action = SelectionTapGuard.classifySelectionChange(
+            modeActive = uiState.mode == ActivationMode.ACTIVE,
+            engineReady = engine.isInitialized,
+            isApplyingEngineEdit = isApplyingEngineEdit,
+            oldSelStart = oldSelStart,
+            oldSelEnd = oldSelEnd,
+            newSelStart = newSelStart,
+            newSelEnd = newSelEnd,
+            nowMs = now,
+            inputStartedAtMs = inputStartedAtMs,
+            lastInternalEditAtMs = lastInternalEditAtMs,
+            lastTapSelStart = lastTextTapSelStart,
+            lastTapAtMs = lastTextTapAtMs,
         )
 
-        selectionReselectJob?.cancel()
-        selectionReselectJob = serviceScope.launch {
-            delay(40)
-            if (!isActive || uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) {
-                return@launch
-            }
-            val nowAfterDelay = SystemClock.uptimeMillis()
-            if (isApplyingEngineEdit ||
-                (nowAfterDelay - lastInternalEditAtMs) < SelectionTapGuard.INTERNAL_EDIT_ECHO_WINDOW_MS
-            ) {
-                return@launch
-            }
-
-            val inActiveComposing = candidatesStart >= 0 &&
-                candidatesEnd > candidatesStart &&
-                newSelStart in candidatesStart..candidatesEnd &&
-                uiState.composingText.isNotEmpty()
-
-            if (inActiveComposing) {
-                val caretInClause = (newSelStart - candidatesStart).coerceIn(0, uiState.composingText.length)
-                // Do NOT pop up Honeycomb when cursor sits at the very end of composing text!
-                val snap = engine.openReselect(
-                    caretOffset = caretInClause,
-                    force = true,
-                    allowEndFallback = false,
-                )
-                honeycombFollowsCursor = snap.reselectActive
-                if (snap.reselectActive) {
-                    reselectOpenedAtMs = SystemClock.uptimeMillis()
-                    applySnapshotToInputConnection(snap, allowRescore = false)
-                } else {
+        when (action) {
+            SelectionTapAction.IGNORE -> return
+            SelectionTapAction.SINGLE_TAP -> {
+                // Single tap ONLY moves the cursor natively — NEVER pops up Honeycomb accidentally!
+                // Arm a compact 48x40dp cursor catcher for 500ms so Tap 2 opens Honeycomb instantaneously
+                // with full hold-and-drag release-to-select support!
+                lastTextTapSelStart = newSelStart
+                lastTextTapAtMs = now
+                lastTapCandidatesStart = candidatesStart
+                lastTapCandidatesEnd = candidatesEnd
+                if (uiState.reselectActive) {
                     dismissReselectUiIfNeeded()
                 }
-                return@launch
+                currentInputConnection?.requestCursorUpdates(
+                    InputConnection.CURSOR_UPDATE_IMMEDIATE or InputConnection.CURSOR_UPDATE_MONITOR
+                )
+                armCursorCatcher(durationMs = 500L)
             }
-
-            val ic = currentInputConnection ?: return@launch
-            if (uiState.hasActiveClause) {
-                isApplyingEngineEdit = true
-                lastInternalEditAtMs = SystemClock.uptimeMillis()
-                try {
-                    ic.finishComposingText()
-                } finally {
-                    lastInternalEditAtMs = SystemClock.uptimeMillis()
-                    isApplyingEngineEdit = false
-                }
-                engine.clearComposingKeepHistory()
-                lastAppliedUncertainRanges = emptyList()
-                uiState = uiState.copy(
-                    ghostKey = "",
-                    composingText = "",
-                    hasActiveClause = false,
-                    hasUncertain = false,
+            SelectionTapAction.DOUBLE_TAP_COLLAPSED -> {
+                // Fallback when Tap 2 landed 1 char away from the 48x40dp catcher (or no CursorAnchorInfo)
+                openHoneycombAtCurrentCursor(
+                    allowEndFallback = false,
+                    knownSelStart = newSelStart,
+                    knownCandidatesStart = candidatesStart,
+                    knownCandidatesEnd = candidatesEnd,
                 )
             }
-
-            val before = ic.getTextBeforeCursor(40, 0)?.toString().orEmpty()
-            val after = ic.getTextAfterCursor(20, 0)?.toString().orEmpty()
-            val snap = engine.openReselectForCommittedText(before, after)
-            honeycombFollowsCursor = snap.reselectActive
-            if (snap.reselectActive) {
-                reselectOpenedAtMs = SystemClock.uptimeMillis()
-                applySnapshotToInputConnection(snap, allowRescore = false)
-            } else {
-                dismissReselectUiIfNeeded()
+            SelectionTapAction.DOUBLE_TAP_WORD_SELECTED -> {
+                // Fallback when host EditText converted a fast double-tap into word selection:
+                // collapse selection back to the tapped char so copy/paste bar hides, then open Honeycomb!
+                val targetPos = if (lastTextTapSelStart in newSelStart until newSelEnd) {
+                    lastTextTapSelStart
+                } else {
+                    newSelStart
+                }
+                val ic = currentInputConnection
+                if (ic != null) {
+                    isApplyingEngineEdit = true
+                    lastInternalEditAtMs = SystemClock.uptimeMillis()
+                    try {
+                        ic.setSelection(targetPos, targetPos)
+                    } finally {
+                        lastInternalEditAtMs = SystemClock.uptimeMillis()
+                        isApplyingEngineEdit = false
+                    }
+                }
+                openHoneycombAtCurrentCursor(
+                    allowEndFallback = true,
+                    knownSelStart = targetPos,
+                    knownCandidatesStart = candidatesStart,
+                    knownCandidatesEnd = candidatesEnd,
+                )
             }
         }
     }
@@ -406,6 +586,7 @@ class VoidInputImeService :
         inputStartedAtMs = SystemClock.uptimeMillis()
         selectionReselectJob?.cancel()
         committedRescoreJob?.cancel()
+        disarmTapCatchers(clearLastTap = true)
         honeycombFollowsCursor = false
         currentEditorInfo = attribute
         currentPackageName = attribute?.packageName
@@ -572,6 +753,7 @@ class VoidInputImeService :
         rescoreJob?.cancel()
         committedRescoreJob?.cancel()
         selectionReselectJob?.cancel()
+        disarmTapCatchers(clearLastTap = true)
         honeycombFollowsCursor = false
         lastAppliedUncertainRanges = emptyList()
         OpenJevLocalEngine.cancelInFlight()
@@ -592,6 +774,9 @@ class VoidInputImeService :
             hoveredCandidateIndex = null,
             honeycombAnchorX = null,
             honeycombAnchorY = null,
+            postTrackpadArmed = false,
+            cursorCatcherX = null,
+            cursorCatcherY = null,
         )
     }
 
@@ -600,6 +785,8 @@ class VoidInputImeService :
         rescoreJob?.cancel()
         committedRescoreJob?.cancel()
         selectionReselectJob?.cancel()
+        postTrackpadDisarmJob?.cancel()
+        cursorCatcherDisarmJob?.cancel()
         OpenJevLocalEngine.unload()
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
@@ -667,9 +854,45 @@ class VoidInputImeService :
 
     private fun getLeftContext(): String {
         val ic = currentInputConnection ?: return ""
-        val composing = uiState.composingText
-        val raw = ic.getTextBeforeCursor(220 + composing.length, 0)?.toString().orEmpty()
-        return stripTrailingComposingFromLeftContext(raw, composing, 220)
+        val displayed = uiState.composingText + uiState.ghostKey
+        val raw = ic.getTextBeforeCursor(220 + displayed.length, 0)?.toString().orEmpty()
+        return stripTrailingComposingFromLeftContext(raw, displayed, 220)
+    }
+
+    private fun buildComposingSpannable(
+        composingText: String,
+        ghostKey: String,
+        uncertainRanges: List<IntRange>,
+    ): SpannableString {
+        val fullText = composingText + ghostKey
+        val spannable = SpannableString(fullText)
+        for (range in uncertainRanges) {
+            val s = range.first.coerceIn(0, composingText.length)
+            val e = (range.last + 1).coerceIn(s, composingText.length)
+            if (e > s) {
+                spannable.setSpan(
+                    UnderlineSpan(),
+                    s,
+                    e,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+            }
+        }
+        if (ghostKey.isNotEmpty()) {
+            val gStart = composingText.length
+            val gEnd = fullText.length
+            if (gEnd > gStart) {
+                // Muted neutral gray reads cleanly on both light & dark editors (and still renders
+                // as a crisp visible letter even in host apps that strip color spans).
+                spannable.setSpan(
+                    ForegroundColorSpan(0xA6808080.toInt()),
+                    gStart,
+                    gEnd,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+            }
+        }
+        return spannable
     }
 
     private fun isOpenJevActive(): Boolean = when (settings.openjevMode) {
@@ -791,18 +1014,20 @@ class VoidInputImeService :
         allowRescore: Boolean = true,
     ) {
         val ic = currentInputConnection
-        val hadComposingText = uiState.composingText.isNotEmpty()
+        val prevDisplayed = uiState.composingText + uiState.ghostKey
+        val nextDisplayed = snap.composingText + snap.ghostKey
+        val hadDisplayedComposing = prevDisplayed.isNotEmpty()
         val committedEdit = snap.committedEdit
         val commitText = snap.commitText
         val composingChanged =
-            snap.composingText != uiState.composingText ||
+            nextDisplayed != prevDisplayed ||
                 snap.uncertainRanges != lastAppliedUncertainRanges
         val shouldSetComposing =
-            snap.composingText.isNotEmpty() &&
+            nextDisplayed.isNotEmpty() &&
                 (composingChanged || committedEdit != null || commitText != null)
         val shouldClearComposing =
-            hadComposingText &&
-                snap.composingText.isEmpty() &&
+            hadDisplayedComposing &&
+                nextDisplayed.isEmpty() &&
                 commitText == null &&
                 committedEdit == null &&
                 snap.handled
@@ -829,25 +1054,17 @@ class VoidInputImeService :
                     ic.commitText(commitText, 1)
                 }
                 if (shouldSetComposing) {
-                    val spannable = SpannableString(snap.composingText)
-                    for (range in snap.uncertainRanges) {
-                        val s = range.first.coerceIn(0, spannable.length)
-                        val e = (range.last + 1).coerceIn(s, spannable.length)
-                        if (e > s) {
-                            spannable.setSpan(
-                                UnderlineSpan(),
-                                s,
-                                e,
-                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                            )
-                        }
-                    }
+                    val spannable = buildComposingSpannable(
+                        composingText = snap.composingText,
+                        ghostKey = snap.ghostKey,
+                        uncertainRanges = snap.uncertainRanges,
+                    )
                     ic.setComposingText(spannable, 1)
                     lastAppliedUncertainRanges = snap.uncertainRanges
                 } else if (shouldClearComposing) {
                     ic.setComposingText("", 1)
                     lastAppliedUncertainRanges = emptyList()
-                } else if (snap.composingText.isEmpty()) {
+                } else if (nextDisplayed.isEmpty()) {
                     lastAppliedUncertainRanges = emptyList()
                 }
             } finally {
@@ -921,7 +1138,7 @@ class VoidInputImeService :
         } else if (allowRescore) {
             rescoreJob?.cancel()
             if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
-                OpenJevLocalEngine.cancelInFlight()
+                OpenJevLocalEngine.cancelLiveInFlight()
             }
         }
     }
@@ -929,13 +1146,13 @@ class VoidInputImeService :
     private fun scheduleOpenJevRescore(targetRevision: Int) {
         rescoreJob?.cancel()
         if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
-            OpenJevLocalEngine.cancelInFlight()
+            OpenJevLocalEngine.cancelLiveInFlight()
         }
         rescoreJob = serviceScope.launch {
             val debounceMs = if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL && OpenJevLocalEngine.isModelLoaded()) {
-                130L
+                110L
             } else {
-                180L
+                160L
             }
             delay(debounceMs)
             if (!isActive || !engine.isInitialized || uiState.reselectActive) return@launch
@@ -952,7 +1169,7 @@ class VoidInputImeService :
             }
             if (pending.revision != targetRevision) return@launch
 
-            val rawResp: String? = runOpenJevScore(pending.bodyJson)
+            val rawResp: String? = runOpenJevScore(pending.bodyJson, isCommitted = false)
 
             if (!isActive) return@launch
             val patched = if (rawResp != null) {
@@ -968,7 +1185,8 @@ class VoidInputImeService :
 
     /**
      * Post-commit OpenJev rescoring: runs immediately (0ms delay) after punctuation or Space commits
-     * a Chinese clause, so fast typists STILL get full local Qwen3-0.6B homophone & span healing!
+     * a Chinese clause, is protected from keystroke cancellation, and atomically patches behind any
+     * newly started composing text so rapid continuous typists STILL get full local Qwen3-0.6B healing!
      */
     private fun scheduleCommittedOpenJevRescore(historyId: Int) {
         committedRescoreJob?.cancel()
@@ -982,27 +1200,63 @@ class VoidInputImeService :
             val pending = engine.buildOpenJevRequestForCommitted(historyId, appLabel, modelLabel)
                 ?: return@launch
 
-            val rawResp = runOpenJevScore(pending.bodyJson)
-            if (!isActive || uiState.reselectActive || uiState.hasActiveClause) return@launch
+            val rawResp = runOpenJevScore(pending.bodyJson, isCommitted = true)
+            if (!isActive || uiState.reselectActive) return@launch
 
             val ic = currentInputConnection ?: return@launch
-            val textBefore = ic.getTextBeforeCursor(160, 0)?.toString().orEmpty()
-            val patched = engine.applyOpenJevResponseForCommitted(
-                historyId = pending.historyId,
-                rawResponseJson = rawResp,
-                currentTextBeforeCursor = textBefore,
-            )
-            if (patched?.committedEdit != null) {
-                applySnapshotToInputConnection(patched, allowRescore = false)
+            val curComposing = uiState.composingText
+            val curGhost = uiState.ghostKey
+            val curDisplayed = curComposing + curGhost
+            val textBefore = ic.getTextBeforeCursor(220 + curDisplayed.length, 0)?.toString().orEmpty()
+
+            if (curDisplayed.isEmpty()) {
+                val patched = engine.applyOpenJevResponseForCommitted(
+                    historyId = pending.historyId,
+                    rawResponseJson = rawResp,
+                    currentTextBeforeCursor = textBefore,
+                )
+                if (patched?.committedEdit != null) {
+                    applySnapshotToInputConnection(patched, allowRescore = false)
+                }
+            } else if (textBefore.endsWith(curDisplayed)) {
+                val committedBefore = textBefore.dropLast(curDisplayed.length)
+                val patched = engine.applyOpenJevResponseForCommitted(
+                    historyId = pending.historyId,
+                    rawResponseJson = rawResp,
+                    currentTextBeforeCursor = committedBefore,
+                )
+                val edit = patched?.committedEdit ?: return@launch
+                // Atomically patch the just-committed clause right behind the active composing text!
+                isApplyingEngineEdit = true
+                lastInternalEditAtMs = SystemClock.uptimeMillis()
+                ic.beginBatchEdit()
+                try {
+                    ic.finishComposingText()
+                    ic.deleteSurroundingText(edit.deleteBefore + curDisplayed.length, edit.deleteAfter)
+                    if (edit.insertText.isNotEmpty()) {
+                        ic.commitText(edit.insertText, 1)
+                    }
+                    ic.setComposingText(
+                        buildComposingSpannable(curComposing, curGhost, lastAppliedUncertainRanges),
+                        1,
+                    )
+                } finally {
+                    ic.endBatchEdit()
+                    lastInternalEditAtMs = SystemClock.uptimeMillis()
+                    isApplyingEngineEdit = false
+                }
             }
         }
     }
 
-    private suspend fun runOpenJevScore(bodyJson: String): String? = when (settings.openjevMode) {
+    private suspend fun runOpenJevScore(
+        bodyJson: String,
+        isCommitted: Boolean = false,
+    ): String? = when (settings.openjevMode) {
         VoidInputPrefs.OPENJEV_MODE_LOCAL -> {
             val modelFile = LocalModelManager.resolveActiveModelFile(this@VoidInputImeService, settings)
             if (modelFile != null && OpenJevNative.isAvailable) {
-                OpenJevLocalEngine.score(modelFile.absolutePath, bodyJson)
+                OpenJevLocalEngine.score(modelFile.absolutePath, bodyJson, isCommitted = isCommitted)
             } else {
                 null
             }
@@ -1022,6 +1276,7 @@ class VoidInputImeService :
             padY: Float,
             isSplit: Boolean,
         ) {
+            disarmTapCatchers(clearLastTap = true)
             dismissReselectUiIfNeeded()
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             val wasShift = uiState.shiftOnce
@@ -1048,6 +1303,7 @@ class VoidInputImeService :
         }
 
         override fun onSymbol(ch: String) {
+            disarmTapCatchers(clearLastTap = true)
             dismissReselectUiIfNeeded()
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             flushSpatialCalibration()
@@ -1072,6 +1328,7 @@ class VoidInputImeService :
         }
 
         override fun onSpace() {
+            disarmTapCatchers(clearLastTap = true)
             dismissReselectUiIfNeeded()
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             flushSpatialCalibration()
@@ -1091,6 +1348,7 @@ class VoidInputImeService :
         }
 
         override fun onBackspace() {
+            disarmTapCatchers(clearLastTap = true)
             dismissReselectUiIfNeeded()
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             if (recentWordTaps.isNotEmpty()) {
@@ -1112,6 +1370,7 @@ class VoidInputImeService :
         }
 
         override fun onEnter() {
+            disarmTapCatchers(clearLastTap = true)
             val hadReselect = uiState.reselectActive
             dismissReselectUiIfNeeded()
             lastInternalEditAtMs = SystemClock.uptimeMillis()
@@ -1459,12 +1718,81 @@ class VoidInputImeService :
                 window?.window?.decorView?.requestLayout()
             }
         }
+
+        override fun onTrackpadReleased() {
+            armPostTrackpadWindow()
+        }
+
+        override fun onOpenHoneycombFromCatcher(anchorX: Float?, anchorY: Float?) {
+            openHoneycombAtCurrentCursor(
+                allowEndFallback = true,
+                knownSelStart = lastTextTapSelStart,
+                knownCandidatesStart = lastTapCandidatesStart,
+                knownCandidatesEnd = lastTapCandidatesEnd,
+                overrideAnchorX = anchorX,
+                overrideAnchorY = anchorY,
+            )
+        }
     }
+}
+
+internal enum class SelectionTapAction {
+    IGNORE,
+    SINGLE_TAP,
+    DOUBLE_TAP_COLLAPSED,
+    DOUBLE_TAP_WORD_SELECTED,
 }
 
 internal object SelectionTapGuard {
     const val START_INPUT_GRACE_MS = 220L
     const val INTERNAL_EDIT_ECHO_WINDOW_MS = 180L
+    const val DOUBLE_TAP_WORD_SELECT_WINDOW_MS = 500L
+    const val DOUBLE_TAP_COLLAPSED_WINDOW_MS = 620L
+
+    fun classifySelectionChange(
+        modeActive: Boolean,
+        engineReady: Boolean,
+        isApplyingEngineEdit: Boolean,
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        nowMs: Long,
+        inputStartedAtMs: Long,
+        lastInternalEditAtMs: Long,
+        lastTapSelStart: Int,
+        lastTapAtMs: Long,
+    ): SelectionTapAction {
+        if (!modeActive || !engineReady || isApplyingEngineEdit) return SelectionTapAction.IGNORE
+        if (newSelStart < 0 || newSelEnd < newSelStart) return SelectionTapAction.IGNORE
+        if (oldSelStart < 0 || (nowMs - inputStartedAtMs) < START_INPUT_GRACE_MS) return SelectionTapAction.IGNORE
+        if (oldSelStart != oldSelEnd) return SelectionTapAction.IGNORE
+        if ((nowMs - lastInternalEditAtMs) < INTERNAL_EDIT_ECHO_WINDOW_MS) return SelectionTapAction.IGNORE
+
+        // Case 1: Host EditText turned a fast double-tap into native word selection right around lastTapSelStart
+        if (newSelEnd > newSelStart) {
+            val selLen = newSelEnd - newSelStart
+            val withinWindow = lastTapSelStart >= 0 && (nowMs - lastTapAtMs) in 1L..DOUBLE_TAP_WORD_SELECT_WINDOW_MS
+            val coversPriorTap = lastTapSelStart in newSelStart..newSelEnd
+            return if (withinWindow && coversPriorTap && selLen <= 16) {
+                SelectionTapAction.DOUBLE_TAP_WORD_SELECTED
+            } else {
+                SelectionTapAction.IGNORE
+            }
+        }
+
+        // Case 2: Collapsed caret movement
+        if (oldSelStart == newSelStart) return SelectionTapAction.IGNORE
+        val isQuickRepeatNearSameChar =
+            lastTapSelStart >= 0 &&
+                (nowMs - lastTapAtMs) in 1L..DOUBLE_TAP_COLLAPSED_WINDOW_MS &&
+                kotlin.math.abs(newSelStart - lastTapSelStart) <= 1
+        return if (isQuickRepeatNearSameChar) {
+            SelectionTapAction.DOUBLE_TAP_COLLAPSED
+        } else {
+            SelectionTapAction.SINGLE_TAP
+        }
+    }
 
     fun shouldTriggerTapReselect(
         modeActive: Boolean,

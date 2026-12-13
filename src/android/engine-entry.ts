@@ -1,6 +1,6 @@
 import { rescoreHeuristically } from '../ai/heuristic-rescorer';
 import {
-  buildOpenJevRequest,
+  buildOpenJevRequestForSlots,
   buildOpenJevSpanRequest,
   getOpenJevTargetSlots,
   parseOpenJevResponseWithConfirmations,
@@ -26,6 +26,7 @@ import {
 import { UserLexicon } from '../core/user-lexicon';
 import {
   CHINESE_PUNCTUATION_MAP,
+  countRightNonPunctChars,
   isCasingOnlyEnSegment,
   isTrailingAsciiCodeClauseBoundary,
 } from '../shared/constants';
@@ -199,7 +200,7 @@ const DEFAULT_ANDROID_SETTINGS: AndroidEngineSettings = {
   autoPunctuation: true,
   autoSpaceCjkLatin: true,
   inputScheme: 'xiaohe',
-  openjevMinConfidence: 0.6,
+  openjevMinConfidence: 0.55,
   openjevEnabled: false,
   openjevModel: 'qwen3-0.6b-q4',
   pageSummary: 'Android',
@@ -461,17 +462,21 @@ export class AndroidVoidInputEngine {
     this.redecodeClause(leftContext);
   }
 
-  private hasOpenJevTargetsForSegments(segments: DecodedSegment[]): boolean {
+  private hasOpenJevTargetsForSegments(
+    segments: DecodedSegment[],
+    ignoreSettled = false
+  ): boolean {
     if (!this.decoder || segments.length === 0) return false;
     const req = this.buildRescoreRequestFromSegments(
       segments,
       this.lastLeftContext,
       this.settings.pageSummary || 'Android',
-      this.settings.openjevModel || 'qwen3-0.6b-q4'
+      this.settings.openjevModel || 'qwen3-0.6b-q4',
+      ignoreSettled
     );
     if (!req) return false;
     if ((req.spanCandidates?.length ?? 0) > 0) return true;
-    return getOpenJevTargetSlots(req).length > 0;
+    return getOpenJevTargetSlots(req, true, { ignoreSettled }).length > 0;
   }
 
   private buildSnapshot(
@@ -672,7 +677,7 @@ export class AndroidVoidInputEngine {
       const committed = `${c.renderedText.trimEnd()} `;
       const rec = this.recordCommittedClause(c, ' ', leftContext);
       const rescoreId =
-        rec && this.settings.openjevEnabled && this.hasOpenJevTargetsForSegments(rec.segments)
+        rec && this.settings.openjevEnabled && this.hasOpenJevTargetsForSegments(rec.segments, true)
           ? rec.id
           : undefined;
       this.clause = null;
@@ -709,7 +714,7 @@ export class AndroidVoidInputEngine {
       const committed = `${c.renderedText.trimEnd()} `;
       const rec = this.recordCommittedClause(c, ' ', leftContext);
       const rescoreId =
-        rec && this.settings.openjevEnabled && this.hasOpenJevTargetsForSegments(rec.segments)
+        rec && this.settings.openjevEnabled && this.hasOpenJevTargetsForSegments(rec.segments, true)
           ? rec.id
           : undefined;
       this.clause = null;
@@ -787,7 +792,7 @@ export class AndroidVoidInputEngine {
       const committed = `${this.clause.renderedText.trimEnd()}${outPunct}`;
       const rec = this.recordCommittedClause(this.clause, outPunct, leftContext);
       const rescoreId =
-        rec && this.settings.openjevEnabled && this.hasOpenJevTargetsForSegments(rec.segments)
+        rec && this.settings.openjevEnabled && this.hasOpenJevTargetsForSegments(rec.segments, true)
           ? rec.id
           : undefined;
       this.clause = null;
@@ -1065,6 +1070,55 @@ export class AndroidVoidInputEngine {
 
     const primaryZhGroupId = primarySyl ? `zh:${primarySyl}` : 'zh';
     const primaryZhLabel = primarySyl || '中';
+    const primarySylCharSet = new Set<string>();
+    if (primarySyl && adapter.isValidPair(primarySyl)) {
+      for (const cand of this.decoder!.getZhCharCandidates(primarySyl)) {
+        primarySylCharSet.add(cand.text);
+      }
+    }
+    const segDistsPre = this.extractTargetTouchDists(
+      baseSegments,
+      targetSegIdx,
+      tokens,
+      tokenTouchStreams
+    );
+    const hasSpatialBorderAmbiguity = Boolean(
+      segDistsPre &&
+        isShuangpinZhSeg &&
+        targetCharIdx * 2 + 2 <= segDistsPre.length &&
+        [segDistsPre[targetCharIdx * 2], segDistsPre[targetCharIdx * 2 + 1]].some(
+          (d) => d && d.length >= 2 && d[1].logProb - d[0].logProb >= -1.2
+        )
+    );
+    const centerCharForReadings = chars[targetCharIdx] ?? '';
+    const centerReadings = new Set<string>(
+      !hasSpatialBorderAmbiguity &&
+        centerCharForReadings &&
+        /[\u4e00-\u9fff]/.test(centerCharForReadings)
+        ? this.decoder!.getAllSchemeCodesForChar(centerCharForReadings)
+        : []
+    );
+    const resolveZhGroup = (displayLabel: string): { gid: string; label: string } => {
+      if (!primarySyl || primarySylCharSet.size === 0) {
+        return { gid: primaryZhGroupId, label: primaryZhLabel };
+      }
+      if ([...displayLabel].length === 1 && /[\u4e00-\u9fff]/.test(displayLabel)) {
+        if (primarySylCharSet.has(displayLabel)) {
+          return { gid: primaryZhGroupId, label: primaryZhLabel };
+        }
+        const codes = this.decoder!.getAllSchemeCodesForChar(displayLabel);
+        if (codes.includes(primarySyl)) {
+          return { gid: primaryZhGroupId, label: primaryZhLabel };
+        }
+        // Only split into a separate reading sector if the char belongs to another genuine
+        // reading of the polyphonic center character (e.g. `的` -> `de` vs `di`).
+        const polyCode = codes.find((c) => c !== primarySyl && centerReadings.has(c));
+        if (polyCode) {
+          return { gid: `zh:${polyCode}`, label: polyCode };
+        }
+      }
+      return { gid: primaryZhGroupId, label: primaryZhLabel };
+    };
 
     // Identify the enclosing space/punctuation-delimited word span `[wordStartSeg..wordEndSeg]`
     const spanInfo = this.computeSpaceDelimitedTokenSpan(baseSegments, targetSegIdx);
@@ -1144,8 +1198,14 @@ export class AndroidVoidInputEngine {
 
       seenDisplayLabels.add(displayLabel);
       options.push(opt);
-      optGroupIds.push(isEnLike ? 'en' : primaryZhGroupId);
-      optGroupLabels.push(isEnLike ? 'EN' : primaryZhLabel);
+      if (isEnLike) {
+        optGroupIds.push('en');
+        optGroupLabels.push('EN');
+      } else {
+        const zhGrp = resolveZhGroup(displayLabel);
+        optGroupIds.push(zhGrp.gid);
+        optGroupLabels.push(zhGrp.label);
+      }
       optOrigSlotDist.push(Math.abs(origIdx - slot.centerIndex));
       const coversWholeSpan =
         isEnLike && opt.startSegIndex === wordStartSeg && opt.endSegIndex === wordEndSeg;
@@ -2259,7 +2319,8 @@ export class AndroidVoidInputEngine {
     segments: DecodedSegment[],
     leftContext = this.lastLeftContext,
     pageSummary = this.settings.pageSummary || 'Android',
-    model = this.settings.openjevModel || 'qwen3-0.6b-q4'
+    model = this.settings.openjevModel || 'qwen3-0.6b-q4',
+    stabilizeMode = false
   ): RescoreRequest | null {
     if (segments.length === 0) return null;
 
@@ -2295,6 +2356,7 @@ export class AndroidVoidInputEngine {
       leftContext: leftContext.slice(-220),
       segments: segInputs,
       ...(spanCandidates.length > 0 ? { spanCandidates } : {}),
+      ...(stabilizeMode ? { stabilizeMode: true } : {}),
       settings: {
         aiBackend: this.settings.openjevEnabled ? 'openjev' : 'heuristic',
         ollamaUrl: '',
@@ -2313,15 +2375,19 @@ export class AndroidVoidInputEngine {
   ): RescoreRequest | null {
     const c = this.clause;
     if (!c || c.segments.length === 0) return null;
-    return this.buildRescoreRequestFromSegments(c.segments, leftContext, pageSummary, model);
+    return this.buildRescoreRequestFromSegments(c.segments, leftContext, pageSummary, model, false);
   }
 
   private buildMergedOpenJevBody(
     req: RescoreRequest,
     model: string
   ): Record<string, unknown> | null {
-    const slotBody =
-      getOpenJevTargetSlots(req).length > 0 ? buildOpenJevRequest(req, model) : null;
+    // Broaden to ALL unlocked Chinese/bilingual multi-alternative segments (matching Chrome OpenJev!),
+    // not just `uncertain` slots — otherwise ~85% of Layer 1 homophone misses (e.g. 淡季/单击, 无/误) are skipped!
+    const slots = getOpenJevTargetSlots(req, true, {
+      ignoreSettled: Boolean(req.stabilizeMode),
+    });
+    const slotBody = slots.length > 0 ? buildOpenJevRequestForSlots(req, model, slots) : null;
     const spanBody =
       (req.spanCandidates?.length ?? 0) > 0 ? buildOpenJevSpanRequest(req, model) : null;
     if (!slotBody && !spanBody) return null;
@@ -2403,7 +2469,8 @@ export class AndroidVoidInputEngine {
   ): boolean {
     let changed = false;
     for (const patch of patches) {
-      const seg = segments.find((s) => s.id === patch.segmentId);
+      const segIdx = segments.findIndex((s) => s.id === patch.segmentId);
+      const seg = segIdx >= 0 ? segments[segIdx] : undefined;
       if (!seg || seg.userLocked) continue;
       if (!seg.alternatives.includes(patch.newText)) continue;
       if (seg.text !== patch.newText) {
@@ -2418,9 +2485,12 @@ export class AndroidVoidInputEngine {
         seg.selectedIndex = seg.alternatives.indexOf(patch.newText);
         seg.uncertain = false;
         if (patch.confidence !== undefined) {
+          const rightLen = countRightNonPunctChars(segments, segIdx);
           seg.aiResolved = true;
           seg.aiPass2Verified = true;
           seg.aiConfidence = patch.confidence;
+          seg.aiHadRightContext = rightLen > 0;
+          seg.aiRightContextLen = rightLen;
         }
         changed = true;
       }
@@ -2428,12 +2498,16 @@ export class AndroidVoidInputEngine {
 
     if (confirmations) {
       for (const conf of confirmations) {
-        const seg = segments.find((s) => s.id === conf.segmentId);
+        const segIdx = segments.findIndex((s) => s.id === conf.segmentId);
+        const seg = segIdx >= 0 ? segments[segIdx] : undefined;
         if (seg && !seg.userLocked && conf.confidence >= this.settings.openjevMinConfidence) {
+          const rightLen = countRightNonPunctChars(segments, segIdx);
           seg.uncertain = false;
           seg.aiResolved = true;
           seg.aiPass2Verified = true;
           seg.aiConfidence = conf.confidence;
+          seg.aiHadRightContext = rightLen > 0;
+          seg.aiRightContextLen = rightLen;
         }
       }
     }
@@ -2576,7 +2650,8 @@ export class AndroidVoidInputEngine {
       rec.segments,
       rec.leftContext,
       pageSummary,
-      model
+      model,
+      true
     );
     if (!req) return null;
 

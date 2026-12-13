@@ -799,4 +799,32 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(applied.committedEdit).toBeDefined();
     expect(applied.committedEdit!.insertText).toContain('dajxhc');
   });
+
+  it('splits polyphonic char readings (的: de vs di) into distinct Honeycomb sectors and broadens OpenJev to all unlocked Chinese homophones', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, null, { openjevEnabled: true, openjevModel: 'qwen3-0.6b-q4' });
+
+    // 1. Polyphonic `的` (de + di) on committed text MUST put `得/地/德` in `zh:de` and `低/底/弟/帝` in `zh:di`!
+    const openedDe = engine.openReselectForCommittedText('这是我', '的输入法');
+    expect(openedDe.reselectActive).toBe(true);
+    const deChar = openedDe.reselectOptions.find((o) => o.text === '得' || o.text === '地');
+    const diChar = openedDe.reselectOptions.find(
+      (o) => o.text === '低' || o.text === '底' || o.text === '弟' || o.text === '帝'
+    );
+    expect(deChar).toBeDefined();
+    expect(deChar!.groupId).toBe('zh:de');
+    if (diChar) {
+      expect(diChar.groupId).toBe('zh:di');
+      expect(diChar.groupId).not.toBe(deChar!.groupId);
+    }
+
+    // 2. Broadened OpenJev on Android MUST send unlocked Chinese homophones even when Layer 1 marks them confident
+    for (const ch of 'xmdjdjvkkl') {
+      engine.onLetter(ch);
+    }
+    const req = engine.buildOpenJevScoreRequest('', 'WeChat', 'qwen3-0.6b-q4');
+    expect(req).not.toBeNull();
+    const qKeys = Object.keys((req!.body as { questions: Record<string, unknown> }).questions);
+    expect(qKeys.length).toBeGreaterThanOrEqual(2);
+  });
 });

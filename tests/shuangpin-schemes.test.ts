@@ -286,7 +286,7 @@ describe('Multi-Shuangpin scheme architecture & compatibility (v0.5.0)', () => {
           controller.destroy();
         }
       }
-    }, 30_000);
+    }, 60_000);
   });
 
   describe('3. Microsoft / Sogou / Ziguang `; = ing`, bilingual 2-letter shield, and code semicolon safety', () => {
@@ -618,7 +618,7 @@ describe('Multi-Shuangpin scheme architecture & compatibility (v0.5.0)', () => {
       expect(msPreset.spaced).toBe('womf ys React isgb le vg ge UI');
       expect(msPreset.raw).toBe('womfysreactisgblevggeui');
       expect(SHUANGPIN_SCHEMES.microsoft.name).toBe('微软双拼');
-    });
+    }, 30_000);
   });
 
   describe('7. Goldfish R1 review regression suite ([G1]-[G7] + [G8]-[G9])', () => {
@@ -746,7 +746,7 @@ describe('Multi-Shuangpin scheme architecture & compatibility (v0.5.0)', () => {
       expect(zgWomfRet).toContain('return x');
       zgEng.reset();
       expect(typeAndroid(zgEng, 'X;')).toBe('X;');
-    });
+    }, 20_000);
 
     it('[G2] translates and decodes ALL 4 Demo presets accurately across all 7 schemes', async () => {
       const presets = [

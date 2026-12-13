@@ -6,6 +6,7 @@ import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 data class OpenJevSelfTestCase(
@@ -33,6 +34,7 @@ object OpenJevLocalEngine {
 
     private val handleGate = Any()
     private val pendingCancelEpoch = AtomicLong(0L)
+    private val committedInFlightCount = AtomicInteger(0)
 
     internal const val DEFAULT_IDLE_UNLOAD_DELAY_MS = 5 * 60 * 1000L
 
@@ -93,6 +95,16 @@ object OpenJevLocalEngine {
     }
 
     /**
+     * Cancel in-flight live composing rescoring WITHOUT aborting an active post-commit
+     * sentence rescore, so continuous typing still lets Qwen3-0.6B finish healing the
+     * clause that was just committed by punctuation or Space.
+     */
+    fun cancelLiveInFlight() {
+        if (committedInFlightCount.get() > 0) return
+        cancelInFlight()
+    }
+
+    /**
      * Pre-load the GGUF model asynchronously in the background when the keyboard opens
      * so the first typing pause scores in ~50-120ms instead of getting cancelled during a ~1.5s cold load.
      */
@@ -119,91 +131,104 @@ object OpenJevLocalEngine {
      * Score a `/v1/systemone` request JSON against the GGUF model at [modelPath].
      * Returns `null` if cancelled, native runtime is unavailable, or loading/inference fails.
      */
-    suspend fun score(modelPath: String, requestJson: String): String? {
+    suspend fun score(
+        modelPath: String,
+        requestJson: String,
+        isCommitted: Boolean = false,
+    ): String? {
+        if (isCommitted) {
+            committedInFlightCount.incrementAndGet()
+        }
         val capturedEpoch = pendingCancelEpoch.get()
         cancelIdleUnload()
-        return withContext(engineDispatcher) {
-            try {
-                if (capturedEpoch != pendingCancelEpoch.get()) {
-                    return@withContext null
-                }
-                if (!OpenJevNative.isAvailable) {
-                    return@withContext null
-                }
-                val parsed = OpenJevPromptFormatter.parseSystemOneRequest(requestJson)
-                    ?: return@withContext null
-                if (parsed.questions.isEmpty()) {
-                    return@withContext null
-                }
-
-                val handle = ensureLoadedOnWorker(modelPath)
-                if (handle == 0L || capturedEpoch != pendingCancelEpoch.get()) {
-                    return@withContext null
-                }
-
-                val expectedGen = OpenJevNative.nativeGetCurrentGen(handle)
-                if (capturedEpoch != pendingCancelEpoch.get()) {
-                    return@withContext null
-                }
-
-                val t0 = System.nanoTime()
-                val resultsById = HashMap<String, OpenJevPromptFormatter.ChoiceResult>(parsed.questions.size)
-
-                for (question in parsed.questions) {
-                    if (capturedEpoch != pendingCancelEpoch.get() ||
-                        OpenJevNative.nativeGetCurrentGen(handle) != expectedGen
-                    ) {
+        try {
+            return withContext(engineDispatcher) {
+                try {
+                    if (!isCommitted && capturedEpoch != pendingCancelEpoch.get()) {
+                        return@withContext null
+                    }
+                    if (!OpenJevNative.isAvailable) {
+                        return@withContext null
+                    }
+                    val parsed = OpenJevPromptFormatter.parseSystemOneRequest(requestJson)
+                        ?: return@withContext null
+                    if (parsed.questions.isEmpty()) {
                         return@withContext null
                     }
 
-                    if (question.options.size == 1) {
-                        val onlyOpt = question.options[0]
-                        resultsById[question.id] = OpenJevPromptFormatter.ChoiceResult(
-                            answer = onlyOpt,
-                            confidence = 1.0,
-                            probabilities = linkedMapOf(onlyOpt to 1.0),
+                    val handle = ensureLoadedOnWorker(modelPath)
+                    if (handle == 0L || (!isCommitted && capturedEpoch != pendingCancelEpoch.get())) {
+                        return@withContext null
+                    }
+
+                    val expectedGen = OpenJevNative.nativeGetCurrentGen(handle)
+                    if (!isCommitted && capturedEpoch != pendingCancelEpoch.get()) {
+                        return@withContext null
+                    }
+
+                    val t0 = System.nanoTime()
+                    val resultsById = HashMap<String, OpenJevPromptFormatter.ChoiceResult>(parsed.questions.size)
+
+                    for (question in parsed.questions) {
+                        if ((!isCommitted && capturedEpoch != pendingCancelEpoch.get()) ||
+                            OpenJevNative.nativeGetCurrentGen(handle) != expectedGen
+                        ) {
+                            return@withContext null
+                        }
+
+                        if (question.options.size == 1) {
+                            val onlyOpt = question.options[0]
+                            resultsById[question.id] = OpenJevPromptFormatter.ChoiceResult(
+                                answer = onlyOpt,
+                                confidence = 1.0,
+                                probabilities = linkedMapOf(onlyOpt to 1.0),
+                            )
+                            continue
+                        }
+
+                        val (prefix, tails) = OpenJevPromptFormatter.buildPromptCandidates(
+                            sharedHeader = parsed.sharedHeader,
+                            question = question,
                         )
-                        continue
+                        val rawScores = OpenJevNative.nativeScoreCandidates(
+                            handle = handle,
+                            prefix = prefix,
+                            tails = tails,
+                            expectedGen = expectedGen,
+                        ) ?: return@withContext null
+
+                        if (rawScores.size != question.options.size) {
+                            return@withContext null
+                        }
+
+                        resultsById[question.id] = OpenJevPromptFormatter.scoresToChoiceResult(
+                            options = question.options,
+                            logprobs = rawScores,
+                            temperature = parsed.temperature,
+                        )
                     }
 
-                    val (prefix, tails) = OpenJevPromptFormatter.buildPromptCandidates(
-                        sharedHeader = parsed.sharedHeader,
-                        question = question,
-                    )
-                    val rawScores = OpenJevNative.nativeScoreCandidates(
-                        handle = handle,
-                        prefix = prefix,
-                        tails = tails,
-                        expectedGen = expectedGen,
-                    ) ?: return@withContext null
-
-                    if (rawScores.size != question.options.size) {
-                        return@withContext null
+                    val orderedAnswers = LinkedHashMap<String, OpenJevPromptFormatter.ChoiceResult>(parsed.originalOrderIds.size)
+                    for (qid in parsed.originalOrderIds) {
+                        val res = resultsById[qid] ?: continue
+                        orderedAnswers[qid] = res
                     }
 
-                    resultsById[question.id] = OpenJevPromptFormatter.scoresToChoiceResult(
-                        options = question.options,
-                        logprobs = rawScores,
-                        temperature = parsed.temperature,
+                    val latencyMs = (System.nanoTime() - t0) / 1_000_000.0
+                    OpenJevPromptFormatter.formatSystemOneResponseJson(
+                        modelName = parsed.model,
+                        latencyMs = latencyMs,
+                        answers = orderedAnswers,
                     )
+                } finally {
+                    if (isModelLoaded()) {
+                        scheduleIdleUnload()
+                    }
                 }
-
-                val orderedAnswers = LinkedHashMap<String, OpenJevPromptFormatter.ChoiceResult>(parsed.originalOrderIds.size)
-                for (qid in parsed.originalOrderIds) {
-                    val res = resultsById[qid] ?: continue
-                    orderedAnswers[qid] = res
-                }
-
-                val latencyMs = (System.nanoTime() - t0) / 1_000_000.0
-                OpenJevPromptFormatter.formatSystemOneResponseJson(
-                    modelName = parsed.model,
-                    latencyMs = latencyMs,
-                    answers = orderedAnswers,
-                )
-            } finally {
-                if (isModelLoaded()) {
-                    scheduleIdleUnload()
-                }
+            }
+        } finally {
+            if (isCommitted) {
+                committedInFlightCount.decrementAndGet()
             }
         }
     }

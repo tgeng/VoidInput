@@ -2,6 +2,7 @@ package com.voidinput.android
 
 import android.content.res.Configuration
 import android.graphics.Rect as AndroidRect
+import android.os.SystemClock
 import android.view.HapticFeedbackConstants
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -122,6 +123,8 @@ interface KeyboardCallbacks {
     fun onFloatingBoundsChanged(rects: List<AndroidRect>)
     fun onFloatingLayoutChanged(isSplit: Boolean, layout: FloatingKeyboardLayout, commitToPrefs: Boolean)
     fun onFloatingManipulationChanged(active: Boolean)
+    fun onTrackpadReleased()
+    fun onOpenHoneycombFromCatcher(anchorX: Float? = null, anchorY: Float? = null)
 }
 
 internal fun resolveIsSplitKeyboard(splitMode: SplitKeyboardMode, config: Configuration): Boolean =
@@ -328,8 +331,6 @@ fun VoidInputImeRootView(
                 // iPad-style True Left/Right Split Floating Keyboard:
                 // Two independent floating cards on left & right edges with REAL transparent
                 // click-through space in the middle, corner-drag resize, and vertical/horizontal move!
-                renderHoneycombOverlay(Modifier.fillMaxSize())
-
                 IpadSplitFloatingKeyboard(
                     state = state,
                     layout = state.floatingSplitLayout,
@@ -339,15 +340,16 @@ fun VoidInputImeRootView(
                     rootWidthPx = rootWidthPx,
                     topSafePx = topSafePx,
                     bottomSafePx = bottomSafePx,
+                    honeycombCells = honeycombCells,
                     callbacks = callbacks,
                     onTopChanged = { topPx ->
                         if (topPx > 0f) floatingCardTopPx = topPx
                     },
                 )
+
+                renderHoneycombOverlay(Modifier.fillMaxSize())
             } else if (isCompactFloating && rootWidthPx > 0f) {
                 // Single Compact Floating Card (phone/cover screen)
-                renderHoneycombOverlay(Modifier.fillMaxSize())
-
                 val latestLayout by rememberUpdatedState(activeFloatingLayout)
                 val latestIsSplit by rememberUpdatedState(isSplit)
                 val latestFreeX by rememberUpdatedState(freeX)
@@ -398,6 +400,7 @@ fun VoidInputImeRootView(
                             isFloating = true,
                             floatingHeightScale = activeFloatingLayout.heightScale,
                             floatingWidthFraction = activeFloatingLayout.widthFraction,
+                            honeycombCells = honeycombCells,
                         )
 
                         // Bottom Move + Dual-Corner Resize Control Strip
@@ -639,6 +642,8 @@ fun VoidInputImeRootView(
                         }
                     }
                 }
+
+                renderHoneycombOverlay(Modifier.fillMaxSize())
             } else {
                 // Docked keyboard at bottom of IME window
                 Box(
@@ -661,6 +666,7 @@ fun VoidInputImeRootView(
                         isFloating = false,
                         floatingHeightScale = 1f,
                         floatingWidthFraction = 1f,
+                        honeycombCells = honeycombCells,
                     )
                 }
 
@@ -677,6 +683,109 @@ fun VoidInputImeRootView(
                 }
                 renderHoneycombOverlay(overlayModifier)
             }
+
+            // Compact 48x40dp Double-Tap & Post-Trackpad Cursor Catcher:
+            // Armed briefly (500ms after Tap 1 on text, or 680ms after Spacebar trackpad release)
+            // directly over the cursor so Tap 2 opens Honeycomb IMMEDIATELY on ACTION_DOWN and tracks
+            // that same continuous finger for live hold-and-drag release-to-select!
+            var catcherGestureActive by remember { mutableStateOf(false) }
+            var catcherOriginX by remember { mutableFloatStateOf(0f) }
+            var catcherOriginY by remember { mutableFloatStateOf(0f) }
+            val latestHoneycombCells by rememberUpdatedState(honeycombCells)
+            val latestCatcherX by rememberUpdatedState(state.cursorCatcherX)
+            val latestCatcherY by rememberUpdatedState(state.cursorCatcherY)
+            val catcherHalfWPx = with(density) { 24.dp.toPx() }
+            val catcherHalfHPx = with(density) { 20.dp.toPx() }
+            val catcherDragPx = with(density) { 14.dp.toPx() }
+
+            val showCatcher = catcherGestureActive ||
+                (!state.reselectActive && state.cursorCatcherX != null && state.cursorCatcherY != null)
+            if (showCatcher) {
+                val maxCatcherBottom = if (isFloatingActive) rootHeightPx else (rootHeightPx - keyboardHeightPx).coerceAtLeast(0f)
+                val liveOriginX = if (catcherGestureActive) {
+                    catcherOriginX
+                } else {
+                    ((state.cursorCatcherX ?: 0f) - catcherHalfWPx).coerceIn(0f, (rootWidthPx - catcherHalfWPx * 2f).coerceAtLeast(0f))
+                }
+                val liveOriginY = if (catcherGestureActive) {
+                    catcherOriginY
+                } else {
+                    ((state.cursorCatcherY ?: 0f) - catcherHalfHPx).coerceIn(0f, (maxCatcherBottom - catcherHalfHPx * 2f).coerceAtLeast(0f))
+                }
+
+                Box(
+                    modifier = Modifier
+                        .offset { IntOffset(liveOriginX.roundToInt(), liveOriginY.roundToInt()) }
+                        .width(48.dp)
+                        .height(40.dp)
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                val down = awaitPointerEvent().changes.firstOrNull { it.changedToDownIgnoreConsumed() }
+                                    ?: return@awaitEachGesture
+                                down.consume()
+                                val anchorX = latestCatcherX ?: (liveOriginX + catcherHalfWPx)
+                                val anchorY = latestCatcherY ?: (liveOriginY + catcherHalfHPx)
+                                val lockedOrigX = (anchorX - catcherHalfWPx).coerceIn(0f, (rootWidthPx - catcherHalfWPx * 2f).coerceAtLeast(0f))
+                                val lockedOrigY = (anchorY - catcherHalfHPx).coerceIn(0f, (maxCatcherBottom - catcherHalfHPx * 2f).coerceAtLeast(0f))
+                                catcherOriginX = lockedOrigX
+                                catcherOriginY = lockedOrigY
+                                catcherGestureActive = true
+
+                                if (hapticEnabled) {
+                                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                }
+                                callbacks.onOpenHoneycombFromCatcher(anchorX, anchorY)
+
+                                val downAtMs = SystemClock.uptimeMillis()
+                                var dragged = false
+                                var currentHover: Int? = null
+                                try {
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                        val pos = change.position
+                                        val dist = (pos - down.position).getDistance()
+                                        val heldMs = SystemClock.uptimeMillis() - downAtMs
+                                        if (!dragged && (dist >= catcherDragPx || heldMs >= 260L)) {
+                                            dragged = true
+                                        }
+
+                                        if (!change.pressed) {
+                                            change.consume()
+                                            if (dragged || currentHover != null) {
+                                                val chosen = currentHover
+                                                if (chosen != null) {
+                                                    callbacks.onSelectCandidate(chosen)
+                                                } else {
+                                                    callbacks.onCancelPreview()
+                                                }
+                                            }
+                                            // If quick Tap 2 without dragging: keep Honeycomb OPEN in tap-to-pick mode!
+                                            break
+                                        }
+
+                                        if (dragged) {
+                                            val rootX = lockedOrigX + pos.x
+                                            val rootY = lockedOrigY + pos.y
+                                            val hit = HoneycombLayoutEngine
+                                                .hitTest(rootX, rootY, latestHoneycombCells)
+                                                ?.takeUnless { it.isCenter }
+                                                ?.candidateIndex
+                                            if (hit != currentHover) {
+                                                currentHover = hit
+                                                hoverTickHaptic()
+                                                callbacks.onPreviewCandidate(hit)
+                                            }
+                                        }
+                                        change.consume()
+                                    }
+                                } finally {
+                                    catcherGestureActive = false
+                                }
+                            }
+                        }
+                )
+            }
         }
     }
 }
@@ -690,6 +799,7 @@ fun VoidInputKeyboardView(
     isFloating: Boolean = false,
     floatingHeightScale: Float = 1f,
     floatingWidthFraction: Float = 1f,
+    honeycombCells: List<HoneycombCell> = emptyList(),
 ) {
     val palette = rememberKeyboardPalette()
     val config = LocalConfiguration.current
@@ -1068,6 +1178,7 @@ fun VoidInputKeyboardView(
                 )
 
                 val spaceLabel = when {
+                    state.postTrackpadArmed -> "再按/按住 · 蜂巢选词"
                     state.ghostKey.isNotEmpty() -> "忘筌 · ${state.ghostKey}"
                     state.mode == ActivationMode.ACTIVE -> "忘筌 · 长按触控板"
                     state.mode == ActivationMode.BYPASSED -> "🔒 EN"
@@ -1078,6 +1189,8 @@ fun VoidInputKeyboardView(
                     height = keyHeight,
                     palette = palette,
                     modifier = Modifier.weight(if (isSplit) 4.8f else 4.2f),
+                    postTrackpadArmed = state.postTrackpadArmed,
+                    honeycombCells = honeycombCells,
                     onTap = {
                         tapHaptic()
                         callbacks.onSpace()
@@ -1092,6 +1205,26 @@ fun VoidInputKeyboardView(
                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                         }
                         callbacks.onMoveCursor2D(dx, dy)
+                    },
+                    onTrackpadReleased = {
+                        callbacks.onTrackpadReleased()
+                    },
+                    onOpenHoneycombFromTrackpad = {
+                        tapHaptic()
+                        callbacks.onOpenHoneycombFromCatcher(null, null)
+                    },
+                    onHoverHoneycombCandidate = { idx ->
+                        if (hapticEnabled) {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        }
+                        callbacks.onPreviewCandidate(idx)
+                    },
+                    onSelectHoneycombCandidate = { idx ->
+                        tapHaptic()
+                        callbacks.onSelectCandidate(idx)
+                    },
+                    onCancelHoneycomb = {
+                        callbacks.onCancelPreview()
                     },
                 )
 
@@ -1459,10 +1592,13 @@ private fun RepeatingBackspaceKey(
 }
 
 /**
- * iPhone-style 2D Trackpad Spacebar:
+ * iPhone-style 2D Trackpad Spacebar + Post-Trackpad Quick Honeycomb Launcher:
  * - Quick tap -> inserts Space immediately.
  * - Press & hold (~200ms) or drag -> haptic tick & enters 2D Trackpad mode where dragging
  *   freely left/right/up/down across the keyboard glides the cursor in all 4 directions!
+ * - Releasing after Trackpad arms a 680ms quick-Honeycomb window: touching down again on
+ *   Spacebar immediately opens Honeycomb at the cursor! Keeping finger held & dragging steers
+ *   Honeycomb 1:1 from the center cell and commits on release; quick-tapping leaves Honeycomb open!
  */
 @Composable
 private fun SpaceCursorSliderKey(
@@ -1470,32 +1606,109 @@ private fun SpaceCursorSliderKey(
     height: Dp,
     palette: KeyboardPalette,
     modifier: Modifier = Modifier,
+    postTrackpadArmed: Boolean = false,
+    honeycombCells: List<HoneycombCell> = emptyList(),
     onTap: () -> Unit,
     onTrackpadActivateHaptic: () -> Unit,
     onCursorMove2D: (dx: Int, dy: Int) -> Unit,
+    onTrackpadReleased: () -> Unit = {},
+    onOpenHoneycombFromTrackpad: () -> Unit = {},
+    onHoverHoneycombCandidate: (Int?) -> Unit = {},
+    onSelectHoneycombCandidate: (Int) -> Unit = {},
+    onCancelHoneycomb: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val stepXPx = with(density) { 14.dp.toPx() }
     val stepYPx = with(density) { 24.dp.toPx() }
     val dragActivatePx = with(density) { 10.dp.toPx() }
+    val steerDragPx = with(density) { 12.dp.toPx() }
 
     val latestOnTap by rememberUpdatedState(onTap)
     val latestOnActivateHaptic by rememberUpdatedState(onTrackpadActivateHaptic)
     val latestOnMove2D by rememberUpdatedState(onCursorMove2D)
+    val latestPostTrackpadArmed by rememberUpdatedState(postTrackpadArmed)
+    val latestHoneycombCells by rememberUpdatedState(honeycombCells)
+    val latestOnTrackpadReleased by rememberUpdatedState(onTrackpadReleased)
+    val latestOnOpenHoneycomb by rememberUpdatedState(onOpenHoneycombFromTrackpad)
+    val latestOnHoverHoneycomb by rememberUpdatedState(onHoverHoneycombCandidate)
+    val latestOnSelectHoneycomb by rememberUpdatedState(onSelectHoneycombCandidate)
+    val latestOnCancelHoneycomb by rememberUpdatedState(onCancelHoneycomb)
 
     var trackpadActive by remember { mutableStateOf(false) }
+    var steeringHoneycomb by remember { mutableStateOf(false) }
 
     Box(
         modifier = modifier
             .height(height)
             .clip(RoundedCornerShape(7.dp))
-            .background(if (trackpadActive) palette.accentBg.copy(alpha = 0.22f) else palette.keyBg)
+            .background(
+                when {
+                    trackpadActive || steeringHoneycomb -> palette.accentBg.copy(alpha = 0.22f)
+                    postTrackpadArmed -> palette.accentBg.copy(alpha = 0.12f)
+                    else -> palette.keyBg
+                }
+            )
             .pointerInput(stepXPx, stepYPx) {
                 awaitEachGesture {
                     val down = awaitPointerEvent().changes.firstOrNull { it.changedToDownIgnoreConsumed() }
                         ?: return@awaitEachGesture
                     down.consume()
+
+                    // Quick re-tap right after releasing Spacebar Trackpad -> open Honeycomb & steer!
+                    if (latestPostTrackpadArmed) {
+                        steeringHoneycomb = true
+                        latestOnOpenHoneycomb()
+                        val downAtMs = SystemClock.uptimeMillis()
+                        var dragged = false
+                        var currentHover: Int? = null
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                val pos = change.position
+                                val delta = pos - down.position
+                                if (!dragged && (delta.getDistance() >= steerDragPx || SystemClock.uptimeMillis() - downAtMs >= 240L)) {
+                                    dragged = true
+                                }
+
+                                if (!change.pressed) {
+                                    change.consume()
+                                    if (dragged || currentHover != null) {
+                                        val chosen = currentHover
+                                        if (chosen != null) {
+                                            latestOnSelectHoneycomb(chosen)
+                                        } else {
+                                            latestOnCancelHoneycomb()
+                                        }
+                                    }
+                                    // Quick tap without holding/dragging -> leave Honeycomb OPEN for tapping!
+                                    break
+                                }
+
+                                if (dragged) {
+                                    val cells = latestHoneycombCells
+                                    val center = cells.firstOrNull { it.isCenter }
+                                    if (center != null) {
+                                        val tx = center.centerX + delta.x * 1.15f
+                                        val ty = center.centerY + delta.y * 1.15f
+                                        val hit = HoneycombLayoutEngine
+                                            .hitTest(tx, ty, cells)
+                                            ?.takeUnless { it.isCenter }
+                                            ?.candidateIndex
+                                        if (hit != currentHover) {
+                                            currentHover = hit
+                                            latestOnHoverHoneycomb(hit)
+                                        }
+                                    }
+                                }
+                                change.consume()
+                            }
+                        } finally {
+                            steeringHoneycomb = false
+                        }
+                        return@awaitEachGesture
+                    }
 
                     var inTrackpad = false
                     var lastPos = down.position
@@ -1523,11 +1736,16 @@ private fun SpaceCursorSliderKey(
                                 change.consume()
                                 if (!inTrackpad) {
                                     latestOnTap()
+                                } else {
+                                    latestOnTrackpadReleased()
                                 }
                                 break
                             }
                             if (!change.pressed) {
                                 holdJob.cancel()
+                                if (inTrackpad) {
+                                    latestOnTrackpadReleased()
+                                }
                                 break
                             }
 
@@ -1585,10 +1803,14 @@ private fun SpaceCursorSliderKey(
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = if (trackpadActive) "⊹ 触控板 · 上下左右滑移" else label,
-            color = if (trackpadActive) palette.accentBg else palette.hintText,
+            text = when {
+                steeringHoneycomb -> "⬡ 拖动选字 · 松手确认"
+                trackpadActive -> "⊹ 触控板 · 上下左右滑移"
+                else -> label
+            },
+            color = if (trackpadActive || steeringHoneycomb || postTrackpadArmed) palette.accentBg else palette.hintText,
             fontSize = 12.sp,
-            fontWeight = if (trackpadActive) FontWeight.SemiBold else FontWeight.Normal,
+            fontWeight = if (trackpadActive || steeringHoneycomb || postTrackpadArmed) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -1617,6 +1839,7 @@ private fun IpadSplitFloatingKeyboard(
     rootWidthPx: Float,
     topSafePx: Float,
     bottomSafePx: Float,
+    honeycombCells: List<HoneycombCell>,
     callbacks: KeyboardCallbacks,
     onTopChanged: (Float) -> Unit,
 ) {
@@ -1727,6 +1950,7 @@ private fun IpadSplitFloatingKeyboard(
                 rowGap = rowGap,
                 palette = palette,
                 hapticEnabled = hapticEnabled,
+                honeycombCells = honeycombCells,
                 callbacks = callbacks,
             )
 
@@ -1905,6 +2129,7 @@ private fun IpadSplitFloatingKeyboard(
                 rowGap = rowGap,
                 palette = palette,
                 hapticEnabled = hapticEnabled,
+                honeycombCells = honeycombCells,
                 callbacks = callbacks,
             )
 
@@ -2069,6 +2294,7 @@ private fun SplitHalfKeyboardContent(
     rowGap: Dp,
     palette: KeyboardPalette,
     hapticEnabled: Boolean,
+    honeycombCells: List<HoneycombCell>,
     callbacks: KeyboardCallbacks,
 ) {
     val view = LocalView.current
@@ -2362,6 +2588,7 @@ private fun SplitHalfKeyboardContent(
 
         // Row 4: Left Half [?123] [,] [Space] | Right Half [Space] [。/.] [Enter]
         val spaceLabel = when {
+            state.postTrackpadArmed -> "再按 · 蜂巢"
             state.ghostKey.isNotEmpty() -> state.ghostKey
             state.mode == ActivationMode.ACTIVE -> "忘筌"
             state.mode == ActivationMode.BYPASSED -> "🔒 EN"
@@ -2409,6 +2636,8 @@ private fun SplitHalfKeyboardContent(
                     height = keyHeight,
                     palette = palette,
                     modifier = Modifier.weight(2.75f),
+                    postTrackpadArmed = state.postTrackpadArmed,
+                    honeycombCells = honeycombCells,
                     onTap = {
                         tapHaptic()
                         callbacks.onSpace()
@@ -2423,6 +2652,26 @@ private fun SplitHalfKeyboardContent(
                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                         }
                         callbacks.onMoveCursor2D(dx, dy)
+                    },
+                    onTrackpadReleased = {
+                        callbacks.onTrackpadReleased()
+                    },
+                    onOpenHoneycombFromTrackpad = {
+                        tapHaptic()
+                        callbacks.onOpenHoneycombFromCatcher(null, null)
+                    },
+                    onHoverHoneycombCandidate = { idx ->
+                        if (hapticEnabled) {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        }
+                        callbacks.onPreviewCandidate(idx)
+                    },
+                    onSelectHoneycombCandidate = { idx ->
+                        tapHaptic()
+                        callbacks.onSelectCandidate(idx)
+                    },
+                    onCancelHoneycomb = {
+                        callbacks.onCancelPreview()
                     },
                 )
             } else {
@@ -2431,6 +2680,8 @@ private fun SplitHalfKeyboardContent(
                     height = keyHeight,
                     palette = palette,
                     modifier = Modifier.weight(2.35f),
+                    postTrackpadArmed = state.postTrackpadArmed,
+                    honeycombCells = honeycombCells,
                     onTap = {
                         tapHaptic()
                         callbacks.onSpace()
@@ -2445,6 +2696,26 @@ private fun SplitHalfKeyboardContent(
                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                         }
                         callbacks.onMoveCursor2D(dx, dy)
+                    },
+                    onTrackpadReleased = {
+                        callbacks.onTrackpadReleased()
+                    },
+                    onOpenHoneycombFromTrackpad = {
+                        tapHaptic()
+                        callbacks.onOpenHoneycombFromCatcher(null, null)
+                    },
+                    onHoverHoneycombCandidate = { idx ->
+                        if (hapticEnabled) {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        }
+                        callbacks.onPreviewCandidate(idx)
+                    },
+                    onSelectHoneycombCandidate = { idx ->
+                        tapHaptic()
+                        callbacks.onSelectCandidate(idx)
+                    },
+                    onCancelHoneycomb = {
+                        callbacks.onCancelPreview()
                     },
                 )
                 FuncKey(
