@@ -106,7 +106,7 @@ interface KeyboardCallbacks {
     )
     fun onSymbol(ch: String)
     fun onSpace()
-    fun onBackspace()
+    fun onBackspace(isRepeat: Boolean = false)
     fun onEnter()
     fun onShiftTap()
     fun onToggleMode()
@@ -1092,9 +1092,9 @@ fun VoidInputKeyboardView(
                                 modifier = Modifier
                                     .weight(1.45f)
                                     .onGloballyPositioned { backspaceBoundsRoot = it.boundsInRoot() },
-                                onStep = {
+                                onStep = { isRepeat ->
                                     tapHaptic()
-                                    callbacks.onBackspace()
+                                    callbacks.onBackspace(isRepeat)
                                 },
                             )
                         }
@@ -1180,9 +1180,9 @@ fun VoidInputKeyboardView(
                         height = keyHeight,
                         palette = palette,
                         modifier = Modifier.weight(1.45f),
-                        onStep = {
+                        onStep = { isRepeat ->
                             tapHaptic()
-                            callbacks.onBackspace()
+                            callbacks.onBackspace(isRepeat)
                         },
                     )
                 }
@@ -1619,7 +1619,7 @@ private fun RepeatingBackspaceKey(
     height: Dp,
     palette: KeyboardPalette,
     modifier: Modifier = Modifier,
-    onStep: () -> Unit,
+    onStep: (isRepeat: Boolean) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     Box(
@@ -1630,11 +1630,11 @@ private fun RepeatingBackspaceKey(
             .pointerInput(Unit) {
                 detectTapGestures(
                     onPress = {
-                        onStep()
+                        onStep(false)
                         val repeatJob = scope.launch {
                             delay(380)
                             while (true) {
-                                onStep()
+                                onStep(true)
                                 delay(65)
                             }
                         }
@@ -3022,9 +3022,9 @@ private fun SplitHalfKeyboardContent(
                                 modifier = Modifier
                                     .weight(1.45f)
                                     .onGloballyPositioned { edgeButtonBoundsRoot = it.boundsInRoot() },
-                                onStep = {
+                                onStep = { isRepeat ->
                                     tapHaptic()
-                                    callbacks.onBackspace()
+                                    callbacks.onBackspace(isRepeat)
                                 },
                             )
                         }
@@ -3118,9 +3118,9 @@ private fun SplitHalfKeyboardContent(
                         height = keyHeight,
                         palette = palette,
                         modifier = Modifier.weight(1.45f),
-                        onStep = {
+                        onStep = { isRepeat ->
                             tapHaptic()
-                            callbacks.onBackspace()
+                            callbacks.onBackspace(isRepeat)
                         },
                     )
                 }

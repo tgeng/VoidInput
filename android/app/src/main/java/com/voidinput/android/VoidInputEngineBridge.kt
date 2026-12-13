@@ -186,8 +186,8 @@ class VoidInputEngineBridge(private val context: Context) {
     suspend fun onPunctuation(ch: String, leftContext: String): EngineSnapshot =
         callSnapshot("VoidInputEngine.onPunctuation(${JSONObject.quote(ch)}, ${JSONObject.quote(leftContext)})")
 
-    suspend fun onBackspace(): EngineSnapshot =
-        callSnapshot("VoidInputEngine.onBackspace()")
+    suspend fun onBackspace(isRepeat: Boolean = false): EngineSnapshot =
+        callSnapshot("VoidInputEngine.onBackspace($isRepeat)")
 
     suspend fun commit(preserveSpace: Boolean = false): EngineSnapshot =
         callSnapshot("VoidInputEngine.commit($preserveSpace)")

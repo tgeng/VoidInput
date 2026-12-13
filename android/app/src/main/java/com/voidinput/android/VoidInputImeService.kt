@@ -879,7 +879,7 @@ class VoidInputImeService :
             return true
         }
         if (keyCode == KeyEvent.KEYCODE_DEL && (uiState.hasActiveClause || uiState.ghostKey.isNotEmpty())) {
-            keyboardCallbacks.onBackspace()
+            keyboardCallbacks.onBackspace(isRepeat = event.repeatCount > 0)
             return true
         }
         if (keyCode == KeyEvent.KEYCODE_ENTER && uiState.hasActiveClause) {
@@ -1428,7 +1428,7 @@ class VoidInputImeService :
             }
         }
 
-        override fun onBackspace() {
+        override fun onBackspace(isRepeat: Boolean) {
             disarmTapCatchers(clearLastTap = true)
             dismissReselectUiIfNeeded()
             lastInternalEditAtMs = SystemClock.uptimeMillis()
@@ -1440,7 +1440,7 @@ class VoidInputImeService :
                 return
             }
             serviceScope.launch {
-                val snap = engine.onBackspace()
+                val snap = engine.onBackspace(isRepeat = isRepeat)
                 if (snap.handled) {
                     applySnapshotToInputConnection(snap)
                 } else {

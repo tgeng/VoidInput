@@ -1092,7 +1092,76 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     // Subsequent follow-up request MUST return null once fixpoint is reached
     expect(engine.buildNextOpenJevScoreRequest(req1!.revision, '', 'WeChat', 'qwen3-0.6b-q4')).toBeNull();
   });
+
+  it('deletes only the final Shuangpin key (restoring initial ghostKey) on quick Backspace right after a Chinese char lands, matching Chrome', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon);
+
+    // 1. Single freshly-landed Chinese char ("uo" -> "说"): Backspace within 1200ms restores ghostKey "u"!
+    engine.onLetter('u');
+    const landed1 = engine.onLetter('o');
+    expect(landed1.composingText).toBe('说');
+    expect(landed1.ghostKey).toBe('');
+
+    const split1 = engine.onBackspace(false);
+    expect(split1.handled).toBe(true);
+    expect(split1.composingText).toBe('');
+    expect(split1.ghostKey).toBe('u');
+
+    // Typing 'i' completes "ui" -> "试" in 1 tap instead of retyping 'u'!
+    const fixed1 = engine.onLetter('i');
+    expect(fixed1.ghostKey).toBe('');
+    expect(fixed1.composingText).toMatch(/^[\u4e00-\u9fff]$/);
+
+    // 2. Multi-char clause ("womfuo" -> "我们说"): 1st Backspace -> "我们" + ghostKey "u",
+    //    2nd Backspace -> "我们" (clears ghostKey), 3rd Backspace -> "我" (deletes whole char "们")!
+    engine.reset();
+    for (const ch of 'womfuo') {
+      engine.onLetter(ch);
+    }
+    const bs1 = engine.onBackspace(false);
+    expect(bs1.composingText).toBe('我们');
+    expect(bs1.ghostKey).toBe('u');
+
+    const bs2 = engine.onBackspace(false);
+    expect(bs2.composingText).toBe('我们');
+    expect(bs2.ghostKey).toBe('');
+
+    const bs3 = engine.onBackspace(false);
+    expect(bs3.composingText).toBe('我');
+    expect(bs3.ghostKey).toBe('');
+
+    // 3. Auto-repeat Backspace (isRepeat=true) or expired window (>= 1200ms) deletes the full Chinese char!
+    engine.reset();
+    for (const ch of 'womf') {
+      engine.onLetter(ch);
+    }
+    const repeatBs = engine.onBackspace(true);
+    expect(repeatBs.composingText).toBe('我');
+    expect(repeatBs.ghostKey).toBe('');
+
+    engine.reset();
+    for (const ch of 'womf') {
+      engine.onLetter(ch);
+    }
+    const staleBs = engine.onBackspace(false, Date.now() + 2000);
+    expect(staleBs.composingText).toBe('我');
+    expect(staleBs.ghostKey).toBe('');
+
+    // 4. Shrinking an English word ("react" -> "reac" -> "rea" -> "re" -> "r") deletes 1 letter at a time even across Xiaohe-valid "re" ("热")!
+    engine.reset();
+    for (const ch of 'react') {
+      engine.onLetter(ch);
+    }
+    expect(engine.onBackspace(false).composingText.toLowerCase()).toBe('reac');
+    expect(engine.onBackspace(false).composingText.toLowerCase()).toBe('rea');
+    engine.onBackspace(false); // "re" (decodes as Chinese "热" in Xiaohe!)
+    const afterRe = engine.onBackspace(false);
+    // MUST shrink 1 letter to "r" (NOT wipe both letters to "")!
+    expect(afterRe.composingText.toLowerCase()).toBe('r');
+  });
 });
+
 
 
 

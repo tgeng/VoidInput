@@ -161,6 +161,7 @@ interface ActiveAndroidClause {
   lockedChoices: Map<string, string>;
   resolvedLastRaw?: string;
   preferEnglishAfterSpace?: boolean;
+  shrunkFromEnglish?: boolean;
 }
 
 interface CommittedClauseRecord {
@@ -268,6 +269,8 @@ function rebuildTokensFromSegments(segs: DecodedSegment[]): ClauseToken[] {
  */
 export class AndroidVoidInputEngine {
   private static readonly MAX_COMMITTED_HISTORY = 20;
+  /** Time window after a 2-key Shuangpin Chinese char lands where single Backspace deletes only the final (restoring initial ghostKey) */
+  private static readonly ZH_FINAL_BACKSPACE_WINDOW_MS = 1200;
 
   private lexicon: LexiconData | null = null;
   private decoder: JointDecoder | null = null;
@@ -282,6 +285,7 @@ export class AndroidVoidInputEngine {
   private lastLeftContext = '';
   private requestCounter = 0;
   private pendingEnglishAfterSpace = false;
+  private lastZhSyllableLandedAt = 0;
 
   init(
     lexicon: LexiconData,
@@ -304,8 +308,10 @@ export class AndroidVoidInputEngine {
     this.committedHistory = [];
     this.userLexiconDirty = false;
     this.lastRescoreReq = null;
+    this.liveFixpointSession = null;
     this.lastLeftContext = '';
     this.pendingEnglishAfterSpace = false;
+    this.lastZhSyllableLandedAt = 0;
   }
 
   updateSettings(partial: Partial<AndroidEngineSettings>): void {
@@ -317,7 +323,9 @@ export class AndroidVoidInputEngine {
       this.reselect = null;
       this.committedHistory = [];
       this.lastRescoreReq = null;
+      this.liveFixpointSession = null;
       this.pendingEnglishAfterSpace = false;
+      this.lastZhSyllableLandedAt = 0;
     }
     this.userLexicon.setScheme(scheme);
     this.decoder?.setPinyinScheme(scheme);
@@ -602,6 +610,28 @@ export class AndroidVoidInputEngine {
     };
   }
 
+  private markZhSyllableLandedIfApplicable(clause: ActiveAndroidClause): void {
+    if (!this.decoder) {
+      this.lastZhSyllableLandedAt = 0;
+      return;
+    }
+    const lastSeg = clause.segments[clause.segments.length - 1];
+    const lastTok = clause.tokens[clause.tokens.length - 1];
+    const adapter = this.decoder.getShuangpinAdapter();
+    if (
+      lastSeg?.lang === 'zh' &&
+      lastTok?.kind === 'word' &&
+      lastTok.raw.length >= 2 &&
+      adapter.isValidPair(lastTok.raw.slice(-2).toLowerCase()) &&
+      lastSeg.raw.length >= 2 &&
+      lastSeg.raw.length % 2 === 0
+    ) {
+      this.lastZhSyllableLandedAt = Date.now();
+    } else {
+      this.lastZhSyllableLandedAt = 0;
+    }
+  }
+
   onLetter(
     ch: string,
     leftContext = '',
@@ -620,6 +650,7 @@ export class AndroidVoidInputEngine {
     this.reselect = null;
     this.lastLeftContext = leftContext;
     const c = this.ensureClause(leftContext);
+    c.shrunkFromEnglish = false;
     const effectiveDist: TouchKeyDistribution =
       touchDist && touchDist.length > 0 ? touchDist : [{ key: ch, logProb: 0 }];
 
@@ -644,6 +675,7 @@ export class AndroidVoidInputEngine {
         c.lastWordTouchStream = stream;
       }
       this.redecodeClause(leftContext);
+      this.markZhSyllableLandedIfApplicable(c);
       return this.buildSnapshot(true);
     }
 
@@ -660,6 +692,7 @@ export class AndroidVoidInputEngine {
     if (canHoldOddGhost) {
       c.ghostKey = ch;
       c.ghostTouchDist = effectiveDist;
+      this.lastZhSyllableLandedAt = 0;
       return this.buildSnapshot(true);
     }
 
@@ -674,11 +707,13 @@ export class AndroidVoidInputEngine {
       c.lastWordTouchStream = stream;
     }
     this.redecodeClause(leftContext);
+    this.markZhSyllableLandedIfApplicable(c);
     return this.buildSnapshot(true);
   }
 
   onSpace(leftContext = ''): AndroidEngineSnapshot {
     this.reselect = null;
+    this.lastZhSyllableLandedAt = 0;
     this.lastLeftContext = leftContext;
     if (!this.clause || (this.clause.tokens.length === 0 && !this.clause.ghostKey)) {
       const normBefore = leftContext.replace(/\u00A0/g, ' ');
@@ -796,6 +831,7 @@ export class AndroidVoidInputEngine {
     }
 
     this.lastLeftContext = leftContext;
+    this.lastZhSyllableLandedAt = 0;
     if (this.clause?.ghostKey) {
       this.flushGhostKey(leftContext);
     }
@@ -834,16 +870,23 @@ export class AndroidVoidInputEngine {
     return this.buildSnapshot(false);
   }
 
-  onBackspace(): AndroidEngineSnapshot {
+  onBackspace(isRepeat = false, nowMs = Date.now()): AndroidEngineSnapshot {
     this.reselect = null;
+    const prevZhLandedAt = this.lastZhSyllableLandedAt;
+    this.lastZhSyllableLandedAt = 0;
+
     if (!this.clause) {
       return this.buildSnapshot(false);
     }
 
     if (this.clause.ghostKey) {
-      this.clause.ghostKey = '';
-      this.clause.ghostTouchDist = null;
-      if (this.clause.tokens.length === 0) {
+      if (this.clause.ghostKey.length > 1) {
+        this.clause.ghostKey = this.clause.ghostKey.slice(0, -1);
+      } else {
+        this.clause.ghostKey = '';
+        this.clause.ghostTouchDist = null;
+      }
+      if (!this.clause.ghostKey && this.clause.tokens.length === 0) {
         this.clause = null;
       }
       return this.buildSnapshot(true);
@@ -857,38 +900,88 @@ export class AndroidVoidInputEngine {
     const lastIdx = this.clause.tokens.length - 1;
     const lastTok = this.clause.tokens[lastIdx];
     const lastSeg = this.clause.segments[this.clause.segments.length - 1];
+    let restoredGhostKey = '';
+    let restoredGhostTouchDist: TouchKeyDistribution | null = null;
+    let nextShrunkFromEnglish = false;
 
     if (lastTok.kind === 'space' || lastTok.kind === 'punct') {
       this.clause.tokens.pop();
       this.clause.tokenTouchStreams.pop();
-    } else if (
-      lastSeg?.lang === 'zh' &&
-      lastTok.raw.length >= 2 &&
-      lastTok.raw.length % 2 === 0
-    ) {
-      // Delete 1 full Xiaohe syllable (2 keys = 1 Chinese character) cleanly!
-      lastTok.raw = lastTok.raw.slice(0, -2);
+    } else if (lastTok.kind === 'word' && lastTok.raw.length > 1) {
+      const wasEnglishWord = lastSeg?.lang === 'en';
+      const isResumedFromEnglishBackspace =
+        Boolean(this.clause.shrunkFromEnglish) && lastSeg?.lang === 'zh';
+      const inEnglishContext =
+        wasEnglishWord ||
+        lastSeg?.lang !== 'zh' ||
+        isResumedFromEnglishBackspace;
+
+      const isCleanXiaoheTail =
+        !inEnglishContext &&
+        lastSeg?.lang === 'zh' &&
+        lastTok.raw.length >= 2 &&
+        this.decoder != null &&
+        this.decoder.getShuangpinAdapter().isValidPair(lastTok.raw.slice(-2).toLowerCase()) &&
+        lastSeg.raw.length >= 2 &&
+        lastSeg.raw.length % 2 === 0;
+
+      // Chrome-matching sub-syllable Backspace: if a 2-key Shuangpin Chinese char JUST landed
+      // within 1200ms and this is a single (non-repeat) Backspace, delete ONLY the final key
+      // and restore the initial key into `ghostKey` so fixing a mistyped final takes 1 tap!
+      const shouldSplitToInitial =
+        isCleanXiaoheTail &&
+        !isRepeat &&
+        prevZhLandedAt > 0 &&
+        nowMs - prevZhLandedAt < AndroidVoidInputEngine.ZH_FINAL_BACKSPACE_WINDOW_MS;
+
       const curStream = this.clause.tokenTouchStreams[lastIdx];
-      if (curStream) {
-        curStream.length = Math.min(curStream.length, lastTok.raw.length);
-      }
-      if (!lastTok.raw) {
-        this.clause.tokens.pop();
-        this.clause.tokenTouchStreams.pop();
+      if (shouldSplitToInitial) {
+        restoredGhostKey = lastTok.raw.slice(-2, -1);
+        restoredGhostTouchDist =
+          curStream && curStream.length >= 2
+            ? curStream[curStream.length - 2]
+            : [{ key: restoredGhostKey, logProb: 0 }];
+        lastTok.raw = lastTok.raw.slice(0, -2);
+        if (curStream) {
+          curStream.length = Math.min(curStream.length, lastTok.raw.length);
+        }
+        if (!lastTok.raw) {
+          this.clause.tokens.pop();
+          this.clause.tokenTouchStreams.pop();
+        }
+      } else {
+        const trimLen = !inEnglishContext && lastSeg?.lang === 'zh' && lastTok.raw.length >= 2 ? 2 : 1;
+        nextShrunkFromEnglish =
+          trimLen === 1 && (wasEnglishWord || isResumedFromEnglishBackspace);
+        lastTok.raw = lastTok.raw.slice(0, -trimLen);
+        if (curStream) {
+          curStream.length = Math.min(curStream.length, lastTok.raw.length);
+        }
+        if (!lastTok.raw) {
+          this.clause.tokens.pop();
+          this.clause.tokenTouchStreams.pop();
+          nextShrunkFromEnglish = false;
+        }
       }
     } else {
-      lastTok.raw = lastTok.raw.slice(0, -1);
-      const curStream = this.clause.tokenTouchStreams[lastIdx];
-      if (curStream) {
-        curStream.length = Math.min(curStream.length, lastTok.raw.length);
-      }
-      if (!lastTok.raw) {
-        this.clause.tokens.pop();
-        this.clause.tokenTouchStreams.pop();
-      }
+      this.clause.tokens.pop();
+      this.clause.tokenTouchStreams.pop();
     }
 
+    this.clause.shrunkFromEnglish = nextShrunkFromEnglish;
+
     if (this.clause.tokens.length === 0) {
+      if (restoredGhostKey) {
+        this.clause.segments = [];
+        this.clause.spans = [];
+        this.clause.renderedText = '';
+        this.clause.trailingSpace = false;
+        this.clause.lastWordTouchStream = [];
+        this.clause.ghostKey = restoredGhostKey;
+        this.clause.ghostTouchDist = restoredGhostTouchDist;
+        this.clause.revision += 1;
+        return this.buildSnapshot(true);
+      }
       this.clause = null;
       return this.buildSnapshot(true);
     }
@@ -901,11 +994,16 @@ export class AndroidVoidInputEngine {
         : [];
 
     this.redecodeClause();
+    if (restoredGhostKey) {
+      this.clause.ghostKey = restoredGhostKey;
+      this.clause.ghostTouchDist = restoredGhostTouchDist;
+    }
     return this.buildSnapshot(true);
   }
 
   commit(preserveSpace = false): AndroidEngineSnapshot {
     this.reselect = null;
+    this.lastZhSyllableLandedAt = 0;
     if (!this.clause) {
       return this.buildSnapshot(false);
     }
@@ -918,6 +1016,7 @@ export class AndroidVoidInputEngine {
     this.recordCommittedClause(this.clause);
     this.clause = null;
     this.lastRescoreReq = null;
+    this.liveFixpointSession = null;
     this.lastLeftContext = '';
     return this.buildSnapshot(true, text);
   }
@@ -928,6 +1027,7 @@ export class AndroidVoidInputEngine {
    * onto already-committed text).
    */
   clearComposingKeepHistory(): AndroidEngineSnapshot {
+    this.lastZhSyllableLandedAt = 0;
     if (this.clause) {
       if (this.clause.ghostKey) {
         this.flushGhostKey();
@@ -937,16 +1037,19 @@ export class AndroidVoidInputEngine {
     this.clause = null;
     this.reselect = null;
     this.lastRescoreReq = null;
+    this.liveFixpointSession = null;
     this.lastLeftContext = '';
     this.pendingEnglishAfterSpace = false;
     return this.buildSnapshot(false);
   }
 
   reset(): AndroidEngineSnapshot {
+    this.lastZhSyllableLandedAt = 0;
     this.clause = null;
     this.reselect = null;
     this.committedHistory = [];
     this.lastRescoreReq = null;
+    this.liveFixpointSession = null;
     this.lastLeftContext = '';
     this.pendingEnglishAfterSpace = false;
     return this.buildSnapshot(true);
@@ -2332,6 +2435,7 @@ export class AndroidVoidInputEngine {
   }
 
   selectCandidate(optionIndex: number): AndroidEngineSnapshot {
+    this.lastZhSyllableLandedAt = 0;
     if (!this.reselect) {
       return this.buildSnapshot(false);
     }
@@ -3411,8 +3515,8 @@ const rpc = {
   onPunctuation(ch: string, leftContext = ''): string {
     return JSON.stringify(engine.onPunctuation(ch, leftContext));
   },
-  onBackspace(): string {
-    return JSON.stringify(engine.onBackspace());
+  onBackspace(isRepeat = false): string {
+    return JSON.stringify(engine.onBackspace(Boolean(isRepeat)));
   },
   commit(preserveSpace = false): string {
     return JSON.stringify(engine.commit(preserveSpace));
