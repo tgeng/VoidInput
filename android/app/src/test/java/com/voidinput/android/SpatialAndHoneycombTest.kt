@@ -874,6 +874,30 @@ class SpatialAndHoneycombTest {
         assertFalse(CursorMoveGuard.shouldBlockSoftWrap(dx = -2, blockedDir = 1))
         assertFalse(CursorMoveGuard.shouldBlockSoftWrap(dx = -1, blockedDir = 0))
     }
+
+    @Test
+    fun cursorMoveGuardLandsHoveringOnTopOfCharConsistentlyAtLeftEdge() {
+        // Character spans X = [100f, 140f] (width = 40f).
+        // 1. Approaching from LEFT (dir = +1): stepped from 100f -> 140f, reticle hovered directly on top (120f) ->
+        //    MUST step back (-1) to 100f (LEFT edge of the hovered char for Look-Right-First Honeycomb!)
+        assertEquals(-1, CursorMoveGuard.resolveCharLandingUndo(prevX = 100f, newX = 140f, targetX = 120f, dir = 1))
+        assertEquals(-1, CursorMoveGuard.resolveCharLandingUndo(prevX = 100f, newX = 140f, targetX = 105f, dir = 1))
+        // Aiming past 85% right edge (>= 134f) -> stay at 140f (right gap / next char!)
+        assertEquals(0, CursorMoveGuard.resolveCharLandingUndo(prevX = 100f, newX = 140f, targetX = 138f, dir = 1))
+
+        // 2. Approaching from RIGHT (dir = -1): stepped from 140f -> 100f, reticle hovered directly on top (120f) ->
+        //    ALREADY at 100f (LEFT edge of the hovered char!), return 0!
+        assertEquals(0, CursorMoveGuard.resolveCharLandingUndo(prevX = 140f, newX = 100f, targetX = 120f, dir = -1))
+        assertEquals(0, CursorMoveGuard.resolveCharLandingUndo(prevX = 140f, newX = 100f, targetX = 102f, dir = -1))
+        // Aiming at rightmost edge (> 134f) -> step +1 right to 140f
+        assertEquals(1, CursorMoveGuard.resolveCharLandingUndo(prevX = 140f, newX = 100f, targetX = 138f, dir = -1))
+
+        // 3. Past visible line right edge detection for API 34+ SelectGesture
+        val lines = listOf(LineBoundsF(20f, 100f, 320f, 150f))
+        assertFalse(CursorMoveGuard.isPastLineRightEdge(targetX = 200f, targetY = 125f, lineBounds = lines))
+        assertTrue(CursorMoveGuard.isPastLineRightEdge(targetX = 350f, targetY = 125f, lineBounds = lines))
+        assertFalse(CursorMoveGuard.isPastLineRightEdge(targetX = 350f, targetY = 250f, lineBounds = lines))
+    }
 }
 
 

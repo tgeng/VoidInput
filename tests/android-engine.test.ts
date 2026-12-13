@@ -1194,6 +1194,121 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     // MUST shrink 1 letter to "r" (NOT wipe both letters to "")!
     expect(afterRe.composingText.toLowerCase()).toBe('r');
   });
+
+  it('auto-switches long Shuangpin strings typed after Chinese+Space to Chinese instead of staying raw ASCII (v0.9.12)', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, null, { openjevEnabled: false });
+
+    // Type "这个" + Space (sets pendingEnglishAfterSpace = true)
+    for (const ch of 'vege') {
+      engine.onLetter(ch);
+    }
+    const afterSpace = engine.onSpace('');
+    expect(afterSpace.commitText).toBe('这个 ');
+
+    // Continue typing a long pure-Xiaohe Shuangpin sentence after Space ("wojbtmycqu" -> "我今天要去")
+    let snap = engine.onLetter('w', '这个 ');
+    for (const ch of 'ojbtmycqu') {
+      snap = engine.onLetter(ch, '这个 ');
+    }
+    expect(snap.composingText).toMatch(/[\u4e00-\u9fff]{4,}/);
+    expect(snap.composingText).not.toBe('wojbtmycqu');
+
+    // Subsequent Chinese keystroke streams natively with ghostKey!
+    const nextOdd = engine.onLetter('u', '这个 ');
+    expect(nextOdd.ghostKey).toBe('u');
+  });
+
+  it('persists OpenJev patches across keystrokes, drains >16-slot long sentences in batches, and rescores synthesized committed edits (v0.9.12)', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, null, { openjevEnabled: true, openjevModel: 'qwen3-0.6b-q4' });
+
+    // 1. Live aiOverrides persistence: OpenJev heals a homophone in pass 1, then user keeps typing ->
+    //    the healed Chinese choice MUST survive subsequent keystrokes instead of reverting to Layer 1!
+    for (const ch of 'womfui') {
+      engine.onLetter(ch);
+    }
+    const req1 = engine.buildOpenJevScoreRequest('', 'WeChat', 'qwen3-0.6b-q4');
+    expect(req1).not.toBeNull();
+    const q1 = (req1!.body as { questions: Record<string, { options: string[] }> }).questions;
+    const firstSlotKey = Object.keys(q1).find((k) => !k.startsWith('span:'))!;
+    expect(firstSlotKey).toBeDefined();
+    const firstOpts = q1[firstSlotKey].options;
+    const altChoice = firstOpts.find((o) => o !== firstOpts[0] && /[\u4e00-\u9fff]/.test(o)) ?? firstOpts[1];
+    expect(altChoice).toBeDefined();
+
+    const healed1 = engine.applyOpenJevScoreResponse(req1!.revision, {
+      answers: {
+        [firstSlotKey]: {
+          type: 'choice',
+          answer: altChoice,
+          confidence: 0.96,
+          probabilities: { [altChoice]: 0.96, [firstOpts[0]]: 0.04 },
+        },
+      },
+    });
+    expect(healed1).not.toBeNull();
+    expect(healed1!.composingText).toContain(altChoice);
+
+    // User types 2 more Chinese syllables -> OpenJev's healed `altChoice` MUST persist!
+    for (const ch of 'hcmn') {
+      engine.onLetter(ch);
+    }
+    const afterMoreTyping = engine.onLetter('m');
+    expect(afterMoreTyping.composingText).toContain(altChoice);
+
+    // 2. Multi-batch >16-slot draining on a long sentence (24 legal Xiaohe syllables -> Batch 1 has 16 slots, Batch 2 drains remaining!)
+    engine.reset();
+    // 24 distinct legal Xiaohe syllables separated into 20+ unlocked segments
+    const longShuangpin = 'delemabanegehekezesereye'.repeat(2);
+    for (const ch of longShuangpin) {
+      engine.onLetter(ch);
+    }
+    const longReq1 = engine.buildOpenJevScoreRequest('', 'WeChat', 'qwen3-0.6b-q4');
+    expect(longReq1).not.toBeNull();
+    const longQ1 = (longReq1!.body as { questions: Record<string, { options: string[] }> }).questions;
+    const longSlotKeys1 = Object.keys(longQ1).filter((k) => !k.startsWith('span:'));
+    expect(longSlotKeys1.length).toBe(16);
+
+    // Confirm every slot in Batch 1 with high confidence -> engine MUST still signal hasMorePasses=true to drain Batch 2!
+    const batch1Answers: Record<string, unknown> = {};
+    for (const k of longSlotKeys1) {
+      const top = longQ1[k].options[0];
+      batch1Answers[k] = {
+        type: 'choice',
+        answer: top,
+        confidence: 0.95,
+        probabilities: { [top]: 0.95 },
+      };
+    }
+    const afterBatch1 = engine.applyOpenJevScoreResponse(longReq1!.revision, { answers: batch1Answers });
+    expect(afterBatch1).not.toBeNull();
+    expect(afterBatch1!.hasMorePasses).toBe(true);
+
+    const longReq2 = engine.buildNextOpenJevScoreRequest(longReq1!.revision, '', 'WeChat', 'qwen3-0.6b-q4');
+    expect(longReq2).not.toBeNull();
+    const longQ2 = (longReq2!.body as { questions: Record<string, { options: string[] }> }).questions;
+    const longSlotKeys2 = Object.keys(longQ2).filter((k) => !k.startsWith('span:'));
+    expect(longSlotKeys2.length).toBeGreaterThan(0);
+    // Batch 2 MUST evaluate NEW tail slots that were NOT in Batch 1!
+    expect(longSlotKeys2.some((k) => !longSlotKeys1.includes(k))).toBe(true);
+
+    // 3. Post-edit OpenJev on synthesized (non-history / pasted) committed text:
+    engine.reset(); // committedHistory is completely empty!
+    const synthOpen = engine.openReselectForCommittedText('', '这是一段测试文本');
+    expect(synthOpen.reselectActive).toBe(true);
+    const synthAlt = synthOpen.reselectOptions.find((o) => !o.isCurrent && o.kind === 'zh');
+    expect(synthAlt).toBeDefined();
+    const synthSelected = engine.selectCandidate(synthAlt!.index);
+    // MUST promote synthesized committed text into committedHistory and return committedRescoreId!
+    expect(synthSelected.committedRescoreId).toBeDefined();
+    const synthReq = engine.buildOpenJevScoreRequestForCommitted(
+      synthSelected.committedRescoreId!,
+      'WeChat',
+      'qwen3-0.6b-q4'
+    );
+    expect(synthReq).not.toBeNull();
+  });
 });
 
 

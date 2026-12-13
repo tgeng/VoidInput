@@ -128,6 +128,14 @@ interface KeyboardCallbacks {
     fun onFloatingLayoutChanged(isSplit: Boolean, layout: FloatingKeyboardLayout, commitToPrefs: Boolean)
     fun onFloatingManipulationChanged(active: Boolean)
     fun onTrackpadStateChanged(active: Boolean, releaseRootX: Float? = null, releaseRootY: Float? = null)
+    fun onTrackpadCommitPointer(
+        targetWindowX: Float,
+        targetWindowY: Float,
+        startWindowX: Float,
+        startWindowY: Float,
+        releaseRootX: Float? = null,
+        releaseRootY: Float? = null,
+    )
     fun onOpenHoneycombFromCatcher(anchorX: Float? = null, anchorY: Float? = null)
 }
 
@@ -289,20 +297,87 @@ fun VoidInputImeRootView(
     var steerPointerPos by remember { mutableStateOf<Offset?>(null) }
     var trackpadActiveLocal by remember { mutableStateOf(false) }
     var trackpadThumbPos by remember { mutableStateOf<Offset?>(null) }
+    var trackpadPointerPos by remember { mutableStateOf<Offset?>(null) }
+    var trackpadStartPos by remember { mutableStateOf<Offset?>(null) }
+    var trackpadHasMoved by remember { mutableStateOf(false) }
     val isTrackpadActive = trackpadActiveLocal || state.trackpadActive
 
-    val onTrackpadPointerChanged: (Boolean, Offset?) -> Unit = { active, pos ->
+    val resolveTrackpadBounds: () -> androidx.compose.ui.geometry.Rect = {
+        val marginX = with(density) { 10.dp.toPx() }
+        val minX = marginX
+        val maxX = (rootWidthPx - marginX).coerceAtLeast(minX)
+        val inputAreaMaxY = when {
+            !isFloatingActive && keyboardHeightPx > 0f ->
+                (rootHeightPx - keyboardHeightPx - with(density) { 6.dp.toPx() })
+                    .coerceAtLeast(with(density) { 28.dp.toPx() })
+            isFloatingActive && floatingCardTopPx > with(density) { 48.dp.toPx() } ->
+                floatingCardTopPx - with(density) { 6.dp.toPx() }
+            else -> rootHeightPx - with(density) { 28.dp.toPx() }
+        }
+        val minY = (statusBarTopPx + with(density) { 10.dp.toPx() }).coerceAtMost(inputAreaMaxY)
+        androidx.compose.ui.geometry.Rect(minX, minY, maxX, inputAreaMaxY)
+    }
+
+    // If fresh CursorAnchorInfo arrives right after trackpad activation before the thumb moves,
+    // snap the free-gliding mouse reticle cleanly to the live caret!
+    LaunchedEffect(state.trackpadCursorX, state.trackpadCursorY, trackpadActiveLocal) {
+        if (trackpadActiveLocal && !trackpadHasMoved && rootWidthPx > 0f && rootHeightPx > 0f) {
+            val cx = state.trackpadCursorX
+            val cy = state.trackpadCursorY
+            if (cx != null && cy != null) {
+                val b = resolveTrackpadBounds()
+                val snapped = Offset(cx.coerceIn(b.left, b.right), cy.coerceIn(b.top, b.bottom))
+                trackpadPointerPos = snapped
+                trackpadStartPos = snapped
+            }
+        }
+    }
+
+    val onTrackpadPointerChanged: (Boolean, Offset?, Offset) -> Unit = { active, thumbPos, deltaPx ->
         val wasActive = trackpadActiveLocal
         trackpadActiveLocal = active
-        trackpadThumbPos = if (active) pos else null
+        trackpadThumbPos = if (active) thumbPos else null
+        val b = resolveTrackpadBounds()
         if (active && !wasActive) {
+            val initX = (state.trackpadCursorX ?: (rootWidthPx * 0.5f)).coerceIn(b.left, b.right)
+            val initY = (state.trackpadCursorY ?: (b.bottom - with(density) { 24.dp.toPx() })).coerceIn(b.top, b.bottom)
+            val initPos = Offset(initX, initY)
+            trackpadPointerPos = initPos
+            trackpadStartPos = initPos
+            trackpadHasMoved = false
             callbacks.onTrackpadStateChanged(active = true, releaseRootX = null, releaseRootY = null)
-        } else if (!active && wasActive) {
-            callbacks.onTrackpadStateChanged(
-                active = false,
-                releaseRootX = pos?.x,
-                releaseRootY = pos?.y,
+        } else if (active && deltaPx != Offset.Zero) {
+            trackpadHasMoved = true
+            val cur = trackpadPointerPos ?: Offset(
+                (state.trackpadCursorX ?: (rootWidthPx * 0.5f)).coerceIn(b.left, b.right),
+                (state.trackpadCursorY ?: (b.bottom - with(density) { 24.dp.toPx() })).coerceIn(b.top, b.bottom),
             )
+            trackpadPointerPos = Offset(
+                (cur.x + deltaPx.x).coerceIn(b.left, b.right),
+                (cur.y + deltaPx.y).coerceIn(b.top, b.bottom),
+            )
+        } else if (!active && wasActive) {
+            val finalPtr = trackpadPointerPos
+            val startPtr = trackpadStartPos ?: finalPtr
+            trackpadPointerPos = null
+            trackpadStartPos = null
+            trackpadHasMoved = false
+            if (finalPtr != null && thumbPos != null) {
+                callbacks.onTrackpadCommitPointer(
+                    targetWindowX = finalPtr.x,
+                    targetWindowY = finalPtr.y,
+                    startWindowX = startPtr?.x ?: finalPtr.x,
+                    startWindowY = startPtr?.y ?: finalPtr.y,
+                    releaseRootX = thumbPos.x,
+                    releaseRootY = thumbPos.y,
+                )
+            } else {
+                callbacks.onTrackpadStateChanged(
+                    active = false,
+                    releaseRootX = thumbPos?.x,
+                    releaseRootY = thumbPos?.y,
+                )
+            }
         }
     }
 
@@ -844,22 +919,15 @@ fun VoidInputImeRootView(
                 callbacks = callbacks,
             )
 
-            // Virtual Input-Area Mouse-Pointer Dot (鼠标点):
-            // Appears directly IN THE TEXT INPUT AREA tracking the live editing caret (NOT under
-            // the thumb on the keyboard!), giving true touchpad-to-mouse precision!
+            // Free-Gliding Mouse-Pointer Reticle (自由滑动鼠标式光标):
+            // Glides smoothly at 120fps directly in the text input area (can hover right ON TOP of
+            // any character instead of snapping between gaps!), matching Honeycomb's reticle style!
             if (isTrackpadActive && rootWidthPx > 0f && rootHeightPx > 0f) {
-                val inputAreaMaxY = when {
-                    !isFloatingActive && keyboardHeightPx > 0f ->
-                        (rootHeightPx - keyboardHeightPx - with(density) { 8.dp.toPx() })
-                            .coerceAtLeast(with(density) { 28.dp.toPx() })
-                    isFloatingActive && floatingCardTopPx > with(density) { 48.dp.toPx() } ->
-                        floatingCardTopPx - with(density) { 8.dp.toPx() }
-                    else -> rootHeightPx - with(density) { 28.dp.toPx() }
-                }
-                val pointerX = (state.trackpadCursorX ?: (rootWidthPx * 0.5f))
-                    .coerceIn(with(density) { 12.dp.toPx() }, (rootWidthPx - with(density) { 12.dp.toPx() }).coerceAtLeast(12f))
-                val pointerY = (state.trackpadCursorY ?: (inputAreaMaxY - with(density) { 24.dp.toPx() }))
-                    .coerceIn(statusBarTopPx + with(density) { 12.dp.toPx() }, inputAreaMaxY)
+                val b = resolveTrackpadBounds()
+                val ptr = trackpadPointerPos ?: Offset(
+                    (state.trackpadCursorX ?: (rootWidthPx * 0.5f)).coerceIn(b.left, b.right),
+                    (state.trackpadCursorY ?: (b.bottom - with(density) { 24.dp.toPx() })).coerceIn(b.top, b.bottom),
+                )
                 val edgeZonePx = with(density) { 22.dp.toPx() }
                 val thumbPos = trackpadThumbPos
                 val thumbNearEdge = thumbPos != null && (
@@ -869,7 +937,7 @@ fun VoidInputImeRootView(
                         thumbPos.y > rootHeightPx - edgeZonePx
                     )
                 TrackpadPointerOverlay(
-                    caretPos = Offset(pointerX, pointerY),
+                    caretPos = ptr,
                     nearEdge = thumbNearEdge,
                     accentColor = palette.accentBg,
                     modifier = Modifier.fillMaxSize(),
@@ -892,7 +960,7 @@ fun VoidInputKeyboardView(
     rootWidthPx: Float = 0f,
     rootHeightPx: Float = 0f,
     trackpadActive: Boolean = false,
-    onTrackpadPointerChanged: (Boolean, Offset?) -> Unit = { _, _ -> },
+    onTrackpadPointerChanged: (Boolean, Offset?, Offset) -> Unit = { _, _, _ -> },
     onSteerPointerChanged: (Offset?) -> Unit = {},
 ) {
     val palette = rememberKeyboardPalette()
@@ -1689,60 +1757,42 @@ private fun TrackpadPointerOverlay(
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
-    val caretRingRadiusPx = with(density) { 10.dp.toPx() }
-    val stemOffsetPx = with(density) { 15.dp.toPx() }
-    val haloRadiusPx = with(density) { 16.dp.toPx() }
-    val dotRadiusPx = with(density) { 5.5.dp.toPx() }
-    val strokePx = with(density) { 1.8.dp.toPx() }
+    val haloRadiusPx = with(density) { 15.dp.toPx() }
+    val ringRadiusPx = with(density) { 7.5.dp.toPx() }
+    val dotRadiusPx = with(density) { 3.2.dp.toPx() }
+    val ringStrokePx = with(density) { 2.dp.toPx() }
+    val outlineStrokePx = with(density) { 1.dp.toPx() }
 
     Canvas(modifier = modifier) {
-        val cx = caretPos.x.coerceIn(caretRingRadiusPx, (size.width - caretRingRadiusPx).coerceAtLeast(caretRingRadiusPx))
-        val cy = caretPos.y.coerceIn(caretRingRadiusPx, (size.height - caretRingRadiusPx).coerceAtLeast(caretRingRadiusPx))
-        val caretCenter = Offset(cx, cy)
+        val cx = caretPos.x.coerceIn(ringRadiusPx, (size.width - ringRadiusPx).coerceAtLeast(ringRadiusPx))
+        val cy = caretPos.y.coerceIn(ringRadiusPx, (size.height - ringRadiusPx).coerceAtLeast(ringRadiusPx))
+        val pt = Offset(cx, cy)
 
-        // Place luminous mouse-pointer dot cleanly below caret (or above if caret is right at top/bottom edge)
-        val dotY = if (cy + stemOffsetPx + dotRadiusPx < size.height) {
-            cy + stemOffsetPx
-        } else {
-            (cy - stemOffsetPx).coerceAtLeast(dotRadiusPx)
-        }
-        val dotCenter = Offset(cx, dotY)
-
-        // Ultra-light translucent targeting ring around the exact text caret (keeps text 100% crisp!)
+        // Outer translucent halo matching Honeycomb virtual mouse reticle (pulses subtly near bezel)
         drawCircle(
-            color = accentColor.copy(alpha = if (nearEdge) 0.16f else 0.08f),
-            radius = caretRingRadiusPx,
-            center = caretCenter,
+            color = accentColor.copy(alpha = if (nearEdge) 0.30f else 0.20f),
+            radius = if (nearEdge) haloRadiusPx * 1.15f else haloRadiusPx,
+            center = pt,
         )
+        // Subtle contrast ring so the white targeting reticle pops on both light and dark text fields
         drawCircle(
-            color = accentColor.copy(alpha = if (nearEdge) 0.85f else 0.58f),
-            radius = caretRingRadiusPx,
-            center = caretCenter,
-            style = Stroke(width = strokePx),
-        )
-        // Precision connector stem from caret ring to luminous pointer dot
-        drawLine(
             color = accentColor.copy(alpha = 0.72f),
-            start = Offset(cx, if (dotY > cy) cy + caretRingRadiusPx else cy - caretRingRadiusPx),
-            end = dotCenter,
-            strokeWidth = strokePx,
+            radius = ringRadiusPx + ringStrokePx * 0.55f,
+            center = pt,
+            style = Stroke(width = outlineStrokePx),
         )
-        // Soft outer luminous halo (pulses slightly when thumb is auto-gliding against a screen edge)
+        // Crisp white targeting ring centered directly ON TOP of the aimed character
         drawCircle(
-            color = accentColor.copy(alpha = if (nearEdge) 0.34f else 0.22f),
-            radius = if (nearEdge) haloRadiusPx * 1.18f else haloRadiusPx,
-            center = dotCenter,
+            color = Color.White.copy(alpha = 0.94f),
+            radius = ringRadiusPx,
+            center = pt,
+            style = Stroke(width = ringStrokePx),
         )
-        // White-bordered glowing mouse-pointer dot
-        drawCircle(
-            color = Color.White,
-            radius = dotRadiusPx + strokePx * 0.65f,
-            center = dotCenter,
-        )
+        // Pinpoint center dot
         drawCircle(
             color = accentColor,
             radius = dotRadiusPx,
-            center = dotCenter,
+            center = pt,
         )
     }
 }
@@ -2042,21 +2092,20 @@ private fun SpaceCursorSliderKey(
     modifier: Modifier = Modifier,
     rootWidthPx: Float = 0f,
     rootHeightPx: Float = 0f,
-    onTrackpadPointerChanged: (Boolean, Offset?) -> Unit = { _, _ -> },
+    onTrackpadPointerChanged: (Boolean, Offset?, Offset) -> Unit = { _, _, _ -> },
     onTap: () -> Unit,
     onTrackpadActivateHaptic: () -> Unit,
-    onCursorMove2D: (dx: Int, dy: Int) -> Unit,
+    @Suppress("UNUSED_PARAMETER") onCursorMove2D: (dx: Int, dy: Int) -> Unit = { _, _ -> },
 ) {
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    val stepXPx = with(density) { 14.dp.toPx() }
-    val stepYPx = with(density) { 24.dp.toPx() }
+    val accelRefPx = with(density) { 14.dp.toPx() }
     val dragActivatePx = with(density) { 10.dp.toPx() }
     val edgeZonePx = with(density) { 22.dp.toPx() }
+    val edgeGlidePxPerTick = with(density) { 5.2.dp.toPx() }
 
     val latestOnTap by rememberUpdatedState(onTap)
     val latestOnActivateHaptic by rememberUpdatedState(onTrackpadActivateHaptic)
-    val latestOnMove2D by rememberUpdatedState(onCursorMove2D)
     val latestRootW by rememberUpdatedState(rootWidthPx)
     val latestRootH by rememberUpdatedState(rootHeightPx)
     val latestOnTrackpadPointer by rememberUpdatedState(onTrackpadPointerChanged)
@@ -2074,7 +2123,7 @@ private fun SpaceCursorSliderKey(
             .background(
                 if (trackpadActive) palette.accentBg.copy(alpha = 0.22f) else palette.keyBg
             )
-            .pointerInput(stepXPx, stepYPx) {
+            .pointerInput(accelRefPx) {
                 awaitEachGesture {
                     val down = awaitPointerEvent().changes.firstOrNull { it.changedToDownIgnoreConsumed() }
                         ?: return@awaitEachGesture
@@ -2087,43 +2136,34 @@ private fun SpaceCursorSliderKey(
                         spaceBoundsRoot.left + down.position.x,
                         spaceBoundsRoot.top + down.position.y,
                     )
-                    var accumX = 0f
-                    var accumY = 0f
 
                     val holdJob = scope.launch {
                         delay(200)
                         if (!inTrackpad) {
                             inTrackpad = true
                             trackpadActive = true
-                            accumX = 0f
-                            accumY = 0f
-                            latestOnTrackpadPointer(true, curFingerRoot)
+                            latestOnTrackpadPointer(true, curFingerRoot, Offset.Zero)
                             latestOnActivateHaptic()
                         }
                     }
 
-                    // Screen-edge auto-glide during Spacebar cursor trackpad steering so sliding
-                    // against the left/right/top/bottom screen bezel keeps gliding smoothly!
+                    // Smooth 60fps screen-edge auto-glide so sliding against the screen bezel
+                    // keeps gliding the free-moving mouse cursor seamlessly across the whole editor!
                     val trackpadEdgeGlideJob = scope.launch {
-                        var tickCount = 0
                         while (true) {
-                            delay(62)
+                            delay(16)
                             if (!inTrackpad) continue
                             val rw = latestRootW
                             val rh = latestRootH
                             if (rw <= 0f || rh <= 0f) continue
-                            var edgeDx = 0
-                            var edgeDy = 0
-                            if (curFingerRoot.x < edgeZonePx) edgeDx = -1
-                            else if (curFingerRoot.x > rw - edgeZonePx) edgeDx = 1
-                            // Vertical edge auto-glide ticks every 3rd frame (~185ms/line) for crisp line control
-                            tickCount++
-                            if (tickCount % 3 == 0) {
-                                if (curFingerRoot.y < edgeZonePx) edgeDy = -1
-                                else if (curFingerRoot.y > rh - edgeZonePx) edgeDy = 1
-                            }
-                            if (edgeDx != 0 || edgeDy != 0) {
-                                latestOnMove2D(edgeDx, edgeDy)
+                            var edgeDx = 0f
+                            var edgeDy = 0f
+                            if (curFingerRoot.x < edgeZonePx) edgeDx = -edgeGlidePxPerTick
+                            else if (curFingerRoot.x > rw - edgeZonePx) edgeDx = edgeGlidePxPerTick
+                            if (curFingerRoot.y < edgeZonePx) edgeDy = -edgeGlidePxPerTick
+                            else if (curFingerRoot.y > rh - edgeZonePx) edgeDy = edgeGlidePxPerTick
+                            if (edgeDx != 0f || edgeDy != 0f) {
+                                latestOnTrackpadPointer(true, curFingerRoot, Offset(edgeDx, edgeDy))
                             }
                         }
                     }
@@ -2144,7 +2184,7 @@ private fun SpaceCursorSliderKey(
                                     latestOnTap()
                                 } else {
                                     releasedCleanly = true
-                                    latestOnTrackpadPointer(false, curFingerRoot)
+                                    latestOnTrackpadPointer(false, curFingerRoot, Offset.Zero)
                                 }
                                 break
                             }
@@ -2152,7 +2192,7 @@ private fun SpaceCursorSliderKey(
                                 holdJob.cancel()
                                 if (inTrackpad) {
                                     releasedCleanly = true
-                                    latestOnTrackpadPointer(false, curFingerRoot)
+                                    latestOnTrackpadPointer(false, curFingerRoot, Offset.Zero)
                                 }
                                 break
                             }
@@ -2169,46 +2209,23 @@ private fun SpaceCursorSliderKey(
                                     inTrackpad = true
                                     trackpadActive = true
                                     lastPos = pos
-                                    accumX = 0f
-                                    accumY = 0f
-                                    latestOnTrackpadPointer(true, curFingerRoot)
+                                    latestOnTrackpadPointer(true, curFingerRoot, Offset.Zero)
                                     latestOnActivateHaptic()
                                 }
                             } else {
-                                latestOnTrackpadPointer(true, curFingerRoot)
                                 val dxPx = pos.x - lastPos.x
                                 val dyPx = pos.y - lastPos.y
                                 lastPos = pos
-                                // Adaptive trackpad velocity curve: slow thumb glide = 1-char precision,
-                                // brisk swipe accelerates up to ~2.05x for effortless long-sentence traversal!
+                                // Free-gliding mouse velocity curve: slow thumb movement = 1:1
+                                // pinpoint aiming right on top of a character; brisk swipe accelerates
+                                // smoothly up to ~2.25x for effortless full-screen travel!
                                 val stepSpeed = kotlin.math.hypot(dxPx.toDouble(), dyPx.toDouble()).toFloat()
-                                val accel = (1f + (stepSpeed / (stepXPx * 1.45f)).coerceIn(0f, 1.05f))
-                                accumX += dxPx * accel
-                                accumY += dyPx * (1f + (accel - 1f) * 0.45f)
-
-                                var stepsX = 0
-                                while (accumX >= stepXPx) {
-                                    accumX -= stepXPx
-                                    stepsX++
-                                }
-                                while (accumX <= -stepXPx) {
-                                    accumX += stepXPx
-                                    stepsX--
-                                }
-
-                                var stepsY = 0
-                                while (accumY >= stepYPx) {
-                                    accumY -= stepYPx
-                                    stepsY++
-                                }
-                                while (accumY <= -stepYPx) {
-                                    accumY += stepYPx
-                                    stepsY--
-                                }
-
-                                if (stepsX != 0 || stepsY != 0) {
-                                    latestOnMove2D(stepsX, stepsY)
-                                }
+                                val accel = (1f + (stepSpeed / (accelRefPx * 1.15f)).coerceIn(0f, 1.25f))
+                                latestOnTrackpadPointer(
+                                    true,
+                                    curFingerRoot,
+                                    Offset(dxPx * accel, dyPx * accel),
+                                )
                             }
                             change.consume()
                         }
@@ -2216,7 +2233,7 @@ private fun SpaceCursorSliderKey(
                         holdJob.cancel()
                         trackpadEdgeGlideJob.cancel()
                         if (!releasedCleanly) {
-                            latestOnTrackpadPointer(false, null)
+                            latestOnTrackpadPointer(false, null, Offset.Zero)
                         }
                         trackpadActive = false
                     }
@@ -2225,7 +2242,7 @@ private fun SpaceCursorSliderKey(
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = if (trackpadActive) "⊹ 触控板 · 操控上方光标" else label,
+            text = if (trackpadActive) "⊹ 自由滑鼠 · 停在字上松手定位" else label,
             color = if (trackpadActive) palette.accentBg else palette.hintText,
             fontSize = 12.sp,
             fontWeight = if (trackpadActive) FontWeight.SemiBold else FontWeight.Normal,
@@ -2260,7 +2277,7 @@ private fun IpadSplitFloatingKeyboard(
     bottomSafePx: Float,
     honeycombCells: List<HoneycombCell>,
     trackpadActive: Boolean,
-    onTrackpadPointerChanged: (Boolean, Offset?) -> Unit,
+    onTrackpadPointerChanged: (Boolean, Offset?, Offset) -> Unit,
     onSteerPointerChanged: (Offset?) -> Unit,
     callbacks: KeyboardCallbacks,
     onTopChanged: (Float) -> Unit,
@@ -2730,7 +2747,7 @@ private fun SplitHalfKeyboardContent(
     rootWidthPx: Float,
     rootHeightPx: Float,
     trackpadActive: Boolean,
-    onTrackpadPointerChanged: (Boolean, Offset?) -> Unit,
+    onTrackpadPointerChanged: (Boolean, Offset?, Offset) -> Unit,
     onSteerPointerChanged: (Offset?) -> Unit,
     callbacks: KeyboardCallbacks,
 ) {

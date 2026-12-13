@@ -3187,5 +3187,24 @@ describe('OOV English Decoding, Whole-Word ReselectBar Recovery, and aj->an Alia
         ).toBe(true);
       }
     });
+
+    it('v0.9.12: auto-switches long pure-Xiaohe Shuangpin strings to Chinese even with preferEnglishAfterSpace while preserving short/real English', () => {
+      const d = new JointDecoder(fullLexicon);
+      for (const shuangpin of ['wojbtmycqu', 'wojbtmysxnhe', 'hcdexmzdkdui', 'womfybqkqu']) {
+        const segs = d.decodeClause(tokenize(shuangpin), { preferEnglishAfterSpace: true });
+        expect(
+          segs.every((s) => s.lang === 'zh'),
+          `expected Chinese for ${shuangpin}, got ${renderSegmentsWithSpans(segs).text}`
+        ).toBe(true);
+      }
+      // Short OOV tokens and real English words after Space remain English!
+      for (const enTok of ['isis', 'gc', 'lego', 'react', 'openclaw', 'typescript']) {
+        const segs = d.decodeClause(tokenize(enTok), { preferEnglishAfterSpace: true });
+        expect(
+          segs.every((s) => s.lang === 'en'),
+          `expected English for ${enTok}, got ${renderSegmentsWithSpans(segs).text}`
+        ).toBe(true);
+      }
+    });
   });
 });

@@ -48,8 +48,8 @@ class OpenJevClient {
                 conn = (URL("$clean/v1/systemone").openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     doOutput = true
-                    connectTimeout = 1500
-                    readTimeout = 2000
+                    connectTimeout = 3000
+                    readTimeout = 12000
                     setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 }
                 OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->

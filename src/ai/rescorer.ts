@@ -1144,7 +1144,10 @@ export class SemanticRescorer {
     const preference = req.settings?.aiBackend ?? 'auto';
     const hasSpans = !req.skipSpanResegment && Boolean(req.spanCandidates?.length);
     const hasOpenJevSlots =
-      getOpenJevTargetSlots(req, true, { ignoreSettled: Boolean(req.stabilizeMode) }).length > 0;
+      getOpenJevTargetSlots(req, true, {
+        ignoreSettled: Boolean(req.stabilizeMode),
+        maxSlots: Number.POSITIVE_INFINITY,
+      }).length > 0;
 
     if (preference === 'openjev') {
       if (!hasSpans && !hasOpenJevSlots) {

@@ -49,8 +49,39 @@ function generateChineseSpatialHypotheses(
   adapter: ShuangpinAdapter
 ): SpatialHypothesis[] {
   const len = dists.length;
-  if (len < 2 || len % 2 !== 0 || len > 16) {
+  if (len < 2 || len % 2 !== 0) {
     return [];
+  }
+
+  // For long touchscreen Shuangpin runs (>16 keys = >8 Chinese chars), keep the exact top-1 prefix
+  // and run spatial beam search over a bounded 16-key window around the first illegal pair (or the
+  // trailing 12 keys) so long sentences still recover from single spatial mis-taps without lag!
+  if (len > 16) {
+    const top1Str = dists.map((d) => (d[0]?.key ?? '').toLowerCase()).join('');
+    let firstIllegalPos = -1;
+    for (let i = 0; i < len; i += 2) {
+      if (!adapter.isValidPair(top1Str.slice(i, i + 2))) {
+        firstIllegalPos = i;
+        break;
+      }
+    }
+    const windowStart =
+      firstIllegalPos >= 0
+        ? Math.max(0, Math.min(len - 16, firstIllegalPos - 4))
+        : len - 12;
+    const windowEnd = Math.min(len, windowStart + 16);
+    const prefixRaw = top1Str.slice(0, windowStart);
+    const suffixRaw = top1Str.slice(windowEnd);
+    const subHyps = generateChineseSpatialHypotheses(
+      dists.slice(windowStart, windowEnd),
+      lexicon,
+      adapter
+    );
+    return subHyps.map((h) => ({
+      raw: prefixRaw + h.raw + suffixRaw,
+      spatialLogProb: h.spatialLogProb,
+      priorBonus: h.priorBonus,
+    }));
   }
 
   let beam: SpatialHypothesis[] = [{ raw: '', spatialLogProb: 0, priorBonus: 0 }];
@@ -236,8 +267,11 @@ function scoreDecodedSegments(
     }
     if (seg.lang === 'en') {
       const entry = lexicon.english[seg.text.toLowerCase()] ?? lexicon.english[seg.raw.toLowerCase()];
-      const freq = entry ? entry[1] : 2.0;
-      score += 5.5 + freq * 1.15 + seg.confidence * 2.0;
+      if (entry) {
+        score += 5.5 + entry[1] * 1.15 + seg.confidence * 2.0;
+      } else {
+        score += seg.raw.length <= 4 ? 1.0 : -4.0 - (seg.raw.length - 4) * 1.2;
+      }
       continue;
     }
     // Chinese segment

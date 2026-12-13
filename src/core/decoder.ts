@@ -3994,7 +3994,22 @@ export class JointDecoder {
         }
 
         // Otherwise keep user's exact typed text verbatim and quietly offer suggestions in alternatives
-        if (lower.length >= 5 && (illegalXiaohe || preferEnglish || preferEnglishAfterSpace)) {
+        const isLongPureShuangpinAfterSpace =
+          preferEnglishAfterSpace &&
+          !preferEnglish &&
+          !preferDotSuffix &&
+          !this.isQuanpin &&
+          !illegalXiaohe &&
+          !hasExplicitUpper &&
+          lower.length >= 6 &&
+          lower.length % 2 === 0 &&
+          suggestions[0].distance > 1 &&
+          !this.isValidEnglishPrefix(lower);
+        if (
+          !isLongPureShuangpinAfterSpace &&
+          lower.length >= 5 &&
+          (illegalXiaohe || preferEnglish || preferEnglishAfterSpace)
+        ) {
           const remAfterDe =
             lower.startsWith('de') && lower.length >= 5
               ? this.spellChecker.lookupExact(lower.slice(2))
@@ -4054,6 +4069,41 @@ export class JointDecoder {
     // illegal-Xiaohe identifiers, Space-switched English tokens (会变成 isis), or short unknown trailing fragments.
     if (preferEnglish || preferEnglishAfterSpace || preferDotSuffix) {
       const isKnownDotSuffix = preferDotSuffix && ASCII_DOT_SUFFIXES.has(lower);
+      // Long non-English Shuangpin strings typed after a Space (e.g. user pressed Space after Chinese
+      // then continued typing a Chinese phrase in Shuangpin) must NOT stay trapped in raw ASCII via
+      // a flat strongEn score — scale down past 4 chars so the valid Chinese decoding wins automatically!
+      const isLongShuangpinAfterSpace =
+        preferEnglishAfterSpace &&
+        !preferEnglish &&
+        !preferDotSuffix &&
+        !this.isQuanpin &&
+        !hasExplicitUpper &&
+        !this.isValidEnglishPrefix(lower) &&
+        ((!illegalXiaohe && lower.length >= 6 && lower.length % 2 === 0) ||
+          (lower.length >= 7 &&
+            lower.length % 2 === 1 &&
+            !this.spellChecker.suggest(lower, 1).some((s) => s.distance === 1)));
+      if (isLongShuangpinAfterSpace) {
+        const excessChars = lower.length % 2 === 0 ? lower.length - 4 : lower.length - 5;
+        const score = -5.2 + excessChars * -4.5 + capBonus;
+        return {
+          lang: 'en',
+          totalScore: score,
+          isRawFallback: true,
+          segments: [
+            {
+              raw,
+              text: raw,
+              lang: 'en',
+              alternatives: [raw],
+              score,
+              secondScore: score - 5.0,
+              spaceBefore,
+            },
+          ],
+          topTexts: [raw],
+        };
+      }
       const base = isKnownDotSuffix ? 8.0 : preferEnglish ? -3.8 : -5.2;
       const score = base + illegalBonus + capBonus;
       return {

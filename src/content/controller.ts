@@ -6298,7 +6298,9 @@ export class VoidInputController {
           pinyinScheme: this.settings.pinyinScheme,
         },
       };
-      const slots = getOpenJevTargetSlots(reqLike, true);
+      const slots = getOpenJevTargetSlots(reqLike, true, {
+        maxSlots: Number.POSITIVE_INFINITY,
+      });
       const hasUnverifiedNeighbor = segs.some(
         (other) =>
           !other.aiPass2Verified &&
@@ -7039,7 +7041,11 @@ export class VoidInputController {
     } else {
       blockText = this.editorAdapter.getBlockText(clause.element, clause.blockElement);
     }
-    if (blockText !== null && !this.ensureClauseSyncedWithDom(clause, blockText)) return;
+    if (blockText !== null && !this.ensureClauseSyncedWithDom(clause, blockText)) {
+      if (!this.ensureClauseSyncedWithDom(clause, blockText, true)) return;
+      targetRevision = clause.revision;
+      if (!this.clauseHasLayer2Targets(clause)) return;
+    }
 
     // Keep Layer 2 context fresh for long-lived focused chat composers (respects 4s cooldown)
     if (Date.now() - this.lastContextRefreshAt >= CONTEXT_REFRESH_COOLDOWN_MS) {
@@ -8789,6 +8795,9 @@ export class VoidInputController {
       if (!targetIds.has(seg.id)) continue;
       if (forceFromUserEdit) {
         seg.aiResolved = false;
+        if (!seg.userLocked && seg.synthesizedFromDom) {
+          seg.pinnedChars = undefined;
+        }
       }
       seg.aiPass2Verified = false;
       seg.aiConfidence = undefined;
@@ -8804,11 +8813,16 @@ export class VoidInputController {
       }
     }
 
+    if (forceFromUserEdit) {
+      clause.stabilizedAtRevision = undefined;
+    }
     clause.revision += 1;
     clause.followUpGen = (clause.followUpGen ?? 0) + 1;
     const followUpRev = clause.revision;
     const followUpGen = clause.followUpGen;
     const delay = Math.min(20, this.settings.rescoreDelayMs);
+    const shouldSkipSpan = !forceFromUserEdit || this.decoder.buildChineseSpanCandidates(clause.segments).length === 0;
+    const shouldAllowFollowUp = forceFromUserEdit;
 
     const scheduleAttempt = (waitMs: number, remainingDefers: number): void => {
       const timer = setTimeout(() => {
@@ -8821,7 +8835,7 @@ export class VoidInputController {
           scheduleAttempt(Math.max(10, typingCheck.waitMs + 10), remainingDefers - 1);
           return;
         }
-        this.enqueueLayer2Rescore(clause, followUpRev, true, false);
+        this.enqueueLayer2Rescore(clause, followUpRev, shouldSkipSpan, shouldAllowFollowUp);
       }, Math.max(5, waitMs));
       this.followUpTimers.add(timer);
     };
