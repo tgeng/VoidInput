@@ -186,6 +186,8 @@ interface CommittedReselectTarget {
   suffixAfterWindow: string;
   /** Original window text before any preview edits */
   origWindowText: string;
+  /** Original UTF-16 caret offset inside origWindowText */
+  origBefore: number;
   /** Currently displayed window text in host editor */
   curWindowText: string;
   /** UTF-16 chars of curWindowText before current caret */
@@ -2195,6 +2197,7 @@ export class AndroidVoidInputEngine {
     const centerOpt = grouped.options[grouped.centerIndex];
     const centerText = centerOpt?.text || seg.text;
 
+    const origBefore = clampedRelCaret - windowStart;
     this.reselect = {
       centerText,
       options: grouped.options,
@@ -2213,8 +2216,9 @@ export class AndroidVoidInputEngine {
         prefixBeforeWindow,
         suffixAfterWindow,
         origWindowText,
+        origBefore,
         curWindowText: origWindowText,
-        curBefore: clampedRelCaret - windowStart,
+        curBefore: origBefore,
         curAfter: windowEnd - clampedRelCaret,
         historyRef,
       },
@@ -2332,6 +2336,84 @@ export class AndroidVoidInputEngine {
   }
 
   /**
+   * Compute the desired UTF-16 caret offset inside `nextWindowText` so the cursor stays
+   * pinned immediately to the LEFT of the edited character (matching Look-Right-First
+   * Honeycomb UX instead of jumping forward to the end of the 3-char dynamic window!).
+   */
+  private computeCommittedTargetCaretInWindow(
+    target: CommittedReselectTarget,
+    opt: ReselectOption,
+    rendered: ReturnType<typeof renderSegmentsWithSpans>,
+    nextWindowText: string
+  ): number {
+    const updatedSpan = rendered.spans[opt.startSegIndex];
+    if (!updatedSpan) {
+      return Math.max(0, Math.min(target.origBefore, nextWindowText.length));
+    }
+    const relSegStart = updatedSpan.start - target.prefixBeforeWindow.length;
+    const hlStart = opt.highlightRangeInReplacement?.start ?? 0;
+    return Math.max(0, Math.min(relSegStart + hlStart, nextWindowText.length));
+  }
+
+  /**
+   * Build a minimal caret-preserving diff edit between `(oldWindow, oldCaret)` and
+   * `(newWindow, newCaret)`, emitting `insertText` before the caret and `insertAfterText`
+   * after the caret so unchanged surrounding characters are untouched and cursor never jumps!
+   */
+  private buildCommittedWindowDiffEdit(
+    oldWindow: string,
+    oldCaret: number,
+    newWindow: string,
+    newCaret: number
+  ): AndroidCommittedEdit | undefined {
+    const safeOldCaret = Math.max(0, Math.min(oldCaret, oldWindow.length));
+    const safeNewCaret = Math.max(0, Math.min(newCaret, newWindow.length));
+    if (oldWindow === newWindow && safeOldCaret === safeNewCaret) {
+      return undefined;
+    }
+
+    const oldLeft = oldWindow.slice(0, safeOldCaret);
+    const oldRight = oldWindow.slice(safeOldCaret);
+    const newLeft = newWindow.slice(0, safeNewCaret);
+    const newRight = newWindow.slice(safeNewCaret);
+
+    let sharedLeft = 0;
+    const minLeft = Math.min(oldLeft.length, newLeft.length);
+    while (sharedLeft < minLeft && oldLeft[sharedLeft] === newLeft[sharedLeft]) {
+      sharedLeft++;
+    }
+    const deleteBefore = oldLeft.length - sharedLeft;
+    const insertText = newLeft.slice(sharedLeft);
+
+    let sharedRight = 0;
+    const minRight = Math.min(oldRight.length, newRight.length);
+    while (
+      sharedRight < minRight &&
+      oldRight[oldRight.length - 1 - sharedRight] === newRight[newRight.length - 1 - sharedRight]
+    ) {
+      sharedRight++;
+    }
+    const deleteAfter = oldRight.length - sharedRight;
+    const insertAfterText = newRight.slice(0, newRight.length - sharedRight);
+
+    if (
+      deleteBefore === 0 &&
+      deleteAfter === 0 &&
+      insertText.length === 0 &&
+      insertAfterText.length === 0
+    ) {
+      return undefined;
+    }
+
+    return {
+      deleteBefore,
+      deleteAfter,
+      insertText,
+      ...(insertAfterText.length > 0 ? { insertAfterText } : {}),
+    };
+  }
+
+  /**
    * Live-preview candidate `optionIndex` while the user drags their finger across
    * Honeycomb hex cells (updates composingText or emits targeted committedEdit live
    * without locking until release!).
@@ -2360,16 +2442,19 @@ export class AndroidVoidInputEngine {
 
     if (target) {
       const nextWindowText = this.extractCommittedWindowText(target, built.rendered.text);
-      let edit: AndroidCommittedEdit | undefined;
-      if (nextWindowText !== target.curWindowText) {
-        edit = {
-          deleteBefore: target.curBefore,
-          deleteAfter: target.curAfter,
-          insertText: nextWindowText,
-        };
+      const nextBefore = isInitial
+        ? Math.max(0, Math.min(target.origBefore, nextWindowText.length))
+        : this.computeCommittedTargetCaretInWindow(target, opt, built.rendered, nextWindowText);
+      const edit = this.buildCommittedWindowDiffEdit(
+        target.curWindowText,
+        target.curBefore,
+        nextWindowText,
+        nextBefore
+      );
+      if (edit) {
         target.curWindowText = nextWindowText;
-        target.curBefore = nextWindowText.length;
-        target.curAfter = 0;
+        target.curBefore = nextBefore;
+        target.curAfter = nextWindowText.length - nextBefore;
       }
       return this.buildSnapshot(true, undefined, edit);
     }
@@ -2402,14 +2487,12 @@ export class AndroidVoidInputEngine {
     }
     const target = this.reselect.committedTarget;
     if (target) {
-      let edit: AndroidCommittedEdit | undefined;
-      if (target.curWindowText !== target.origWindowText) {
-        edit = {
-          deleteBefore: target.curBefore,
-          deleteAfter: target.curAfter,
-          insertText: target.origWindowText,
-        };
-      }
+      const edit = this.buildCommittedWindowDiffEdit(
+        target.curWindowText,
+        target.curBefore,
+        target.origWindowText,
+        target.origBefore
+      );
       this.reselect = null;
       return this.buildSnapshot(true, undefined, edit);
     }
@@ -2480,14 +2563,18 @@ export class AndroidVoidInputEngine {
 
     if (target) {
       const nextWindowText = this.extractCommittedWindowText(target, rendered.text);
-      let edit: AndroidCommittedEdit | undefined;
-      if (nextWindowText !== target.curWindowText) {
-        edit = {
-          deleteBefore: target.curBefore,
-          deleteAfter: target.curAfter,
-          insertText: nextWindowText,
-        };
-      }
+      const nextBefore = this.computeCommittedTargetCaretInWindow(
+        target,
+        opt,
+        rendered,
+        nextWindowText
+      );
+      const edit = this.buildCommittedWindowDiffEdit(
+        target.curWindowText,
+        target.curBefore,
+        nextWindowText,
+        nextBefore
+      );
       let rescoreId: number | undefined;
       if (target.historyRef) {
         target.historyRef.segments = nextSegments;

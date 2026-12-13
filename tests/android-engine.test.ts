@@ -376,15 +376,16 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     const engine = new AndroidVoidInputEngine();
     engine.init(lexicon);
 
-    // Helper simulating Android InputConnection.deleteSurroundingText + commitText
+    // Helper simulating Android InputConnection.deleteSurroundingText + commitText(insertText, 1) + commitText(insertAfterText, 0)
     const applyEdit = (
       doc: { text: string; caret: number },
-      edit?: { deleteBefore: number; deleteAfter: number; insertText: string }
+      edit?: { deleteBefore: number; deleteAfter: number; insertText: string; insertAfterText?: string }
     ) => {
       if (!edit) return;
       const start = Math.max(0, doc.caret - edit.deleteBefore);
       const end = Math.min(doc.text.length, doc.caret + edit.deleteAfter);
-      doc.text = doc.text.slice(0, start) + edit.insertText + doc.text.slice(end);
+      const after = edit.insertAfterText ?? '';
+      doc.text = doc.text.slice(0, start) + edit.insertText + after + doc.text.slice(end);
       doc.caret = start + edit.insertText.length;
     };
 
@@ -410,7 +411,7 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     const openedLabels = opened.reselectOptions.map((o) => o.text);
     expect(new Set(openedLabels).size).toBe(openedLabels.length);
 
-    // Live-preview an alternate candidate, then cancel -> host text restored verbatim!
+    // Live-preview an alternate candidate, then cancel -> host text AND caret restored verbatim!
     const alt = opened.reselectOptions.find((o) => !o.isCurrent && o.text !== '们')!;
     expect(alt).toBeDefined();
     const previewed = engine.previewCandidate(alt.index);
@@ -419,12 +420,15 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     applyEdit(doc, previewed.committedEdit);
     expect(doc.text).not.toBe('我们用 React。');
     expect(doc.text.endsWith('用 React。')).toBe(true);
+    // Cursor MUST stay pinned at index 1 (left of edited char), NEVER jumping +2/+3 chars forward!
+    expect(doc.caret).toBe(1);
 
     const canceled = engine.cancelPreview();
     expect(canceled.reselectActive).toBe(false);
     expect(canceled.committedEdit).toBeDefined();
     applyEdit(doc, canceled.committedEdit);
     expect(doc.text).toBe('我们用 React。');
+    expect(doc.caret).toBe(1);
 
     // Re-open on committed "React" (index 4 = left edge of "React", right before "React。"), preview + confirm
     doc.caret = 4;
@@ -446,6 +450,8 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(confirmed.userLexiconDirty).toBe(true);
     expect(doc.text).toContain(chosenTarget.replacementText);
     expect(doc.text.endsWith('。')).toBe(true);
+    // Caret stays pinned at the exact left edge of the replaced span (never jumping forward to the end!)
+    expect(doc.caret).toBe(doc.text.indexOf(chosenTarget.replacementText));
   });
 
   it('supports stateless tap-to-reselect on arbitrary pre-existing text and ignores whitespace/punctuation positions', () => {
@@ -797,7 +803,8 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     const applied = engine.selectCandidate(openedCommitted.wholeSpanEnIndex!);
     expect(applied.reselectActive).toBe(false);
     expect(applied.committedEdit).toBeDefined();
-    expect(applied.committedEdit!.insertText).toContain('dajxhc');
+    const combinedInserted = `${applied.committedEdit!.insertText}${applied.committedEdit!.insertAfterText ?? ''}`;
+    expect(combinedInserted).toContain('dajxhc');
   });
 
   it('splits polyphonic char readings (的: de vs di) into distinct Honeycomb sectors and broadens OpenJev to all unlocked Chinese homophones', () => {
@@ -841,7 +848,6 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(committedText).toMatch(/^[\u4e00-\u9fff]{3}。$/);
     expect(committed.committedRescoreId).toBeDefined();
     const firstChar = committedText[0];
-    const restAfterFirst = committedText.slice(1);
 
     // Now cursor moves right before the first char (index 0) and user edits it via Honeycomb!
     const opened = engine.openReselectForCommittedText('', committedText);
@@ -853,6 +859,11 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     const selected = engine.selectCandidate(altOpt!.index);
     expect(selected.reselectActive).toBe(false);
     expect(selected.committedEdit).toBeDefined();
+    // MUST NOT jump cursor +3 chars forward! Caret stays pinned at offset 0 (left of edited char)!
+    expect(selected.committedEdit!.insertText).toBe('');
+    expect(selected.committedEdit!.insertAfterText).toBe(pickedChar);
+    expect(selected.committedEdit!.deleteBefore).toBe(0);
+    expect(selected.committedEdit!.deleteAfter).toBe(1);
     // MUST immediately schedule a follow-up OpenJev rescore on this committed clause!
     expect(selected.committedRescoreId).toBe(committed.committedRescoreId);
 
@@ -889,10 +900,12 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
       },
     };
 
-    // After selectCandidate applied `edit`, simulate the exact host editor state before/after caret!
+    // After selectCandidate applied `edit` (with insertAfterText!), simulate exact host editor state before/after caret!
     const editApplied = selected.committedEdit!;
     const editorBefore = editApplied.insertText;
-    const editorAfter = committedText.slice(editApplied.deleteAfter);
+    const editorAfter = (editApplied.insertAfterText ?? '') + committedText.slice(editApplied.deleteAfter);
+    expect(editorBefore).toBe('');
+    expect(editorAfter.startsWith(pickedChar)).toBe(true);
     const patched = engine.applyOpenJevResponseForCommitted(
       selected.committedRescoreId!,
       mockOpenJevResp,

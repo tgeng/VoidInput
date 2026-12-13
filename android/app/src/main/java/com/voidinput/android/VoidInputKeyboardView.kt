@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -126,7 +127,7 @@ interface KeyboardCallbacks {
     fun onFloatingBoundsChanged(rects: List<AndroidRect>)
     fun onFloatingLayoutChanged(isSplit: Boolean, layout: FloatingKeyboardLayout, commitToPrefs: Boolean)
     fun onFloatingManipulationChanged(active: Boolean)
-    fun onTrackpadReleased()
+    fun onTrackpadStateChanged(active: Boolean, releaseRootX: Float? = null, releaseRootY: Float? = null)
     fun onOpenHoneycombFromCatcher(anchorX: Float? = null, anchorY: Float? = null)
 }
 
@@ -286,12 +287,23 @@ fun VoidInputImeRootView(
     }
 
     var steerPointerPos by remember { mutableStateOf<Offset?>(null) }
-    var trackpadActive by remember { mutableStateOf(false) }
-    var trackpadPointerPos by remember { mutableStateOf<Offset?>(null) }
+    var trackpadActiveLocal by remember { mutableStateOf(false) }
+    var trackpadThumbPos by remember { mutableStateOf<Offset?>(null) }
+    val isTrackpadActive = trackpadActiveLocal || state.trackpadActive
 
     val onTrackpadPointerChanged: (Boolean, Offset?) -> Unit = { active, pos ->
-        trackpadActive = active
-        trackpadPointerPos = if (active) pos else null
+        val wasActive = trackpadActiveLocal
+        trackpadActiveLocal = active
+        trackpadThumbPos = if (active) pos else null
+        if (active && !wasActive) {
+            callbacks.onTrackpadStateChanged(active = true, releaseRootX = null, releaseRootY = null)
+        } else if (!active && wasActive) {
+            callbacks.onTrackpadStateChanged(
+                active = false,
+                releaseRootX = pos?.x,
+                releaseRootY = pos?.y,
+            )
+        }
     }
 
     val renderHoneycombOverlay: @Composable (Modifier) -> Unit = { overlayModifier ->
@@ -356,7 +368,7 @@ fun VoidInputImeRootView(
                     topSafePx = topSafePx,
                     bottomSafePx = bottomSafePx,
                     honeycombCells = honeycombCells,
-                    trackpadActive = trackpadActive,
+                    trackpadActive = isTrackpadActive,
                     onTrackpadPointerChanged = onTrackpadPointerChanged,
                     onSteerPointerChanged = { steerPointerPos = it },
                     callbacks = callbacks,
@@ -421,7 +433,7 @@ fun VoidInputImeRootView(
                             honeycombCells = honeycombCells,
                             rootWidthPx = rootWidthPx,
                             rootHeightPx = rootHeightPx,
-                            trackpadActive = trackpadActive,
+                            trackpadActive = isTrackpadActive,
                             onTrackpadPointerChanged = onTrackpadPointerChanged,
                             onSteerPointerChanged = { steerPointerPos = it },
                         )
@@ -692,7 +704,7 @@ fun VoidInputImeRootView(
                         honeycombCells = honeycombCells,
                         rootWidthPx = rootWidthPx,
                         rootHeightPx = rootHeightPx,
-                        trackpadActive = trackpadActive,
+                        trackpadActive = isTrackpadActive,
                         onTrackpadPointerChanged = onTrackpadPointerChanged,
                         onSteerPointerChanged = { steerPointerPos = it },
                     )
@@ -713,7 +725,7 @@ fun VoidInputImeRootView(
             }
 
             // Compact 48x40dp Double-Tap & Post-Trackpad Cursor Catcher:
-            // Armed briefly (500ms after Tap 1 on text, or 680ms after Spacebar trackpad release)
+            // Armed briefly (500ms after Tap 1 on text, or 620ms after Spacebar trackpad release)
             // directly over the cursor so Tap 2 opens Honeycomb IMMEDIATELY on ACTION_DOWN and tracks
             // that same continuous finger for live hold-and-drag release-to-select!
             var catcherGestureActive by remember { mutableStateOf(false) }
@@ -815,14 +827,50 @@ fun VoidInputImeRootView(
                 )
             }
 
-            // Luminous Mouse-Pointer Dot (鼠标点) rendered smoothly under finger during Spacebar
-            // cursor trackpad steering, matching the Honeycomb virtual pointer visual language!
-            val tpPos = trackpadPointerPos
-            if (trackpadActive && tpPos != null) {
+            // Localized Post-Trackpad Proximity Catcher (72dp × 72dp circle = 36dp radius):
+            // ONLY intercepts re-taps RIGHT WHERE the thumb lifted from the Spacebar trackpad!
+            // Tapping Backspace, Enter, or any letter key outside this 36dp circle passes 100%
+            // straight through for zero accidental Honeycomb popups when editing or deleting!
+            LocalizedPostTrackpadCatcher(
+                armed = state.postTrackpadArmed && !state.reselectActive,
+                centerRootX = state.trackpadCatcherX,
+                centerRootY = state.trackpadCatcherY,
+                honeycombCells = honeycombCells,
+                rootWidthPx = rootWidthPx,
+                rootHeightPx = rootHeightPx,
+                palette = palette,
+                hapticEnabled = hapticEnabled,
+                onSteerPointerChanged = { steerPointerPos = it },
+                callbacks = callbacks,
+            )
+
+            // Virtual Input-Area Mouse-Pointer Dot (鼠标点):
+            // Appears directly IN THE TEXT INPUT AREA tracking the live editing caret (NOT under
+            // the thumb on the keyboard!), giving true touchpad-to-mouse precision!
+            if (isTrackpadActive && rootWidthPx > 0f && rootHeightPx > 0f) {
+                val inputAreaMaxY = when {
+                    !isFloatingActive && keyboardHeightPx > 0f ->
+                        (rootHeightPx - keyboardHeightPx - with(density) { 8.dp.toPx() })
+                            .coerceAtLeast(with(density) { 28.dp.toPx() })
+                    isFloatingActive && floatingCardTopPx > with(density) { 48.dp.toPx() } ->
+                        floatingCardTopPx - with(density) { 8.dp.toPx() }
+                    else -> rootHeightPx - with(density) { 28.dp.toPx() }
+                }
+                val pointerX = (state.trackpadCursorX ?: (rootWidthPx * 0.5f))
+                    .coerceIn(with(density) { 12.dp.toPx() }, (rootWidthPx - with(density) { 12.dp.toPx() }).coerceAtLeast(12f))
+                val pointerY = (state.trackpadCursorY ?: (inputAreaMaxY - with(density) { 24.dp.toPx() }))
+                    .coerceIn(statusBarTopPx + with(density) { 12.dp.toPx() }, inputAreaMaxY)
+                val edgeZonePx = with(density) { 22.dp.toPx() }
+                val thumbPos = trackpadThumbPos
+                val thumbNearEdge = thumbPos != null && (
+                    thumbPos.x < edgeZonePx ||
+                        thumbPos.x > rootWidthPx - edgeZonePx ||
+                        thumbPos.y < edgeZonePx ||
+                        thumbPos.y > rootHeightPx - edgeZonePx
+                    )
                 TrackpadPointerOverlay(
-                    pointerPos = tpPos,
-                    rootWidthPx = rootWidthPx,
-                    rootHeightPx = rootHeightPx,
+                    caretPos = Offset(pointerX, pointerY),
+                    nearEdge = thumbNearEdge,
                     accentColor = palette.accentBg,
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -1236,12 +1284,9 @@ fun VoidInputKeyboardView(
                     height = keyHeight,
                     palette = palette,
                     modifier = Modifier.weight(if (isSplit) 4.8f else 4.2f),
-                    postTrackpadArmed = state.postTrackpadArmed,
-                    honeycombCells = honeycombCells,
                     rootWidthPx = rootWidthPx,
                     rootHeightPx = rootHeightPx,
                     onTrackpadPointerChanged = onTrackpadPointerChanged,
-                    onSteerPointerChanged = onSteerPointerChanged,
                     onTap = {
                         tapHaptic()
                         callbacks.onSpace()
@@ -1256,26 +1301,6 @@ fun VoidInputKeyboardView(
                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                         }
                         callbacks.onMoveCursor2D(dx, dy)
-                    },
-                    onTrackpadReleased = {
-                        callbacks.onTrackpadReleased()
-                    },
-                    onOpenHoneycombFromTrackpad = {
-                        tapHaptic()
-                        callbacks.onOpenHoneycombFromCatcher(null, null)
-                    },
-                    onHoverHoneycombCandidate = { idx ->
-                        if (hapticEnabled) {
-                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        }
-                        callbacks.onPreviewCandidate(idx)
-                    },
-                    onSelectHoneycombCandidate = { idx ->
-                        tapHaptic()
-                        callbacks.onSelectCandidate(idx)
-                    },
-                    onCancelHoneycomb = {
-                        callbacks.onCancelPreview()
                     },
                 )
 
@@ -1416,17 +1441,9 @@ fun VoidInputKeyboardView(
             }
         }
 
-        KeyboardTrackpadVisualAndCatcherOverlay(
+        KeyboardTrackpadVeilOverlay(
             trackpadActive = trackpadActive,
-            postTrackpadArmed = state.postTrackpadArmed,
-            reselectActive = state.reselectActive,
-            honeycombCells = honeycombCells,
-            rootWidthPx = rootWidthPx,
-            rootHeightPx = rootHeightPx,
             palette = palette,
-            hapticEnabled = hapticEnabled,
-            onSteerPointerChanged = onSteerPointerChanged,
-            callbacks = callbacks,
             modifier = Modifier.matchParentSize(),
         )
         }
@@ -1658,74 +1675,125 @@ private fun RepeatingBackspaceKey(
 }
 
 /**
- * Non-intercepting glowing Mouse-Pointer Dot (鼠标点) rendered across the IME overlay during
- * Spacebar cursor trackpad steering — matches the Honeycomb virtual pointer visual feel and
- * displays a crisp outer halo pulse when auto-gliding against any screen edge!
+ * Virtual Input-Area Mouse-Pointer Dot (鼠标点):
+ * Rendered directly IN THE TEXT INPUT AREA anchored to the live editing caret (NOT under the
+ * user's thumb on the keyboard!). Draws a crisp translucent targeting ring around the caret plus
+ * a luminous mouse-pointer dot cleanly beneath the caret foot so the character being targeted
+ * remains 100% readable while giving true touchpad-to-mouse precision!
  */
 @Composable
 private fun TrackpadPointerOverlay(
-    pointerPos: Offset,
-    rootWidthPx: Float,
-    rootHeightPx: Float,
+    caretPos: Offset,
+    nearEdge: Boolean,
     accentColor: Color,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
-    val edgeZonePx = with(density) { 22.dp.toPx() }
-    val haloRadiusPx = with(density) { 20.dp.toPx() }
-    val ringRadiusPx = with(density) { 12.dp.toPx() }
-    val dotRadiusPx = with(density) { 6.5.dp.toPx() }
-    val strokePx = with(density) { 2.dp.toPx() }
+    val caretRingRadiusPx = with(density) { 10.dp.toPx() }
+    val stemOffsetPx = with(density) { 15.dp.toPx() }
+    val haloRadiusPx = with(density) { 16.dp.toPx() }
+    val dotRadiusPx = with(density) { 5.5.dp.toPx() }
+    val strokePx = with(density) { 1.8.dp.toPx() }
 
     Canvas(modifier = modifier) {
-        val cx = pointerPos.x.coerceIn(dotRadiusPx, (size.width - dotRadiusPx).coerceAtLeast(dotRadiusPx))
-        val cy = pointerPos.y.coerceIn(dotRadiusPx, (size.height - dotRadiusPx).coerceAtLeast(dotRadiusPx))
-        val center = Offset(cx, cy)
+        val cx = caretPos.x.coerceIn(caretRingRadiusPx, (size.width - caretRingRadiusPx).coerceAtLeast(caretRingRadiusPx))
+        val cy = caretPos.y.coerceIn(caretRingRadiusPx, (size.height - caretRingRadiusPx).coerceAtLeast(caretRingRadiusPx))
+        val caretCenter = Offset(cx, cy)
 
-        val nearEdge = (rootWidthPx > 0f && (pointerPos.x < edgeZonePx || pointerPos.x > rootWidthPx - edgeZonePx)) ||
-            (rootHeightPx > 0f && (pointerPos.y < edgeZonePx || pointerPos.y > rootHeightPx - edgeZonePx))
+        // Place luminous mouse-pointer dot cleanly below caret (or above if caret is right at top/bottom edge)
+        val dotY = if (cy + stemOffsetPx + dotRadiusPx < size.height) {
+            cy + stemOffsetPx
+        } else {
+            (cy - stemOffsetPx).coerceAtLeast(dotRadiusPx)
+        }
+        val dotCenter = Offset(cx, dotY)
 
-        // Soft outer luminous halo (stronger when edge auto-glide is engaged)
+        // Ultra-light translucent targeting ring around the exact text caret (keeps text 100% crisp!)
         drawCircle(
-            color = accentColor.copy(alpha = if (nearEdge) 0.34f else 0.22f),
-            radius = if (nearEdge) haloRadiusPx * 1.2f else haloRadiusPx,
-            center = center,
+            color = accentColor.copy(alpha = if (nearEdge) 0.16f else 0.08f),
+            radius = caretRingRadiusPx,
+            center = caretCenter,
         )
-        // Crisp ring indicator
         drawCircle(
-            color = accentColor.copy(alpha = if (nearEdge) 0.85f else 0.55f),
-            radius = ringRadiusPx,
-            center = center,
+            color = accentColor.copy(alpha = if (nearEdge) 0.85f else 0.58f),
+            radius = caretRingRadiusPx,
+            center = caretCenter,
             style = Stroke(width = strokePx),
         )
-        // White-bordered core mouse-pointer dot
+        // Precision connector stem from caret ring to luminous pointer dot
+        drawLine(
+            color = accentColor.copy(alpha = 0.72f),
+            start = Offset(cx, if (dotY > cy) cy + caretRingRadiusPx else cy - caretRingRadiusPx),
+            end = dotCenter,
+            strokeWidth = strokePx,
+        )
+        // Soft outer luminous halo (pulses slightly when thumb is auto-gliding against a screen edge)
+        drawCircle(
+            color = accentColor.copy(alpha = if (nearEdge) 0.34f else 0.22f),
+            radius = if (nearEdge) haloRadiusPx * 1.18f else haloRadiusPx,
+            center = dotCenter,
+        )
+        // White-bordered glowing mouse-pointer dot
         drawCircle(
             color = Color.White,
             radius = dotRadiusPx + strokePx * 0.65f,
-            center = center,
+            center = dotCenter,
         )
         drawCircle(
             color = accentColor,
             radius = dotRadiusPx,
-            center = center,
+            center = dotCenter,
         )
     }
 }
 
 /**
- * Keyboard-Wide Trackpad Veil & Post-Trackpad Quick Honeycomb Catcher:
- * - While Spacebar cursor trackpad is active: gently dims keys with a floating trackpad hint pill
- *   so the keyboard visibly becomes a smooth touchpad (non-intercepting).
- * - During the 680ms post-trackpad armed window: touching down ANYWHERE on the keyboard (even if
- *   your thumb slid far off the Spacebar onto letter keys!) immediately opens Honeycomb and lets
- *   you hold-and-drag with the exact same accelerating HoneycombJoystickMapper + screen-edge
- *   auto-glide + glowing Honeycomb pointer dot, or quick-tap to keep Honeycomb open!
+ * Non-intercepting frosted touchpad veil over the keyboard ONLY while Spacebar cursor trackpad
+ * mode is actively held. Zero touch interception once the thumb lifts!
  */
 @Composable
-private fun KeyboardTrackpadVisualAndCatcherOverlay(
+private fun KeyboardTrackpadVeilOverlay(
     trackpadActive: Boolean,
-    postTrackpadArmed: Boolean,
-    reselectActive: Boolean,
+    palette: KeyboardPalette,
+    modifier: Modifier = Modifier,
+) {
+    if (!trackpadActive) return
+    Box(
+        modifier = modifier
+            .background(palette.bg.copy(alpha = 0.52f))
+            .border(1.dp, palette.accentBg.copy(alpha = 0.35f), RoundedCornerShape(10.dp)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(14.dp))
+                .background(palette.barBg.copy(alpha = 0.90f))
+                .border(1.dp, palette.accentBg.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                .padding(horizontal = 12.dp, vertical = 5.dp),
+        ) {
+            Text(
+                text = "⊹ 触控板 · 操控上方光标，松手落位",
+                color = palette.accentBg,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+    }
+}
+
+/**
+ * Tight Localized Post-Trackpad Proximity Catcher (72dp × 72dp circle = 36dp radius):
+ * Mounted strictly centered at the thumb's exact trackpad release point for 620ms!
+ * - Re-tapping RIGHT WHERE the thumb lifted (< 36dp) opens Honeycomb immediately and enters
+ *   accelerating virtual joystick steering (`HoneycombJoystickMapper` + 16ms edge auto-glide).
+ * - Tapping Backspace, Enter, Space, or ANY letter key outside this 36dp circle passes 100%
+ *   untouched to the keyboard for zero accidental Honeycomb popups when editing or deleting!
+ */
+@Composable
+private fun LocalizedPostTrackpadCatcher(
+    armed: Boolean,
+    centerRootX: Float?,
+    centerRootY: Float?,
     honeycombCells: List<HoneycombCell>,
     rootWidthPx: Float,
     rootHeightPx: Float,
@@ -1733,11 +1801,12 @@ private fun KeyboardTrackpadVisualAndCatcherOverlay(
     hapticEnabled: Boolean,
     onSteerPointerChanged: (Offset?) -> Unit,
     callbacks: KeyboardCallbacks,
-    modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val view = LocalView.current
+    val radiusDp = 36.dp
+    val radiusPx = with(density) { radiusDp.toPx() }
     val steerDragPx = with(density) { 12.dp.toPx() }
     val edgeZonePx = with(density) { 22.dp.toPx() }
     val maxEdgeStepPx = with(density) { 4.2.dp.toPx() }
@@ -1749,57 +1818,55 @@ private fun KeyboardTrackpadVisualAndCatcherOverlay(
     val latestCallbacks by rememberUpdatedState(callbacks)
     val latestHaptic by rememberUpdatedState(hapticEnabled)
 
-    var catcherBoundsRoot by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
     var steeringActive by remember { mutableStateOf(false) }
+    var lockedOriginX by remember { mutableFloatStateOf(0f) }
+    var lockedOriginY by remember { mutableFloatStateOf(0f) }
 
-    if (trackpadActive && !steeringActive) {
-        // Non-intercepting frosted trackpad veil over dimmed keys
-        Box(
-            modifier = modifier
-                .background(palette.bg.copy(alpha = 0.52f))
-                .border(1.dp, palette.accentBg.copy(alpha = 0.35f), RoundedCornerShape(10.dp)),
-            contentAlignment = Alignment.Center,
-        ) {
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(palette.barBg.copy(alpha = 0.90f))
-                    .border(1.dp, palette.accentBg.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
-                    .padding(horizontal = 12.dp, vertical = 5.dp),
-            ) {
-                Text(
-                    text = "⊹ 触控板 · 滑移光标，松手落位",
-                    color = palette.accentBg,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-        }
-        return
+    val show = steeringActive || (armed && centerRootX != null && centerRootY != null && rootWidthPx > 0f && rootHeightPx > 0f)
+    if (!show) return
+
+    val originX = if (steeringActive) {
+        lockedOriginX
+    } else {
+        ((centerRootX ?: 0f) - radiusPx).coerceIn(0f, (rootWidthPx - radiusPx * 2f).coerceAtLeast(0f))
     }
-
-    val showCatcher = steeringActive || (postTrackpadArmed && !reselectActive)
-    if (!showCatcher) return
+    val originY = if (steeringActive) {
+        lockedOriginY
+    } else {
+        ((centerRootY ?: 0f) - radiusPx).coerceIn(0f, (rootHeightPx - radiusPx * 2f).coerceAtLeast(0f))
+    }
+    val latestOriginX by rememberUpdatedState(originX)
+    val latestOriginY by rememberUpdatedState(originY)
 
     Box(
-        modifier = modifier
-            .onGloballyPositioned { coords ->
-                catcherBoundsRoot = coords.boundsInRoot()
-            }
+        modifier = Modifier
+            .offset { IntOffset(originX.roundToInt(), originY.roundToInt()) }
+            .width(radiusDp * 2)
+            .height(radiusDp * 2)
+            .clip(CircleShape)
             .background(
-                if (steeringActive) Color.Transparent else palette.accentBg.copy(alpha = 0.06f)
+                if (steeringActive) Color.Transparent else palette.accentBg.copy(alpha = 0.14f)
             )
             .border(
-                width = if (steeringActive) 0.dp else 1.dp,
-                color = if (steeringActive) Color.Transparent else palette.accentBg.copy(alpha = 0.30f),
-                shape = RoundedCornerShape(10.dp),
+                width = if (steeringActive) 0.dp else 1.5.dp,
+                color = if (steeringActive) Color.Transparent else palette.accentBg.copy(alpha = 0.55f),
+                shape = CircleShape,
             )
-            .pointerInput(Unit) {
+            .pointerInput(radiusPx) {
                 awaitEachGesture {
                     val down = awaitPointerEvent().changes.firstOrNull { it.changedToDownIgnoreConsumed() }
                         ?: return@awaitEachGesture
+                    // Strict circular proximity check around thumb lift point
+                    val distFromCenter = (down.position - Offset(radiusPx, radiusPx)).getDistance()
+                    if (distFromCenter > radiusPx) {
+                        return@awaitEachGesture
+                    }
                     down.consume()
 
+                    val curOrigX = latestOriginX
+                    val curOrigY = latestOriginY
+                    lockedOriginX = curOrigX
+                    lockedOriginY = curOrigY
                     steeringActive = true
                     if (latestHaptic) {
                         view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
@@ -1807,8 +1874,8 @@ private fun KeyboardTrackpadVisualAndCatcherOverlay(
                     latestCallbacks.onOpenHoneycombFromCatcher(null, null)
 
                     val downAtMs = SystemClock.uptimeMillis()
-                    val downRootX = catcherBoundsRoot.left + down.position.x
-                    val downRootY = catcherBoundsRoot.top + down.position.y
+                    val downRootX = curOrigX + down.position.x
+                    val downRootY = curOrigY + down.position.y
                     var lastLocalPos = down.position
                     var curFingerRootX = downRootX
                     var curFingerRootY = downRootY
@@ -1887,8 +1954,8 @@ private fun KeyboardTrackpadVisualAndCatcherOverlay(
                             val stepX = pos.x - lastLocalPos.x
                             val stepY = pos.y - lastLocalPos.y
                             lastLocalPos = pos
-                            curFingerRootX = catcherBoundsRoot.left + pos.x
-                            curFingerRootY = catcherBoundsRoot.top + pos.y
+                            curFingerRootX = curOrigX + pos.x
+                            curFingerRootY = curOrigY + pos.y
 
                             val deltaFromDown = pos - down.position
                             if (!dragged && (deltaFromDown.getDistance() >= steerDragPx || SystemClock.uptimeMillis() - downAtMs >= 240L)) {
@@ -1946,35 +2013,26 @@ private fun KeyboardTrackpadVisualAndCatcherOverlay(
                     }
                 }
             },
-        contentAlignment = Alignment.TopCenter,
+        contentAlignment = Alignment.Center,
     ) {
         if (!steeringActive) {
-            Box(
-                modifier = Modifier
-                    .padding(top = 6.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(palette.barBg.copy(alpha = 0.88f))
-                    .border(1.dp, palette.accentBg.copy(alpha = 0.42f), RoundedCornerShape(12.dp))
-                    .padding(horizontal = 10.dp, vertical = 3.dp),
-            ) {
-                Text(
-                    text = "⬡ 轻点键盘任意处 · 展开蜂巢",
-                    color = palette.accentBg,
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
+            Text(
+                text = "⬡",
+                color = palette.accentBg,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+            )
         }
     }
 }
 
 /**
- * iPhone-style 2D Trackpad Spacebar + Post-Trackpad Quick Honeycomb Launcher:
+ * iPhone-style 2D Trackpad Spacebar:
  * - Quick tap -> inserts Space immediately.
- * - Press & hold (~200ms) or drag -> haptic tick & enters 2D Trackpad mode with luminous mouse-pointer
- *   dot (鼠标点), velocity acceleration, and screen-edge auto-glide in all 4 directions!
- * - Releasing after Trackpad arms a 680ms keyboard-wide quick-Honeycomb window so tapping ANYWHERE
- *   on the keyboard immediately opens Honeycomb & enters virtual joystick steering!
+ * - Press & hold (~200ms) or drag -> haptic tick & enters 2D Trackpad mode with a virtual
+ *   input-area mouse-pointer dot, velocity acceleration, and screen-edge auto-glide!
+ * - Releasing passes the exact thumb lift position so ONLY a localized 36dp circle right where
+ *   the thumb lifted arms quick Honeycomb re-tap (leaving Backspace & distant keys 100% unblocked!).
  */
 @Composable
 private fun SpaceCursorSliderKey(
@@ -1982,48 +2040,29 @@ private fun SpaceCursorSliderKey(
     height: Dp,
     palette: KeyboardPalette,
     modifier: Modifier = Modifier,
-    postTrackpadArmed: Boolean = false,
-    honeycombCells: List<HoneycombCell> = emptyList(),
     rootWidthPx: Float = 0f,
     rootHeightPx: Float = 0f,
     onTrackpadPointerChanged: (Boolean, Offset?) -> Unit = { _, _ -> },
-    onSteerPointerChanged: (Offset?) -> Unit = {},
     onTap: () -> Unit,
     onTrackpadActivateHaptic: () -> Unit,
     onCursorMove2D: (dx: Int, dy: Int) -> Unit,
-    onTrackpadReleased: () -> Unit = {},
-    onOpenHoneycombFromTrackpad: () -> Unit = {},
-    onHoverHoneycombCandidate: (Int?) -> Unit = {},
-    onSelectHoneycombCandidate: (Int) -> Unit = {},
-    onCancelHoneycomb: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val stepXPx = with(density) { 14.dp.toPx() }
     val stepYPx = with(density) { 24.dp.toPx() }
     val dragActivatePx = with(density) { 10.dp.toPx() }
-    val steerDragPx = with(density) { 12.dp.toPx() }
     val edgeZonePx = with(density) { 22.dp.toPx() }
-    val maxEdgeStepPx = with(density) { 4.2.dp.toPx() } // ~260dp/s at 60Hz
 
     val latestOnTap by rememberUpdatedState(onTap)
     val latestOnActivateHaptic by rememberUpdatedState(onTrackpadActivateHaptic)
     val latestOnMove2D by rememberUpdatedState(onCursorMove2D)
-    val latestPostTrackpadArmed by rememberUpdatedState(postTrackpadArmed)
-    val latestHoneycombCells by rememberUpdatedState(honeycombCells)
     val latestRootW by rememberUpdatedState(rootWidthPx)
     val latestRootH by rememberUpdatedState(rootHeightPx)
     val latestOnTrackpadPointer by rememberUpdatedState(onTrackpadPointerChanged)
-    val latestOnSteerPointer by rememberUpdatedState(onSteerPointerChanged)
-    val latestOnTrackpadReleased by rememberUpdatedState(onTrackpadReleased)
-    val latestOnOpenHoneycomb by rememberUpdatedState(onOpenHoneycombFromTrackpad)
-    val latestOnHoverHoneycomb by rememberUpdatedState(onHoverHoneycombCandidate)
-    val latestOnSelectHoneycomb by rememberUpdatedState(onSelectHoneycombCandidate)
-    val latestOnCancelHoneycomb by rememberUpdatedState(onCancelHoneycomb)
 
     var spaceBoundsRoot by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
     var trackpadActive by remember { mutableStateOf(false) }
-    var steeringHoneycomb by remember { mutableStateOf(false) }
 
     Box(
         modifier = modifier
@@ -2033,11 +2072,7 @@ private fun SpaceCursorSliderKey(
             }
             .clip(RoundedCornerShape(7.dp))
             .background(
-                when {
-                    trackpadActive || steeringHoneycomb -> palette.accentBg.copy(alpha = 0.22f)
-                    postTrackpadArmed -> palette.accentBg.copy(alpha = 0.12f)
-                    else -> palette.keyBg
-                }
+                if (trackpadActive) palette.accentBg.copy(alpha = 0.22f) else palette.keyBg
             )
             .pointerInput(stepXPx, stepYPx) {
                 awaitEachGesture {
@@ -2045,150 +2080,8 @@ private fun SpaceCursorSliderKey(
                         ?: return@awaitEachGesture
                     down.consume()
 
-                    // Quick re-tap right after releasing Spacebar Trackpad -> open Honeycomb & steer
-                    // with virtual accelerating trackpad + screen-edge auto-glide so EVERY tile
-                    // (even bottom-most tiles near the phone bezel!) is effortlessly reachable!
-                    if (latestPostTrackpadArmed) {
-                        steeringHoneycomb = true
-                        latestOnOpenHoneycomb()
-                        val downAtMs = SystemClock.uptimeMillis()
-                        val downRootX = spaceBoundsRoot.left + down.position.x
-                        val downRootY = spaceBoundsRoot.top + down.position.y
-                        var lastLocalPos = down.position
-                        var curFingerRootX = downRootX
-                        var curFingerRootY = downRootY
-                        var dragged = false
-                        var currentHover: Int? = null
-                        var joystickBounds: HoneycombJoystickBounds? = null
-                        var virtualX = 0f
-                        var virtualY = 0f
-
-                        fun ensureJoystickBounds(): HoneycombJoystickBounds? {
-                            val existing = joystickBounds
-                            if (existing != null) return existing
-                            val cells = latestHoneycombCells
-                            if (cells.isEmpty()) return null
-                            val b = HoneycombJoystickMapper.buildBounds(
-                                cells = cells,
-                                downRootX = downRootX,
-                                downRootY = downRootY,
-                                screenWidthPx = latestRootW,
-                                screenHeightPx = latestRootH,
-                                density = density.density,
-                            ) ?: return null
-                            joystickBounds = b
-                            virtualX = b.centerX
-                            virtualY = b.centerY
-                            return b
-                        }
-
-                        fun updateHoverAtVirtual() {
-                            val cells = latestHoneycombCells
-                            if (cells.isEmpty()) return
-                            latestOnSteerPointer(Offset(virtualX, virtualY))
-                            val hit = HoneycombLayoutEngine
-                                .hitTest(virtualX, virtualY, cells)
-                                ?.takeUnless { it.isCenter }
-                                ?.candidateIndex
-                            if (hit != currentHover) {
-                                currentHover = hit
-                                latestOnHoverHoneycomb(hit)
-                            }
-                        }
-
-                        val edgeGlideJob = scope.launch {
-                            while (true) {
-                                delay(16)
-                                if (!dragged) continue
-                                val b = ensureJoystickBounds() ?: continue
-                                val (vx, vy) = HoneycombJoystickMapper.computeEdgeGlideDelta(
-                                    fingerRootX = curFingerRootX,
-                                    fingerRootY = curFingerRootY,
-                                    screenWidthPx = latestRootW,
-                                    screenHeightPx = latestRootH,
-                                    edgeZonePx = edgeZonePx,
-                                    maxStepPerTickPx = maxEdgeStepPx,
-                                )
-                                if (vx != 0f || vy != 0f) {
-                                    val nx = (virtualX + vx).coerceIn(b.minX, b.maxX)
-                                    val ny = (virtualY + vy).coerceIn(b.minY, b.maxY)
-                                    if (nx != virtualX || ny != virtualY) {
-                                        virtualX = nx
-                                        virtualY = ny
-                                        updateHoverAtVirtual()
-                                    }
-                                }
-                            }
-                        }
-
-                        try {
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                val pos = change.position
-                                val stepX = pos.x - lastLocalPos.x
-                                val stepY = pos.y - lastLocalPos.y
-                                lastLocalPos = pos
-                                curFingerRootX = spaceBoundsRoot.left + pos.x
-                                curFingerRootY = spaceBoundsRoot.top + pos.y
-
-                                val deltaFromDown = pos - down.position
-                                if (!dragged && (deltaFromDown.getDistance() >= steerDragPx || SystemClock.uptimeMillis() - downAtMs >= 240L)) {
-                                    dragged = true
-                                    val b = ensureJoystickBounds()
-                                    if (b != null) {
-                                        // Apply accumulated initial displacement from down so first slide feels instant
-                                        val (nx, ny) = HoneycombJoystickMapper.stepAndClamp(
-                                            b.centerX,
-                                            b.centerY,
-                                            deltaFromDown.x,
-                                            deltaFromDown.y,
-                                            b,
-                                        )
-                                        virtualX = nx
-                                        virtualY = ny
-                                        updateHoverAtVirtual()
-                                    }
-                                } else if (dragged) {
-                                    val b = ensureJoystickBounds()
-                                    if (b != null) {
-                                        val (nx, ny) = HoneycombJoystickMapper.stepAndClamp(
-                                            virtualX,
-                                            virtualY,
-                                            stepX,
-                                            stepY,
-                                            b,
-                                        )
-                                        virtualX = nx
-                                        virtualY = ny
-                                        updateHoverAtVirtual()
-                                    }
-                                }
-
-                                if (!change.pressed) {
-                                    change.consume()
-                                    if (dragged || currentHover != null) {
-                                        val chosen = currentHover
-                                        if (chosen != null) {
-                                            latestOnSelectHoneycomb(chosen)
-                                        } else {
-                                            latestOnCancelHoneycomb()
-                                        }
-                                    }
-                                    // Quick tap without holding/dragging -> leave Honeycomb OPEN for tapping!
-                                    break
-                                }
-                                change.consume()
-                            }
-                        } finally {
-                            edgeGlideJob.cancel()
-                            latestOnSteerPointer(null)
-                            steeringHoneycomb = false
-                        }
-                        return@awaitEachGesture
-                    }
-
                     var inTrackpad = false
+                    var releasedCleanly = false
                     var lastPos = down.position
                     var curFingerRoot = Offset(
                         spaceBoundsRoot.left + down.position.x,
@@ -2243,17 +2136,23 @@ private fun SpaceCursorSliderKey(
                             if (change.changedToUpIgnoreConsumed()) {
                                 holdJob.cancel()
                                 change.consume()
+                                curFingerRoot = Offset(
+                                    spaceBoundsRoot.left + change.position.x,
+                                    spaceBoundsRoot.top + change.position.y,
+                                )
                                 if (!inTrackpad) {
                                     latestOnTap()
                                 } else {
-                                    latestOnTrackpadReleased()
+                                    releasedCleanly = true
+                                    latestOnTrackpadPointer(false, curFingerRoot)
                                 }
                                 break
                             }
                             if (!change.pressed) {
                                 holdJob.cancel()
                                 if (inTrackpad) {
-                                    latestOnTrackpadReleased()
+                                    releasedCleanly = true
+                                    latestOnTrackpadPointer(false, curFingerRoot)
                                 }
                                 break
                             }
@@ -2316,7 +2215,9 @@ private fun SpaceCursorSliderKey(
                     } finally {
                         holdJob.cancel()
                         trackpadEdgeGlideJob.cancel()
-                        latestOnTrackpadPointer(false, null)
+                        if (!releasedCleanly) {
+                            latestOnTrackpadPointer(false, null)
+                        }
                         trackpadActive = false
                     }
                 }
@@ -2324,14 +2225,10 @@ private fun SpaceCursorSliderKey(
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = when {
-                steeringHoneycomb -> "⬡ 拖动选字 · 松手确认"
-                trackpadActive -> "⊹ 触控板 · 上下左右滑移"
-                else -> label
-            },
-            color = if (trackpadActive || steeringHoneycomb || postTrackpadArmed) palette.accentBg else palette.hintText,
+            text = if (trackpadActive) "⊹ 触控板 · 操控上方光标" else label,
+            color = if (trackpadActive) palette.accentBg else palette.hintText,
             fontSize = 12.sp,
-            fontWeight = if (trackpadActive || steeringHoneycomb || postTrackpadArmed) FontWeight.SemiBold else FontWeight.Normal,
+            fontWeight = if (trackpadActive) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -3177,12 +3074,9 @@ private fun SplitHalfKeyboardContent(
                     height = keyHeight,
                     palette = palette,
                     modifier = Modifier.weight(2.75f),
-                    postTrackpadArmed = state.postTrackpadArmed,
-                    honeycombCells = honeycombCells,
                     rootWidthPx = rootWidthPx,
                     rootHeightPx = rootHeightPx,
                     onTrackpadPointerChanged = onTrackpadPointerChanged,
-                    onSteerPointerChanged = onSteerPointerChanged,
                     onTap = {
                         tapHaptic()
                         callbacks.onSpace()
@@ -3197,26 +3091,6 @@ private fun SplitHalfKeyboardContent(
                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                         }
                         callbacks.onMoveCursor2D(dx, dy)
-                    },
-                    onTrackpadReleased = {
-                        callbacks.onTrackpadReleased()
-                    },
-                    onOpenHoneycombFromTrackpad = {
-                        tapHaptic()
-                        callbacks.onOpenHoneycombFromCatcher(null, null)
-                    },
-                    onHoverHoneycombCandidate = { idx ->
-                        if (hapticEnabled) {
-                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        }
-                        callbacks.onPreviewCandidate(idx)
-                    },
-                    onSelectHoneycombCandidate = { idx ->
-                        tapHaptic()
-                        callbacks.onSelectCandidate(idx)
-                    },
-                    onCancelHoneycomb = {
-                        callbacks.onCancelPreview()
                     },
                 )
             } else {
@@ -3225,12 +3099,9 @@ private fun SplitHalfKeyboardContent(
                     height = keyHeight,
                     palette = palette,
                     modifier = Modifier.weight(2.35f),
-                    postTrackpadArmed = state.postTrackpadArmed,
-                    honeycombCells = honeycombCells,
                     rootWidthPx = rootWidthPx,
                     rootHeightPx = rootHeightPx,
                     onTrackpadPointerChanged = onTrackpadPointerChanged,
-                    onSteerPointerChanged = onSteerPointerChanged,
                     onTap = {
                         tapHaptic()
                         callbacks.onSpace()
@@ -3245,26 +3116,6 @@ private fun SplitHalfKeyboardContent(
                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                         }
                         callbacks.onMoveCursor2D(dx, dy)
-                    },
-                    onTrackpadReleased = {
-                        callbacks.onTrackpadReleased()
-                    },
-                    onOpenHoneycombFromTrackpad = {
-                        tapHaptic()
-                        callbacks.onOpenHoneycombFromCatcher(null, null)
-                    },
-                    onHoverHoneycombCandidate = { idx ->
-                        if (hapticEnabled) {
-                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        }
-                        callbacks.onPreviewCandidate(idx)
-                    },
-                    onSelectHoneycombCandidate = { idx ->
-                        tapHaptic()
-                        callbacks.onSelectCandidate(idx)
-                    },
-                    onCancelHoneycomb = {
-                        callbacks.onCancelPreview()
                     },
                 )
                 FuncKey(
@@ -3293,17 +3144,9 @@ private fun SplitHalfKeyboardContent(
         }
     }
 
-    KeyboardTrackpadVisualAndCatcherOverlay(
+    KeyboardTrackpadVeilOverlay(
         trackpadActive = trackpadActive,
-        postTrackpadArmed = state.postTrackpadArmed,
-        reselectActive = state.reselectActive,
-        honeycombCells = honeycombCells,
-        rootWidthPx = rootWidthPx,
-        rootHeightPx = rootHeightPx,
         palette = palette,
-        hapticEnabled = hapticEnabled,
-        onSteerPointerChanged = onSteerPointerChanged,
-        callbacks = callbacks,
         modifier = Modifier.matchParentSize(),
     )
     }

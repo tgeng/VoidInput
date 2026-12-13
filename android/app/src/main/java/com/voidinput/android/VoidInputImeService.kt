@@ -109,6 +109,14 @@ class VoidInputImeService :
     /** Live on-screen caret coordinates reported by host app via `CursorAnchorInfo` */
     private var cursorScreenX: Float? = null
     private var cursorScreenY: Float? = null
+    private var cursorLineHeightPx: Float = 0f
+
+    /** Active trackpad visual-line lock so horizontal sliding never wraps to adjacent lines */
+    private var trackpadLockedLineY: Float? = null
+    private var lastTrackpadMoveWasHorizontal: Boolean = false
+    private var lastHorizontalDir: Int = 0
+    private var softWrapBlockedDir: Int = 0
+    private var softWrapBounceRemaining: Int = 0
 
     /** Recent touch coordinates for online EMA spatial personalization */
     private val recentWordTaps = ArrayList<RecordedSpatialTap>(16)
@@ -240,6 +248,7 @@ class VoidInputImeService :
         val density = resources.displayMetrics.density
         val halfCatcherW = (24f * density).toInt()
         val halfCatcherH = (20f * density).toInt()
+        val trackpadCatcherRadiusPx = (36f * density).toInt()
 
         fun buildCursorCatcherRect(maxBottomPx: Int): Rect? {
             if (uiState.reselectActive) return null
@@ -249,6 +258,17 @@ class VoidInputImeService :
             val right = (cx + halfCatcherW).coerceIn(left, decorWidth)
             val top = (cy - halfCatcherH).coerceIn(0, maxBottomPx)
             val bottom = (cy + halfCatcherH).coerceIn(top, maxBottomPx)
+            return if (right > left && bottom > top) Rect(left, top, right, bottom) else null
+        }
+
+        fun buildTrackpadCatcherRect(): Rect? {
+            if (uiState.reselectActive || !uiState.postTrackpadArmed) return null
+            val cx = uiState.trackpadCatcherX?.toInt() ?: return null
+            val cy = uiState.trackpadCatcherY?.toInt() ?: return null
+            val left = (cx - trackpadCatcherRadiusPx).coerceIn(0, decorWidth)
+            val right = (cx + trackpadCatcherRadiusPx).coerceIn(left, decorWidth)
+            val top = (cy - trackpadCatcherRadiusPx).coerceIn(0, decorHeight)
+            val bottom = (cy + trackpadCatcherRadiusPx).coerceIn(top, decorHeight)
             return if (right > left && bottom > top) Rect(left, top, right, bottom) else null
         }
 
@@ -268,6 +288,9 @@ class VoidInputImeService :
                 buildCursorCatcherRect(decorHeight)?.let { r ->
                     outInsets.touchableRegion.op(r, Region.Op.UNION)
                 }
+                buildTrackpadCatcherRect()?.let { r ->
+                    outInsets.touchableRegion.op(r, Region.Op.UNION)
+                }
             } else {
                 outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_CONTENT
             }
@@ -284,10 +307,12 @@ class VoidInputImeService :
             outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_FRAME
         } else {
             val catcherRect = buildCursorCatcherRect(keyboardTop)
-            if (catcherRect != null && decorWidth > 0) {
+            val trackpadRect = buildTrackpadCatcherRect()
+            if ((catcherRect != null || trackpadRect != null) && decorWidth > 0) {
                 outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
                 outInsets.touchableRegion.set(0, keyboardTop, decorWidth, decorHeight)
-                outInsets.touchableRegion.op(catcherRect, Region.Op.UNION)
+                catcherRect?.let { outInsets.touchableRegion.op(it, Region.Op.UNION) }
+                trackpadRect?.let { outInsets.touchableRegion.op(it, Region.Op.UNION) }
             } else {
                 outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_CONTENT
             }
@@ -305,11 +330,15 @@ class VoidInputImeService :
             lastTextTapAtMs = 0L
         }
         val changed = uiState.postTrackpadArmed ||
+            uiState.trackpadCatcherX != null ||
+            uiState.trackpadCatcherY != null ||
             uiState.cursorCatcherX != null ||
             uiState.cursorCatcherY != null
         if (changed) {
             uiState = uiState.copy(
                 postTrackpadArmed = false,
+                trackpadCatcherX = null,
+                trackpadCatcherY = null,
                 cursorCatcherX = null,
                 cursorCatcherY = null,
             )
@@ -335,18 +364,28 @@ class VoidInputImeService :
         }
     }
 
-    private fun armPostTrackpadWindow() {
+    private fun armPostTrackpadWindow(releaseRootX: Float?, releaseRootY: Float?) {
         if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) return
         postTrackpadDisarmJob?.cancel()
-        uiState = uiState.copy(postTrackpadArmed = true)
+        uiState = uiState.copy(
+            postTrackpadArmed = true,
+            trackpadCatcherX = releaseRootX,
+            trackpadCatcherY = releaseRootY,
+        )
+        window?.window?.decorView?.requestLayout()
         currentInputConnection?.requestCursorUpdates(
             InputConnection.CURSOR_UPDATE_IMMEDIATE or InputConnection.CURSOR_UPDATE_MONITOR
         )
-        armCursorCatcher(durationMs = 680L)
+        armCursorCatcher(durationMs = 620L)
         postTrackpadDisarmJob = serviceScope.launch {
-            delay(680L)
-            if (uiState.postTrackpadArmed) {
-                uiState = uiState.copy(postTrackpadArmed = false)
+            delay(620L)
+            if (uiState.postTrackpadArmed || uiState.trackpadCatcherX != null || uiState.trackpadCatcherY != null) {
+                uiState = uiState.copy(
+                    postTrackpadArmed = false,
+                    trackpadCatcherX = null,
+                    trackpadCatcherY = null,
+                )
+                window?.window?.decorView?.requestLayout()
             }
         }
     }
@@ -455,9 +494,56 @@ class VoidInputImeService :
         val bottom = cursorAnchorInfo.insertionMarkerBottom
         if (!x.isNaN() && !top.isNaN() && !bottom.isNaN()) {
             val pts = floatArrayOf(x, (top + bottom) * 0.5f)
+            val boundsPts = floatArrayOf(x, top, x, bottom)
             cursorAnchorInfo.matrix?.mapPoints(pts)
+            cursorAnchorInfo.matrix?.mapPoints(boundsPts)
             cursorScreenX = pts[0]
             cursorScreenY = pts[1]
+            val mappedLineH = kotlin.math.abs(boundsPts[3] - boundsPts[1])
+            if (mappedLineH > 4f) {
+                cursorLineHeightPx = mappedLineH
+            }
+
+            if (uiState.trackpadActive) {
+                val lockedY = trackpadLockedLineY
+                val effectiveLineH = if (cursorLineHeightPx > 4f) {
+                    cursorLineHeightPx
+                } else {
+                    22f * resources.displayMetrics.density
+                }
+                if (lockedY == null) {
+                    trackpadLockedLineY = pts[1]
+                } else if (lastTrackpadMoveWasHorizontal &&
+                    softWrapBounceRemaining > 0 &&
+                    CursorMoveGuard.isVisualLineWrap(lockedY, pts[1], effectiveLineH)
+                ) {
+                    // Horizontal DPAD soft-wrapped onto the previous/next visual line!
+                    // Immediately bounce 1 step back onto the locked line and latch the wall.
+                    softWrapBlockedDir = lastHorizontalDir
+                    softWrapBounceRemaining -= 1
+                    val undoKey = if (lastHorizontalDir < 0) {
+                        KeyEvent.KEYCODE_DPAD_RIGHT
+                    } else {
+                        KeyEvent.KEYCODE_DPAD_LEFT
+                    }
+                    lastInternalEditAtMs = SystemClock.uptimeMillis()
+                    sendDownUpKeyEvents(undoKey)
+                    currentInputConnection?.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
+                    return
+                } else if (!lastTrackpadMoveWasHorizontal) {
+                    trackpadLockedLineY = pts[1]
+                }
+
+                val (cx, cy) = resolveCursorAnchorInImeWindow()
+                if (cx != null && cy != null &&
+                    (uiState.trackpadCursorX != cx || uiState.trackpadCursorY != cy)
+                ) {
+                    uiState = uiState.copy(
+                        trackpadCursorX = cx,
+                        trackpadCursorY = cy,
+                    )
+                }
+            }
 
             // Refresh armed 48x40dp cursor double-tap catcher with fresh post-Tap-1 coordinates
             if (pendingCursorCatcherForTap && !uiState.reselectActive) {
@@ -646,6 +732,12 @@ class VoidInputImeService :
         currentPackageName = attribute?.packageName
         cursorScreenX = null
         cursorScreenY = null
+        cursorLineHeightPx = 0f
+        trackpadLockedLineY = null
+        lastTrackpadMoveWasHorizontal = false
+        lastHorizontalDir = 0
+        softWrapBlockedDir = 0
+        softWrapBounceRemaining = 0
         recentWordTaps.clear()
         lastResolvedRaw = null
         lastAppliedUncertainRanges = emptyList()
@@ -684,6 +776,12 @@ class VoidInputImeService :
             hoveredCandidateIndex = null,
             honeycombAnchorX = null,
             honeycombAnchorY = null,
+            trackpadActive = false,
+            trackpadCursorX = null,
+            trackpadCursorY = null,
+            postTrackpadArmed = false,
+            trackpadCatcherX = null,
+            trackpadCatcherY = null,
             enterAction = enterAction,
             showXiaoheHints = settings.showXiaoheHints,
             schemeShortName = schemeOpt.shortName,
@@ -809,6 +907,11 @@ class VoidInputImeService :
         selectionReselectJob?.cancel()
         disarmTapCatchers(clearLastTap = true)
         honeycombFollowsCursor = false
+        trackpadLockedLineY = null
+        lastTrackpadMoveWasHorizontal = false
+        lastHorizontalDir = 0
+        softWrapBlockedDir = 0
+        softWrapBounceRemaining = 0
         lastAppliedUncertainRanges = emptyList()
         OpenJevLocalEngine.cancelInFlight()
         flushSpatialCalibration()
@@ -828,7 +931,12 @@ class VoidInputImeService :
             hoveredCandidateIndex = null,
             honeycombAnchorX = null,
             honeycombAnchorY = null,
+            trackpadActive = false,
+            trackpadCursorX = null,
+            trackpadCursorY = null,
             postTrackpadArmed = false,
+            trackpadCatcherX = null,
+            trackpadCatcherY = null,
             cursorCatcherX = null,
             cursorCatcherY = null,
         )
@@ -1661,33 +1769,62 @@ class VoidInputImeService :
                 if (dx != 0) {
                     val ic = currentInputConnection
                     val clampedRequested = dx.coerceIn(-8, 8)
-                    val safeDx = if (ic != null) {
-                        val beforeText = if (clampedRequested < 0) {
-                            ic.getTextBeforeCursor(24, 0) ?: ""
-                        } else {
-                            ""
+                    if (!CursorMoveGuard.shouldBlockSoftWrap(clampedRequested, softWrapBlockedDir)) {
+                        if (softWrapBlockedDir != 0 &&
+                            ((clampedRequested < 0 && softWrapBlockedDir > 0) ||
+                                (clampedRequested > 0 && softWrapBlockedDir < 0))
+                        ) {
+                            softWrapBlockedDir = 0
                         }
-                        val afterText = if (clampedRequested > 0) {
-                            ic.getTextAfterCursor(24, 0) ?: ""
+                        var safeDx = if (ic != null) {
+                            val beforeText = if (clampedRequested < 0) {
+                                ic.getTextBeforeCursor(64, 0) ?: ""
+                            } else {
+                                ""
+                            }
+                            val afterText = if (clampedRequested > 0) {
+                                ic.getTextAfterCursor(64, 0) ?: ""
+                            } else {
+                                ""
+                            }
+                            // Strictly stay on the current paragraph line (never wrap across '\n'!)
+                            CursorMoveGuard.clampHorizontalSteps(
+                                dx = clampedRequested,
+                                charsBefore = CursorMoveGuard.charsBeforeOnCurrentLine(beforeText),
+                                charsAfter = CursorMoveGuard.charsAfterOnCurrentLine(afterText),
+                            )
                         } else {
-                            ""
+                            clampedRequested
                         }
-                        CursorMoveGuard.clampHorizontalSteps(
-                            dx = clampedRequested,
-                            charsBefore = CursorMoveGuard.countLogicalChars(beforeText),
-                            charsAfter = CursorMoveGuard.countLogicalChars(afterText),
-                        )
-                    } else {
-                        clampedRequested
-                    }
-                    if (safeDx != 0) {
-                        val keyX = if (safeDx < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
-                        repeat(kotlin.math.abs(safeDx)) {
-                            sendDownUpKeyEvents(keyX)
+                        // Near left/right visual edges of the window, cap horizontal bursts to 1 step
+                        // so soft-wrapped paragraphs never overshoot by >1 char before visual-line guard catches it!
+                        val curX = cursorScreenX
+                        val decorW = window?.window?.decorView?.width ?: 0
+                        val edgePx = 80f * resources.displayMetrics.density
+                        if (curX != null && decorW > 0 && kotlin.math.abs(safeDx) > 1) {
+                            if ((safeDx < 0 && curX < edgePx) || (safeDx > 0 && curX > decorW - edgePx)) {
+                                safeDx = if (safeDx < 0) -1 else 1
+                            }
+                        }
+                        if (safeDx != 0) {
+                            if (trackpadLockedLineY == null) {
+                                trackpadLockedLineY = cursorScreenY
+                            }
+                            lastTrackpadMoveWasHorizontal = true
+                            lastHorizontalDir = if (safeDx < 0) -1 else 1
+                            softWrapBounceRemaining = kotlin.math.abs(safeDx).coerceAtMost(6)
+                            val keyX = if (safeDx < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+                            repeat(kotlin.math.abs(safeDx)) {
+                                sendDownUpKeyEvents(keyX)
+                            }
+                            ic?.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
                         }
                     }
                 }
                 if (dy != 0) {
+                    softWrapBlockedDir = 0
+                    lastTrackpadMoveWasHorizontal = false
+                    softWrapBounceRemaining = 0
                     val ic = currentInputConnection
                     val before = ic?.getTextBeforeCursor(800, 0)?.toString().orEmpty()
                     val after = ic?.getTextAfterCursor(800, 0)?.toString().orEmpty()
@@ -1749,6 +1886,7 @@ class VoidInputImeService :
                             }
                         }
                     }
+                    ic?.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
                 }
             }
         }
@@ -1823,8 +1961,39 @@ class VoidInputImeService :
             }
         }
 
-        override fun onTrackpadReleased() {
-            armPostTrackpadWindow()
+        override fun onTrackpadStateChanged(active: Boolean, releaseRootX: Float?, releaseRootY: Float?) {
+            if (active) {
+                disarmTapCatchers(clearLastTap = false)
+                softWrapBlockedDir = 0
+                lastTrackpadMoveWasHorizontal = false
+                softWrapBounceRemaining = 0
+                trackpadLockedLineY = cursorScreenY
+                currentInputConnection?.requestCursorUpdates(
+                    InputConnection.CURSOR_UPDATE_IMMEDIATE or InputConnection.CURSOR_UPDATE_MONITOR
+                )
+                val (cx, cy) = resolveCursorAnchorInImeWindow()
+                uiState = uiState.copy(
+                    trackpadActive = true,
+                    trackpadCursorX = cx,
+                    trackpadCursorY = cy,
+                )
+            } else {
+                trackpadLockedLineY = null
+                lastTrackpadMoveWasHorizontal = false
+                lastHorizontalDir = 0
+                softWrapBlockedDir = 0
+                softWrapBounceRemaining = 0
+                if (uiState.trackpadActive || uiState.trackpadCursorX != null || uiState.trackpadCursorY != null) {
+                    uiState = uiState.copy(
+                        trackpadActive = false,
+                        trackpadCursorX = null,
+                        trackpadCursorY = null,
+                    )
+                }
+                if (releaseRootX != null && releaseRootY != null) {
+                    armPostTrackpadWindow(releaseRootX, releaseRootY)
+                }
+            }
         }
 
         override fun onOpenHoneycombFromCatcher(anchorX: Float?, anchorY: Float?) {
@@ -1974,6 +2143,47 @@ internal object CursorMoveGuard {
     fun countLogicalChars(s: CharSequence): Int {
         if (s.isEmpty()) return 0
         return Character.codePointCount(s, 0, s.length)
+    }
+
+    /**
+     * Count logical characters before the cursor on the CURRENT line only (strictly after the
+     * last '\n'), so horizontal trackpad sliding never wraps onto the previous paragraph/line!
+     */
+    fun charsBeforeOnCurrentLine(before: CharSequence): Int {
+        if (before.isEmpty()) return 0
+        val lastNl = before.lastIndexOf('\n')
+        val start = if (lastNl >= 0) lastNl + 1 else 0
+        if (start >= before.length) return 0
+        return Character.codePointCount(before, start, before.length)
+    }
+
+    /**
+     * Count logical characters after the cursor on the CURRENT line only (strictly before the
+     * first '\n'), so horizontal trackpad sliding never wraps onto the next paragraph/line!
+     */
+    fun charsAfterOnCurrentLine(after: CharSequence): Int {
+        if (after.isEmpty()) return 0
+        val firstNl = after.indexOf('\n')
+        val end = if (firstNl >= 0) firstNl else after.length
+        if (end <= 0) return 0
+        return Character.codePointCount(after, 0, end)
+    }
+
+    /**
+     * Detect whether a horizontal cursor step soft-wrapped onto an adjacent visual line
+     * (insertion marker Y jumped by more than ~45% of line height from the locked line Y).
+     */
+    fun isVisualLineWrap(lockedLineY: Float, currentLineY: Float, lineHeightPx: Float): Boolean {
+        val threshold = (lineHeightPx * 0.45f).coerceAtLeast(10f)
+        return kotlin.math.abs(currentLineY - lockedLineY) > threshold
+    }
+
+    /**
+     * Returns true when the user is still pushing into a soft-wrap visual wall in [blockedDir].
+     */
+    fun shouldBlockSoftWrap(dx: Int, blockedDir: Int): Boolean {
+        if (blockedDir == 0 || dx == 0) return false
+        return (dx < 0 && blockedDir < 0) || (dx > 0 && blockedDir > 0)
     }
 
     /**

@@ -837,6 +837,43 @@ class SpatialAndHoneycombTest {
         assertEquals(-4, CursorMoveGuard.clampHorizontalSteps(dx = -4, charsBefore = 10, charsAfter = 10))
         assertEquals(3, CursorMoveGuard.clampHorizontalSteps(dx = 3, charsBefore = 10, charsAfter = 10))
     }
+
+    @Test
+    fun cursorMoveGuardStopsHorizontalWrapAcrossNewlinesAndSoftWrappedLines() {
+        // Hard newline boundaries: sliding left/right MUST stop at '\n' instead of wrapping lines!
+        assertEquals(0, CursorMoveGuard.charsBeforeOnCurrentLine("第一行\n"))
+        assertEquals(2, CursorMoveGuard.charsBeforeOnCurrentLine("第一行\n你好"))
+        assertEquals(0, CursorMoveGuard.charsAfterOnCurrentLine("\n第三行"))
+        assertEquals(3, CursorMoveGuard.charsAfterOnCurrentLine("世界啊\n第三行"))
+        assertEquals(
+            0,
+            CursorMoveGuard.clampHorizontalSteps(
+                dx = -3,
+                charsBefore = CursorMoveGuard.charsBeforeOnCurrentLine("第一行\n"),
+                charsAfter = 10,
+            )
+        )
+        assertEquals(
+            0,
+            CursorMoveGuard.clampHorizontalSteps(
+                dx = 3,
+                charsBefore = 10,
+                charsAfter = CursorMoveGuard.charsAfterOnCurrentLine("\n第三行"),
+            )
+        )
+
+        // Soft-wrap visual line jump detection (lineHeight = 60px -> threshold = 27px)
+        assertFalse(CursorMoveGuard.isVisualLineWrap(lockedLineY = 300f, currentLineY = 304f, lineHeightPx = 60f))
+        assertTrue(CursorMoveGuard.isVisualLineWrap(lockedLineY = 300f, currentLineY = 240f, lineHeightPx = 60f))
+        assertTrue(CursorMoveGuard.isVisualLineWrap(lockedLineY = 300f, currentLineY = 360f, lineHeightPx = 60f))
+
+        // Soft-wrap directional wall blocks continued pushing in same dir, unlocks on opposite dir
+        assertTrue(CursorMoveGuard.shouldBlockSoftWrap(dx = -1, blockedDir = -1))
+        assertFalse(CursorMoveGuard.shouldBlockSoftWrap(dx = 1, blockedDir = -1))
+        assertTrue(CursorMoveGuard.shouldBlockSoftWrap(dx = 2, blockedDir = 1))
+        assertFalse(CursorMoveGuard.shouldBlockSoftWrap(dx = -2, blockedDir = 1))
+        assertFalse(CursorMoveGuard.shouldBlockSoftWrap(dx = -1, blockedDir = 0))
+    }
 }
 
 
