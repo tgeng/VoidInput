@@ -327,8 +327,8 @@ private data class PlacedInGroup(
  */
 object HoneycombLayoutEngine {
     private val SQRT3 = sqrt(3.0).toFloat()
-    private const val MAX_LATTICE_RING = 6
-    private const val MAX_SURROUNDING_CELLS = 48
+    private const val MAX_LATTICE_RING = 7
+    private const val MAX_SURROUNDING_CELLS = 64
 
     private fun axialToPixel(q: Int, r: Int, stepRadius: Float): Pair<Float, Float> {
         val x = stepRadius * SQRT3 * (q + r * 0.5f)
@@ -593,12 +593,32 @@ object HoneycombLayoutEngine {
                     }
                 }
 
-                // Organic spill for single-group Honeycomb if an edge is reached
-                if (bestSlot == null && sectors.size == 1) {
+                // Organic spill into adjacent open viewport space whenever a screen edge clips a sector
+                // (e.g. char near left screen edge with Chinese + EN/nearby sectors -> flow remaining
+                // homophones like 鼠/疏/恕/竖 seamlessly across the open half instead of dropping them!).
+                if (bestSlot == null) {
                     for (slot in lattice) {
                         if (slotKey(slot.q, slot.r) in occupied) continue
-                        val touches = allOccupiedCoords.any { hexDistance(slot.q, slot.r, it.first, it.second) == 1 }
-                        val score = slot.ring * 2.4f + if (touches) 0f else 12.0f
+                        val touchesSameGroup = placedInGroup.any {
+                            hexDistance(slot.q, slot.r, it.q, it.r) == 1
+                        }
+                        val touchesAny = touchesSameGroup || allOccupiedCoords.any {
+                            hexDistance(slot.q, slot.r, it.first, it.second) == 1
+                        }
+                        val cohesionBonus = when {
+                            touchesSameGroup -> -1.4f
+                            touchesAny -> 0f
+                            else -> 12.0f
+                        }
+                        var score = slot.ring * 2.4f +
+                            cohesionBonus +
+                            angularDistance(slot.angle, sector.centerAngle).toFloat() * 0.65f
+                        if (radId > 0 && placedInGroup.isNotEmpty()) {
+                            val touchesSameRad = placedInGroup.any {
+                                it.radicalId == radId && hexDistance(slot.q, slot.r, it.q, it.r) == 1
+                            }
+                            if (touchesSameRad) score -= 1.8f
+                        }
                         if (score < bestScore) {
                             bestScore = score
                             bestSlot = slot

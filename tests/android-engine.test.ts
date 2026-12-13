@@ -1309,6 +1309,20 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     );
     expect(synthReq).not.toBeNull();
   });
+
+  it('includes full homophone list including 竖 for uu (数) in Honeycomb candidates (v0.9.13)', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, null, { openjevEnabled: false });
+
+    for (const ch of 'uu') {
+      engine.onLetter(ch);
+    }
+    const opened = engine.openReselect(0, true, false);
+    expect(opened.reselectActive).toBe(true);
+    const labels = opened.reselectOptions.map((o) => o.text);
+    expect(labels).toContain('竖');
+    expect(opened.reselectOptions.filter((o) => o.groupId === 'zh:uu').length).toBeGreaterThanOrEqual(30);
+  });
 });
 
 

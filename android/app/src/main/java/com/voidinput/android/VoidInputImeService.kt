@@ -3,6 +3,7 @@ package com.voidinput.android
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.res.Configuration
+import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Region
@@ -85,6 +86,7 @@ class VoidInputImeService :
     private var selectionReselectJob: Job? = null
     private var postTrackpadDisarmJob: Job? = null
     private var cursorCatcherDisarmJob: Job? = null
+    private var trackpadLayoutJob: Job? = null
     private var trackpadLandJob: Job? = null
 
     /** Guard timestamps & flags so onUpdateSelection only fires on deliberate double-taps */
@@ -112,12 +114,15 @@ class VoidInputImeService :
     /** Live root-window bounding rects of the floating keyboard card(s) (1 compact or 2 iPad split halves) */
     private var floatingTouchableRects: List<Rect> = emptyList()
 
-    /** Live on-screen caret coordinates & visible line bounds reported by host app via `CursorAnchorInfo` */
+    /** Live on-screen caret coordinates, text appearance & visible line bounds reported via `CursorAnchorInfo` */
     private var cursorScreenX: Float? = null
     private var cursorScreenY: Float? = null
     private var cursorLineHeightPx: Float = 0f
+    private var cursorEditorTextSizePx: Float = 0f
+    private var cursorEditorBoundsScreen: LineBoundsF? = null
     private var cursorVisibleLineBounds: List<LineBoundsF> = emptyList()
     private var cursorAnchorWaiter: CompletableDeferred<Unit>? = null
+    private val trackpadMeasurePaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     /** Active trackpad visual-line lock so horizontal sliding never wraps to adjacent lines */
     private var trackpadLockedLineY: Float? = null
@@ -372,32 +377,6 @@ class VoidInputImeService :
         }
     }
 
-    private fun armPostTrackpadWindow(releaseRootX: Float?, releaseRootY: Float?) {
-        if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) return
-        postTrackpadDisarmJob?.cancel()
-        uiState = uiState.copy(
-            postTrackpadArmed = true,
-            trackpadCatcherX = releaseRootX,
-            trackpadCatcherY = releaseRootY,
-        )
-        window?.window?.decorView?.requestLayout()
-        currentInputConnection?.requestCursorUpdates(
-            InputConnection.CURSOR_UPDATE_IMMEDIATE or InputConnection.CURSOR_UPDATE_MONITOR
-        )
-        armCursorCatcher(durationMs = 620L)
-        postTrackpadDisarmJob = serviceScope.launch {
-            delay(620L)
-            if (uiState.postTrackpadArmed || uiState.trackpadCatcherX != null || uiState.trackpadCatcherY != null) {
-                uiState = uiState.copy(
-                    postTrackpadArmed = false,
-                    trackpadCatcherX = null,
-                    trackpadCatcherY = null,
-                )
-                window?.window?.decorView?.requestLayout()
-            }
-        }
-    }
-
     private fun openHoneycombAtCurrentCursor(
         allowEndFallback: Boolean,
         knownSelStart: Int = -1,
@@ -497,9 +476,21 @@ class VoidInputImeService :
     override fun onUpdateCursorAnchorInfo(cursorAnchorInfo: CursorAnchorInfo?) {
         super.onUpdateCursorAnchorInfo(cursorAnchorInfo)
         if (cursorAnchorInfo == null) return
+        val mat = cursorAnchorInfo.matrix
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val textSize = cursorAnchorInfo.textAppearanceInfo?.textSize ?: 0f
+            if (textSize > 6f) {
+                cursorEditorTextSizePx = textSize
+            }
+            val rawEditorBounds = cursorAnchorInfo.editorBoundsInfo?.editorBounds
+            if (rawEditorBounds != null && !rawEditorBounds.isEmpty) {
+                val rect = RectF(rawEditorBounds)
+                mat?.mapRect(rect)
+                cursorEditorBoundsScreen = LineBoundsF(rect.left, rect.top, rect.right, rect.bottom)
+            }
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val rawLines = cursorAnchorInfo.visibleLineBounds
-            val mat = cursorAnchorInfo.matrix
             if (rawLines.isNotEmpty()) {
                 cursorVisibleLineBounds = rawLines.map { line ->
                     val rect = RectF(line)
@@ -514,8 +505,8 @@ class VoidInputImeService :
         if (!x.isNaN() && !top.isNaN() && !bottom.isNaN()) {
             val pts = floatArrayOf(x, (top + bottom) * 0.5f)
             val boundsPts = floatArrayOf(x, top, x, bottom)
-            cursorAnchorInfo.matrix?.mapPoints(pts)
-            cursorAnchorInfo.matrix?.mapPoints(boundsPts)
+            mat?.mapPoints(pts)
+            mat?.mapPoints(boundsPts)
             cursorScreenX = pts[0]
             cursorScreenY = pts[1]
             val mappedLineH = kotlin.math.abs(boundsPts[3] - boundsPts[1])
@@ -527,13 +518,15 @@ class VoidInputImeService :
 
             if (uiState.trackpadActive) {
                 val (cx, cy) = resolveCursorAnchorInImeWindow()
-                if (cx != null && cy != null &&
-                    (uiState.trackpadCursorX != cx || uiState.trackpadCursorY != cy)
-                ) {
+                val refreshedLayout = buildLiveTrackpadTextLayout()
+                if (cx != null && cy != null) {
                     uiState = uiState.copy(
                         trackpadCursorX = cx,
                         trackpadCursorY = cy,
+                        trackpadTextLayout = refreshedLayout ?: uiState.trackpadTextLayout,
                     )
+                } else if (refreshedLayout != null) {
+                    uiState = uiState.copy(trackpadTextLayout = refreshedLayout)
                 }
             }
 
@@ -899,8 +892,11 @@ class VoidInputImeService :
         selectionReselectJob?.cancel()
         disarmTapCatchers(clearLastTap = true)
         honeycombFollowsCursor = false
+        trackpadLayoutJob?.cancel()
         trackpadLandJob?.cancel()
         cursorVisibleLineBounds = emptyList()
+        cursorEditorBoundsScreen = null
+        cursorEditorTextSizePx = 0f
         trackpadLockedLineY = null
         lastTrackpadMoveWasHorizontal = false
         lastHorizontalDir = 0
@@ -928,6 +924,7 @@ class VoidInputImeService :
             trackpadActive = false,
             trackpadCursorX = null,
             trackpadCursorY = null,
+            trackpadTextLayout = null,
             postTrackpadArmed = false,
             trackpadCatcherX = null,
             trackpadCatcherY = null,
@@ -943,6 +940,7 @@ class VoidInputImeService :
         selectionReselectJob?.cancel()
         postTrackpadDisarmJob?.cancel()
         cursorCatcherDisarmJob?.cancel()
+        trackpadLayoutJob?.cancel()
         trackpadLandJob?.cancel()
         OpenJevLocalEngine.unload()
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
@@ -1952,6 +1950,7 @@ class VoidInputImeService :
         override fun onTrackpadStateChanged(active: Boolean, releaseRootX: Float?, releaseRootY: Float?) {
             if (active) {
                 trackpadLandJob?.cancel()
+                trackpadLayoutJob?.cancel()
                 disarmTapCatchers(clearLastTap = false)
                 softWrapBlockedDir = 0
                 lastTrackpadMoveWasHorizontal = false
@@ -1959,26 +1958,55 @@ class VoidInputImeService :
                 trackpadLockedLineY = cursorScreenY
                 requestRichCursorUpdates()
                 val (cx, cy) = resolveCursorAnchorInImeWindow()
+                val initialLayout = if (!uiState.hasActiveClause) buildLiveTrackpadTextLayout() else null
                 uiState = uiState.copy(
                     trackpadActive = true,
                     trackpadCursorX = cx,
                     trackpadCursorY = cy,
+                    trackpadTextLayout = initialLayout,
                 )
+
+                // Commit any active composing clause immediately on entering trackpad mode so
+                // ExtractedText offsets & committedHistory stay 100% locked while aiming!
+                trackpadLayoutJob = serviceScope.launch {
+                    if (uiState.hasActiveClause && engine.isInitialized) {
+                        val committed = engine.commit(preserveSpace = false)
+                        applySnapshotToInputConnection(committed, allowRescore = false)
+                    }
+                    requestRichCursorUpdates()
+                    val freshLayout = buildLiveTrackpadTextLayout()
+                    val (cx1, cy1) = resolveCursorAnchorInImeWindow()
+                    if (uiState.trackpadActive) {
+                        uiState = uiState.copy(
+                            trackpadCursorX = cx1 ?: uiState.trackpadCursorX,
+                            trackpadCursorY = cy1 ?: uiState.trackpadCursorY,
+                            trackpadTextLayout = freshLayout ?: uiState.trackpadTextLayout,
+                        )
+                    }
+                    if (awaitNextCursorAnchor(48L) && uiState.trackpadActive) {
+                        val (cx2, cy2) = resolveCursorAnchorInImeWindow()
+                        val updated = buildLiveTrackpadTextLayout()
+                        uiState = uiState.copy(
+                            trackpadCursorX = cx2 ?: uiState.trackpadCursorX,
+                            trackpadCursorY = cy2 ?: uiState.trackpadCursorY,
+                            trackpadTextLayout = updated ?: uiState.trackpadTextLayout,
+                        )
+                    }
+                }
             } else {
+                trackpadLayoutJob?.cancel()
                 trackpadLockedLineY = null
                 lastTrackpadMoveWasHorizontal = false
                 lastHorizontalDir = 0
                 softWrapBlockedDir = 0
                 softWrapBounceRemaining = 0
-                if (uiState.trackpadActive || uiState.trackpadCursorX != null || uiState.trackpadCursorY != null) {
+                if (uiState.trackpadActive || uiState.trackpadCursorX != null || uiState.trackpadCursorY != null || uiState.trackpadTextLayout != null) {
                     uiState = uiState.copy(
                         trackpadActive = false,
                         trackpadCursorX = null,
                         trackpadCursorY = null,
+                        trackpadTextLayout = null,
                     )
-                }
-                if (releaseRootX != null && releaseRootY != null) {
-                    armPostTrackpadWindow(releaseRootX, releaseRootY)
                 }
             }
         }
@@ -1988,19 +2016,21 @@ class VoidInputImeService :
             targetWindowY: Float,
             startWindowX: Float,
             startWindowY: Float,
-            releaseRootX: Float?,
-            releaseRootY: Float?,
+            hoverTarget: TrackpadHoverTarget?,
         ) {
+            trackpadLayoutJob?.cancel()
+            val snapshotLayout = uiState.trackpadTextLayout
             trackpadLockedLineY = null
             lastTrackpadMoveWasHorizontal = false
             lastHorizontalDir = 0
             softWrapBlockedDir = 0
             softWrapBounceRemaining = 0
-            if (uiState.trackpadActive || uiState.trackpadCursorX != null || uiState.trackpadCursorY != null) {
+            if (uiState.trackpadActive || uiState.trackpadCursorX != null || uiState.trackpadCursorY != null || uiState.trackpadTextLayout != null) {
                 uiState = uiState.copy(
                     trackpadActive = false,
                     trackpadCursorX = null,
                     trackpadCursorY = null,
+                    trackpadTextLayout = null,
                 )
             }
 
@@ -2029,24 +2059,67 @@ class VoidInputImeService :
                     awaitNextCursorAnchor(36L)
                 }
 
-                val ic = currentInputConnection
-                if (ic == null) {
-                    if (releaseRootX != null && releaseRootY != null) {
-                        armPostTrackpadWindow(releaseRootX, releaseRootY)
+                val ic = currentInputConnection ?: return@launch
+                val openHoneycomb = hoverTarget?.mode == TrackpadHoverMode.ON_CHAR
+                var landedOffset = -1
+                var landed = false
+
+                // Tier 0 (0ms Exact Direct Offset): when ExtractedText gave us absolute offsets,
+                // jump straight to the exact character or gap (including exact sentence end!) in 1 call!
+                if (hoverTarget != null &&
+                    hoverTarget.mode != TrackpadHoverMode.FREE_RETICLE &&
+                    snapshotLayout?.hasAbsoluteOffsets == true
+                ) {
+                    val liveExt = ic.getExtractedText(ExtractedTextRequest(), 0)
+                    val liveLen = liveExt?.text?.length ?: snapshotLayout.totalTextLength
+                    val desiredOffset = if (hoverTarget.isAtSentenceEnd) {
+                        liveLen
+                    } else {
+                        hoverTarget.targetOffset.coerceIn(0, liveLen)
                     }
-                    return@launch
+                    isApplyingEngineEdit = true
+                    lastInternalEditAtMs = SystemClock.uptimeMillis()
+                    try {
+                        ic.setSelection(desiredOffset, desiredOffset)
+                    } finally {
+                        lastInternalEditAtMs = SystemClock.uptimeMillis()
+                        isApplyingEngineEdit = false
+                    }
+                    val verifyExt = ic.getExtractedText(ExtractedTextRequest(), 0)
+                    if (verifyExt != null && verifyExt.selectionStart == desiredOffset) {
+                        landedOffset = desiredOffset
+                        lastTextTapSelStart = desiredOffset
+                        landed = true
+                    } else if (liveExt != null) {
+                        // Some editors update selection asynchronously; trust setSelection when liveExt succeeded
+                        landedOffset = desiredOffset
+                        lastTextTapSelStart = desiredOffset
+                        landed = true
+                    }
                 }
 
-                // Tier 1 (API 34+): 1-shot native SelectGesture hits the exact character under the
-                // free-gliding mouse reticle (WeChat / Gmail / Gemini / Google Search / EditText)
-                // and collapses cleanly to the character's LEFT edge (or line end if past right edge).
-                val landedViaGesture = tryLandViaSelectGesture(ic, targetScreenX, targetScreenY)
-                if (!landedViaGesture) {
-                    // Tier 2 (Universal): Closed-loop visual servoing using live CursorAnchorInfo
-                    // (works in Chrome, WebViews, custom editors & API < 34!).
-                    val landedViaVisual = tryLandViaVisualServoing(ic, targetScreenX, targetScreenY)
-                    if (!landedViaVisual) {
-                        // Tier 3 (Legacy fallback when host app reports no CursorAnchorInfo at all)
+                if (!landed) {
+                    if (hoverTarget?.isAtSentenceEnd == true) {
+                        landed = tryLandAtSentenceEnd(ic)
+                    } else if (openHoneycomb) {
+                        landed = tryLandViaSelectGesture(ic, targetScreenX, targetScreenY)
+                        if (!landed) {
+                            landed = tryLandViaVisualServoing(
+                                ic = ic,
+                                targetScreenX = targetScreenX,
+                                targetScreenY = targetScreenY,
+                                landOnCharLeft = true,
+                            )
+                        }
+                    } else {
+                        landed = tryLandViaVisualServoing(
+                            ic = ic,
+                            targetScreenX = targetScreenX,
+                            targetScreenY = targetScreenY,
+                            landOnCharLeft = false,
+                        )
+                    }
+                    if (!landed) {
                         val density = resources.displayMetrics.density
                         val dx = ((targetWindowX - startWindowX) / (14f * density)).toInt().coerceIn(-8, 8)
                         val dy = ((targetWindowY - startWindowY) / (24f * density)).toInt().coerceIn(-6, 6)
@@ -2054,11 +2127,23 @@ class VoidInputImeService :
                             onMoveCursor2D(dx, dy)
                         }
                     }
+                    landedOffset = lastTextTapSelStart
                 }
 
                 requestRichCursorUpdates()
-                if (releaseRootX != null && releaseRootY != null) {
-                    armPostTrackpadWindow(releaseRootX, releaseRootY)
+
+                // Two-State UX on Release:
+                // - ON_CHAR: Highlighted character box -> immediately open Honeycomb for THAT char!
+                // - BETWEEN_CHARS: Vertical I-beam line -> move cursor ONLY (do NOT open Honeycomb)!
+                if (openHoneycomb) {
+                    val anchorX = hoverTarget.charBox?.centerX ?: targetWindowX
+                    val anchorY = hoverTarget.charBox?.centerY ?: targetWindowY
+                    openHoneycombAtCurrentCursor(
+                        allowEndFallback = false,
+                        knownSelStart = landedOffset,
+                        overrideAnchorX = anchorX,
+                        overrideAnchorY = anchorY,
+                    )
                 }
             }
         }
@@ -2075,6 +2160,76 @@ class VoidInputImeService :
         }
     }
 
+    private fun buildLiveTrackpadTextLayout(): TrackpadTextLayout? {
+        val ic = currentInputConnection ?: return null
+        val (cx, cy) = resolveCursorAnchorInImeWindow()
+        if (cx == null || cy == null) return null
+
+        val extracted = try {
+            ic.getExtractedText(ExtractedTextRequest(), 0)
+        } catch (_: Throwable) {
+            null
+        }
+        val fullText: String
+        val caretOffset: Int
+        val hasAbsoluteOffsets: Boolean
+        if (extracted?.text != null && extracted.selectionStart >= 0) {
+            fullText = extracted.text.toString()
+            caretOffset = extracted.selectionStart.coerceIn(0, fullText.length)
+            hasAbsoluteOffsets = true
+        } else {
+            val before = ic.getTextBeforeCursor(400, 0)?.toString().orEmpty()
+            val after = ic.getTextAfterCursor(400, 0)?.toString().orEmpty()
+            fullText = before + after
+            caretOffset = before.length
+            hasAbsoluteOffsets = false
+        }
+        if (fullText.isEmpty()) return null
+
+        val decorView = window?.window?.decorView
+        val winLoc = IntArray(2)
+        if (decorView != null) {
+            decorView.getLocationOnScreen(winLoc)
+        }
+        val winX = winLoc[0].toFloat()
+        val winY = winLoc[1].toFloat()
+
+        val visibleLinesWindow = cursorVisibleLineBounds.map { lb ->
+            LineBoundsF(
+                left = lb.left - winX,
+                top = lb.top - winY,
+                right = lb.right - winX,
+                bottom = lb.bottom - winY,
+            )
+        }
+        val density = resources.displayMetrics.density
+        val lineH = if (cursorLineHeightPx > 4f) cursorLineHeightPx else 22f * density
+        val textSizePx = when {
+            cursorEditorTextSizePx > 6f -> cursorEditorTextSizePx
+            cursorLineHeightPx > 8f -> cursorLineHeightPx * 0.76f
+            else -> 16f * density
+        }
+        trackpadMeasurePaint.textSize = textSizePx
+
+        val decorW = (decorView?.width ?: resources.displayMetrics.widthPixels).toFloat()
+        val editorWin = cursorEditorBoundsScreen
+        val vpLeft = if (editorWin != null) (editorWin.left - winX).coerceAtLeast(8f * density) else 16f * density
+        val vpRight = if (editorWin != null) (editorWin.right - winX).coerceAtMost(decorW - 8f * density) else (decorW - 16f * density)
+
+        return TrackpadTextLayoutBuilder.build(
+            fullText = fullText,
+            caretOffset = caretOffset,
+            hasAbsoluteOffsets = hasAbsoluteOffsets,
+            caretWindowX = cx,
+            caretWindowY = cy,
+            lineHeightPx = lineH,
+            visibleLineBoundsWindow = visibleLinesWindow,
+            viewportLeft = vpLeft,
+            viewportRight = vpRight,
+            measureCharWidth = { s -> trackpadMeasurePaint.measureText(s) },
+        )
+    }
+
     private fun visualWidthUnits(s: String): Int {
         var units = 0
         for (ch in s) {
@@ -2087,7 +2242,8 @@ class VoidInputImeService :
         val ic = currentInputConnection ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             var filter = InputConnection.CURSOR_UPDATE_FILTER_INSERTION_MARKER or
-                InputConnection.CURSOR_UPDATE_FILTER_EDITOR_BOUNDS
+                InputConnection.CURSOR_UPDATE_FILTER_EDITOR_BOUNDS or
+                InputConnection.CURSOR_UPDATE_FILTER_TEXT_APPEARANCE
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 filter = filter or InputConnection.CURSOR_UPDATE_FILTER_VISIBLE_LINE_BOUNDS
             }
@@ -2113,6 +2269,41 @@ class VoidInputImeService :
             cursorAnchorWaiter = null
         }
         return got
+    }
+
+    private suspend fun tryLandAtSentenceEnd(ic: InputConnection): Boolean {
+        val ext = ic.getExtractedText(ExtractedTextRequest(), 0)
+        if (ext?.text != null) {
+            val endPos = ext.text.length
+            isApplyingEngineEdit = true
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
+            try {
+                ic.setSelection(endPos, endPos)
+            } finally {
+                lastInternalEditAtMs = SystemClock.uptimeMillis()
+                isApplyingEngineEdit = false
+            }
+            lastTextTapSelStart = endPos
+            return true
+        }
+        // Fallback for WebViews/Chrome without ExtractedText: advance cleanly to exact text end!
+        var steps = 0
+        while (steps < 60) {
+            val after = ic.getTextAfterCursor(800, 0)?.toString().orEmpty()
+            if (after.isEmpty()) break
+            val hasMoreLines = '\n' in after || after.length > 18
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
+            if (hasMoreLines) {
+                sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_DOWN)
+            } else {
+                val moveCount = after.length.coerceAtMost(8)
+                repeat(moveCount) { sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_RIGHT) }
+            }
+            ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
+            awaitNextCursorAnchor(24L)
+            steps++
+        }
+        return true
     }
 
     private suspend fun tryLandViaSelectGesture(
@@ -2161,6 +2352,7 @@ class VoidInputImeService :
         ic: InputConnection,
         targetScreenX: Float,
         targetScreenY: Float,
+        landOnCharLeft: Boolean = true,
     ): Boolean {
         var curX = cursorScreenX ?: return false
         var curY = cursorScreenY ?: return false
@@ -2182,12 +2374,9 @@ class VoidInputImeService :
                 val prevY = curY
                 val curBefore = if (movingUp) ic.getTextBeforeCursor(800, 0)?.toString().orEmpty() else ""
                 val curAfter = if (!movingUp) ic.getTextAfterCursor(800, 0)?.toString().orEmpty() else ""
-                if (movingUp && (curBefore.isEmpty() || ('\n' !in curBefore && visualWidthUnits(curBefore) < 24))) {
-                    break
-                }
-                if (!movingUp && (curAfter.isEmpty() || ('\n' !in curAfter && visualWidthUnits(curAfter) < 24))) {
-                    break
-                }
+                if (movingUp && curBefore.isEmpty()) break
+                if (!movingUp && curAfter.isEmpty()) break
+
                 val extBefore = ic.getExtractedText(ExtractedTextRequest(), 0)
                 val prevSelStart = extBefore?.selectionStart ?: -1
                 val prevSelEnd = extBefore?.selectionEnd ?: -1
@@ -2200,7 +2389,7 @@ class VoidInputImeService :
 
                 if (movingUp && prevSelStart > 0 && curBefore.lastOrNull() != '\n') {
                     val afterSel = ic.getExtractedText(ExtractedTextRequest(), 0)?.selectionStart ?: -1
-                    if (afterSel == 0) {
+                    if (afterSel == 0 && kotlin.math.abs((cursorScreenY ?: prevY) - prevY) < lineH * 0.25f) {
                         lastInternalEditAtMs = SystemClock.uptimeMillis()
                         ic.setSelection(prevSelStart, prevSelStart)
                         ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
@@ -2209,7 +2398,7 @@ class VoidInputImeService :
                     }
                 } else if (!movingUp && prevSelEnd in 0 until totalLen && curAfter.firstOrNull() != '\n') {
                     val afterSel = ic.getExtractedText(ExtractedTextRequest(), 0)?.selectionEnd ?: -1
-                    if (afterSel == totalLen) {
+                    if (afterSel == totalLen && kotlin.math.abs((cursorScreenY ?: prevY) - prevY) < lineH * 0.25f) {
                         lastInternalEditAtMs = SystemClock.uptimeMillis()
                         ic.setSelection(prevSelEnd, prevSelEnd)
                         ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
@@ -2225,19 +2414,19 @@ class VoidInputImeService :
             }
         }
 
-        // Phase B: Horizontal character-top targeting on the locked visual line
+        // Phase B: Horizontal targeting on the locked visual line
         val lockedLineY = curY
         val avgCharW = (lineH * 0.78f).coerceIn(10f * density, 28f * density)
         val snapTolPx = 2.5f * density
         var hIters = 0
-        while (hIters < 42) {
+        while (hIters < 50) {
             val diffX = targetScreenX - curX
             if (kotlin.math.abs(diffX) <= snapTolPx) break
             val dir = if (diffX < 0f) -1 else 1
             val availChars = if (dir < 0) {
-                CursorMoveGuard.charsBeforeOnCurrentLine(ic.getTextBeforeCursor(64, 0) ?: "")
+                CursorMoveGuard.charsBeforeOnCurrentLine(ic.getTextBeforeCursor(800, 0) ?: "")
             } else {
-                CursorMoveGuard.charsAfterOnCurrentLine(ic.getTextAfterCursor(64, 0) ?: "")
+                CursorMoveGuard.charsAfterOnCurrentLine(ic.getTextAfterCursor(800, 0) ?: "")
             }
             if (availChars <= 0) break
 
@@ -2271,10 +2460,17 @@ class VoidInputImeService :
 
             if (kotlin.math.abs(newX - prevX) < 1f) break
 
-            // If a single-character step crossed targetScreenX, the reticle sat directly ON TOP of
-            // that character: resolve cleanly to its LEFT edge (Look-Right-First Honeycomb target!).
             if (burst == 1 && ((dir > 0 && newX >= targetScreenX) || (dir < 0 && newX <= targetScreenX))) {
-                val undoDelta = CursorMoveGuard.resolveCharLandingUndo(prevX, newX, targetScreenX, dir)
+                val undoDelta = if (landOnCharLeft) {
+                    CursorMoveGuard.resolveCharLandingUndo(prevX, newX, targetScreenX, dir)
+                } else {
+                    // BETWEEN_CHARS mode: snap to whichever boundary (prevX or newX) is closer!
+                    if (kotlin.math.abs(prevX - targetScreenX) < kotlin.math.abs(newX - targetScreenX)) {
+                        if (dir > 0) -1 else 1
+                    } else {
+                        0
+                    }
+                }
                 if (undoDelta != 0) {
                     val fixKey = if (undoDelta < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
                     lastInternalEditAtMs = SystemClock.uptimeMillis()
@@ -2528,11 +2724,4 @@ internal object CursorMoveGuard {
         return targetX > line.right - 2f
     }
 }
-
-internal data class LineBoundsF(
-    val left: Float,
-    val top: Float,
-    val right: Float,
-    val bottom: Float,
-)
 

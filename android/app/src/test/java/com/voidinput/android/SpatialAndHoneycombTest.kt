@@ -898,6 +898,130 @@ class SpatialAndHoneycombTest {
         assertTrue(CursorMoveGuard.isPastLineRightEdge(targetX = 350f, targetY = 125f, lineBounds = lines))
         assertFalse(CursorMoveGuard.isPastLineRightEdge(targetX = 350f, targetY = 250f, lineBounds = lines))
     }
+
+    @Test
+    fun honeycombMultiSectorNearLeftEdgeSpillsOrganicallySoShuAppears() {
+        // Reproduces exact user screenshot: center "数" near left screen edge with 3 sectors (zh:uu + en + zh:ui).
+        val uuChars = listOf(
+            "书", "术", "属", "树", "述", "束", "输", "熟", "殊", "叔",
+            "舒", "署", "鼠", "疏", "恕", "竖", "朱", "淑", "赎", "梳",
+            "暑", "蔬", "枢", "蜀", "墅", "倏", "薯", "庶", "抒", "戍",
+        )
+        val candidates = ArrayList<ReselectCandidateUi>()
+        candidates.add(ReselectCandidateUi(0, "数", "数", "zh", isCurrent = true, priority = 1f, groupId = "zh:uu", groupLabel = "uu", groupWeight = 0.65f))
+        uuChars.forEachIndexed { idx, ch ->
+            candidates.add(
+                ReselectCandidateUi(
+                    index = idx + 1,
+                    text = ch,
+                    replacementText = ch,
+                    kind = "zh",
+                    isCurrent = false,
+                    priority = 0.95f - idx * 0.02f,
+                    groupId = "zh:uu",
+                    groupLabel = "uu",
+                    groupWeight = 0.65f,
+                )
+            )
+        }
+        val enStart = candidates.size
+        listOf("uu", "UI", "us", "up").forEachIndexed { idx, w ->
+            candidates.add(
+                ReselectCandidateUi(enStart + idx, w, w, "en", false, 0.9f - idx * 0.1f, "en", "EN", 0.20f)
+            )
+        }
+        val uiStart = candidates.size
+        listOf("是", "式").forEachIndexed { idx, ch ->
+            candidates.add(
+                ReselectCandidateUi(uiStart + idx, ch, ch, "zh", false, 0.9f - idx * 0.1f, "zh:ui", "ui", 0.15f)
+            )
+        }
+
+        val cells = HoneycombLayoutEngine.buildCells(
+            centerText = "数",
+            candidates = candidates,
+            anchorX = 60f,
+            anchorY = 980f,
+            viewportWidth = 1080f,
+            viewportHeight = 1350f,
+            baseRadiusPx = 68f,
+        )
+        val placedLabels = cells.map { it.label }.toSet()
+        assertTrue("Expected 竖 to be placed via organic edge spill even near left edge", "竖" in placedLabels)
+        assertTrue("Expected >= 25 zh:uu tiles placed", cells.count { it.groupId == "zh:uu" } >= 25)
+    }
+
+    @Test
+    fun trackpadTextLayoutAndHoverDistinguishesOnCharVsBetweenCharsAndSentenceEnd() {
+        val text = "光标变成一条竖线\n落在末尾"
+        val density = 3f
+        val line1 = LineBoundsF(left = 40f, top = 100f, right = 440f, bottom = 154f) // 8 chars -> 50px each
+        val line2 = LineBoundsF(left = 40f, top = 160f, right = 240f, bottom = 214f) // 4 chars -> 50px each
+        val layout = TrackpadTextLayoutBuilder.build(
+            fullText = text,
+            caretOffset = 4, // before '一' on line 1 (x = 40 + 4*50 = 240)
+            hasAbsoluteOffsets = true,
+            caretWindowX = 240f,
+            caretWindowY = 127f,
+            lineHeightPx = 54f,
+            visibleLineBoundsWindow = listOf(line1, line2),
+            viewportLeft = 40f,
+            viewportRight = 1000f,
+            measureCharWidth = { 50f },
+        )
+        assertNotNull(layout)
+        assertEquals(2, layout!!.lines.size)
+        assertEquals(8, layout.lines[0].chars.size)
+        assertEquals(4, layout.lines[1].chars.size)
+
+        // 1. Center of '竖' (offset 6, X = [340, 390], center = 365) -> ON_CHAR!
+        val onShu = TrackpadHoverResolver.resolve(ptrX = 365f, ptrY = 127f, layout = layout, density = density)
+        assertEquals(TrackpadHoverMode.ON_CHAR, onShu.mode)
+        assertEquals('竖', onShu.charBox?.char)
+        assertEquals(6, onShu.targetOffset)
+
+        // 2. Gap between '条' (offset 5, [290, 340]) and '竖' (offset 6, [340, 390]) at X = 340 -> BETWEEN_CHARS!
+        val between = TrackpadHoverResolver.resolve(ptrX = 340f, ptrY = 127f, layout = layout, density = density)
+        assertEquals(TrackpadHoverMode.BETWEEN_CHARS, between.mode)
+        assertEquals(6, between.targetOffset)
+        assertEquals(340f, between.beamX, 1f)
+
+        // 3. Past right edge of last char on line 2 (X = 320f, Y = 187f) -> exact sentence end!
+        val atEnd = TrackpadHoverResolver.resolve(ptrX = 320f, ptrY = 187f, layout = layout, density = density)
+        assertEquals(TrackpadHoverMode.BETWEEN_CHARS, atEnd.mode)
+        assertTrue(atEnd.isAtSentenceEnd)
+        assertEquals(text.length, atEnd.targetOffset)
+        assertEquals(240f, atEnd.beamX, 1f)
+
+        // 4. Below last line -> also snaps cleanly to exact sentence end!
+        val belowEnd = TrackpadHoverResolver.resolve(ptrX = 120f, ptrY = 290f, layout = layout, density = density)
+        assertEquals(TrackpadHoverMode.BETWEEN_CHARS, belowEnd.mode)
+        assertTrue(belowEnd.isAtSentenceEnd)
+        assertEquals(text.length, belowEnd.targetOffset)
+    }
+
+    @Test
+    fun trackpadLiftStabilizerEliminatesCapacitiveLiftOffDrift() {
+        val density = 3f
+        val stabilizer = TrackpadLiftStabilizer()
+        // Thumb holds steady on '竖' at (365f, 127f) from t=900..1000
+        stabilizer.record(900L, 365f, 127f)
+        stabilizer.record(950L, 365f, 127f)
+        stabilizer.record(990L, 365f, 127f)
+        // Final 35ms lift-off finger roll shifts 24px (~8dp <= 18dp) right onto the adjacent gap!
+        stabilizer.record(1015L, 376f, 129f)
+        stabilizer.record(1030L, 389f, 131f)
+
+        val (stableX, stableY) = stabilizer.resolveStableLiftPosition(
+            upTimeMs = 1035L,
+            currentX = 389f,
+            currentY = 131f,
+            density = density,
+        )
+        // MUST roll back ~45ms to (365f, 127f) so lift-off roll never drifts off '竖'!
+        assertEquals(365f, stableX, 0.5f)
+        assertEquals(127f, stableY, 0.5f)
+    }
 }
 
 

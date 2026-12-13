@@ -86,6 +86,7 @@ data class KeyboardUiState(
     val trackpadActive: Boolean = false,
     val trackpadCursorX: Float? = null,
     val trackpadCursorY: Float? = null,
+    val trackpadTextLayout: TrackpadTextLayout? = null,
     val postTrackpadArmed: Boolean = false,
     val trackpadCatcherX: Float? = null,
     val trackpadCatcherY: Float? = null,

@@ -1567,9 +1567,9 @@ export class AndroidVoidInputEngine {
       return options.length - 1;
     };
 
-    // 1. Expand primary Chinese syllable homophones (up to 22 chars) for rich organic multi-ring growth
+    // 1. Expand primary Chinese syllable homophones (up to 48 chars) for rich organic multi-ring growth
     if (isShuangpinZhSeg && primarySyl && adapter.isValidPair(primarySyl)) {
-      const extraChars = this.decoder!.getZhCharCandidates(primarySyl).slice(0, 22);
+      const extraChars = this.decoder!.getZhCharCandidates(primarySyl).slice(0, 48);
       for (const cand of extraChars) {
         const nextSegText =
           chars.slice(0, targetCharIdx).join('') +
