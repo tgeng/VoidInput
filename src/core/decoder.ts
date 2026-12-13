@@ -1224,7 +1224,10 @@ export class JointDecoder {
       const boost = this.userLexicon.getUnigramBoost(code, item.text);
       const existing = out.find((c) => c.text === item.text);
       if (existing) {
-        existing.score += boost;
+        if (boost > 0) {
+          const baseFloor = boost >= 3.0 ? 7.6 : 6.2;
+          existing.score = Math.max(existing.score, baseFloor) + boost;
+        }
       } else {
         out.push({ text: item.text, score: 9.4 + boost });
       }
@@ -1623,9 +1626,15 @@ export class JointDecoder {
       const learned = this.userLexicon.getLearnedCandidates(canon, 'xiaohe');
       for (const item of learned) {
         if ([...item.text].length !== charCount) continue;
-        const prev = merged.get(item.text) ?? 10.5;
+        const rawPrev = merged.get(item.text);
         const boost = this.userLexicon.getUnigramBoost(canon, item.text, 'xiaohe');
-        merged.set(item.text, Math.max(merged.get(item.text) ?? -Infinity, prev + boost));
+        const base =
+          rawPrev === undefined
+            ? 10.5
+            : boost > 0
+              ? Math.max(rawPrev, boost >= 3.0 ? 7.6 : 6.2)
+              : rawPrev;
+        merged.set(item.text, Math.max(rawPrev ?? -Infinity, base + boost));
       }
       if (charCount === 3 || charCount === 4) {
         for (const prod of this.getProductiveChineseConstructionCandidates(canon)) {

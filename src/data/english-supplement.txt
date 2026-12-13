@@ -9425,7 +9425,6 @@ dasyure
 Datamation
 datary
 dataset
-datatype
 datcha
 dateable
 dateset
