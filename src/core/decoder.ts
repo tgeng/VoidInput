@@ -6687,11 +6687,17 @@ export class JointDecoder {
               (s.userLocked || Boolean(s.pinnedChars && Object.keys(s.pinnedChars).length > 0))
           )
     );
+    const hasSpaceDelimitedBoundary = Boolean(
+      effectiveSpan &&
+        (segments[effectiveSpan.startSegIndex]?.spaceBefore ||
+          segments[effectiveSpan.endSegIndex + 1]?.spaceBefore)
+    );
     const isPlausibleWholeAscii = Boolean(
       effectiveSpan &&
         !isLeadingChineseBeforeBrokenTail &&
         (isBrokenAsciiWord ||
           (!spanHasNonZh && effectiveSpan.raw.length <= 10) ||
+          (hasSpaceDelimitedBoundary && effectiveSpan.raw.length <= 24) ||
           (this.adapter.hasIllegalPair(effectiveSpan.raw.toLowerCase()) &&
             spanZhChars <= 2 &&
             effectiveSpan.raw.length <= 12))
@@ -7136,6 +7142,24 @@ export class JointDecoder {
         const exactEn = this.spellChecker.lookupExact(rawLower);
         const pushWholeTokenModeA = (): void => {
           if (!canOfferWholeTokenAscii || !effectiveSpan) return;
+          const exactWhole = this.spellChecker.lookupExact(effectiveSpan.raw.toLowerCase());
+          const hasUpper = /[A-Z]/.test(effectiveSpan.raw);
+          if (exactWhole && !hasUpper && exactWhole.word !== effectiveSpan.raw && !seenUpper.has(exactWhole.word)) {
+            seenUpper.add(exactWhole.word);
+            upperFromCenter.push({
+              text: exactWhole.word,
+              replacementText: exactWhole.word,
+              startSegIndex: effectiveSpan.startSegIndex,
+              endSegIndex: effectiveSpan.endSegIndex,
+              raw: effectiveSpan.raw,
+              kind: 'en',
+              learnRaw: effectiveSpan.raw.toLowerCase(),
+              learnText: exactWhole.word,
+              caretOffsetInReplacement: exactWhole.word.length,
+              highlightRangeInReplacement: { start: 0, end: exactWhole.word.length },
+              detail: '整词转英文',
+            });
+          }
           if (!seenUpper.has(effectiveSpan.raw)) {
             seenUpper.add(effectiveSpan.raw);
             upperFromCenter.push({
@@ -7149,10 +7173,13 @@ export class JointDecoder {
               learnText: effectiveSpan.raw,
               caretOffsetInReplacement: effectiveSpan.raw.length,
               highlightRangeInReplacement: { start: 0, end: effectiveSpan.raw.length },
-              detail: '整词原文',
+              detail: hasSpaceDelimitedBoundary ? '整词转英文' : '整词原文',
             });
           }
-          if (isBrokenRawSkipToken && /^[a-z]{3,24}$/.test(effectiveSpan.raw)) {
+          if (
+            (isBrokenRawSkipToken || hasSpaceDelimitedBoundary) &&
+            /^[a-z]{3,24}$/.test(effectiveSpan.raw)
+          ) {
             const titleWhole = effectiveSpan.raw[0].toUpperCase() + effectiveSpan.raw.slice(1);
             if (!seenUpper.has(titleWhole)) {
               seenUpper.add(titleWhole);
@@ -7171,16 +7198,16 @@ export class JointDecoder {
             }
           }
         };
-        if (isBrokenRawSkipToken) {
+        if (isBrokenRawSkipToken || hasSpaceDelimitedBoundary) {
           pushWholeTokenModeA();
         }
         if (homo?.en) pushUpper(homo.en, 'en');
         if (exactEn) pushUpper(exactEn.word, 'en');
-        if (!isBrokenRawSkipToken && isBrokenAsciiWord && !homo?.en && !exactEn) {
+        if (!isBrokenRawSkipToken && !hasSpaceDelimitedBoundary && isBrokenAsciiWord && !homo?.en && !exactEn) {
           pushWholeTokenModeA();
         }
         if (seg.raw) pushUpper(seg.raw, exactEn ? 'en' : 'raw', exactEn ? undefined : '原文');
-        if (!isBrokenRawSkipToken && (!isBrokenAsciiWord || homo?.en || exactEn)) {
+        if (!isBrokenRawSkipToken && !hasSpaceDelimitedBoundary && (!isBrokenAsciiWord || homo?.en || exactEn)) {
           pushWholeTokenModeA();
         }
         for (const alt of seg.alternatives) {

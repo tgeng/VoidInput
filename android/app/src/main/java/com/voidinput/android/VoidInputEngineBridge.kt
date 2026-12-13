@@ -27,6 +27,10 @@ data class EngineSnapshot(
     val reselectOptions: List<ReselectCandidateUi> = emptyList(),
     val reselectSelectedIndex: Int = 0,
     val reselectActive: Boolean = false,
+    val wholeSpanEnIndex: Int? = null,
+    val wholeSpanEnText: String? = null,
+    val wholeSpanAltEnIndex: Int? = null,
+    val wholeSpanAltEnText: String? = null,
     val revision: Int = 0,
     val needsRescore: Boolean = false,
     val committedRescoreId: Int? = null,
@@ -389,6 +393,26 @@ class VoidInputEngineBridge(private val context: Context) {
         } else {
             null
         }
+        val wholeSpanEnIndex = if (obj.has("wholeSpanEnIndex") && !obj.isNull("wholeSpanEnIndex")) {
+            obj.optInt("wholeSpanEnIndex")
+        } else {
+            null
+        }
+        val wholeSpanEnText = if (obj.has("wholeSpanEnText") && !obj.isNull("wholeSpanEnText")) {
+            obj.optString("wholeSpanEnText").ifBlank { null }
+        } else {
+            null
+        }
+        val wholeSpanAltEnIndex = if (obj.has("wholeSpanAltEnIndex") && !obj.isNull("wholeSpanAltEnIndex")) {
+            obj.optInt("wholeSpanAltEnIndex")
+        } else {
+            null
+        }
+        val wholeSpanAltEnText = if (obj.has("wholeSpanAltEnText") && !obj.isNull("wholeSpanAltEnText")) {
+            obj.optString("wholeSpanAltEnText").ifBlank { null }
+        } else {
+            null
+        }
 
         return EngineSnapshot(
             composingText = obj.optString("composingText", ""),
@@ -401,6 +425,10 @@ class VoidInputEngineBridge(private val context: Context) {
             reselectOptions = options,
             reselectSelectedIndex = obj.optInt("reselectSelectedIndex", 0),
             reselectActive = obj.optBoolean("reselectActive", false),
+            wholeSpanEnIndex = wholeSpanEnIndex,
+            wholeSpanEnText = wholeSpanEnText,
+            wholeSpanAltEnIndex = wholeSpanAltEnIndex,
+            wholeSpanAltEnText = wholeSpanAltEnText,
             revision = obj.optInt("revision", 0),
             needsRescore = obj.optBoolean("needsRescore", false),
             committedRescoreId = committedRescoreId,

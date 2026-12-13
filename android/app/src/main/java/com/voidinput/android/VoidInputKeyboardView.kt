@@ -281,6 +281,10 @@ fun VoidInputImeRootView(
             HoneycombRadialOverlay(
                 cells = honeycombCells,
                 hoveredCandidateIndex = state.hoveredCandidateIndex,
+                wholeSpanEnIndex = state.wholeSpanEnIndex,
+                wholeSpanEnText = state.wholeSpanEnText,
+                wholeSpanAltEnIndex = state.wholeSpanAltEnIndex,
+                wholeSpanAltEnText = state.wholeSpanAltEnText,
                 onHoverCandidate = { idx ->
                     if (idx != state.hoveredCandidateIndex) {
                         hoverTickHaptic()

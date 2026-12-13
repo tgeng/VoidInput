@@ -102,6 +102,14 @@ export interface AndroidEngineSnapshot {
   reselectOptions: AndroidReselectItem[];
   reselectSelectedIndex: number;
   reselectActive: boolean;
+  /** Option index in reselectOptions that converts the ENTIRE space-delimited span to English in 1 tap */
+  wholeSpanEnIndex?: number;
+  /** Display text for the 1-tap whole-span English conversion pill (e.g. "Lego" or "openclaw") */
+  wholeSpanEnText?: string;
+  /** Optional secondary casing whole-span English option index (e.g. lowercase "lego" alongside "Lego") */
+  wholeSpanAltEnIndex?: number;
+  /** Optional secondary casing whole-span English display text */
+  wholeSpanAltEnText?: string;
   /** Monotonic clause revision for out-of-band OpenJev coalescing */
   revision: number;
   /** Whether this active clause has targets suitable for async OpenJev rescoring */
@@ -176,6 +184,10 @@ interface ReselectState {
   optionMeta: ReselectOptionMeta[];
   selectedIndex: number;
   centerIndex: number;
+  wholeSpanEnIndex?: number;
+  wholeSpanEnText?: string;
+  wholeSpanAltEnIndex?: number;
+  wholeSpanAltEnText?: string;
   baseSegments: DecodedSegment[];
   baseSpans: RenderedSpan[];
   baseRenderedText: string;
@@ -547,6 +559,10 @@ export class AndroidVoidInputEngine {
       reselectOptions,
       reselectSelectedIndex: this.reselect?.selectedIndex ?? 0,
       reselectActive: Boolean(this.reselect && reselectOptions.length > 1),
+      wholeSpanEnIndex: this.reselect?.wholeSpanEnIndex,
+      wholeSpanEnText: this.reselect?.wholeSpanEnText,
+      wholeSpanAltEnIndex: this.reselect?.wholeSpanAltEnIndex,
+      wholeSpanAltEnText: this.reselect?.wholeSpanAltEnText,
       revision: c?.revision ?? 0,
       needsRescore,
       committedRescoreId,
@@ -970,12 +986,44 @@ export class AndroidVoidInputEngine {
     return null;
   }
 
+  private computeSpaceDelimitedTokenSpan(
+    baseSegments: DecodedSegment[],
+    targetSegIdx: number
+  ): { startSegIndex: number; endSegIndex: number; raw: string } | undefined {
+    if (targetSegIdx < 0 || targetSegIdx >= baseSegments.length) return undefined;
+    if (baseSegments[targetSegIdx]?.lang === 'punct') return undefined;
+    let start = targetSegIdx;
+    while (
+      start > 0 &&
+      !baseSegments[start].spaceBefore &&
+      baseSegments[start - 1].lang !== 'punct'
+    ) {
+      start--;
+    }
+    let end = targetSegIdx;
+    while (
+      end + 1 < baseSegments.length &&
+      !baseSegments[end + 1].spaceBefore &&
+      baseSegments[end + 1].lang !== 'punct'
+    ) {
+      end++;
+    }
+    const raw = baseSegments
+      .slice(start, end + 1)
+      .map((s) => s.raw)
+      .join('');
+    if (!raw) return undefined;
+    return { startSegIndex: start, endSegIndex: end, raw };
+  }
+
   /**
    * Expand Slot-Machine candidates with:
    * 1. Deeper same-sound homophones (up to 22 chars so organic Honeycomb can grow beyond 3 layers)
    * 2. Spatial nearby-key syllables (e.g. tap between `f` and `d` -> both `fa` AND `da` sectors!)
    * 3. Spatial nearby-key English words for ambiguous taps
-   * 4. Confidence-proportional `groupWeight` per sector (`zh:fa` vs `zh:da`, or `zh` vs `en` ~2/3 vs 1/3)
+   * 4. Whole space-delimited span English conversion at Ring-1 priority #1 (1 tap switches the entire
+   *    space-delimited Chinese span to English instead of character-by-character!)
+   * 5. Confidence-proportional `groupWeight` per sector (`zh:fa` vs `zh:da`, or `zh` vs `en`)
    */
   private buildGroupedHoneycombOptions(
     baseSegments: DecodedSegment[],
@@ -989,6 +1037,10 @@ export class AndroidVoidInputEngine {
     options: ReselectOption[];
     optionMeta: ReselectOptionMeta[];
     centerIndex: number;
+    wholeSpanEnIndex?: number;
+    wholeSpanEnText?: string;
+    wholeSpanAltEnIndex?: number;
+    wholeSpanAltEnText?: string;
   } {
     const seg = baseSegments[targetSegIdx];
     const adapter = this.decoder!.getShuangpinAdapter();
@@ -1014,10 +1066,39 @@ export class AndroidVoidInputEngine {
     const primaryZhGroupId = primarySyl ? `zh:${primarySyl}` : 'zh';
     const primaryZhLabel = primarySyl || '中';
 
+    // Identify the enclosing space/punctuation-delimited word span `[wordStartSeg..wordEndSeg]`
+    const spanInfo = this.computeSpaceDelimitedTokenSpan(baseSegments, targetSegIdx);
+    const wordStartSeg = spanInfo?.startSegIndex ?? targetSegIdx;
+    const wordEndSeg = spanInfo?.endSegIndex ?? targetSegIdx;
+    const wordSpanRaw = spanInfo?.raw ?? seg.raw;
+    const wordSpanText = baseSegments
+      .slice(wordStartSeg, wordEndSeg + 1)
+      .map((s) => s.text)
+      .join('');
+    const segRawLower = seg.raw.toLowerCase();
+    const wordRawLower = wordSpanRaw.toLowerCase();
+    const isMultiSegSpan = wordEndSeg > wordStartSeg;
+    const spanCharCount = [...wordSpanText].length;
+    const hasExplicitSpaceBoundary = Boolean(
+      baseSegments[wordStartSeg]?.spaceBefore ||
+        baseSegments[wordEndSeg + 1]?.spaceBefore ||
+        (this.clause?.segments === baseSegments &&
+          (this.clause.trailingSpace || this.clause.preferEnglishAfterSpace))
+    );
+    const hasSpaceContext = Boolean(
+      seg.lang === 'en' ||
+        seg.lang === 'raw' ||
+        hasExplicitSpaceBoundary ||
+        (tokens && tokens.some((t) => t.kind === 'space'))
+    );
+    const isEligibleWholeSpanAscii =
+      /^[A-Za-z][A-Za-z0-9_'-]{1,31}$/.test(wordSpanRaw) && wordSpanText !== wordSpanRaw;
+
     const options: ReselectOption[] = [];
     const optGroupIds: string[] = [];
     const optGroupLabels: string[] = [];
     const optOrigSlotDist: number[] = [];
+    const optPriorityBoost: number[] = [];
     const seenDisplayLabels = new Set<string>();
 
     // Always place the center option first at index 0 so centerIndex = 0 and its label is reserved
@@ -1029,6 +1110,7 @@ export class AndroidVoidInputEngine {
       optGroupIds.push(isEnCenter ? 'en' : primaryZhGroupId);
       optGroupLabels.push(isEnCenter ? 'EN' : primaryZhLabel);
       optOrigSlotDist.push(0);
+      optPriorityBoost.push(0);
       if (centerDisplayLabel) {
         seenDisplayLabels.add(centerDisplayLabel);
       }
@@ -1037,6 +1119,8 @@ export class AndroidVoidInputEngine {
 
     // Visit remaining Slot-Machine options in center-outward order so the highest-priority
     // option for any display label wins and zero duplicate characters ever enter the Honeycomb!
+    // When tapping inside a multi-segment space-delimited span (e.g. `乐过` from `lego`),
+    // skip partial 1-segment raw fallbacks (`le`) from stealing Ring 1 away from whole-span `lego`.
     const slotVisitOrder: number[] = [];
     for (let step = 1; step < slot.options.length; step++) {
       const below = slot.centerIndex + step;
@@ -1048,23 +1132,67 @@ export class AndroidVoidInputEngine {
       const opt = slot.options[origIdx];
       const displayLabel = (opt.text || opt.replacementText).trim();
       if (!displayLabel || seenDisplayLabels.has(displayLabel)) continue;
-      seenDisplayLabels.add(displayLabel);
       const isEnLike = opt.kind === 'en' || opt.kind === 'raw';
+      const isPartialSingleSegEn =
+        isEnLike &&
+        isMultiSegSpan &&
+        isEligibleWholeSpanAscii &&
+        (opt.startSegIndex > wordStartSeg || opt.endSegIndex < wordEndSeg) &&
+        displayLabel.toLowerCase() === segRawLower &&
+        segRawLower !== wordRawLower;
+      if (isPartialSingleSegEn) continue;
+
+      seenDisplayLabels.add(displayLabel);
       options.push(opt);
       optGroupIds.push(isEnLike ? 'en' : primaryZhGroupId);
       optGroupLabels.push(isEnLike ? 'EN' : primaryZhLabel);
       optOrigSlotDist.push(Math.abs(origIdx - slot.centerIndex));
+      const coversWholeSpan =
+        isEnLike && opt.startSegIndex === wordStartSeg && opt.endSegIndex === wordEndSeg;
+      optPriorityBoost.push(
+        coversWholeSpan &&
+          (displayLabel.toLowerCase() === wordRawLower ||
+            this.lexicon?.english[displayLabel.toLowerCase()] !== undefined)
+          ? 2
+          : coversWholeSpan
+            ? 1
+            : 0
+      );
     }
     const origSlotCount = options.length;
 
-    const pushOption = (opt: ReselectOption, groupId: string, groupLabel: string) => {
+    const pushOption = (
+      opt: ReselectOption,
+      groupId: string,
+      groupLabel: string,
+      priorityBoost = 0
+    ): number => {
       const displayLabel = (opt.text || opt.replacementText).trim();
-      if (!displayLabel || seenDisplayLabels.has(displayLabel)) return;
+      if (!displayLabel) return -1;
+      if (seenDisplayLabels.has(displayLabel)) {
+        const existingIdx = options.findIndex(
+          (o) => (o.text || o.replacementText).trim() === displayLabel
+        );
+        if (existingIdx >= 0 && priorityBoost > optPriorityBoost[existingIdx]) {
+          optPriorityBoost[existingIdx] = priorityBoost;
+          // Upgrade partial single-segment option to whole-span option if same display label
+          if (
+            groupId === 'en' &&
+            opt.startSegIndex <= options[existingIdx].startSegIndex &&
+            opt.endSegIndex >= options[existingIdx].endSegIndex
+          ) {
+            options[existingIdx] = opt;
+          }
+        }
+        return existingIdx;
+      }
       seenDisplayLabels.add(displayLabel);
       options.push(opt);
       optGroupIds.push(groupId);
       optGroupLabels.push(groupLabel);
       optOrigSlotDist.push(Number.MAX_SAFE_INTEGER);
+      optPriorityBoost.push(priorityBoost);
+      return options.length - 1;
     };
 
     // 1. Expand primary Chinese syllable homophones (up to 22 chars) for rich organic multi-ring growth
@@ -1242,57 +1370,108 @@ export class AndroidVoidInputEngine {
               learnText: nb.word,
             },
             'en',
-            'EN'
+            'EN',
+            1
           );
         }
       }
     }
 
-    // 2c. Rich English & Space-context candidate expansion:
-    // Inspect the enclosing space-delimited word span so even Chinese-split tokens (e.g. "提么" for "time")
-    // or spaced words surface exact English words, case variants, and edit-distance 1..2 spell candidates!
-    let wordStartSeg = targetSegIdx;
-    while (
-      wordStartSeg > 0 &&
-      !baseSegments[wordStartSeg].spaceBefore &&
-      baseSegments[wordStartSeg - 1].lang !== 'punct'
-    ) {
-      wordStartSeg--;
-    }
-    let wordEndSeg = targetSegIdx;
-    while (
-      wordEndSeg + 1 < baseSegments.length &&
-      !baseSegments[wordEndSeg + 1].spaceBefore &&
-      baseSegments[wordEndSeg + 1].lang !== 'punct'
-    ) {
-      wordEndSeg++;
-    }
-    const wordSpanRaw = baseSegments
-      .slice(wordStartSeg, wordEndSeg + 1)
-      .map((s) => s.raw)
-      .join('');
-    const segRawLower = seg.raw.toLowerCase();
-    const wordRawLower = wordSpanRaw.toLowerCase();
-    const hasSpaceContext = Boolean(
-      seg.lang === 'en' ||
-        seg.lang === 'raw' ||
-        baseSegments[wordStartSeg]?.spaceBefore ||
-        baseSegments[wordEndSeg + 1]?.spaceBefore ||
-        (tokens && tokens.some((t) => t.kind === 'space')) ||
-        (this.clause?.segments === baseSegments &&
-          (this.clause.trailingSpace || this.clause.preferEnglishAfterSpace))
-    );
+    // 2c. Whole-Span English Conversion & Space-Context Candidate Expansion:
+    // ALWAYS promote the full space-delimited raw English token (`[wordStartSeg..wordEndSeg]`)
+    // to Ring 1 Priority #1 so users NEVER have to convert Chinese characters to English one-by-one!
+    const wholeSpanEnIndices: number[] = [];
+    const recordWholeSpanEn = (idx: number) => {
+      if (idx >= 0 && idx !== centerIndex && !wholeSpanEnIndices.includes(idx)) {
+        wholeSpanEnIndices.push(idx);
+      }
+    };
 
+    const shouldPromoteWholeSpan =
+      isEligibleWholeSpanAscii &&
+      (hasExplicitSpaceBoundary || wordSpanRaw.length <= 16 || this.lexicon?.english[wordRawLower] !== undefined);
+
+    if (shouldPromoteWholeSpan) {
+      const exactLex = this.lexicon?.english[wordRawLower];
+      const hasUserUppercase = /[A-Z]/.test(wordSpanRaw);
+      const primaryEnText = hasUserUppercase
+        ? wordSpanRaw
+        : exactLex
+          ? exactLex[0]
+          : wordRawLower;
+      const primaryKind: 'en' | 'raw' = exactLex || hasUserUppercase || hasExplicitSpaceBoundary ? 'en' : 'raw';
+
+      // #1: Primary whole-span English form (canonical lexicon casing, user casing, or exact raw)
+      recordWholeSpanEn(
+        pushOption(
+          {
+            text: primaryEnText,
+            replacementText: primaryEnText,
+            startSegIndex: wordStartSeg,
+            endSegIndex: wordEndSeg,
+            raw: wordSpanRaw,
+            kind: primaryKind,
+            learnRaw: wordRawLower,
+            learnText: primaryEnText,
+          },
+          'en',
+          'EN',
+          3
+        )
+      );
+
+      // #2: Distinct lowercase / TitleCase whole-span companion (e.g. "lego" alongside "Lego")
+      const altCases: string[] = [];
+      if (wordRawLower !== primaryEnText) altCases.push(wordRawLower);
+      if (/^[a-z]/.test(wordRawLower)) {
+        const title = wordRawLower[0].toUpperCase() + wordRawLower.slice(1);
+        if (title !== primaryEnText && !altCases.includes(title)) {
+          altCases.push(title);
+        }
+      }
+      for (const altCase of altCases) {
+        recordWholeSpanEn(
+          pushOption(
+            {
+              text: altCase,
+              replacementText: altCase,
+              startSegIndex: wordStartSeg,
+              endSegIndex: wordEndSeg,
+              raw: wordSpanRaw,
+              kind: 'en',
+              learnRaw: wordRawLower,
+              learnText: altCase,
+            },
+            'en',
+            'EN',
+            2
+          )
+        );
+      }
+    }
+
+    // #3: Spell-checked English suggestions across the whole space-delimited span (and single segment if distinct)
     const enMaxCands = hasSpaceContext ? 10 : 5;
-    const probeRaws: Array<{ rawStr: string; startIdx: number; endIdx: number }> = [];
-    if (/^[a-z]{2,16}$/.test(wordRawLower)) {
-      probeRaws.push({ rawStr: wordRawLower, startIdx: wordStartSeg, endIdx: wordEndSeg });
+    const probeRaws: Array<{ rawStr: string; startIdx: number; endIdx: number; boost: number }> = [];
+    if (/^[a-z]{2,20}$/.test(wordRawLower)) {
+      probeRaws.push({
+        rawStr: wordRawLower,
+        startIdx: wordStartSeg,
+        endIdx: wordEndSeg,
+        boost: 2,
+      });
     }
     if (
+      !isMultiSegSpan &&
       segRawLower !== wordRawLower &&
       /^[a-z]{2,16}$/.test(segRawLower)
     ) {
-      probeRaws.push({ rawStr: segRawLower, startIdx: targetSegIdx, endIdx: targetSegIdx });
+      probeRaws.push({
+        rawStr: segRawLower,
+        startIdx: targetSegIdx,
+        endIdx: targetSegIdx,
+        boost: 0,
+      });
     }
 
     let addedEnExtra = 0;
@@ -1304,7 +1483,7 @@ export class AndroidVoidInputEngine {
         const wLower = word.toLowerCase();
         // Skip ultra-obscure 2-letter matches unless it's an exact match or Space-context
         if (!hasSpaceContext && word.length <= 2 && wLower !== probe.rawStr) continue;
-        pushOption(
+        const idx = pushOption(
           {
             text: word,
             replacementText: word,
@@ -1316,8 +1495,12 @@ export class AndroidVoidInputEngine {
             learnText: word,
           },
           'en',
-          'EN'
+          'EN',
+          probe.boost
         );
+        if (probe.startIdx === wordStartSeg && probe.endIdx === wordEndSeg) {
+          recordWholeSpanEn(idx);
+        }
         addedEnExtra++;
         // Also offer lowercase/TitleCase variant when Space context is strong and slot allows
         if (hasSpaceContext && word.length >= 2 && addedEnExtra < enMaxCands) {
@@ -1338,28 +1521,37 @@ export class AndroidVoidInputEngine {
                 learnText: altCase,
               },
               'en',
-              'EN'
+              'EN',
+              Math.max(0, probe.boost - 1)
             );
             addedEnExtra++;
           }
         }
       }
-      // In Space context, always keep raw ASCII spelling as a clean selectable EN fallback
-      if (hasSpaceContext && probe.rawStr.length >= 2 && addedEnExtra < enMaxCands) {
-        pushOption(
-          {
-            text: probe.rawStr,
-            replacementText: probe.rawStr,
-            startSegIndex: probe.startIdx,
-            endSegIndex: probe.endIdx,
-            raw: probe.rawStr,
-            kind: 'raw',
-            learnRaw: probe.rawStr,
-            learnText: probe.rawStr,
-          },
-          'en',
-          'EN'
-        );
+    }
+
+    // Expose 1-tap whole-span EN pill metadata whenever the target is non-English and belongs to
+    // a space-delimited (or multi-char) Chinese span with clean ASCII keystrokes!
+    let wholeSpanEnIndex: number | undefined;
+    let wholeSpanEnText: string | undefined;
+    let wholeSpanAltEnIndex: number | undefined;
+    let wholeSpanAltEnText: string | undefined;
+    const spanContainsCjk = /[\u4e00-\u9fff]/.test(wordSpanText);
+    const eligibleForWholeSpanPill =
+      spanContainsCjk &&
+      shouldPromoteWholeSpan &&
+      (hasExplicitSpaceBoundary || isMultiSegSpan || spanCharCount >= 2);
+    if (eligibleForWholeSpanPill && wholeSpanEnIndices.length > 0) {
+      wholeSpanEnIndex = wholeSpanEnIndices[0];
+      wholeSpanEnText =
+        options[wholeSpanEnIndex]?.text || options[wholeSpanEnIndex]?.replacementText;
+      if (wholeSpanEnIndices.length > 1) {
+        const secondIdx = wholeSpanEnIndices[1];
+        const secondText = options[secondIdx]?.text || options[secondIdx]?.replacementText;
+        if (secondText && secondText !== wholeSpanEnText) {
+          wholeSpanAltEnIndex = secondIdx;
+          wholeSpanAltEnText = secondText;
+        }
       }
     }
 
@@ -1450,8 +1642,12 @@ export class AndroidVoidInputEngine {
     // Assign descending within-group priority so each sector's top candidates sit closest to center!
     for (const [gid, indices] of groupIndices.entries()) {
       const gw = groupWeightMap.get(gid) ?? 0.5;
-      // Preserve Slot-Machine's center-outward ordering for original options, followed by expanded options
+      // For EN sector, whole-span priorityBoost ALWAYS comes first (Ring 1!) ahead of partial 1-seg options.
       const sorted = [...indices].sort((a, b) => {
+        if (gid === 'en') {
+          const boostDiff = optPriorityBoost[b] - optPriorityBoost[a];
+          if (boostDiff !== 0) return boostDiff;
+        }
         const aOrig = a < origSlotCount;
         const bOrig = b < origSlotCount;
         if (aOrig && bOrig) {
@@ -1474,7 +1670,15 @@ export class AndroidVoidInputEngine {
       }
     }
 
-    return { options, optionMeta, centerIndex };
+    return {
+      options,
+      optionMeta,
+      centerIndex,
+      wholeSpanEnIndex,
+      wholeSpanEnText,
+      wholeSpanAltEnIndex,
+      wholeSpanAltEnText,
+    };
   }
 
   openReselect(
@@ -1555,7 +1759,7 @@ export class AndroidVoidInputEngine {
       c.segments,
       targetSegIdx,
       charOffsetInSeg,
-      undefined,
+      this.computeSpaceDelimitedTokenSpan(c.segments, targetSegIdx),
       { preferRight }
     );
 
@@ -1583,6 +1787,10 @@ export class AndroidVoidInputEngine {
       optionMeta: grouped.optionMeta,
       selectedIndex: grouped.centerIndex,
       centerIndex: grouped.centerIndex,
+      wholeSpanEnIndex: grouped.wholeSpanEnIndex,
+      wholeSpanEnText: grouped.wholeSpanEnText,
+      wholeSpanAltEnIndex: grouped.wholeSpanAltEnIndex,
+      wholeSpanAltEnText: grouped.wholeSpanAltEnText,
       baseSegments: cloneSegments(c.segments),
       baseSpans: c.spans.map((sp) => ({ ...sp })),
       baseRenderedText: c.renderedText,
@@ -1752,7 +1960,7 @@ export class AndroidVoidInputEngine {
       baseSegments,
       targetSegIdx,
       charOffsetInSeg,
-      undefined,
+      this.computeSpaceDelimitedTokenSpan(baseSegments, targetSegIdx),
       { preferRight }
     );
 
@@ -1804,6 +2012,10 @@ export class AndroidVoidInputEngine {
       optionMeta: grouped.optionMeta,
       selectedIndex: grouped.centerIndex,
       centerIndex: grouped.centerIndex,
+      wholeSpanEnIndex: grouped.wholeSpanEnIndex,
+      wholeSpanEnText: grouped.wholeSpanEnText,
+      wholeSpanAltEnIndex: grouped.wholeSpanAltEnIndex,
+      wholeSpanAltEnText: grouped.wholeSpanAltEnText,
       baseSegments,
       baseSpans,
       baseRenderedText,

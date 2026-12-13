@@ -192,7 +192,12 @@ export class EnglishSpellChecker {
       const [word, freq] = value;
       this.entries.push({ lower, word, freq });
       this.exactMap.set(lower, id);
-      this.sortedLowers.push(lower);
+      // Only include SUBTLEX + curated words (freq >= 1.5) in prefix-hold index so ultra-rare
+      // SCOWL tail words (freq = 1.4, e.g. "rugose", "minatory") stay O(1) exact-match without
+      // ever hijacking mid-word Chinese Xiaohe prefixes like "rugo" (如果).
+      if (freq >= 1.5) {
+        this.sortedLowers.push(lower);
+      }
 
       // Tiered SymSpell indexing:
       // - All 60k+ words get O(1) exact lookup and O(log N) prefix protection so valid rare words are never mangled.

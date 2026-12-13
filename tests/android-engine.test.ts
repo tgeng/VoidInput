@@ -716,6 +716,87 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(healed!.committedEdit!.insertText.endsWith('，')).toBe(true);
     expect(healed!.committedEdit!.insertText).not.toBe(punctSnap.commitText);
   });
+
+  it('decodes expanded modern Chinese & English vocabulary including Lego, 乐高, Ikea, 特斯拉, 英伟达, 宝可梦', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon);
+
+    const typeWord = (raw: string): string => {
+      engine.reset();
+      let snap = engine.onLetter(raw[0]);
+      for (let i = 1; i < raw.length; i++) {
+        snap = engine.onLetter(raw[i]);
+      }
+      return snap.composingText;
+    };
+
+    expect(typeWord('lego')).toBe('Lego');
+    expect(typeWord('legc')).toBe('乐高');
+    expect(typeWord('ikea')).toBe('Ikea');
+    expect(typeWord('minecraft')).toBe('Minecraft');
+    expect(typeWord('pokemon')).toBe('Pokemon');
+    expect(typeWord('nvidia')).toBe('Nvidia');
+    expect(typeWord('tesila')).toBe('特斯拉');
+    expect(typeWord('ykwwda')).toBe('英伟达');
+    expect(typeWord('bckemg')).toBe('宝可梦');
+    expect(typeWord('wwxb')).toBe('微信');
+  });
+
+  it('converts an entire space-delimited Chinese span to English in ONE tap (composing & committed) with wholeSpanEn pill at Ring-1', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon);
+
+    // 1. Composing multi-segment Chinese span ("nihcma" -> "你好吗"): 1 tap converts ENTIRE span to "nihcma"!
+    let snap = engine.onLetter('n');
+    for (const ch of 'ihcma') {
+      snap = engine.onLetter(ch);
+    }
+    expect(snap.composingText).toMatch(/^[\u4e00-\u9fff]{3}$/);
+
+    // Tap the FIRST character inside the Chinese span (offset 0)
+    const opened = engine.openReselect(0, true, false);
+    expect(opened.reselectActive).toBe(true);
+    expect(opened.wholeSpanEnIndex).toBeDefined();
+    expect(opened.wholeSpanEnText).toBe('nihcma');
+    expect(opened.wholeSpanAltEnText).toBe('Nihcma');
+
+    // Ring-1 top EN candidate MUST be whole-span "nihcma", NOT partial 1-char "ni"!
+    const enOpts = opened.reselectOptions.filter((o) => !o.isCurrent && o.groupId === 'en');
+    expect(enOpts.length).toBeGreaterThanOrEqual(2);
+    expect(enOpts[0].text).toBe('nihcma');
+    expect(enOpts[0].index).toBe(opened.wholeSpanEnIndex);
+
+    // ONE tap on wholeSpanEnIndex replaces the ENTIRE span at once!
+    const converted = engine.selectCandidate(opened.wholeSpanEnIndex!);
+    expect(converted.reselectActive).toBe(false);
+    expect(converted.composingText).toBe('nihcma');
+    expect(converted.userLexiconDirty).toBe(true);
+
+    // 2. Space-delimited ALREADY-COMMITTED Chinese span ("我们 大家好 谢谢"):
+    //    tapping ANY char in "大家好" converts ONLY the space-delimited span to "dajxhc" in ONE tap!
+    engine.reset();
+    for (const ch of 'womf') engine.onLetter(ch);
+    const c1 = engine.onSpace(); // commits "我们 "
+    for (const ch of 'dajxhc') engine.onLetter(ch);
+    const c2 = engine.onSpace(); // commits "大家好 "
+    for (const ch of 'xpxp') engine.onLetter(ch);
+    const c3 = engine.commit(false); // commits "谢谢"
+    const fullText = `${c1.commitText ?? ''}${c2.commitText ?? ''}${c3.commitText ?? ''}`;
+    expect(fullText).toBe('我们 大家好 谢谢');
+    const firstSpace = fullText.indexOf(' ');
+    expect(firstSpace).toBeGreaterThan(0);
+
+    // Cursor sits right before the first Chinese char of the middle space-delimited span ("大家好")
+    const before = fullText.slice(0, firstSpace + 1);
+    const after = fullText.slice(firstSpace + 1);
+    const openedCommitted = engine.openReselectForCommittedText(before, after);
+    expect(openedCommitted.reselectActive).toBe(true);
+    expect(openedCommitted.wholeSpanEnIndex).toBeDefined();
+    expect(openedCommitted.wholeSpanEnText).toBe('dajxhc');
+
+    const applied = engine.selectCandidate(openedCommitted.wholeSpanEnIndex!);
+    expect(applied.reselectActive).toBe(false);
+    expect(applied.committedEdit).toBeDefined();
+    expect(applied.committedEdit!.insertText).toContain('dajxhc');
+  });
 });
-
-

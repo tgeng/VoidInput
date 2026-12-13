@@ -3120,7 +3120,7 @@ describe('OOV English Decoding, Whole-Word ReselectBar Recovery, and aj->an Alia
         renderSegmentsWithSpans(
           d.decodeClause(tokenize('udsdrkduiserverjqngvidcclientgxdnle'))
         ).text
-      ).toBe('uds 断开始 server 就能知道 client 挂调了');
+      ).toBe('uds 断开始 server 就能知道 client 挂掉了');
 
       // en -> Space -> zh particles stay Chinese while multi-word EN phrases stay EN
       expect(

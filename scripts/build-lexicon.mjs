@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pinyin, polyphonic, convert } from 'pinyin-pro';
@@ -14,6 +14,7 @@ const require = createRequire(import.meta.url);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = resolve(__dirname, '..');
 const OUTPUT_PATH = resolve(ROOT_DIR, 'src/data/lexicon.generated.json');
+const ENGLISH_SUPPLEMENT_PATH = resolve(ROOT_DIR, 'src/data/english-supplement.txt');
 
 const BOOK_CHAR_TOTAL = 193504018;
 const MOVIE_CHAR_TOTAL = 46841097;
@@ -21,8 +22,8 @@ const BOOK_WORD_TOTAL = 16560059569;
 const MOVIE_WORD_TOTAL = 33546516;
 
 const MAX_CHARS = 9000;
-const MAX_PHRASES = 42000;
-const MAX_ENGLISH = 62000;
+const MAX_PHRASES = 55000;
+const MAX_ENGLISH = 65000;
 
 function round2(n) {
   return Math.round(n * 100) / 100;
@@ -580,6 +581,202 @@ const CURATED_ZH_PHRASES = [
   ['文档', 2.2e-5],
   ['笔记', 2.0e-5],
   ['邮件', 2.0e-5],
+  // Modern brands, toys, apps, food, tech & everyday Chinese vocabulary (2015-2026)
+  ['乐高', 1.8e-5],
+  ['宜家', 3.5e-6],
+  ['特斯拉', 1.8e-5],
+  ['英伟达', 1.6e-5],
+  ['星巴克', 1.8e-5],
+  ['麦当劳', 1.8e-5],
+  ['肯德基', 1.6e-5],
+  ['必胜客', 1.2e-5],
+  ['海底捞', 1.4e-5],
+  ['喜茶', 1.4e-5],
+  ['瑞幸', 1.4e-5],
+  ['蜜雪冰城', 1.2e-5],
+  ['霸王茶姬', 1.0e-5],
+  ['优衣库', 1.6e-5],
+  ['无印良品', 1.2e-5],
+  ['迪士尼', 1.8e-5],
+  ['皮克斯', 1.2e-5],
+  ['漫威', 1.4e-5],
+  ['宝可梦', 1.6e-5],
+  ['任天堂', 1.6e-5],
+  ['索尼', 1.5e-5],
+  ['耐克', 1.5e-5],
+  ['阿迪达斯', 1.4e-5],
+  ['保时捷', 1.4e-5],
+  ['法拉利', 1.4e-5],
+  ['比亚迪', 1.5e-5],
+  ['戴森', 1.2e-5],
+  ['大疆', 1.4e-5],
+  ['谷歌', 2.0e-5],
+  ['微软', 1.8e-5],
+  ['苹果', 2.4e-5],
+  ['亚马逊', 1.6e-5],
+  ['奈飞', 1.2e-5],
+  ['推特', 1.4e-5],
+  ['油管', 1.3e-5],
+  ['微信', 3.0e-5],
+  ['支付宝', 2.4e-5],
+  ['淘宝', 2.2e-5],
+  ['天猫', 1.6e-5],
+  ['京东', 2.0e-5],
+  ['拼多多', 1.8e-5],
+  ['美团', 2.0e-5],
+  ['饿了么', 1.5e-5],
+  ['滴滴', 1.8e-5],
+  ['抖音', 2.4e-5],
+  ['快手', 1.6e-5],
+  ['小红书', 2.2e-5],
+  ['哔哩哔哩', 1.5e-5],
+  ['知乎', 1.8e-5],
+  ['豆瓣', 1.6e-5],
+  ['微博', 2.0e-5],
+  ['网易云', 1.4e-5],
+  ['高德', 1.4e-5],
+  ['携程', 8.0e-6],
+  ['顺丰', 1.6e-5],
+  ['菜鸟', 1.4e-5],
+  ['闲鱼', 7.0e-6],
+  ['得物', 1.2e-5],
+  ['飞书', 1.6e-5],
+  ['钉钉', 1.6e-5],
+  ['企业微信', 1.5e-5],
+  ['腾讯会议', 1.4e-5],
+  ['朋友圈', 2.2e-5],
+  ['公众号', 2.0e-5],
+  ['视频号', 1.6e-5],
+  ['小程序', 2.0e-5],
+  ['米哈游', 1.2e-5],
+  ['原神', 1.5e-5],
+  ['王者荣耀', 1.6e-5],
+  ['我的世界', 1.5e-5],
+  ['黑神话', 1.2e-5],
+  ['泡泡玛特', 1.2e-5],
+  ['盲盒', 1.4e-5],
+  ['手办', 1.4e-5],
+  ['二次元', 1.5e-5],
+  ['漫展', 1.2e-5],
+  ['折叠屏', 1.5e-5],
+  ['智能手表', 1.5e-5],
+  ['蓝牙耳机', 1.5e-5],
+  ['无线耳机', 1.4e-5],
+  ['无线充电', 1.4e-5],
+  ['充电宝', 1.8e-5],
+  ['扫地机', 1.3e-5],
+  ['空气炸锅', 1.5e-5],
+  ['投影仪', 1.5e-5],
+  ['咖啡机', 1.5e-5],
+  ['洗碗机', 1.5e-5],
+  ['烘干机', 1.4e-5],
+  ['新能源', 2.0e-5],
+  ['电动车', 1.8e-5],
+  ['自动驾驶', 1.8e-5],
+  ['无人机', 1.8e-5],
+  ['多模态', 1.4e-5],
+  ['短视频', 2.0e-5],
+  ['直播间', 1.8e-5],
+  ['直播带货', 1.4e-5],
+  ['网约车', 1.5e-5],
+  ['顺风车', 1.5e-5],
+  ['充电桩', 1.6e-5],
+  ['快递柜', 1.5e-5],
+  ['二维码', 2.2e-5],
+  ['付款码', 1.5e-5],
+  ['电子发票', 1.5e-5],
+  ['螺蛳粉', 1.6e-5],
+  ['麻辣烫', 1.8e-5],
+  ['小笼包', 1.6e-5],
+  ['生煎包', 1.3e-5],
+  ['酸菜鱼', 1.6e-5],
+  ['烤鱼', 1.5e-5],
+  ['小龙虾', 1.8e-5],
+  ['烧烤', 2.2e-5],
+  ['寿喜烧', 1.2e-5],
+  ['关东煮', 1.4e-5],
+  ['章鱼烧', 1.2e-5],
+  ['提拉米苏', 1.4e-5],
+  ['可颂', 1.4e-5],
+  ['贝果', 1.3e-5],
+  ['牛油果', 1.8e-5],
+  ['车厘子', 1.6e-5],
+  ['阳光玫瑰', 1.2e-5],
+  ['生椰拿铁', 1.4e-5],
+  ['拿铁', 1.8e-5],
+  ['冰美式', 1.6e-5],
+  ['手冲咖啡', 1.3e-5],
+  ['珍珠奶茶', 1.6e-5],
+  ['奶茶', 2.4e-5],
+  ['抹茶', 1.8e-5],
+  ['杨枝甘露', 1.4e-5],
+  ['双皮奶', 1.4e-5],
+  ['肉夹馍', 1.6e-5],
+  ['热干面', 1.6e-5],
+  ['肠粉', 1.5e-5],
+  ['虾饺', 1.4e-5],
+  ['蛋挞', 1.6e-5],
+  ['卤肉饭', 1.5e-5],
+  ['牛肉面', 1.8e-5],
+  ['重庆小面', 1.4e-5],
+  ['酸辣粉', 1.6e-5],
+  ['北京烤鸭', 1.6e-5],
+  ['麻婆豆腐', 1.6e-5],
+  ['水煮鱼', 1.6e-5],
+  ['回锅肉', 1.6e-5],
+  ['番茄炒蛋', 1.6e-5],
+  ['西兰花', 1.6e-5],
+  ['金针菇', 1.6e-5],
+  ['性价比', 2.2e-5],
+  ['松弛感', 1.4e-5],
+  ['情绪价值', 1.4e-5],
+  ['内卷', 1.8e-5],
+  ['躺平', 1.8e-5],
+  ['摸鱼', 1.8e-5],
+  ['破防', 1.5e-5],
+  ['社恐', 1.5e-5],
+  ['社牛', 1.3e-5],
+  ['种草', 1.6e-5],
+  ['拔草', 1.3e-5],
+  ['平替', 1.5e-5],
+  ['开箱', 1.6e-5],
+  ['测评', 1.8e-5],
+  ['攻略', 2.0e-5],
+  ['避坑', 1.5e-5],
+  ['打卡', 2.0e-5],
+  ['复盘', 1.8e-5],
+  ['排期', 1.6e-5],
+  ['提测', 1.4e-5],
+  ['发版', 1.6e-5],
+  ['灰度', 1.6e-5],
+  ['告警', 1.6e-5],
+  ['排障', 1.3e-5],
+  ['压测', 1.5e-5],
+  ['埋点', 1.5e-5],
+  ['露营', 1.8e-5],
+  ['飞盘', 1.5e-5],
+  ['骑行', 1.8e-5],
+  ['徒步', 1.8e-5],
+  ['普拉提', 1.5e-5],
+  ['马拉松', 1.8e-5],
+  ['剧本杀', 1.5e-5],
+  ['密室逃脱', 1.4e-5],
+  ['脱口秀', 1.8e-5],
+  ['演唱会', 2.2e-5],
+  ['音乐节', 1.8e-5],
+  ['游乐场', 1.8e-5],
+  ['海洋馆', 1.5e-5],
+  ['科技馆', 1.5e-5],
+  ['登机口', 1.6e-5],
+  ['免税店', 1.6e-5],
+  ['民宿', 1.8e-5],
+  ['高铁', 2.4e-5],
+  ['早教', 1.5e-5],
+  ['兴趣班', 1.5e-5],
+  ['夏令营', 1.6e-5],
+  ['冬令营', 1.4e-5],
+  ['外卖', 2.4e-5],
+  ['挂掉', 1.8e-5],
 ];
 
 // Translated foreign names heavily overrepresented in movie subtitles that hijack everyday Chinese syllables
@@ -602,11 +799,43 @@ const MOVIE_NAME_DAMPEN = new Set([
   '米奇',
 ]);
 
-function buildPhraseTable(simpChars, bookWordFreq, movieWordFreq) {
+function isCleanCedictPhrase(entry) {
+  const w = entry?.simp;
+  if (!w || w.length < 2 || w.length > 4) return false;
+  if (!/^[\u4e00-\u9fff]{2,4}$/.test(w)) return false;
+  const defs = Array.isArray(entry.definitions) ? entry.definitions : [];
+  if (defs.length === 0) return false;
+  // Skip pure variant / archaic / surname-only / dialect-only dictionary entries
+  const allNoisy = defs.every((d) =>
+    /^(old |Japanese |Korean )?variant of |^see [^\s]+|^surname |^\(archaic\)|^\(literary\)|^\(dialect\)/i.test(
+      String(d).trim()
+    )
+  );
+  return !allNoisy;
+}
+
+function buildPhraseTable(simpChars, bookWordFreq, movieWordFreq, dictEntries = []) {
   const allWords = new Set([
     ...Object.keys(bookWordFreq),
     ...Object.keys(movieWordFreq),
   ]);
+
+  const cedictCleanMap = new Map();
+  for (const entry of dictEntries) {
+    if (!isCleanCedictPhrase(entry)) continue;
+    const w = entry.simp;
+    let isSimp = true;
+    for (const ch of w) {
+      if (!simpChars.has(ch)) {
+        isSimp = false;
+        break;
+      }
+    }
+    if (!isSimp) continue;
+    if (!cedictCleanMap.has(w)) {
+      cedictCleanMap.set(w, entry);
+    }
+  }
 
   const wordShareMap = new Map();
   for (const word of allWords) {
@@ -641,12 +870,32 @@ function buildPhraseTable(simpChars, bookWordFreq, movieWordFreq) {
 
   const ranked = [...wordShareMap.entries()].sort((a, b) => b[1] - a[1]);
   const topPhrases = ranked.slice(0, MAX_PHRASES);
+  const topSet = new Set(topPhrases.map(([w]) => w));
+
+  // Include ALL remaining frequency-scored phrases that also appear in CC-CEDICT (e.g. 乐高, 特斯拉, 英伟达)
+  for (let i = MAX_PHRASES; i < ranked.length; i++) {
+    const [word, share] = ranked[i];
+    if (cedictCleanMap.has(word) && !topSet.has(word)) {
+      topPhrases.push([word, share]);
+      topSet.add(word);
+    }
+  }
+
+  // Include clean 2..4-char CC-CEDICT dictionary entries absent from 2010 book/movie counts
+  // (e.g. 宜家, 宝可梦, 优衣库, 微信, 抖音, 拿铁, 牛油果, 抹茶, 充电宝) at a safe low floor
+  // so they never hijack higher-frequency everyday words while remaining directly typeable!
+  for (const [word] of cedictCleanMap.entries()) {
+    if (topSet.has(word)) continue;
+    const floorShare = word.length >= 3 ? 9e-7 : 3.5e-7; // ~4.5 for 3-4 char, ~3.6 for 2-char
+    topPhrases.push([word, floorShare]);
+    topSet.add(word);
+  }
 
   // Also ensure curated phrases are always present even if ranked past cutoff
-  const topSet = new Set(topPhrases.map(([w]) => w));
   for (const [word] of CURATED_ZH_PHRASES) {
     if (!topSet.has(word) && wordShareMap.has(word)) {
       topPhrases.push([word, wordShareMap.get(word)]);
+      topSet.add(word);
     }
   }
 
@@ -1443,6 +1692,235 @@ const CURATED_MODERN_ENGLISH = [
   'versatility', 'viability', 'volatility', 'vulnerability', 'vulnerabilities',
 ];
 
+// Curated consumer brands, products, apps, foods, gaming & everyday English words
+// missing or underrepresented in 2009 SUBTLEX movie subtitles.
+const CURATED_BRANDS_AND_EVERYDAY_ENGLISH = [
+  // Toys, gaming & pop culture
+  ['lego', 'Lego', 10.2],
+  ['legos', 'Legos', 9.2],
+  ['duplo', 'Duplo', 9.2],
+  ['minecraft', 'Minecraft', 10.2],
+  ['pokemon', 'Pokemon', 10.2],
+  ['nintendo', 'Nintendo', 10.2],
+  ['playstation', 'PlayStation', 10.0],
+  ['xbox', 'Xbox', 10.0],
+  ['roblox', 'Roblox', 9.8],
+  ['fortnite', 'Fortnite', 9.8],
+  ['genshin', 'Genshin', 9.6],
+  ['zelda', 'Zelda', 9.6],
+  ['mario', 'Mario', 9.8],
+  ['kirby', 'Kirby', 9.4],
+  ['barbie', 'Barbie', 9.6],
+  ['disney', 'Disney', 10.2],
+  ['pixar', 'Pixar', 9.8],
+  ['marvel', 'Marvel', 10.0],
+  ['ghibli', 'Ghibli', 9.6],
+  ['gundam', 'Gundam', 9.4],
+  ['anime', 'anime', 9.8],
+  ['manga', 'manga', 9.6],
+  ['cosplay', 'cosplay', 9.4],
+  ['esports', 'esports', 9.4],
+  // Consumer brands, retail & automotive
+  ['ikea', 'Ikea', 10.2],
+  ['costco', 'Costco', 10.2],
+  ['target', 'target', 10.2],
+  ['walmart', 'Walmart', 10.0],
+  ['starbucks', 'Starbucks', 10.2],
+  ['chipotle', 'Chipotle', 9.8],
+  ['uniqlo', 'Uniqlo', 10.0],
+  ['muji', 'Muji', 9.6],
+  ['lululemon', 'Lululemon', 9.8],
+  ['patagonia', 'Patagonia', 9.6],
+  ['nike', 'Nike', 10.2],
+  ['adidas', 'Adidas', 10.0],
+  ['puma', 'Puma', 9.4],
+  ['converse', 'Converse', 9.6],
+  ['vans', 'Vans', 9.4],
+  ['zara', 'Zara', 9.6],
+  ['sephora', 'Sephora', 9.6],
+  ['dyson', 'Dyson', 9.8],
+  ['sonos', 'Sonos', 9.6],
+  ['bose', 'Bose', 9.6],
+  ['sony', 'Sony', 10.0],
+  ['canon', 'Canon', 9.8],
+  ['nikon', 'Nikon', 9.6],
+  ['leica', 'Leica', 9.4],
+  ['garmin', 'Garmin', 9.6],
+  ['fitbit', 'Fitbit', 9.6],
+  ['gopro', 'GoPro', 9.6],
+  ['dji', 'DJI', 9.8],
+  ['kindle', 'Kindle', 9.8],
+  ['peloton', 'Peloton', 9.6],
+  ['tesla', 'Tesla', 10.4],
+  ['rivian', 'Rivian', 9.6],
+  ['waymo', 'Waymo', 9.8],
+  ['spacex', 'SpaceX', 10.0],
+  ['porsche', 'Porsche', 9.8],
+  ['ferrari', 'Ferrari', 9.8],
+  ['toyota', 'Toyota', 10.0],
+  ['honda', 'Honda', 10.0],
+  ['subaru', 'Subaru', 9.8],
+  ['mazda', 'Mazda', 9.6],
+  ['lexus', 'Lexus', 9.6],
+  ['audi', 'Audi', 9.8],
+  ['volvo', 'Volvo', 9.6],
+  ['hyundai', 'Hyundai', 9.6],
+  ['bmw', 'BMW', 10.2],
+  // Hardware, consumer tech & apps
+  ['nvidia', 'Nvidia', 10.4],
+  ['intel', 'Intel', 10.2],
+  ['amd', 'AMD', 10.2],
+  ['qualcomm', 'Qualcomm', 9.8],
+  ['samsung', 'Samsung', 10.2],
+  ['pixel', 'Pixel', 10.4],
+  ['iphone', 'iPhone', 10.6],
+  ['iphones', 'iPhones', 9.6],
+  ['ipad', 'iPad', 10.4],
+  ['ipads', 'iPads', 9.4],
+  ['macbook', 'MacBook', 10.4],
+  ['airpods', 'AirPods', 10.2],
+  ['airtag', 'AirTag', 9.6],
+  ['homepod', 'HomePod', 9.4],
+  ['imac', 'iMac', 9.8],
+  ['thinkpad', 'ThinkPad', 9.8],
+  ['xiaomi', 'Xiaomi', 9.8],
+  ['huawei', 'Huawei', 10.0],
+  ['lenovo', 'Lenovo', 9.8],
+  ['byd', 'BYD', 9.8],
+  ['spotify', 'Spotify', 10.2],
+  ['netflix', 'Netflix', 10.4],
+  ['hulu', 'Hulu', 9.6],
+  ['tiktok', 'TikTok', 10.2],
+  ['instagram', 'Instagram', 10.4],
+  ['whatsapp', 'WhatsApp', 10.2],
+  ['telegram', 'Telegram', 10.0],
+  ['reddit', 'Reddit', 10.2],
+  ['quora', 'Quora', 9.4],
+  ['linkedin', 'LinkedIn', 10.2],
+  ['pinterest', 'Pinterest', 9.8],
+  ['snapchat', 'Snapchat', 9.8],
+  ['twitch', 'Twitch', 9.8],
+  ['airbnb', 'Airbnb', 10.2],
+  ['uber', 'Uber', 10.2],
+  ['lyft', 'Lyft', 9.8],
+  ['doordash', 'DoorDash', 9.8],
+  ['instacart', 'Instacart', 9.6],
+  ['grubhub', 'Grubhub', 9.4],
+  ['venmo', 'Venmo', 9.8],
+  ['zelle', 'Zelle', 9.6],
+  ['paypal', 'PayPal', 10.0],
+  ['stripe', 'Stripe', 10.0],
+  ['shopify', 'Shopify', 9.8],
+  ['robinhood', 'Robinhood', 9.6],
+  ['coinbase', 'Coinbase', 9.6],
+  ['duolingo', 'Duolingo', 9.8],
+  ['strava', 'Strava', 9.6],
+  ['canva', 'Canva', 9.8],
+  ['zoom', 'Zoom', 10.2],
+  ['gmail', 'Gmail', 10.4],
+  ['gboard', 'Gboard', 9.8],
+  ['wechat', 'WeChat', 10.4],
+  ['alipay', 'Alipay', 10.0],
+  ['taobao', 'Taobao', 9.8],
+  ['douyin', 'Douyin', 9.6],
+  ['bilibili', 'Bilibili', 9.8],
+  ['xiaohongshu', 'Xiaohongshu', 9.4],
+  ['meituan', 'Meituan', 9.4],
+  ['pinduoduo', 'Pinduoduo', 9.4],
+  ['tencent', 'Tencent', 9.8],
+  ['alibaba', 'Alibaba', 10.0],
+  ['bytedance', 'ByteDance', 9.8],
+  ['perplexity', 'Perplexity', 9.8],
+  ['midjourney', 'Midjourney', 9.8],
+  ['windsurf', 'Windsurf', 9.4],
+  ['antigravity', 'antigravity', 9.6],
+  ['amex', 'Amex', 9.6],
+  // Everyday food, drink, fitness & lifestyle
+  ['ramen', 'ramen', 9.8],
+  ['matcha', 'matcha', 9.8],
+  ['boba', 'boba', 9.8],
+  ['sushi', 'sushi', 10.0],
+  ['sashimi', 'sashimi', 9.4],
+  ['tempura', 'tempura', 9.4],
+  ['udon', 'udon', 9.4],
+  ['soba', 'soba', 9.2],
+  ['gyoza', 'gyoza', 9.4],
+  ['teriyaki', 'teriyaki', 9.4],
+  ['bibimbap', 'bibimbap', 9.2],
+  ['kimchi', 'kimchi', 9.6],
+  ['bulgogi', 'bulgogi', 9.2],
+  ['dimsum', 'dimsum', 9.4],
+  ['dumpling', 'dumpling', 9.6],
+  ['dumplings', 'dumplings', 9.6],
+  ['noodle', 'noodle', 9.6],
+  ['noodles', 'noodles', 9.8],
+  ['taco', 'taco', 9.8],
+  ['tacos', 'tacos', 9.8],
+  ['burrito', 'burrito', 9.8],
+  ['burritos', 'burritos', 9.4],
+  ['quesadilla', 'quesadilla', 9.4],
+  ['guacamole', 'guacamole', 9.6],
+  ['salsa', 'salsa', 9.6],
+  ['nachos', 'nachos', 9.6],
+  ['churro', 'churro', 9.2],
+  ['espresso', 'espresso', 9.8],
+  ['latte', 'latte', 9.8],
+  ['cappuccino', 'cappuccino', 9.6],
+  ['americano', 'americano', 9.4],
+  ['macchiato', 'macchiato', 9.2],
+  ['croissant', 'croissant', 9.6],
+  ['bagel', 'bagel', 9.6],
+  ['sourdough', 'sourdough', 9.6],
+  ['brioche', 'brioche', 9.2],
+  ['focaccia', 'focaccia', 9.2],
+  ['tiramisu', 'tiramisu', 9.6],
+  ['cheesecake', 'cheesecake', 9.6],
+  ['brownie', 'brownie', 9.6],
+  ['cupcake', 'cupcake', 9.6],
+  ['macaron', 'macaron', 9.4],
+  ['gelato', 'gelato', 9.6],
+  ['sorbet', 'sorbet', 9.2],
+  ['avocado', 'avocado', 9.8],
+  ['quinoa', 'quinoa', 9.4],
+  ['kombucha', 'kombucha', 9.4],
+  ['smoothie', 'smoothie', 9.6],
+  ['granola', 'granola', 9.4],
+  ['hummus', 'hummus', 9.6],
+  ['falafel', 'falafel', 9.4],
+  ['shawarma', 'shawarma', 9.2],
+  ['kebab', 'kebab', 9.4],
+  ['paella', 'paella', 9.2],
+  ['risotto', 'risotto', 9.4],
+  ['gnocchi', 'gnocchi', 9.2],
+  ['lasagna', 'lasagna', 9.6],
+  ['ravioli', 'ravioli', 9.4],
+  ['carbonara', 'carbonara', 9.4],
+  ['pesto', 'pesto', 9.4],
+  ['mozzarella', 'mozzarella', 9.4],
+  ['parmesan', 'parmesan', 9.4],
+  ['pilates', 'pilates', 9.6],
+  ['crossfit', 'CrossFit', 9.4],
+  ['pickleball', 'pickleball', 9.6],
+  ['badminton', 'badminton', 9.6],
+  ['snowboard', 'snowboard', 9.6],
+  ['skateboard', 'skateboard', 9.6],
+  ['skincare', 'skincare', 9.6],
+  ['sunscreen', 'sunscreen', 9.6],
+  ['moisturizer', 'moisturizer', 9.4],
+  ['barista', 'barista', 9.6],
+  ['influencer', 'influencer', 9.6],
+  ['vlogger', 'vlogger', 9.4],
+  ['youtuber', 'YouTuber', 9.6],
+  ['mindfulness', 'mindfulness', 9.4],
+  ['minimalism', 'minimalism', 9.4],
+  ['selfie', 'selfie', 9.6],
+  ['hashtag', 'hashtag', 9.6],
+  ['memes', 'memes', 9.6],
+  ['meme', 'meme', 9.8],
+  ['bluetooth', 'Bluetooth', 10.0],
+  ['wifi', 'WiFi', 10.2],
+];
+
 function buildEnglishTable(subtlexEntries, phrases) {
   let subtlexTotal = 0;
   for (const entry of subtlexEntries) {
@@ -1473,6 +1951,22 @@ function buildEnglishTable(subtlexEntries, phrases) {
     added++;
   }
 
+  // Merge SCOWL American English supplement (exact O(1) lookup at freq=1.4,
+  // zero SymSpell delete-index cost & never poisons Chinese mid-word prefixes).
+  if (existsSync(ENGLISH_SUPPLEMENT_PATH)) {
+    const rawSupp = readFileSync(ENGLISH_SUPPLEMENT_PATH, 'utf8');
+    for (const line of rawSupp.split(/\r?\n/)) {
+      const word = line.trim();
+      if (!word || word.length < 4 || !/^[a-zA-Z]+$/.test(word)) continue;
+      const lower = word.toLowerCase();
+      if (english[lower]) continue;
+      if (CONTRACTION_FRAGMENTS.has(lower) || SUBTLEX_TYPO_BLOCKLIST.has(lower)) continue;
+      if (lower.length === 4 && phrases[lower]?.[0]?.[1] >= 5.5) continue;
+      const canonical = PROPER_CASE_OVERRIDES.get(lower) ?? word;
+      english[lower] = [canonical, 1.4];
+    }
+  }
+
   for (const word of CURATED_MODERN_ENGLISH) {
     const lower = word.toLowerCase();
     const existing = english[lower];
@@ -1482,6 +1976,12 @@ function buildEnglishTable(subtlexEntries, phrases) {
     } else if (existing[1] < minScore) {
       english[lower] = [existing[0], minScore];
     }
+  }
+
+  for (const [lower, canonical, minScore] of CURATED_BRANDS_AND_EVERYDAY_ENGLISH) {
+    const existing = english[lower];
+    const score = existing ? round2(Math.max(existing[1], minScore)) : minScore;
+    english[lower] = [canonical, score];
   }
 
   for (const [lower, canonical, minScore] of CURATED_TECH_WORDS) {
@@ -1505,7 +2005,12 @@ function main() {
   const subtlexEntries = require('subtlex-word-frequencies/index.json');
 
   const simpChars = buildSimplifiedCharSet(dictEntries);
-  const phrases = buildPhraseTable(simpChars, bookWordFrequencies, movieWordFrequencies);
+  const phrases = buildPhraseTable(
+    simpChars,
+    bookWordFrequencies,
+    movieWordFrequencies,
+    dictEntries
+  );
   const chars = buildCharTable(
     simpChars,
     bookCharFreq,

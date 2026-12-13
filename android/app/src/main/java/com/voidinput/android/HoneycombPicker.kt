@@ -1,27 +1,40 @@
 package com.voidinput.android
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -660,6 +673,10 @@ private fun buildPointyHexPath(cx: Float, cy: Float, radius: Float): Path {
 fun HoneycombRadialOverlay(
     cells: List<HoneycombCell>,
     hoveredCandidateIndex: Int?,
+    wholeSpanEnIndex: Int? = null,
+    wholeSpanEnText: String? = null,
+    wholeSpanAltEnIndex: Int? = null,
+    wholeSpanAltEnText: String? = null,
     onHoverCandidate: (Int?) -> Unit,
     onTapCandidate: (Int) -> Unit,
     onDragReleaseCandidate: (Int?) -> Unit,
@@ -682,12 +699,19 @@ fun HoneycombRadialOverlay(
     val accentBorder = if (dark) Color(0xFF58A6FF) else Color(0xFF1A73E8)
     val textPrimary = if (dark) Color(0xFFF0F6FC) else Color(0xFF1F2328)
     val textSecondary = if (dark) Color(0xFFD0D7DE) else Color(0xFF32383F)
+    val pillSurface = if (dark) Color(0xF51C2536) else Color(0xFAEDF4FF)
+    val pillAltSurface = if (dark) Color(0xF2252B36) else Color(0xFAFFFFFF)
 
     val currentCells by rememberUpdatedState(cells)
     val currentOnHover by rememberUpdatedState(onHoverCandidate)
     val currentOnTap by rememberUpdatedState(onTapCandidate)
     val currentOnDragRelease by rememberUpdatedState(onDragReleaseCandidate)
     val currentOnDismiss by rememberUpdatedState(onDismiss)
+
+    var overlayWidthPx by remember { mutableIntStateOf(0) }
+    var overlayHeightPx by remember { mutableIntStateOf(0) }
+    var pillWidthPx by remember { mutableIntStateOf(0) }
+    var pillHeightPx by remember { mutableIntStateOf(0) }
 
     val hasMultipleSectors = remember(cells) {
         cells.filterNot { it.isCenter }.map { it.groupId }.distinct().size >= 2
@@ -696,6 +720,10 @@ fun HoneycombRadialOverlay(
     Box(
         modifier = modifier
             .fillMaxSize()
+            .onGloballyPositioned { coords ->
+                overlayWidthPx = coords.size.width
+                overlayHeightPx = coords.size.height
+            }
             .pointerInput(Unit) {
                 detectTapGestures { offset ->
                     val hit = HoneycombLayoutEngine.hitTest(offset.x, offset.y, currentCells)
@@ -799,9 +827,11 @@ fun HoneycombRadialOverlay(
         // Crisp centered labels for each hexagon
         for (cell in drawOrder) {
             val isHovered = !cell.isCenter && cell.candidateIndex == hoveredCandidateIndex
-            val boxSizePx = (cell.radius * 1.68f).roundToInt()
+            val boxSizePx = (cell.radius * 1.72f).roundToInt()
             val boxSizeDp = with(density) { boxSizePx.toDp() }
             val fontSize = when {
+                cell.label.length >= 10 -> 8.5.sp
+                cell.label.length >= 7 -> 9.5.sp
                 cell.label.length >= 5 -> 11.sp
                 cell.label.length >= 3 -> 13.sp
                 else -> 18.sp
@@ -828,10 +858,106 @@ fun HoneycombRadialOverlay(
                     text = cell.label,
                     color = labelColor,
                     fontSize = fontSize,
+                    lineHeight = if (cell.label.length >= 7) 10.sp else 18.sp,
                     fontWeight = if (cell.isCenter || cell.ring == 1 || isHovered) FontWeight.SemiBold else FontWeight.Normal,
-                    maxLines = 1,
+                    textAlign = TextAlign.Center,
+                    maxLines = if (cell.label.length >= 7) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+        }
+
+        // 1-Tap Whole-Span English Conversion Pill (`EN 整词 → <word>`):
+        // Anchored cleanly above (or below) the Honeycomb cluster so switching an entire
+        // space-delimited Chinese span to English takes ONE tap instead of character-by-character!
+        if (wholeSpanEnIndex != null && !wholeSpanEnText.isNullOrBlank() && cells.isNotEmpty()) {
+            val minY = cells.minOf { it.centerY - it.radius }
+            val maxY = cells.maxOf { it.centerY + it.radius }
+            val avgX = (cells.minOf { it.centerX } + cells.maxOf { it.centerX }) / 2f
+            val gapPx = with(density) { 10.dp.toPx() }
+            val marginPx = with(density) { 8.dp.toPx() }
+            val estPillH = if (pillHeightPx > 0) pillHeightPx.toFloat() else with(density) { 36.dp.toPx() }
+            val estPillW = if (pillWidthPx > 0) pillWidthPx.toFloat() else with(density) { 160.dp.toPx() }
+
+            val preferAboveY = minY - gapPx - estPillH
+            val belowY = maxY + gapPx
+            val pillY = when {
+                preferAboveY >= marginPx -> preferAboveY
+                overlayHeightPx > 0 && belowY + estPillH <= overlayHeightPx - marginPx -> belowY
+                else -> marginPx
+            }.roundToInt()
+
+            val maxX = if (overlayWidthPx > 0) {
+                (overlayWidthPx - estPillW - marginPx).coerceAtLeast(marginPx)
+            } else {
+                avgX
+            }
+            val pillX = (avgX - estPillW / 2f).coerceIn(marginPx, maxX).roundToInt()
+
+            val pillShape = RoundedCornerShape(999.dp)
+            Row(
+                modifier = Modifier
+                    .offset { IntOffset(pillX, pillY) }
+                    .onGloballyPositioned { coords ->
+                        pillWidthPx = coords.size.width
+                        pillHeightPx = coords.size.height
+                    },
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .shadow(4.dp, pillShape)
+                        .clip(pillShape)
+                        .background(pillSurface)
+                        .border(1.2.dp, accentBorder.copy(alpha = 0.85f), pillShape)
+                        .clickable { currentOnTap(wholeSpanEnIndex) }
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "整词 EN",
+                        color = accentBorder,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                    )
+                    Text(
+                        text = "→ $wholeSpanEnText",
+                        color = textPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                if (
+                    wholeSpanAltEnIndex != null &&
+                    !wholeSpanAltEnText.isNullOrBlank() &&
+                    wholeSpanAltEnText != wholeSpanEnText
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .shadow(3.dp, pillShape)
+                            .clip(pillShape)
+                            .background(pillAltSurface)
+                            .border(1.dp, gridLineColor, pillShape)
+                            .clickable { currentOnTap(wholeSpanAltEnIndex) }
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = wholeSpanAltEnText,
+                            color = textSecondary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
             }
         }
     }
