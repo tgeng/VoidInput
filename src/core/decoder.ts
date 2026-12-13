@@ -7311,22 +7311,27 @@ export class JointDecoder {
         return items;
       };
 
-      // Rank primary reading candidates first, then append secondary readings for polyphonic chars
+      // Rank primary reading candidates first.
+      // ONLY expand secondary polyphonic readings (e.g. 行: xing -> hang, 的: de -> di) when
+      // the clause was statelessly reverse-synthesized from pasted/pre-existing DOM text where
+      // original keystrokes are unknown! When the user explicitly typed `xk`, NEVER leak `hang`!
       const scoredLower = buildLowerForReading(targetSyl, syls, runRaw);
       const lowerWing = scoredLower.map((item) => item.opt);
-      const allReadings = this.getAllSchemeCodesForChar(currentChar);
-      if (allReadings.length > 1) {
-        let secondaryCount = 0;
-        for (const altSyl of allReadings) {
-          if (this.adapter.canonicalizePair(altSyl) === this.adapter.canonicalizePair(targetSyl)) continue;
-          const altSyls = [...syls];
-          altSyls[globalCharIdx] = altSyl;
-          const altRunRaw = altSyls.join('');
-          for (const item of buildLowerForReading(altSyl, altSyls, altRunRaw)) {
-            lowerWing.push(item.opt);
+      if (seg.synthesizedFromDom) {
+        const allReadings = this.getAllSchemeCodesForChar(currentChar);
+        if (allReadings.length > 1) {
+          let secondaryCount = 0;
+          for (const altSyl of allReadings) {
+            if (this.adapter.canonicalizePair(altSyl) === this.adapter.canonicalizePair(targetSyl)) continue;
+            const altSyls = [...syls];
+            altSyls[globalCharIdx] = altSyl;
+            const altRunRaw = altSyls.join('');
+            for (const item of buildLowerForReading(altSyl, altSyls, altRunRaw).slice(0, 6)) {
+              lowerWing.push(item.opt);
+            }
+            secondaryCount++;
+            if (secondaryCount >= 2) break;
           }
-          secondaryCount++;
-          if (secondaryCount >= 2) break;
         }
       }
 
@@ -9697,6 +9702,7 @@ export class JointDecoder {
           userLocked: false,
           spaceBefore: false,
           pinnedChars,
+          synthesizedFromDom: true,
         });
       } else {
         for (let i = 0; i < wordSegs.length; i++) {
@@ -9723,6 +9729,7 @@ export class JointDecoder {
             userLocked: false,
             spaceBefore: false,
             pinnedChars,
+            synthesizedFromDom: true,
           });
         }
       }

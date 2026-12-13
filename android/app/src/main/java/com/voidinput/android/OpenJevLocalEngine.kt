@@ -356,7 +356,7 @@ object OpenJevLocalEngine {
         val threads = (cores / 2).coerceIn(2, 4)
         val handle = OpenJevNative.nativeLoadModel(
             modelPath = modelPath,
-            nCtx = 1024,
+            nCtx = 1536,
             nThreads = threads,
         )
         if (handle != 0L) {

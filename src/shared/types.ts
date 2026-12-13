@@ -180,6 +180,8 @@ export interface DecodedSegment {
   userLocked: boolean;
   /** Permanently pinned character indices (0-based char index within `text` -> chosen char) */
   pinnedChars?: Record<number, string>;
+  /** True when statelessly reverse-synthesized from pasted/pre-existing DOM text where original keystrokes are unknown */
+  synthesizedFromDom?: boolean;
   /** True if preceded by an explicit space key */
   spaceBefore: boolean;
   /** True if preceded by a suppressed space token (e.g. reverted bilingual homograph + Space) */

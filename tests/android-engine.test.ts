@@ -825,6 +825,27 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
       expect(diChar.groupId).not.toBe(deChar!.groupId);
     }
 
+    // 1b. Explicitly typed `xk` ("行" in "这样不行") MUST NOT leak unrelated `hang` chars (`航/夯/杭/沆/笐/吭`)!
+    engine.reset();
+    for (const ch of 'vdyhbuxk') {
+      engine.onLetter(ch);
+    }
+    const committedXing = engine.onPunctuation('?');
+    const xingText = committedXing.commitText ?? '';
+    const xingIdx = xingText.indexOf('行');
+    expect(xingIdx).toBeGreaterThanOrEqual(0);
+    const openedTypedXing = engine.openReselectForCommittedText(
+      xingText.slice(0, xingIdx),
+      xingText.slice(xingIdx)
+    );
+    expect(openedTypedXing.reselectActive).toBe(true);
+    expect(openedTypedXing.reselectCenterText).toBe('行');
+    const typedLabels = openedTypedXing.reselectOptions.map((o) => o.text);
+    expect(typedLabels.some((t) => ['星', '兴', '性', '形', '型', '醒'].includes(t))).toBe(true);
+    for (const forbiddenHang of ['航', '夯', '杭', '沆', '笐', '吭', '亢', '颃']) {
+      expect(typedLabels).not.toContain(forbiddenHang);
+    }
+
     // 2. Broadened OpenJev on Android MUST send unlocked Chinese homophones even when Layer 1 marks them confident
     for (const ch of 'xmdjdjvkkl') {
       engine.onLetter(ch);

@@ -403,4 +403,22 @@ class OpenJevLocalTest {
             OpenJevLocalEngine.onIdleUnloadTriggeredForTest = prevHook
         }
     }
+
+    @Test
+    fun trimSuffixForScoringCapsLongRightContextCleanly() {
+        // Short CJK or ASCII suffix -> preserved verbatim
+        assertEquals("的问题", OpenJevPromptFormatter.trimSuffixForScoring("的问题"))
+        assertEquals("for mobile devices", OpenJevPromptFormatter.trimSuffixForScoring("for mobile devices"))
+
+        // Long CJK suffix (25 chars) -> capped cleanly at 12 CJK chars (24 units)
+        val longCjk = "这个输入法的推理速度在手机上应该会快很多吧"
+        val trimmedCjk = OpenJevPromptFormatter.trimSuffixForScoring(longCjk)
+        assertEquals("这个输入法的推理速度在手", trimmedCjk)
+        assertEquals(12, trimmedCjk.length)
+
+        // Long ASCII suffix -> snaps cleanly to word boundary without slicing mid-word
+        val longEn = "performance optimization benchmark results on android"
+        val trimmedEn = OpenJevPromptFormatter.trimSuffixForScoring(longEn)
+        assertEquals("performance optimization", trimmedEn)
+    }
 }

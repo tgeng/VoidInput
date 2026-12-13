@@ -1223,7 +1223,8 @@ export class AndroidVoidInputEngine {
     );
     const centerCharForReadings = chars[targetCharIdx] ?? '';
     const centerReadings = new Set<string>(
-      !hasSpatialBorderAmbiguity &&
+      seg.synthesizedFromDom &&
+        !hasSpatialBorderAmbiguity &&
         centerCharForReadings &&
         /[\u4e00-\u9fff]/.test(centerCharForReadings)
         ? this.decoder!.getAllSchemeCodesForChar(centerCharForReadings)
