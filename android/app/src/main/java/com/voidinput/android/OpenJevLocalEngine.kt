@@ -93,6 +93,29 @@ object OpenJevLocalEngine {
     }
 
     /**
+     * Pre-load the GGUF model asynchronously in the background when the keyboard opens
+     * so the first typing pause scores in ~50-120ms instead of getting cancelled during a ~1.5s cold load.
+     */
+    fun warmUp(modelPath: String) {
+        if (!OpenJevNative.isAvailable) return
+        if (nativeHandle != 0L && loadedModelPath == modelPath) return
+        cancelIdleUnload()
+        inferenceExecutor.execute {
+            try {
+                if (nativeHandle == 0L || loadedModelPath != modelPath) {
+                    ensureLoadedOnWorker(modelPath)
+                }
+            } catch (_: Exception) {
+                // Best-effort warm-up; ignore transient errors
+            } finally {
+                if (isModelLoaded()) {
+                    scheduleIdleUnload()
+                }
+            }
+        }
+    }
+
+    /**
      * Score a `/v1/systemone` request JSON against the GGUF model at [modelPath].
      * Returns `null` if cancelled, native runtime is unavailable, or loading/inference fails.
      */

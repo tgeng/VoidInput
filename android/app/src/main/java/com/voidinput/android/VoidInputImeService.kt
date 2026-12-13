@@ -72,6 +72,7 @@ class VoidInputImeService :
     private var currentPackageName: String? = null
     private var currentEditorInfo: EditorInfo? = null
     private var rescoreJob: Job? = null
+    private var committedRescoreJob: Job? = null
     private var selectionReselectJob: Job? = null
 
     /** Guard timestamps & flags so onUpdateSelection only fires on deliberate user taps */
@@ -334,12 +335,19 @@ class VoidInputImeService :
 
             if (inActiveComposing) {
                 val caretInClause = (newSelStart - candidatesStart).coerceIn(0, uiState.composingText.length)
-                val snap = engine.openReselect(caretOffset = caretInClause, force = true)
+                // Do NOT pop up Honeycomb when cursor sits at the very end of composing text!
+                val snap = engine.openReselect(
+                    caretOffset = caretInClause,
+                    force = true,
+                    allowEndFallback = false,
+                )
                 honeycombFollowsCursor = snap.reselectActive
                 if (snap.reselectActive) {
                     reselectOpenedAtMs = SystemClock.uptimeMillis()
+                    applySnapshotToInputConnection(snap, allowRescore = false)
+                } else {
+                    dismissReselectUiIfNeeded()
                 }
-                applySnapshotToInputConnection(snap, allowRescore = false)
                 return@launch
             }
 
@@ -381,6 +389,7 @@ class VoidInputImeService :
         OpenJevLocalEngine.cancelIdleUnload()
         inputStartedAtMs = SystemClock.uptimeMillis()
         selectionReselectJob?.cancel()
+        committedRescoreJob?.cancel()
         honeycombFollowsCursor = false
         currentEditorInfo = attribute
         currentPackageName = attribute?.packageName
@@ -456,11 +465,21 @@ class VoidInputImeService :
         super.onStartInputView(info, restarting)
         OpenJevLocalEngine.cancelIdleUnload()
         reloadSettingsIfChanged()
+        warmUpLocalModelIfReady()
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
         OpenJevLocalEngine.scheduleIdleUnload()
+    }
+
+    private fun warmUpLocalModelIfReady() {
+        if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL && OpenJevNative.isAvailable) {
+            val modelFile = LocalModelManager.resolveActiveModelFile(this, settings)
+            if (modelFile != null) {
+                OpenJevLocalEngine.warmUp(modelFile.absolutePath)
+            }
+        }
     }
 
     private fun reloadSettingsIfChanged() {
@@ -530,6 +549,7 @@ class VoidInputImeService :
     override fun onFinishInput() {
         super.onFinishInput()
         rescoreJob?.cancel()
+        committedRescoreJob?.cancel()
         selectionReselectJob?.cancel()
         honeycombFollowsCursor = false
         lastAppliedUncertainRanges = emptyList()
@@ -557,6 +577,7 @@ class VoidInputImeService :
     override fun onDestroy() {
         prefs.unregisterChangeListener(prefsChangeListener)
         rescoreJob?.cancel()
+        committedRescoreJob?.cancel()
         selectionReselectJob?.cancel()
         OpenJevLocalEngine.unload()
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
@@ -652,9 +673,18 @@ class VoidInputImeService :
     private fun refreshOpenJevHealth() {
         when (settings.openjevMode) {
             VoidInputPrefs.OPENJEV_MODE_LOCAL -> {
-                val localReady = OpenJevNative.isAvailable &&
-                    LocalModelManager.resolveActiveModelFile(this, settings) != null
+                val modelFile = LocalModelManager.resolveActiveModelFile(this, settings)
+                val localReady = OpenJevNative.isAvailable && modelFile != null
+                val wasReady = uiState.openjevConnected
                 uiState = uiState.copy(openjevConnected = localReady)
+                if (localReady && modelFile != null) {
+                    OpenJevLocalEngine.warmUp(modelFile.absolutePath)
+                    if (!wasReady && engine.isInitialized) {
+                        serviceScope.launch {
+                            engine.updateSettings(settings, currentPackageName ?: "Android")
+                        }
+                    }
+                }
             }
             VoidInputPrefs.OPENJEV_MODE_REMOTE -> {
                 OpenJevLocalEngine.unload()
@@ -857,7 +887,11 @@ class VoidInputImeService :
             }
         }
 
-        if (allowRescore && snap.needsRescore && isOpenJevActive() && snap.composingText.isNotEmpty() && !snap.reselectActive) {
+        val committedRescoreId = snap.committedRescoreId
+        if (allowRescore && committedRescoreId != null && isOpenJevActive()) {
+            rescoreJob?.cancel()
+            scheduleCommittedOpenJevRescore(committedRescoreId)
+        } else if (allowRescore && snap.needsRescore && isOpenJevActive() && snap.composingText.isNotEmpty() && !snap.reselectActive) {
             scheduleOpenJevRescore(snap.revision)
         } else if (allowRescore) {
             rescoreJob?.cancel()
@@ -873,7 +907,12 @@ class VoidInputImeService :
             OpenJevLocalEngine.cancelInFlight()
         }
         rescoreJob = serviceScope.launch {
-            delay(180)
+            val debounceMs = if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL && OpenJevLocalEngine.isModelLoaded()) {
+                130L
+            } else {
+                180L
+            }
+            delay(debounceMs)
             if (!isActive || !engine.isInitialized || uiState.reselectActive) return@launch
             val leftCtx = getLeftContext()
             val appLabel = currentPackageName ?: "Android"
@@ -888,21 +927,7 @@ class VoidInputImeService :
             }
             if (pending.revision != targetRevision) return@launch
 
-            val rawResp: String? = when (settings.openjevMode) {
-                VoidInputPrefs.OPENJEV_MODE_LOCAL -> {
-                    val modelFile = LocalModelManager.resolveActiveModelFile(this@VoidInputImeService, settings)
-                    if (modelFile != null && OpenJevNative.isAvailable) {
-                        OpenJevLocalEngine.score(modelFile.absolutePath, pending.bodyJson)
-                    } else {
-                        null
-                    }
-                }
-                VoidInputPrefs.OPENJEV_MODE_REMOTE -> {
-                    val url = settings.openjevUrl
-                    if (url.isNotBlank()) openJevClient.score(url, pending.bodyJson) else null
-                }
-                else -> null
-            }
+            val rawResp: String? = runOpenJevScore(pending.bodyJson)
 
             if (!isActive) return@launch
             val patched = if (rawResp != null) {
@@ -914,6 +939,54 @@ class VoidInputImeService :
                 applySnapshotToInputConnection(patched, allowRescore = false)
             }
         }
+    }
+
+    /**
+     * Post-commit OpenJev rescoring: runs immediately (0ms delay) after punctuation or Space commits
+     * a Chinese clause, so fast typists STILL get full local Qwen3-0.6B homophone & span healing!
+     */
+    private fun scheduleCommittedOpenJevRescore(historyId: Int) {
+        committedRescoreJob?.cancel()
+        if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
+            OpenJevLocalEngine.cancelInFlight()
+        }
+        committedRescoreJob = serviceScope.launch {
+            if (!isActive || !engine.isInitialized) return@launch
+            val appLabel = currentPackageName ?: "Android"
+            val modelLabel = activeOpenJevModelName()
+            val pending = engine.buildOpenJevRequestForCommitted(historyId, appLabel, modelLabel)
+                ?: return@launch
+
+            val rawResp = runOpenJevScore(pending.bodyJson)
+            if (!isActive || uiState.reselectActive || uiState.hasActiveClause) return@launch
+
+            val ic = currentInputConnection ?: return@launch
+            val textBefore = ic.getTextBeforeCursor(160, 0)?.toString().orEmpty()
+            val patched = engine.applyOpenJevResponseForCommitted(
+                historyId = pending.historyId,
+                rawResponseJson = rawResp,
+                currentTextBeforeCursor = textBefore,
+            )
+            if (patched?.committedEdit != null) {
+                applySnapshotToInputConnection(patched, allowRescore = false)
+            }
+        }
+    }
+
+    private suspend fun runOpenJevScore(bodyJson: String): String? = when (settings.openjevMode) {
+        VoidInputPrefs.OPENJEV_MODE_LOCAL -> {
+            val modelFile = LocalModelManager.resolveActiveModelFile(this@VoidInputImeService, settings)
+            if (modelFile != null && OpenJevNative.isAvailable) {
+                OpenJevLocalEngine.score(modelFile.absolutePath, bodyJson)
+            } else {
+                null
+            }
+        }
+        VoidInputPrefs.OPENJEV_MODE_REMOTE -> {
+            val url = settings.openjevUrl
+            if (url.isNotBlank()) openJevClient.score(url, bodyJson) else null
+        }
+        else -> null
     }
 
     private val keyboardCallbacks = object : KeyboardCallbacks {
@@ -1194,6 +1267,11 @@ class VoidInputImeService :
         }
 
         override fun onMoveCursor(delta: Int) {
+            onMoveCursor2D(delta, 0)
+        }
+
+        override fun onMoveCursor2D(dx: Int, dy: Int) {
+            if (dx == 0 && dy == 0) return
             val hadReselect = uiState.reselectActive
             dismissReselectUiIfNeeded()
             lastInternalEditAtMs = SystemClock.uptimeMillis()
@@ -1204,11 +1282,21 @@ class VoidInputImeService :
                 }
                 if (uiState.hasActiveClause && engine.isInitialized) {
                     val committed = engine.commit(preserveSpace = false)
-                    applySnapshotToInputConnection(committed)
+                    applySnapshotToInputConnection(committed, allowRescore = false)
                 }
                 lastInternalEditAtMs = SystemClock.uptimeMillis()
-                val keyCode = if (delta < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
-                sendDownUpKeyEvents(keyCode)
+                if (dx != 0) {
+                    val keyX = if (dx < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+                    repeat(kotlin.math.abs(dx).coerceAtMost(8)) {
+                        sendDownUpKeyEvents(keyX)
+                    }
+                }
+                if (dy != 0) {
+                    val keyY = if (dy < 0) KeyEvent.KEYCODE_DPAD_UP else KeyEvent.KEYCODE_DPAD_DOWN
+                    repeat(kotlin.math.abs(dy).coerceAtMost(6)) {
+                        sendDownUpKeyEvents(keyY)
+                    }
+                }
             }
         }
 

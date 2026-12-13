@@ -85,6 +85,178 @@ object CjkRadicalTable {
     }
 }
 
+/**
+ * Visual-shape similarity classifier for Simplified Chinese characters (形近字 + 声旁同族聚类).
+ *
+ * Groups homophones and visually-similar characters that share the SAME phonetic/visual stem
+ * (e.g. `请/清/情/晴/睛/精/静` all share `青`; `包/抱/跑/泡/炮/饱` all share `包`;
+ * `未/末/味/妹`, `己/已/巳/记/纪/忌`, `辨/辩/瓣/辫`, `式/试/拭`, `寺/时/待/持/特/诗/侍`).
+ * Combined with [CjkRadicalTable] (偏旁部首), Honeycomb places visually similar characters
+ * right next to each other so users can visually scan and pick effortlessly!
+ */
+object CjkVisualSimilarity {
+    private val VISUAL_FAMILIES: Array<String> = arrayOf(
+        // Shared phonetic / visual stems (形声声旁 & 高频形近字族)
+        "青清请情晴睛精静靖猜倩菁蜻靛",
+        "方放防房访纺仿妨芳坊彷舫枋",
+        "包抱跑泡炮饱袍胞苞鲍雹刨",
+        "式试拭轼弑",
+        "寺时待持特诗侍峙痔等",
+        "其期旗棋欺基琪淇麒斯撕嘶",
+        "肖消销削稍梢哨悄宵硝霄逍赵",
+        "兆跳逃挑桃眺姚饶",
+        "昔借错惜措醋蜡猎鹊籍",
+        "者都堵赌暑署煮著猪诸绪奢",
+        "各格阁咯络洛落略客额路露",
+        "古故固姑咕估枯苦胡居湖糊葫蝴狐",
+        "台抬胎苔始治怠殆怡冶",
+        "由油抽轴袖迪笛邮届庙宙",
+        "申伸神绅审婶畅电甲",
+        "非菲啡排徘悲辈罪靠匪扉蜚",
+        "分芬粉纷份贫盆盼颁扮酚",
+        "果课颗棵裹裸巢踝",
+        "占站战贴点店钻沾粘毡砧苫",
+        "且姐组祖租粗阻助宜查沮咀",
+        "正证政症整征怔歪",
+        "生胜姓性星醒牲甥笙",
+        "成城诚盛晟铖",
+        "平评坪苹秤怦",
+        "也他她地池驰施拖舵蛇",
+        "可河何荷呵哥歌奇寄椅骑崎畸柯苛",
+        "兑说税脱阅悦锐蜕",
+        "艮很狠恨痕跟根银限眼退恳垦艰",
+        "莫摸模膜漠幕慕墓募寞蓦",
+        "尧浇烧绕晓挠翘饶侥骁",
+        "兼谦嫌赚廉歉镰帘",
+        "曼慢漫蔓馒谩幔",
+        "逢峰蜂锋缝蓬棚篷烽",
+        "扁偏篇编骗遍蝙匾",
+        "直值植置殖矗",
+        "仓创抢枪舱苍沧疮",
+        "反返饭板版贩叛扳坂",
+        "丁订钉盯顶打灯厅亭停宁柠拧泞",
+        "中种钟忠仲肿冲衷",
+        "交校较效郊胶咬饺绞狡皎",
+        "令领岭铃零龄冷怜邻伶玲聆羚",
+        "主住注柱驻蛀拄往",
+        "皮被波坡破披疲颇玻菠跛婆",
+        "工红江空功攻贡虹缸杠扛控腔项",
+        "巴吧把爸疤芭靶爬琶肥色绝",
+        "马吗妈码骂玛蚂冯闯驯驱驶驼驾骄验骗骚骤",
+        "门问闻闷闪闭闲间闹闯润简涧",
+        "见现观规视觉览觅砚舰宽",
+        "贝财责败货质贪购账贵费贷贺资赏赛赞债",
+        "己已巳记纪忌改配起岂凯",
+        "未末味妹抹沫昧魅",
+        "大太犬天夫央头夹夸夺奋奔套",
+        "日目旦旧白百自田早旱昌晶明",
+        "土士王玉干千于十丰井开刊刑形型",
+        "人入八个今介从众全会合企舍余途涂除叙斜",
+        "辨辩瓣辫",
+        "采彩菜踩睬释番翻播潘",
+        "竟境镜竞",
+        "司词伺饲祠嗣",
+        "区驱躯欧殴鸥枢抠",
+        "每梅海悔敏繁霉晦侮",
+        "里理埋厘野量童懂董重",
+        "东冻栋陈练炼拣栏烂",
+        "力历励厉边动助劲努勒勤加架驾嘉",
+        "元远园院完玩顽冠冤宛碗婉腕",
+        "云运层坛尝芸魂",
+        "几机肌饥讥矶亮凭凡帆风凤",
+        "少沙纱砂抄炒吵秒妙省劣涉步",
+        "专传转砖团",
+        "付府符附俯腐咐腑村寸讨守导寻寿封射将尊",
+        "召招照沼昭诏超绍貂",
+        "乔桥侨娇骄轿矫嚼",
+        "及级极吸汲圾笈",
+        "并饼瓶拼屏碰普谱",
+        "京景影惊凉谅掠就鲸",
+        "良浪狼朗粮娘酿郎廊",
+        "留溜榴瘤柳聊贸",
+        "登灯橙澄凳",
+        "发泼废拔拨跋友爱受度",
+        "复腹覆履夏",
+        "周调雕凋稠绸洲州",
+        "同铜桐筒洞通痛桶诵涌勇",
+        "句拘驹狗够构购沟钩苟敬警",
+        "朱珠株蛛诛殊",
+        "官管馆棺菅",
+        "参惨渗掺杉衫珍诊趁疹",
+        "单弹禅蝉兽善喜",
+        "建健键律笔",
+        "意亿忆音暗韵",
+        "员圆损陨勋测侧厕则",
+        "实买卖读续赎",
+        "原愿源援缓暖",
+        "唐糖塘康慷糠庸佣拥",
+        "必秘密蜜泌瑟",
+        "秀透诱绣锈委萎魏",
+        "争净挣睁筝峥",
+        "象像橡豫",
+        "段锻缎断继",
+        "高稿搞敲豪毫膏",
+        "离璃禽篱",
+        "易踢剔赐锡扬杨场肠汤烫伤",
+        "义议仪蚁艺",
+        "长张账胀涨帐怅",
+        "韦围伟违纬苇卫韩",
+        "录绿禄碌氯剥",
+        "至致室屋握倒到侄窒",
+        "农浓脓辰晨振震唇辱",
+        "带滞常赏掌堂党当档挡趟",
+        "需儒懦蠕糯端瑞喘揣",
+        "贵遗溃馈遣谴",
+        "监蓝篮舰鉴滥盐",
+        "绩积渍迹",
+        "解蟹懈邂",
+        "察擦祭际蔡",
+        "数楼缕屡娄",
+        "亲新薪辛幸辞辣壁避辟譬",
+        "感减喊咸碱憾撼藏脏",
+        "疑凝拟痴",
+        "严亚恶壶",
+        "产彦颜萨",
+        "复夏爱受",
+        "买头实",
+        "史吏更便使驶",
+        "休体本木禾术末未",
+        "鸟乌岛鸣鸡鸭鹅鹤",
+        "户护沪炉驴房所",
+        "王玉主全金宝望",
+        "斤近听折拆析诉新断渐",
+        "氏纸低底抵邸昏婚",
+        "仓伦论轮沦抢枪",
+        "垂睡锤邮",
+        "宛碗婉腕怨院",
+        "辟壁避臂譬劈",
+        "参渗惨杉衫",
+        "屈掘倔崛",
+        "敖熬傲嗷",
+        "扁遍编偏篇骗",
+    )
+
+    private val charToFamilyId: Map<Char, Int> = buildMap(2048) {
+        VISUAL_FAMILIES.forEachIndexed { idx, family ->
+            val fid = idx + 1
+            for (ch in family) {
+                putIfAbsent(ch, fid)
+            }
+        }
+    }
+
+    /** Returns visual family ID (`1..N`) or `0` if char is not in a known visual stem family. */
+    fun visualFamilyForChar(ch: Char): Int = charToFamilyId[ch] ?: 0
+
+    fun visualFamilyForText(text: String): Int {
+        for (ch in text) {
+            val id = visualFamilyForChar(ch)
+            if (id > 0) return id
+        }
+        return 0
+    }
+}
+
 data class HoneycombCell(
     /** `-1` for the center hex (the character being modified); >= 0 is candidate.index */
     val candidateIndex: Int,
@@ -126,6 +298,7 @@ private data class PlacedInGroup(
     val q: Int,
     val r: Int,
     val radicalId: Int,
+    val visualFamilyId: Int,
 )
 
 /**
@@ -341,6 +514,7 @@ object HoneycombLayoutEngine {
 
             for (cand in sector.candidates) {
                 val radId = if (cand.kind == "zh") CjkRadicalTable.radicalIdForText(cand.text) else 0
+                val visId = if (cand.kind == "zh") CjkVisualSimilarity.visualFamilyForText(cand.text) else 0
 
                 var bestSlot: HexLatticeSlot? = null
                 var bestScore = Float.MAX_VALUE
@@ -365,6 +539,22 @@ object HoneycombLayoutEngine {
 
                     if (sectors.size == 1 && slot.dy < 0f) {
                         score -= 0.08f
+                    }
+
+                    // Visual-shape similarity clustering (形近字/声旁同族, e.g. 请/清/情/晴/睛, 包/抱/跑/泡/炮, 未/末)
+                    if (visId > 0 && placedInGroup.isNotEmpty()) {
+                        var minVisDist = Int.MAX_VALUE
+                        for (p in placedInGroup) {
+                            if (p.visualFamilyId == visId) {
+                                val d = hexDistance(slot.q, slot.r, p.q, p.r)
+                                if (d < minVisDist) minVisDist = d
+                            }
+                        }
+                        if (minVisDist == 1) {
+                            score -= 3.6f
+                        } else if (minVisDist == 2) {
+                            score -= 1.15f
+                        }
                     }
 
                     // Radical clustering: pull same-部首 Chinese characters right next to each other!
@@ -405,7 +595,7 @@ object HoneycombLayoutEngine {
                 val chosen = bestSlot ?: break
                 occupied.add(slotKey(chosen.q, chosen.r))
                 allOccupiedCoords.add(Pair(chosen.q, chosen.r))
-                placedInGroup.add(PlacedInGroup(chosen.q, chosen.r, radId))
+                placedInGroup.add(PlacedInGroup(chosen.q, chosen.r, radId, visId))
 
                 result.add(
                     HoneycombCell(

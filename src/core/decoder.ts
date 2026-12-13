@@ -179,7 +179,7 @@ const ZH_SAME_LANG_BONUS = 2.6;
 const ZH_SPACE_SAME_LANG_PENALTY = -3.2;
 const EN_SAME_LANG_BONUS = 2.4;
 const EN_SPACE_SAME_LANG_BONUS = 4.6;
-const TRAILING_SPACE_EN_WORD_BONUS = 3.6;
+const TRAILING_SPACE_EN_WORD_BONUS = 4.6;
 const TRAILING_SPACE_EN_SHORT_BONUS = 2.2;
 const SWITCH_LANG_PENALTY = -2.5;
 const MARGIN_UNCERTAIN_THRESHOLD = 1.6;
@@ -1072,6 +1072,47 @@ export class JointDecoder {
       maxLen = userMax;
     }
     this.maxPhraseKeyLen = maxLen;
+  }
+
+  /**
+   * Return ranked English dictionary + edit-distance 1..2 suggestions for a raw ASCII token
+   * (used by Android Honeycomb to populate rich English candidates, especially around Spaces).
+   */
+  suggestEnglishWords(rawInput: string, maxResults = 8): string[] {
+    const lower = rawInput.trim().toLowerCase();
+    if (!lower || !/^[a-z]+$/.test(lower)) return [];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const push = (w: string) => {
+      if (!w) return;
+      const key = w.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push(w);
+    };
+
+    const exact = this.spellChecker.lookupExact(lower);
+    if (exact && !this.isSuppressedScraped2Letter(rawInput, lower, exact, true)) {
+      push(exact.word);
+      if (exact.word !== lower) push(lower);
+    }
+
+    const learned = this.getLearnedEnglishCandidate(lower);
+    if (learned) {
+      push(learned.text);
+    }
+
+    if (lower.length >= 2) {
+      const maxDist = lower.length <= 3 ? 1 : 2;
+      const hits = this.spellChecker.suggest(lower, maxDist, { touchMode: true });
+      for (const h of hits) {
+        if (out.length >= maxResults) break;
+        if (lower.length === 2 && h.lower.length > 3) continue;
+        push(h.word);
+      }
+    }
+
+    return out.slice(0, maxResults);
   }
 
   getZhCharCandidates(code: string, includeScrapedHotwords = true): ScoredCandidate[] {
@@ -3618,7 +3659,10 @@ export class JointDecoder {
       const score = preferDotSuffix && ASCII_DOT_SUFFIXES.has(lower)
         ? 8.0 + capBonus
         : preferEnglishAfterSpace
-          ? Math.max(rawScore, isGenuineEnForSpace ? 3.2 : 2.4)
+          ? Math.max(
+              rawScore,
+              isGenuineEnForSpace ? (lower.length >= 3 ? 5.8 : 3.8) : 2.4
+            )
           : preferEnglish
             ? Math.max(rawScore, 1.5)
             : rawScore;

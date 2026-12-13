@@ -29,12 +29,18 @@ data class EngineSnapshot(
     val reselectActive: Boolean = false,
     val revision: Int = 0,
     val needsRescore: Boolean = false,
+    val committedRescoreId: Int? = null,
     val userLexiconDirty: Boolean = false,
     val resolvedLastRaw: String? = null,
 )
 
 data class OpenJevPendingRequest(
     val revision: Int,
+    val bodyJson: String,
+)
+
+data class OpenJevCommittedRequest(
+    val historyId: Int,
     val bodyJson: String,
 )
 
@@ -186,9 +192,14 @@ class VoidInputEngineBridge(private val context: Context) {
     suspend fun reset(): EngineSnapshot =
         callSnapshot("VoidInputEngine.reset()")
 
-    suspend fun openReselect(caretOffset: Int?, force: Boolean = true): EngineSnapshot {
+    suspend fun openReselect(
+        caretOffset: Int?,
+        force: Boolean = true,
+        allowEndFallback: Boolean? = null,
+    ): EngineSnapshot {
         val arg = caretOffset?.toString() ?: "undefined"
-        return callSnapshot("VoidInputEngine.openReselect($arg, $force)")
+        val fbArg = allowEndFallback?.toString() ?: "undefined"
+        return callSnapshot("VoidInputEngine.openReselect($arg, $force, $fbArg)")
     }
 
     suspend fun openReselectForCommittedText(
@@ -245,6 +256,39 @@ class VoidInputEngineBridge(private val context: Context) {
         val arg = if (rawResponseJson.isNullOrBlank()) "null" else JSONObject.quote(rawResponseJson)
         val raw = qjs.evaluate<String>(
             "VoidInputEngine.applyOpenJevScoreResponse($expectedRevision, $arg)"
+        )
+        if (raw == "null" || raw.isBlank()) return@withContext null
+        parseSnapshot(raw)
+    }
+
+    suspend fun buildOpenJevRequestForCommitted(
+        historyId: Int,
+        appLabel: String,
+        model: String? = null,
+    ): OpenJevCommittedRequest? = withContext(jsDispatcher) {
+        val qjs = quickJs ?: return@withContext null
+        val callExpr = if (!model.isNullOrBlank()) {
+            "VoidInputEngine.buildOpenJevScoreRequestForCommitted($historyId, ${JSONObject.quote(appLabel)}, ${JSONObject.quote(model)})"
+        } else {
+            "VoidInputEngine.buildOpenJevScoreRequestForCommitted($historyId, ${JSONObject.quote(appLabel)})"
+        }
+        val raw = qjs.evaluate<String>(callExpr)
+        if (raw == "null" || raw.isBlank()) return@withContext null
+        val obj = JSONObject(raw)
+        val id = obj.getInt("historyId")
+        val body = obj.getJSONObject("body").toString()
+        OpenJevCommittedRequest(historyId = id, bodyJson = body)
+    }
+
+    suspend fun applyOpenJevResponseForCommitted(
+        historyId: Int,
+        rawResponseJson: String?,
+        currentTextBeforeCursor: String,
+    ): EngineSnapshot? = withContext(jsDispatcher) {
+        val qjs = quickJs ?: return@withContext null
+        val arg = if (rawResponseJson.isNullOrBlank()) "null" else JSONObject.quote(rawResponseJson)
+        val raw = qjs.evaluate<String>(
+            "VoidInputEngine.applyOpenJevResponseForCommitted($historyId, $arg, ${JSONObject.quote(currentTextBeforeCursor)})"
         )
         if (raw == "null" || raw.isBlank()) return@withContext null
         parseSnapshot(raw)
@@ -340,6 +384,12 @@ class VoidInputEngineBridge(private val context: Context) {
             null
         }
 
+        val committedRescoreId = if (obj.has("committedRescoreId") && !obj.isNull("committedRescoreId")) {
+            obj.optInt("committedRescoreId")
+        } else {
+            null
+        }
+
         return EngineSnapshot(
             composingText = obj.optString("composingText", ""),
             commitText = commitVal,
@@ -353,6 +403,7 @@ class VoidInputEngineBridge(private val context: Context) {
             reselectActive = obj.optBoolean("reselectActive", false),
             revision = obj.optInt("revision", 0),
             needsRescore = obj.optBoolean("needsRescore", false),
+            committedRescoreId = committedRescoreId,
             userLexiconDirty = obj.optBoolean("userLexiconDirty", false),
             resolvedLastRaw = resolvedRaw,
         )

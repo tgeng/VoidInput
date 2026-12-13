@@ -435,6 +435,56 @@ class SpatialAndHoneycombTest {
     }
 
     @Test
+    fun visualSimilarityClusteringPlacesLookAlikeCharsAdjacent() {
+        // 请/清/情/晴/睛 all have DIFFERENT Kangxi radicals (讠/氵/忄/日/目) yet share the visual stem 青!
+        val qingFamily = listOf('请', '清', '情', '晴', '睛')
+        val fam0 = CjkVisualSimilarity.visualFamilyForChar('请')
+        assertTrue(fam0 > 0)
+        for (ch in qingFamily) {
+            assertEquals("Expected $ch to share visual family with 请", fam0, CjkVisualSimilarity.visualFamilyForChar(ch))
+        }
+        assertEquals(
+            CjkVisualSimilarity.visualFamilyForChar('未'),
+            CjkVisualSimilarity.visualFamilyForChar('末'),
+        )
+        assertEquals(
+            CjkVisualSimilarity.visualFamilyForChar('己'),
+            CjkVisualSimilarity.visualFamilyForChar('已'),
+        )
+
+        // Mix 青-family chars with non-青 homophones and verify 青-family tiles cluster tightly together!
+        val mixedQing = listOf("轻", "请", "倾", "庆", "清", "卿", "情", "氢", "晴", "顷", "睛", "磬")
+        val cands = buildList {
+            add(ReselectCandidateUi(0, "青", "青", "zh", isCurrent = true, priority = 1f, groupId = "zh:qk", groupLabel = "qk", groupWeight = 1f))
+            mixedQing.forEachIndexed { i, ch ->
+                add(ReselectCandidateUi(1 + i, ch, ch, "zh", isCurrent = false, priority = 0.96f - i * 0.05f, groupId = "zh:qk", groupLabel = "qk", groupWeight = 1f))
+            }
+        }
+        val cells = HoneycombLayoutEngine.buildCells(
+            centerText = "青",
+            candidates = cands,
+            anchorX = 540f,
+            anchorY = 700f,
+            viewportWidth = 1080f,
+            viewportHeight = 1400f,
+            baseRadiusPx = 56f,
+        )
+        val qingCells = cells.filter { it.label in setOf("请", "清", "情", "晴", "睛") }
+        assertEquals(5, qingCells.size)
+        // Every 青-family char should sit right beside at least one other 青-family char (<= 1.15 * sqrt(3) * R)
+        val flushStep = 56f * kotlin.math.sqrt(3.0).toFloat()
+        for (c in qingCells) {
+            val minPeerDist = qingCells
+                .filter { it.label != c.label }
+                .minOf { hypot(it.centerX - c.centerX, it.centerY - c.centerY) }
+            assertTrue(
+                "Look-alike char ${c.label} should touch a visual twin (minPeerDist=$minPeerDist, flushStep=$flushStep)",
+                minPeerDist <= flushStep * 1.15f,
+            )
+        }
+    }
+
+    @Test
     fun floatingKeyboardLayoutClampsOutOfRangeValuesCleanly() {
         val clamped = FloatingKeyboardLayout(
             widthFraction = 0.1f,

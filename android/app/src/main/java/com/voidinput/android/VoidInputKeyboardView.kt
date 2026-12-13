@@ -8,7 +8,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -116,6 +115,7 @@ interface KeyboardCallbacks {
     fun onSelectCandidate(index: Int)
     fun onCloseReselect()
     fun onMoveCursor(delta: Int)
+    fun onMoveCursor2D(dx: Int, dy: Int)
     fun onOpenSettings()
     fun onKeyboardHeightChanged(heightPx: Int)
     fun onToggleFloatingKeyboard()
@@ -1042,7 +1042,7 @@ fun VoidInputKeyboardView(
 
                 val spaceLabel = when {
                     state.ghostKey.isNotEmpty() -> "忘筌 · ${state.ghostKey}"
-                    state.mode == ActivationMode.ACTIVE -> "忘筌 · 滑动移光标"
+                    state.mode == ActivationMode.ACTIVE -> "忘筌 · 长按触控板"
                     state.mode == ActivationMode.BYPASSED -> "🔒 EN"
                     else -> "Space"
                 }
@@ -1055,9 +1055,16 @@ fun VoidInputKeyboardView(
                         tapHaptic()
                         callbacks.onSpace()
                     },
-                    onCursorDelta = { delta ->
-                        tapHaptic()
-                        callbacks.onMoveCursor(delta)
+                    onTrackpadActivateHaptic = {
+                        if (hapticEnabled) {
+                            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        }
+                    },
+                    onCursorMove2D = { dx, dy ->
+                        if (hapticEnabled) {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        }
+                        callbacks.onMoveCursor2D(dx, dy)
                     },
                 )
 
@@ -1094,10 +1101,9 @@ fun VoidInputKeyboardView(
             if (isFloating) {
                 Spacer(modifier = Modifier.height(2.dp))
             } else {
-                // Docked bottom footer strip aligned with Android's system IME footer bar:
-                // Left (start = 52.dp, right beside system `⌄` hide-keyboard chevron, below-left of `,`): 忘 / EN toggle!
-                // Right (end = 52.dp, left of system `⌨` switch-IME icon): ⤢ Float toggle + ⚙ Settings!
-                val footerHeight = if (navBarBottomDp > 34.dp) navBarBottomDp else 34.dp
+                // Docked bottom footer strip cleanly clearing Android's system `⌄` (left ~0..74dp)
+                // and system `🌐` IME switcher (right ~0..74dp) icons with ZERO overlap!
+                val footerHeight = if (navBarBottomDp > 38.dp) navBarBottomDp else 38.dp
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1105,8 +1111,8 @@ fun VoidInputKeyboardView(
                 ) {
                     Row(
                         modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(start = 52.dp, top = 2.dp),
+                            .align(Alignment.CenterStart)
+                            .padding(start = 82.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
@@ -1152,8 +1158,8 @@ fun VoidInputKeyboardView(
 
                     Row(
                         modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(end = 52.dp, top = 2.dp),
+                            .align(Alignment.CenterEnd)
+                            .padding(end = 82.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
@@ -1424,6 +1430,12 @@ private fun RepeatingBackspaceKey(
     }
 }
 
+/**
+ * iPhone-style 2D Trackpad Spacebar:
+ * - Quick tap -> inserts Space immediately.
+ * - Press & hold (~200ms) or drag -> haptic tick & enters 2D Trackpad mode where dragging
+ *   freely left/right/up/down across the keyboard glides the cursor in all 4 directions!
+ */
 @Composable
 private fun SpaceCursorSliderKey(
     label: String,
@@ -1431,43 +1443,124 @@ private fun SpaceCursorSliderKey(
     palette: KeyboardPalette,
     modifier: Modifier = Modifier,
     onTap: () -> Unit,
-    onCursorDelta: (Int) -> Unit,
+    onTrackpadActivateHaptic: () -> Unit,
+    onCursorMove2D: (dx: Int, dy: Int) -> Unit,
 ) {
-    var accumPx by remember { mutableFloatStateOf(0f) }
-    val stepThresholdPx = 28f
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val stepXPx = with(density) { 14.dp.toPx() }
+    val stepYPx = with(density) { 24.dp.toPx() }
+    val dragActivatePx = with(density) { 10.dp.toPx() }
+
+    val latestOnTap by rememberUpdatedState(onTap)
+    val latestOnActivateHaptic by rememberUpdatedState(onTrackpadActivateHaptic)
+    val latestOnMove2D by rememberUpdatedState(onCursorMove2D)
+
+    var trackpadActive by remember { mutableStateOf(false) }
 
     Box(
         modifier = modifier
             .height(height)
             .clip(RoundedCornerShape(7.dp))
-            .background(palette.keyBg)
-            .pointerInput(Unit) {
-                detectTapGestures(onTap = { onTap() })
-            }
-            .pointerInput(Unit) {
-                detectHorizontalDragGestures(
-                    onDragStart = { accumPx = 0f },
-                    onDragEnd = { accumPx = 0f },
-                    onDragCancel = { accumPx = 0f },
-                    onHorizontalDrag = { _, dragAmount ->
-                        accumPx += dragAmount
-                        while (accumPx >= stepThresholdPx) {
-                            accumPx -= stepThresholdPx
-                            onCursorDelta(1)
+            .background(if (trackpadActive) palette.accentBg.copy(alpha = 0.22f) else palette.keyBg)
+            .pointerInput(stepXPx, stepYPx) {
+                awaitEachGesture {
+                    val down = awaitPointerEvent().changes.firstOrNull { it.changedToDownIgnoreConsumed() }
+                        ?: return@awaitEachGesture
+                    down.consume()
+
+                    var inTrackpad = false
+                    var lastPos = down.position
+                    var accumX = 0f
+                    var accumY = 0f
+
+                    val holdJob = scope.launch {
+                        delay(200)
+                        if (!inTrackpad) {
+                            inTrackpad = true
+                            trackpadActive = true
+                            accumX = 0f
+                            accumY = 0f
+                            latestOnActivateHaptic()
                         }
-                        while (accumPx <= -stepThresholdPx) {
-                            accumPx += stepThresholdPx
-                            onCursorDelta(-1)
+                    }
+
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+
+                            if (change.changedToUpIgnoreConsumed()) {
+                                holdJob.cancel()
+                                change.consume()
+                                if (!inTrackpad) {
+                                    latestOnTap()
+                                }
+                                break
+                            }
+                            if (!change.pressed) {
+                                holdJob.cancel()
+                                break
+                            }
+
+                            val pos = change.position
+                            if (!inTrackpad) {
+                                val distFromDown = (pos - down.position).getDistance()
+                                if (distFromDown >= dragActivatePx) {
+                                    holdJob.cancel()
+                                    inTrackpad = true
+                                    trackpadActive = true
+                                    lastPos = pos
+                                    accumX = 0f
+                                    accumY = 0f
+                                    latestOnActivateHaptic()
+                                }
+                            } else {
+                                val dxPx = pos.x - lastPos.x
+                                val dyPx = pos.y - lastPos.y
+                                lastPos = pos
+                                accumX += dxPx
+                                accumY += dyPx
+
+                                var stepsX = 0
+                                while (accumX >= stepXPx) {
+                                    accumX -= stepXPx
+                                    stepsX++
+                                }
+                                while (accumX <= -stepXPx) {
+                                    accumX += stepXPx
+                                    stepsX--
+                                }
+
+                                var stepsY = 0
+                                while (accumY >= stepYPx) {
+                                    accumY -= stepYPx
+                                    stepsY++
+                                }
+                                while (accumY <= -stepYPx) {
+                                    accumY += stepYPx
+                                    stepsY--
+                                }
+
+                                if (stepsX != 0 || stepsY != 0) {
+                                    latestOnMove2D(stepsX, stepsY)
+                                }
+                            }
+                            change.consume()
                         }
-                    },
-                )
+                    } finally {
+                        holdJob.cancel()
+                        trackpadActive = false
+                    }
+                }
             },
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = label,
-            color = palette.hintText,
+            text = if (trackpadActive) "⊹ 触控板 · 上下左右滑移" else label,
+            color = if (trackpadActive) palette.accentBg else palette.hintText,
             fontSize = 12.sp,
+            fontWeight = if (trackpadActive) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )

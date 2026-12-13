@@ -1,8 +1,10 @@
 import { rescoreHeuristically } from '../ai/heuristic-rescorer';
 import {
   buildOpenJevRequest,
+  buildOpenJevSpanRequest,
   getOpenJevTargetSlots,
   parseOpenJevResponseWithConfirmations,
+  parseOpenJevSpanResponse,
 } from '../ai/openjev';
 import {
   JointDecoder,
@@ -33,6 +35,7 @@ import type {
   LexiconData,
   RescoreRequest,
   RescoreSegmentInput,
+  RescoreSpanPatch,
   UserLexiconData,
 } from '../shared/types';
 
@@ -85,11 +88,11 @@ export interface AndroidEngineSnapshot {
   composingText: string;
   /** Optional text that should be committed immediately via InputConnection.commitText() */
   commitText?: string;
-  /** Optional targeted in-place replacement on already-committed host text (for tap-to-reselect) */
+  /** Optional targeted in-place replacement on already-committed host text (for tap-to-reselect or post-commit AI healing) */
   committedEdit?: AndroidCommittedEdit;
   /** Whether the keystroke was consumed by the engine (if false, Android handles native key) */
   handled: boolean;
-  /** Pending odd Xiaohe key (displayed subtly in status bar without churning InputConnection) */
+  /** Pending odd Xiaohe key (displayed subtly on spacebar without churning InputConnection) */
   ghostKey: string;
   /** [start, end] UTF-16 ranges inside composingText that are uncertain (subtle underline only) */
   uncertainRanges: [number, number][];
@@ -101,8 +104,10 @@ export interface AndroidEngineSnapshot {
   reselectActive: boolean;
   /** Monotonic clause revision for out-of-band OpenJev coalescing */
   revision: number;
-  /** Whether this clause has uncertain targets suitable for async OpenJev rescoring */
+  /** Whether this active clause has targets suitable for async OpenJev rescoring */
   needsRescore: boolean;
+  /** Non-null when a just-committed clause (on punct/Space) should run a post-commit OpenJev pass */
+  committedRescoreId?: number;
   /** Serialized UserLexicon JSON when dirty after manual candidate selection */
   userLexiconDirty?: boolean;
   /** Resolved intended key sequence for online personal touch-offset EMA calibration */
@@ -128,11 +133,17 @@ interface ActiveAndroidClause {
 }
 
 interface CommittedClauseRecord {
+  id: number;
   renderedText: string;
+  /** Trailing punctuation or space committed together with this clause (e.g. "，", "。", " ") */
+  trailingSuffix: string;
+  /** Left context immediately preceding this committed clause */
+  leftContext: string;
   segments: DecodedSegment[];
   spans: RenderedSpan[];
   tokens: ClauseToken[];
   tokenTouchStreams: (TouchKeyDistribution[] | null)[];
+  lastOpenJevReq?: RescoreRequest | null;
 }
 
 interface CommittedReselectTarget {
@@ -176,9 +187,9 @@ const DEFAULT_ANDROID_SETTINGS: AndroidEngineSettings = {
   autoPunctuation: true,
   autoSpaceCjkLatin: true,
   inputScheme: 'xiaohe',
-  openjevMinConfidence: 0.75,
+  openjevMinConfidence: 0.6,
   openjevEnabled: false,
-  openjevModel: 'qwen2.5-0.5b',
+  openjevModel: 'qwen3-0.6b-q4',
   pageSummary: 'Android',
 };
 
@@ -284,25 +295,36 @@ export class AndroidVoidInputEngine {
     return this.userLexicon.exportData();
   }
 
-  private recordCommittedClause(clause: ActiveAndroidClause | null): void {
-    if (!clause || clause.segments.length === 0) return;
+  private committedIdCounter = 0;
+
+  private recordCommittedClause(
+    clause: ActiveAndroidClause | null,
+    trailingSuffix = '',
+    leftContext = this.lastLeftContext
+  ): CommittedClauseRecord | null {
+    if (!clause || clause.segments.length === 0) return null;
     const trimmedText = clause.renderedText.trimEnd();
-    if (!trimmedText) return;
-    this.committedHistory.push({
+    if (!trimmedText) return null;
+    const rec: CommittedClauseRecord = {
+      id: ++this.committedIdCounter,
       renderedText: trimmedText,
+      trailingSuffix,
+      leftContext: leftContext.slice(-220),
       segments: cloneSegments(clause.segments),
       spans: clause.spans.map((sp) => ({ ...sp })),
       tokens: clause.tokens.map((t) => ({ ...t })),
       tokenTouchStreams: clause.tokenTouchStreams.map((stream) =>
         stream ? stream.map((d) => d.map((c) => ({ ...c }))) : null
       ),
-    });
+    };
+    this.committedHistory.push(rec);
     if (this.committedHistory.length > AndroidVoidInputEngine.MAX_COMMITTED_HISTORY) {
       this.committedHistory.splice(
         0,
         this.committedHistory.length - AndroidVoidInputEngine.MAX_COMMITTED_HISTORY
       );
     }
+    return rec;
   }
 
   private ensureClause(leftContext = this.lastLeftContext): ActiveAndroidClause {
@@ -427,10 +449,24 @@ export class AndroidVoidInputEngine {
     this.redecodeClause(leftContext);
   }
 
+  private hasOpenJevTargetsForSegments(segments: DecodedSegment[]): boolean {
+    if (!this.decoder || segments.length === 0) return false;
+    const req = this.buildRescoreRequestFromSegments(
+      segments,
+      this.lastLeftContext,
+      this.settings.pageSummary || 'Android',
+      this.settings.openjevModel || 'qwen3-0.6b-q4'
+    );
+    if (!req) return false;
+    if ((req.spanCandidates?.length ?? 0) > 0) return true;
+    return getOpenJevTargetSlots(req).length > 0;
+  }
+
   private buildSnapshot(
     handled: boolean,
     commitText?: string,
-    committedEdit?: AndroidCommittedEdit
+    committedEdit?: AndroidCommittedEdit,
+    committedRescoreId?: number
   ): AndroidEngineSnapshot {
     const c = this.clause;
     const uncertainRanges: [number, number][] = [];
@@ -450,6 +486,11 @@ export class AndroidVoidInputEngine {
           uncertainRanges.push([span.start, span.end]);
           needsRescore = true;
         }
+      }
+      // When local/remote OpenJev is enabled, ALSO trigger on confident-looking Chinese homophones & spans
+      // (e.g. "是一是"->"试一试", "多因子"->"同音字", "问题是处在"->"问题是出在"), matching Chrome!
+      if (!needsRescore && this.settings.openjevEnabled && c.segments.length > 0) {
+        needsRescore = this.hasOpenJevTargetsForSegments(c.segments);
       }
     }
 
@@ -508,6 +549,7 @@ export class AndroidVoidInputEngine {
       reselectActive: Boolean(this.reselect && reselectOptions.length > 1),
       revision: c?.revision ?? 0,
       needsRescore,
+      committedRescoreId,
       userLexiconDirty: this.userLexiconDirty || undefined,
       resolvedLastRaw: c?.resolvedLastRaw,
     };
@@ -612,9 +654,13 @@ export class AndroidVoidInputEngine {
 
     if (lastTok && lastTok.kind === 'space') {
       const committed = `${c.renderedText.trimEnd()} `;
-      this.recordCommittedClause(c);
+      const rec = this.recordCommittedClause(c, ' ', leftContext);
+      const rescoreId =
+        rec && this.settings.openjevEnabled && this.hasOpenJevTargetsForSegments(rec.segments)
+          ? rec.id
+          : undefined;
       this.clause = null;
-      return this.buildSnapshot(true, committed);
+      return this.buildSnapshot(true, committed, undefined, rescoreId);
     }
 
     // If `preferEnglishAfterSpace` kept a single non-exact-English live-prefix word in EN (e.g. "这个 da "),
@@ -645,10 +691,14 @@ export class AndroidVoidInputEngine {
     // so Space immediately flips them to English.)
     if (lastSeg?.lang === 'zh' && !isStandaloneBilingualHomograph) {
       const committed = `${c.renderedText.trimEnd()} `;
-      this.recordCommittedClause(c);
+      const rec = this.recordCommittedClause(c, ' ', leftContext);
+      const rescoreId =
+        rec && this.settings.openjevEnabled && this.hasOpenJevTargetsForSegments(rec.segments)
+          ? rec.id
+          : undefined;
       this.clause = null;
       this.pendingEnglishAfterSpace = true;
-      return this.buildSnapshot(true, committed);
+      return this.buildSnapshot(true, committed, undefined, rescoreId);
     }
 
     c.tokens.push({ kind: 'space', raw: ' ' });
@@ -719,11 +769,15 @@ export class AndroidVoidInputEngine {
 
     if (this.clause && this.clause.renderedText.length > 0) {
       const committed = `${this.clause.renderedText.trimEnd()}${outPunct}`;
-      this.recordCommittedClause(this.clause);
+      const rec = this.recordCommittedClause(this.clause, outPunct, leftContext);
+      const rescoreId =
+        rec && this.settings.openjevEnabled && this.hasOpenJevTargetsForSegments(rec.segments)
+          ? rec.id
+          : undefined;
       this.clause = null;
       this.lastRescoreReq = null;
       this.lastLeftContext = '';
-      return this.buildSnapshot(true, committed);
+      return this.buildSnapshot(true, committed, undefined, rescoreId);
     }
 
     if (shouldLocalize && !isNumericOrAsciiDot) {
@@ -1194,6 +1248,121 @@ export class AndroidVoidInputEngine {
       }
     }
 
+    // 2c. Rich English & Space-context candidate expansion:
+    // Inspect the enclosing space-delimited word span so even Chinese-split tokens (e.g. "提么" for "time")
+    // or spaced words surface exact English words, case variants, and edit-distance 1..2 spell candidates!
+    let wordStartSeg = targetSegIdx;
+    while (
+      wordStartSeg > 0 &&
+      !baseSegments[wordStartSeg].spaceBefore &&
+      baseSegments[wordStartSeg - 1].lang !== 'punct'
+    ) {
+      wordStartSeg--;
+    }
+    let wordEndSeg = targetSegIdx;
+    while (
+      wordEndSeg + 1 < baseSegments.length &&
+      !baseSegments[wordEndSeg + 1].spaceBefore &&
+      baseSegments[wordEndSeg + 1].lang !== 'punct'
+    ) {
+      wordEndSeg++;
+    }
+    const wordSpanRaw = baseSegments
+      .slice(wordStartSeg, wordEndSeg + 1)
+      .map((s) => s.raw)
+      .join('');
+    const segRawLower = seg.raw.toLowerCase();
+    const wordRawLower = wordSpanRaw.toLowerCase();
+    const hasSpaceContext = Boolean(
+      seg.lang === 'en' ||
+        seg.lang === 'raw' ||
+        baseSegments[wordStartSeg]?.spaceBefore ||
+        baseSegments[wordEndSeg + 1]?.spaceBefore ||
+        (tokens && tokens.some((t) => t.kind === 'space')) ||
+        (this.clause?.segments === baseSegments &&
+          (this.clause.trailingSpace || this.clause.preferEnglishAfterSpace))
+    );
+
+    const enMaxCands = hasSpaceContext ? 10 : 5;
+    const probeRaws: Array<{ rawStr: string; startIdx: number; endIdx: number }> = [];
+    if (/^[a-z]{2,16}$/.test(wordRawLower)) {
+      probeRaws.push({ rawStr: wordRawLower, startIdx: wordStartSeg, endIdx: wordEndSeg });
+    }
+    if (
+      segRawLower !== wordRawLower &&
+      /^[a-z]{2,16}$/.test(segRawLower)
+    ) {
+      probeRaws.push({ rawStr: segRawLower, startIdx: targetSegIdx, endIdx: targetSegIdx });
+    }
+
+    let addedEnExtra = 0;
+    for (const probe of probeRaws) {
+      if (addedEnExtra >= enMaxCands) break;
+      const suggested = this.decoder!.suggestEnglishWords(probe.rawStr, enMaxCands);
+      for (const word of suggested) {
+        if (addedEnExtra >= enMaxCands) break;
+        const wLower = word.toLowerCase();
+        // Skip ultra-obscure 2-letter matches unless it's an exact match or Space-context
+        if (!hasSpaceContext && word.length <= 2 && wLower !== probe.rawStr) continue;
+        pushOption(
+          {
+            text: word,
+            replacementText: word,
+            startSegIndex: probe.startIdx,
+            endSegIndex: probe.endIdx,
+            raw: wLower,
+            kind: 'en',
+            learnRaw: wLower,
+            learnText: word,
+          },
+          'en',
+          'EN'
+        );
+        addedEnExtra++;
+        // Also offer lowercase/TitleCase variant when Space context is strong and slot allows
+        if (hasSpaceContext && word.length >= 2 && addedEnExtra < enMaxCands) {
+          const altCase =
+            word[0] >= 'A' && word[0] <= 'Z'
+              ? wLower
+              : word[0].toUpperCase() + word.slice(1);
+          if (altCase !== word) {
+            pushOption(
+              {
+                text: altCase,
+                replacementText: altCase,
+                startSegIndex: probe.startIdx,
+                endSegIndex: probe.endIdx,
+                raw: wLower,
+                kind: 'en',
+                learnRaw: wLower,
+                learnText: altCase,
+              },
+              'en',
+              'EN'
+            );
+            addedEnExtra++;
+          }
+        }
+      }
+      // In Space context, always keep raw ASCII spelling as a clean selectable EN fallback
+      if (hasSpaceContext && probe.rawStr.length >= 2 && addedEnExtra < enMaxCands) {
+        pushOption(
+          {
+            text: probe.rawStr,
+            replacementText: probe.rawStr,
+            startSegIndex: probe.startIdx,
+            endSegIndex: probe.endIdx,
+            raw: probe.rawStr,
+            kind: 'raw',
+            learnRaw: probe.rawStr,
+            learnText: probe.rawStr,
+          },
+          'en',
+          'EN'
+        );
+      }
+    }
+
     // 3. Compute confidence-proportional sector weights (`groupWeight`) & within-group priorities
     const groupIndices = new Map<string, number[]>();
     for (let i = 0; i < options.length; i++) {
@@ -1224,19 +1393,23 @@ export class AndroidVoidInputEngine {
       if (seg.lang === 'zh') {
         if (!hasRealEnWord || (zhGroupIds.length >= 2 && !hasSubstantialEnWord)) {
           // Raw ASCII fallback or low-freq 2-letter EN alongside spatial ZH syllables (e.g. fa vs da)
-          enTotalWeight = 0.16;
-          zhTotalWeight = 0.84;
+          enTotalWeight = hasSpaceContext ? 0.34 : 0.18;
+          zhTotalWeight = 1 - enTotalWeight;
         } else if (zhGroupIds.length >= 2) {
-          // 2+ spatial Chinese groups + substantial English competitor -> 3-way balanced split
-          zhTotalWeight = 0.72;
-          enTotalWeight = 0.28;
+          // 2+ spatial Chinese groups + substantial English competitor -> balanced split (more EN with Space!)
+          enTotalWeight = hasSpaceContext ? 0.42 : 0.3;
+          zhTotalWeight = 1 - enTotalWeight;
+        } else if (hasSpaceContext) {
+          // Space context strongly boosts English share in Honeycomb (~48%-55% EN!)
+          enTotalWeight = seg.uncertain ? 0.54 : 0.46;
+          zhTotalWeight = 1 - enTotalWeight;
         } else {
-          // Real English competitor (e.g. "UI", "code", "make") -> ~2/3 ZH + ~1/3 EN when confident, ~55/45 when uncertain
-          zhTotalWeight = seg.uncertain ? 0.55 : 0.68;
+          // Real English competitor without Space -> ~2/3 ZH + ~1/3 EN when confident, ~55/45 when uncertain
+          zhTotalWeight = seg.uncertain ? 0.55 : 0.66;
           enTotalWeight = 1 - zhTotalWeight;
         }
       } else {
-        enTotalWeight = seg.uncertain ? 0.55 : 0.68;
+        enTotalWeight = seg.uncertain ? 0.58 : 0.72;
         zhTotalWeight = 1 - enTotalWeight;
       }
     } else if (zhGroupIds.length > 0) {
@@ -1304,7 +1477,11 @@ export class AndroidVoidInputEngine {
     return { options, optionMeta, centerIndex };
   }
 
-  openReselect(caretOffsetInClause?: number, force = true): AndroidEngineSnapshot {
+  openReselect(
+    caretOffsetInClause?: number,
+    force = true,
+    allowEndFallback = caretOffsetInClause === undefined
+  ): AndroidEngineSnapshot {
     if (!this.decoder || !this.clause) {
       this.reselect = null;
       return this.buildSnapshot(false);
@@ -1323,6 +1500,13 @@ export class AndroidVoidInputEngine {
         ? Math.max(0, Math.min(caretOffsetInClause, c.renderedText.length))
         : c.renderedText.length;
 
+    // When user taps the very end of the clause (cursor at end, nothing to the right),
+    // do NOT pop up Honeycomb unless explicitly requested via Shift (`allowEndFallback = true`).
+    if (!allowEndFallback && caret >= c.renderedText.length) {
+      this.reselect = null;
+      return this.buildSnapshot(false);
+    }
+
     let targetSegIdx = -1;
     let charOffsetInSeg = 0;
     let preferRight = false;
@@ -1339,7 +1523,11 @@ export class AndroidVoidInputEngine {
         }
       }
     }
-    // Fallback Look-Left at end of clause or immediately before a space
+    if (targetSegIdx < 0 && !allowEndFallback) {
+      this.reselect = null;
+      return this.buildSnapshot(false);
+    }
+    // Fallback Look-Left ONLY when explicitly allowed (e.g. manual Shift tap)
     if (targetSegIdx < 0) {
       for (let i = 0; i < c.spans.length; i++) {
         const sp = c.spans[i];
@@ -1404,10 +1592,10 @@ export class AndroidVoidInputEngine {
   }
 
   /**
-   * Open Honeycomb candidate picker for already-committed text around the tapped caret
-   * (`textBefore` immediately left of caret, `textAfter` immediately right of caret).
-   * Follows Look-Right-First so the cursor sits cleanly to the LEFT of the selected
-   * character (falling back to the character before the cursor at end-of-word/text).
+   * Open Honeycomb candidate picker for already-committed text immediately to the RIGHT of the tapped caret
+   * (`textBefore` left of caret, `textAfter` right of caret).
+   * Strictly Look-Right-First: cursor sits to the LEFT of the selected character, and tapping the very end
+   * of text (`textAfter` empty or non-editable) NEVER pops up Honeycomb!
    */
   openReselectForCommittedText(
     textBefore: string,
@@ -1420,20 +1608,18 @@ export class AndroidVoidInputEngine {
 
     const safeBefore = textBefore ?? '';
     const safeAfter = textAfter ?? '';
-    const leftCh = safeBefore.length > 0 ? safeBefore[safeBefore.length - 1] : '';
     const rightCh = safeAfter.length > 0 ? safeAfter[0] : '';
     const isWordChar = (ch: string): boolean =>
       ch.length === 1 && /[\u4e00-\u9fffA-Za-z]/.test(ch);
-    const hasLeftWord = isWordChar(leftCh);
     const hasRightWord = isWordChar(rightCh);
 
-    if (!hasLeftWord && !hasRightWord) {
+    // Do NOT pop up Honeycomb when cursor lands at the very end of text (or before space/punctuation)!
+    if (!hasRightWord) {
       this.reselect = null;
       return this.buildSnapshot(false);
     }
 
-    // Look-Right-First: cursor sits to the LEFT of the selected character whenever possible!
-    const preferRight = hasRightWord;
+    const preferRight = true;
     const combined = safeBefore + safeAfter;
     const caret = safeBefore.length;
 
@@ -1857,15 +2043,15 @@ export class AndroidVoidInputEngine {
     return this.cancelPreview();
   }
 
-  private buildRescoreRequest(
+  private buildRescoreRequestFromSegments(
+    segments: DecodedSegment[],
     leftContext = this.lastLeftContext,
     pageSummary = this.settings.pageSummary || 'Android',
-    model = this.settings.openjevModel || 'qwen2.5-0.5b'
+    model = this.settings.openjevModel || 'qwen3-0.6b-q4'
   ): RescoreRequest | null {
-    const c = this.clause;
-    if (!c || c.segments.length === 0) return null;
+    if (segments.length === 0) return null;
 
-    const segInputs: RescoreSegmentInput[] = c.segments.map((s) => ({
+    const segInputs: RescoreSegmentInput[] = segments.map((s) => ({
       id: s.id,
       raw: s.raw,
       text: s.text,
@@ -1886,12 +2072,17 @@ export class AndroidVoidInputEngine {
       syllables: s.syllables,
     }));
 
+    const spanCandidates = this.decoder
+      ? this.decoder.buildChineseSpanCandidates(segments)
+      : [];
+
     return {
       requestId: `android-${++this.requestCounter}`,
       pageSummary,
       domainKind: 'generic',
       leftContext: leftContext.slice(-220),
       segments: segInputs,
+      ...(spanCandidates.length > 0 ? { spanCandidates } : {}),
       settings: {
         aiBackend: this.settings.openjevEnabled ? 'openjev' : 'heuristic',
         ollamaUrl: '',
@@ -1903,16 +2094,104 @@ export class AndroidVoidInputEngine {
     };
   }
 
-  private applySegmentPatches(
+  private buildRescoreRequest(
+    leftContext = this.lastLeftContext,
+    pageSummary = this.settings.pageSummary || 'Android',
+    model = this.settings.openjevModel || 'qwen3-0.6b-q4'
+  ): RescoreRequest | null {
+    const c = this.clause;
+    if (!c || c.segments.length === 0) return null;
+    return this.buildRescoreRequestFromSegments(c.segments, leftContext, pageSummary, model);
+  }
+
+  private buildMergedOpenJevBody(
+    req: RescoreRequest,
+    model: string
+  ): Record<string, unknown> | null {
+    const slotBody =
+      getOpenJevTargetSlots(req).length > 0 ? buildOpenJevRequest(req, model) : null;
+    const spanBody =
+      (req.spanCandidates?.length ?? 0) > 0 ? buildOpenJevSpanRequest(req, model) : null;
+    if (!slotBody && !spanBody) return null;
+
+    const base = (slotBody ?? spanBody)!;
+    const mergedQuestions: Record<string, unknown> = {};
+    if (spanBody) {
+      for (const [k, v] of Object.entries(spanBody.questions)) {
+        mergedQuestions[k] = v;
+      }
+    }
+    if (slotBody) {
+      for (const [k, v] of Object.entries(slotBody.questions)) {
+        mergedQuestions[k] = v;
+      }
+    }
+    return {
+      ...base,
+      questions: mergedQuestions,
+    };
+  }
+
+  private applySpanPatchesToSegments(
+    segments: DecodedSegment[],
+    spanPatches: ReadonlyArray<RescoreSpanPatch>
+  ): { segments: DecodedSegment[]; changed: boolean } {
+    if (spanPatches.length === 0) return { segments, changed: false };
+    const next = cloneSegments(segments);
+    // Apply from right to left so indices remain valid when splicing multi-segment spans
+    const ordered = [...spanPatches].sort((a, b) => b.startSegIndex - a.startSegIndex);
+    let changed = false;
+
+    for (const sp of ordered) {
+      if (
+        sp.startSegIndex < 0 ||
+        sp.endSegIndex >= next.length ||
+        sp.startSegIndex > sp.endSegIndex
+      ) {
+        continue;
+      }
+      let hasLocked = false;
+      let combinedRaw = '';
+      let oldText = '';
+      for (let k = sp.startSegIndex; k <= sp.endSegIndex; k++) {
+        if (next[k].userLocked) {
+          hasLocked = true;
+          break;
+        }
+        combinedRaw += next[k].raw;
+        oldText += next[k].text;
+      }
+      if (hasLocked || !sp.newText || sp.newText === oldText) continue;
+
+      const firstSeg = next[sp.startSegIndex];
+      const replacement: DecodedSegment = {
+        ...firstSeg,
+        raw: combinedRaw,
+        text: sp.newText,
+        lang: /^[\x00-\x7F]+$/.test(sp.newText) ? 'en' : 'zh',
+        alternatives: Array.from(new Set([sp.newText, oldText, combinedRaw])),
+        selectedIndex: 0,
+        uncertain: false,
+        userLocked: false,
+        aiResolved: true,
+        aiPass2Verified: true,
+        aiConfidence: sp.confidence ?? 0.9,
+      };
+      next.splice(sp.startSegIndex, sp.endSegIndex - sp.startSegIndex + 1, replacement);
+      changed = true;
+    }
+
+    return { segments: next, changed };
+  }
+
+  private applySegmentPatchesToList(
+    segments: DecodedSegment[],
     patches: ReadonlyArray<{ segmentId: string; newText: string; confidence?: number }>,
     confirmations?: ReadonlyArray<{ segmentId: string; confidence: number }>
   ): boolean {
-    const c = this.clause;
-    if (!c) return false;
-
     let changed = false;
     for (const patch of patches) {
-      const seg = c.segments.find((s) => s.id === patch.segmentId);
+      const seg = segments.find((s) => s.id === patch.segmentId);
       if (!seg || seg.userLocked) continue;
       if (!seg.alternatives.includes(patch.newText)) continue;
       if (seg.text !== patch.newText) {
@@ -1937,7 +2216,7 @@ export class AndroidVoidInputEngine {
 
     if (confirmations) {
       for (const conf of confirmations) {
-        const seg = c.segments.find((s) => s.id === conf.segmentId);
+        const seg = segments.find((s) => s.id === conf.segmentId);
         if (seg && !seg.userLocked && conf.confidence >= this.settings.openjevMinConfidence) {
           seg.uncertain = false;
           seg.aiResolved = true;
@@ -1947,6 +2226,16 @@ export class AndroidVoidInputEngine {
       }
     }
 
+    return changed;
+  }
+
+  private applySegmentPatches(
+    patches: ReadonlyArray<{ segmentId: string; newText: string; confidence?: number }>,
+    confirmations?: ReadonlyArray<{ segmentId: string; confidence: number }>
+  ): boolean {
+    const c = this.clause;
+    if (!c) return false;
+    const changed = this.applySegmentPatchesToList(c.segments, patches, confirmations);
     if (changed) {
       const rendered = renderSegmentsWithSpans(
         c.segments,
@@ -1990,7 +2279,7 @@ export class AndroidVoidInputEngine {
   buildOpenJevScoreRequest(
     leftContext: string,
     pageSummary = this.settings.pageSummary || 'Android',
-    model = this.settings.openjevModel || 'qwen2.5-0.5b'
+    model = this.settings.openjevModel || 'qwen3-0.6b-q4'
   ): { revision: number; body: Record<string, unknown> } | null {
     const c = this.clause;
     if (!c || c.segments.length === 0) return null;
@@ -1999,13 +2288,10 @@ export class AndroidVoidInputEngine {
     const req = this.buildRescoreRequest(leftContext, pageSummary, model);
     if (!req) return null;
 
-    const targets = getOpenJevTargetSlots(req);
-    if (targets.length === 0) return null;
-
-    const body = buildOpenJevRequest(req, model);
+    const body = this.buildMergedOpenJevBody(req, model);
     if (!body) return null;
     this.lastRescoreReq = req;
-    return { revision: c.revision, body: body as unknown as Record<string, unknown> };
+    return { revision: c.revision, body };
   }
 
   applyOpenJevScoreResponse(
@@ -2017,7 +2303,7 @@ export class AndroidVoidInputEngine {
       return null;
     }
 
-    const parsed =
+    const slotParsed =
       rawOpenJevJson == null
         ? null
         : parseOpenJevResponseWithConfirmations(
@@ -2025,7 +2311,16 @@ export class AndroidVoidInputEngine {
             this.lastRescoreReq,
             this.settings.openjevMinConfidence
           );
-    if (!parsed) {
+    const spanPatches =
+      rawOpenJevJson == null
+        ? null
+        : parseOpenJevSpanResponse(
+            rawOpenJevJson,
+            this.lastRescoreReq,
+            this.settings.openjevMinConfidence
+          );
+
+    if (!slotParsed && !spanPatches) {
       // OpenJev failed/timed out or returned invalid schema -> instant 0-MB heuristic fallback!
       this.applyHeuristicOffline(
         this.lastRescoreReq.leftContext,
@@ -2034,8 +2329,129 @@ export class AndroidVoidInputEngine {
       return this.buildSnapshot(true);
     }
 
-    this.applySegmentPatches(parsed.patches, parsed.confirmations);
+    // Apply slot patches first (matching original segment IDs), then multi-segment span patches
+    if (slotParsed) {
+      this.applySegmentPatches(slotParsed.patches, slotParsed.confirmations);
+    }
+    if (spanPatches && spanPatches.length > 0) {
+      const spanApplied = this.applySpanPatchesToSegments(c.segments, spanPatches);
+      if (spanApplied.changed) {
+        c.segments = spanApplied.segments;
+        const rendered = renderSegmentsWithSpans(
+          c.segments,
+          this.settings.autoSpaceCjkLatin
+        );
+        c.spans = rendered.spans;
+        c.renderedText = c.trailingSpace ? `${rendered.text} ` : rendered.text;
+      }
+    }
     return this.buildSnapshot(true);
+  }
+
+  /**
+   * Build an OpenJev `/v1/systemone` request for a recently committed clause (e.g. right after
+   * punctuation `,` / `。` or Space committed Chinese) so local Qwen3-0.6B heals completed sentences too!
+   */
+  buildOpenJevScoreRequestForCommitted(
+    historyId: number,
+    pageSummary = this.settings.pageSummary || 'Android',
+    model = this.settings.openjevModel || 'qwen3-0.6b-q4'
+  ): { historyId: number; body: Record<string, unknown> } | null {
+    const rec = this.committedHistory.find((r) => r.id === historyId);
+    if (!rec || rec.segments.length === 0) return null;
+
+    const req = this.buildRescoreRequestFromSegments(
+      rec.segments,
+      rec.leftContext,
+      pageSummary,
+      model
+    );
+    if (!req) return null;
+
+    const body = this.buildMergedOpenJevBody(req, model);
+    if (!body) return null;
+    rec.lastOpenJevReq = req;
+    return { historyId: rec.id, body };
+  }
+
+  /**
+   * Apply a post-commit OpenJev response to committed record `historyId`.
+   * Only emits a surgical `committedEdit` if the host editor text immediately before the cursor
+   * still ends with the exact committed clause + trailing suffix (0% corruption, 0% hallucination).
+   */
+  applyOpenJevResponseForCommitted(
+    historyId: number,
+    rawOpenJevJson: unknown,
+    currentTextBeforeCursor: string
+  ): AndroidEngineSnapshot | null {
+    const rec = this.committedHistory.find((r) => r.id === historyId);
+    if (!rec || !rec.lastOpenJevReq) return null;
+    const req = rec.lastOpenJevReq;
+    rec.lastOpenJevReq = null;
+
+    const expectedTail = `${rec.renderedText}${rec.trailingSuffix}`;
+    if (!expectedTail || !currentTextBeforeCursor.endsWith(expectedTail)) {
+      return null;
+    }
+
+    const slotParsed =
+      rawOpenJevJson == null
+        ? null
+        : parseOpenJevResponseWithConfirmations(
+            rawOpenJevJson,
+            req,
+            this.settings.openjevMinConfidence
+          );
+    const spanPatches =
+      rawOpenJevJson == null
+        ? null
+        : parseOpenJevSpanResponse(
+            rawOpenJevJson,
+            req,
+            this.settings.openjevMinConfidence
+          );
+
+    const nextSegs = cloneSegments(rec.segments);
+    let anyChanged = false;
+
+    if (!slotParsed && !spanPatches) {
+      const heurPatches = rescoreHeuristically(req);
+      if (heurPatches.length > 0) {
+        anyChanged = this.applySegmentPatchesToList(nextSegs, heurPatches);
+      }
+    } else {
+      if (slotParsed && slotParsed.patches.length > 0) {
+        anyChanged = this.applySegmentPatchesToList(
+          nextSegs,
+          slotParsed.patches,
+          slotParsed.confirmations
+        );
+      }
+      if (spanPatches && spanPatches.length > 0) {
+        const spanRes = this.applySpanPatchesToSegments(nextSegs, spanPatches);
+        if (spanRes.changed) {
+          nextSegs.splice(0, nextSegs.length, ...spanRes.segments);
+          anyChanged = true;
+        }
+      }
+    }
+
+    if (!anyChanged) return null;
+
+    const rendered = renderSegmentsWithSpans(nextSegs, this.settings.autoSpaceCjkLatin);
+    const nextRenderedText = rendered.text;
+    const nextTail = `${nextRenderedText}${rec.trailingSuffix}`;
+    if (nextTail === expectedTail) return null;
+
+    rec.segments = nextSegs;
+    rec.spans = rendered.spans;
+    rec.renderedText = nextRenderedText;
+
+    return this.buildSnapshot(true, undefined, {
+      deleteBefore: expectedTail.length,
+      deleteAfter: 0,
+      insertText: nextTail,
+    });
   }
 }
 
@@ -2092,8 +2508,8 @@ const rpc = {
   reset(): string {
     return JSON.stringify(engine.reset());
   },
-  openReselect(caretOffset?: number, force = true): string {
-    return JSON.stringify(engine.openReselect(caretOffset, force));
+  openReselect(caretOffset?: number, force = true, allowEndFallback?: boolean): string {
+    return JSON.stringify(engine.openReselect(caretOffset, force, allowEndFallback));
   },
   openReselectForCommittedText(textBefore = '', textAfter = ''): string {
     return JSON.stringify(engine.openReselectForCommittedText(textBefore, textAfter));
@@ -2131,6 +2547,29 @@ const rpc = {
     const res = engine.applyOpenJevScoreResponse(
       expectedRevision,
       parsedJson
+    );
+    return JSON.stringify(res);
+  },
+  buildOpenJevScoreRequestForCommitted(historyId: number, pageSummary = 'Android', model?: string): string {
+    return JSON.stringify(engine.buildOpenJevScoreRequestForCommitted(historyId, pageSummary, model));
+  },
+  applyOpenJevResponseForCommitted(
+    historyId: number,
+    rawResponseJson: string | null | undefined,
+    currentTextBeforeCursor: string
+  ): string {
+    let parsedJson: unknown = null;
+    if (rawResponseJson && rawResponseJson !== 'null') {
+      try {
+        parsedJson = JSON.parse(rawResponseJson);
+      } catch {
+        parsedJson = null;
+      }
+    }
+    const res = engine.applyOpenJevResponseForCommitted(
+      historyId,
+      parsedJson,
+      currentTextBeforeCursor ?? ''
     );
     return JSON.stringify(res);
   },

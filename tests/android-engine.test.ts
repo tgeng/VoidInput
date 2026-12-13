@@ -77,7 +77,7 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     for (const ch of 'nihc') {
       engine.onLetter(ch);
     }
-    const opened = engine.openReselect(2, true);
+    const opened = engine.openReselect(1, true);
     expect(opened.reselectActive).toBe(true);
     expect(opened.reselectOptions.length).toBeGreaterThan(1);
 
@@ -160,7 +160,7 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
       engine.onLetter(ch);
     }
 
-    const opened = engine.openReselect(2, true);
+    const opened = engine.openReselect(1, true);
     expect(opened.reselectActive).toBe(true);
     expect(opened.reselectCenterText.length).toBeGreaterThan(0);
     // Candidates must be ordered descending by probability priority (closest to center first!)
@@ -179,7 +179,7 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(canceled.composingText).toBe('你好');
 
     // Re-open, preview, and confirm on finger release
-    const reopened = engine.openReselect(2, true);
+    const reopened = engine.openReselect(1, true);
     expect(reopened.reselectCenterText).toBe('好');
     const alt2 = reopened.reselectOptions.find((o) => !o.isCurrent)!;
     engine.previewCandidate(alt2.index);
@@ -189,7 +189,7 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(confirmed.userLexiconDirty).toBe(true);
   });
 
-  it('targets the character immediately to the right of the cursor (caret sits on the left of the selected char, falling back to left at end-of-clause)', () => {
+  it('targets the character immediately to the right of the cursor and does NOT pop up Honeycomb at end-of-clause on tap', () => {
     const engine = new AndroidVoidInputEngine();
     engine.init(lexicon);
 
@@ -202,12 +202,15 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(snap.composingText).toBe('今天天气');
 
     // Look-Right-First: cursor sits to the LEFT of the selected character!
-    // |今天天气 -> 今, 今|天天气 -> 天, 今天|天气 -> 天, 今天天|气 -> 气, 今天天气| -> 气 (end fallback)
-    expect(engine.openReselect(0, true).reselectCenterText).toBe('今');
-    expect(engine.openReselect(1, true).reselectCenterText).toBe('天');
-    expect(engine.openReselect(2, true).reselectCenterText).toBe('天');
-    expect(engine.openReselect(3, true).reselectCenterText).toBe('气');
-    expect(engine.openReselect(4, true).reselectCenterText).toBe('气');
+    // |今天天气 -> 今, 今|天天气 -> 天, 今天|天气 -> 天, 今天天|气 -> 气
+    expect(engine.openReselect(0, true, false).reselectCenterText).toBe('今');
+    expect(engine.openReselect(1, true, false).reselectCenterText).toBe('天');
+    expect(engine.openReselect(2, true, false).reselectCenterText).toBe('天');
+    expect(engine.openReselect(3, true, false).reselectCenterText).toBe('气');
+    // Cursor at very end (今天天气|): tap MUST NOT pop up Honeycomb!
+    expect(engine.openReselect(4, true, false).reselectActive).toBe(false);
+    // Explicit Shift manual trigger (caretOffset = undefined) still falls back to last char
+    expect(engine.openReselect(undefined, true).reselectCenterText).toBe('气');
   });
 
   it('applies aggressive QWERTY-aware English spell-check on touchscreen (3-4 char, 5-char neighbor, >=6 char edit-2) without hurting Chinese or desktop', () => {
@@ -255,7 +258,7 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
       engine.onLetter(ch);
     }
 
-    const opened = engine.openReselect(2, true);
+    const opened = engine.openReselect(1, true);
     expect(opened.reselectActive).toBe(true);
     const initialCurrent = opened.reselectOptions.filter((o) => o.isCurrent);
     expect(initialCurrent).toHaveLength(1);
@@ -462,10 +465,9 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(sel.committedEdit).toBeDefined();
     expect(sel.userLexiconDirty).toBe(true);
 
-    // End-of-clause fallback ("昨天天气真好|" -> "好")
+    // Cursor at very end of text ("昨天天气真好|") MUST NOT pop up Honeycomb!
     const openedEnd = engine.openReselectForCommittedText(preText, '');
-    expect(openedEnd.reselectActive).toBe(true);
-    expect(openedEnd.reselectCenterText).toBe('好');
+    expect(openedEnd.reselectActive).toBe(false);
 
     // Pre-existing English typo word -> spell suggestions available on tap! ("I like |reavt very much")
     const enText = 'I like reavt very much';
@@ -476,6 +478,7 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     ).toBe(true);
 
     // Trailing punctuation, whitespace, digits, or empty field must NOT trigger Honeycomb
+    expect(engine.openReselectForCommittedText('现在有个问题是，', '').reselectActive).toBe(false);
     expect(engine.openReselectForCommittedText('你好。', '').reselectActive).toBe(false);
     expect(engine.openReselectForCommittedText('你好 ', '').reselectActive).toBe(false);
     expect(engine.openReselectForCommittedText('12345', '').reselectActive).toBe(false);
@@ -494,8 +497,9 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(cleared.handled).toBe(false);
     expect(cleared.composingText).toBe('');
 
-    // Tapping back on "你好" finds it in committedHistory
-    const opened = engine.openReselectForCommittedText('你好', '');
+    // Tapping on "|你好" (left of 你) finds it in committedHistory; tapping end "你好|" does NOT pop up!
+    expect(engine.openReselectForCommittedText('你好', '').reselectActive).toBe(false);
+    const opened = engine.openReselectForCommittedText('', '你好');
     expect(opened.reselectActive).toBe(true);
 
     // 1-tap Backspace while committed Honeycomb is open: closes Honeycomb AND returns handled=false for native KEYCODE_DEL
@@ -504,7 +508,7 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(afterBs.reselectActive).toBe(false);
 
     // Re-open, then 1-tap Letter 'w': closes Honeycomb AND starts composing 'w' immediately
-    expect(engine.openReselectForCommittedText('你好', '').reselectActive).toBe(true);
+    expect(engine.openReselectForCommittedText('', '你好').reselectActive).toBe(true);
     const afterLetter = engine.onLetter('w', '你好');
     expect(afterLetter.handled).toBe(true);
     expect(afterLetter.reselectActive).toBe(false);
@@ -596,7 +600,7 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(enOpts[0].groupWeight).toBeLessThan(0.5);
   });
 
-  it('treats Space as a strong English signal on Android (flips homographs on Space & switches Chinese+Space cleanly to English)', () => {
+  it('treats Space as a strong English signal on Android and boosts English candidates & sector share in Honeycomb around Space', () => {
     const engine = new AndroidVoidInputEngine();
     engine.init(lexicon);
 
@@ -619,18 +623,98 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(typeAll('so ')).toBe('so ');
     expect(typeAll('code ')).toBe('code ');
     expect(typeAll('time ')).toBe('time ');
+    expect(typeAll('make ')).toBe('make ');
     expect(typeAll('he is')).toBe('he is');
     expect(typeAll('go live')).toBe('go live');
     expect(typeAll('name code')).toBe('name code');
     expect(typeAll('he made me go home')).toBe('he made me go home');
 
-    // Chinese + Space commits Chinese with visible Space and signals English for the next word!
+    // Chinese + Space commits Chinese with visible Space and strongly prefers English for the next word!
     expect(typeAll('womfys go')).toBe('我们用 go');
+    expect(typeAll('womfys make')).toBe('我们用 make');
+    expect(typeAll('vege name')).toBe('这个 name');
     expect(typeAll('vege code')).toBe('这个 code');
     expect(typeAll('vege ui')).toBe('这个 UI');
     expect(typeAll('bfdi ai')).toBe('本地 AI');
     // Genuine Chinese after Space still works with Space preserved verbatim!
     expect(typeAll('womf nihc')).toBe('我们 你好');
+
+    // Honeycomb on a Space-context word surfaces rich English candidates (>= 3) with strong EN sector weight!
+    engine.reset();
+    for (const ch of 'code ') {
+      if (ch === ' ') engine.onSpace('');
+      else engine.onLetter(ch, '');
+    }
+    const hcEn = engine.openReselect(0, true, false);
+    expect(hcEn.reselectActive).toBe(true);
+    const enCands = hcEn.reselectOptions.filter((o) => !o.isCurrent && o.groupId === 'en');
+    expect(enCands.length).toBeGreaterThanOrEqual(3);
+    expect(enCands[0].groupWeight).toBeGreaterThanOrEqual(0.5);
+  });
+
+  it('triggers OpenJev on Chinese homophones & spans AND heals committed clauses on punctuation via post-commit rescoring', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, null, {
+      openjevEnabled: true,
+      openjevModel: 'qwen3-0.6b-q4',
+    });
+
+    // Type "试一试" ("uiyiui" -> Layer 1 often outputs "是一是" with confident margin!)
+    let lastSnap = engine.onLetter('u');
+    for (const ch of 'iyiui') {
+      lastSnap = engine.onLetter(ch);
+    }
+    // Even if Layer 1 wasn't flagged uncertain, openjevEnabled MUST set needsRescore=true on OpenJev slot/span targets!
+    expect(lastSnap.needsRescore).toBe(true);
+
+    // Now hit comma `,` immediately (fast typing without pausing!) -> commits AND emits committedRescoreId!
+    const punctSnap = engine.onPunctuation(',');
+    expect(punctSnap.commitText).toBeTruthy();
+    expect(punctSnap.commitText!.endsWith('，')).toBe(true);
+    expect(punctSnap.committedRescoreId).toBeDefined();
+
+    const committedReq = engine.buildOpenJevScoreRequestForCommitted(
+      punctSnap.committedRescoreId!,
+      'Android',
+      'qwen3-0.6b-q4'
+    );
+    expect(committedReq).not.toBeNull();
+    const qMap = committedReq!.body.questions as Record<string, { options: string[] }>;
+    const spanOrSlotEntry = Object.entries(qMap).find(([, q]) =>
+      q.options.some((o) => o === '试一试' || o === '试')
+    );
+    expect(spanOrSlotEntry).toBeDefined();
+    const [qId, qDef] = spanOrSlotEntry!;
+    const baseClause = punctSnap.commitText!.slice(0, -1);
+    const chosenAns =
+      qDef.options.find((o) => o !== baseClause && !baseClause.includes(o)) ??
+      qDef.options.find((o) => o !== baseClause)!;
+    expect(chosenAns).toBeDefined();
+
+    // Simulate local Qwen3-0.6B returning high-confidence alternative -> emits surgical committedEdit!
+    const healed = engine.applyOpenJevResponseForCommitted(
+      committedReq!.historyId,
+      {
+        model: 'qwen3-0.6b-q4',
+        mode: 'logprob',
+        latency_ms: 42,
+        answers: {
+          [qId]: {
+            type: 'choice',
+            answer: chosenAns,
+            confidence: 0.93,
+            probabilities: { [chosenAns]: 0.93 },
+          },
+        },
+      },
+      `你可以${punctSnap.commitText!}`
+    );
+    expect(healed).not.toBeNull();
+    expect(healed!.committedEdit).toBeDefined();
+    expect(healed!.committedEdit!.deleteBefore).toBe(punctSnap.commitText!.length);
+    expect(healed!.committedEdit!.insertText).toContain(chosenAns);
+    expect(healed!.committedEdit!.insertText.endsWith('，')).toBe(true);
+    expect(healed!.committedEdit!.insertText).not.toBe(punctSnap.commitText);
   });
 });
 
