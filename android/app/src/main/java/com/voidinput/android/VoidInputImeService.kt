@@ -491,6 +491,40 @@ class VoidInputImeService :
         }
     }
 
+    /**
+     * Finish the active composing span in place WITHOUT moving the user's cursor or bumping
+     * `lastInternalEditAtMs` (so fast Tap-2 double-tap detection still works instantaneously),
+     * while preserving the clause's Xiaohe/spatial history inside `committedHistory`!
+     */
+    private fun detachActiveComposingInPlace() {
+        rescoreJob?.cancel()
+        if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
+            OpenJevLocalEngine.cancelLiveInFlight()
+        }
+        val ic = currentInputConnection
+        if (ic != null) {
+            isApplyingEngineEdit = true
+            try {
+                // finishComposingText() clears the composing underline WITHOUT moving the cursor!
+                ic.finishComposingText()
+            } finally {
+                isApplyingEngineEdit = false
+            }
+        }
+        if (engine.isInitialized) {
+            serviceScope.launch {
+                engine.clearComposingKeepHistory()
+            }
+        }
+        lastAppliedUncertainRanges = emptyList()
+        uiState = uiState.copy(
+            ghostKey = "",
+            composingText = "",
+            hasActiveClause = false,
+            hasUncertain = false,
+        )
+    }
+
     override fun onUpdateSelection(
         oldSelStart: Int,
         oldSelEnd: Int,
@@ -509,6 +543,26 @@ class VoidInputImeService :
         )
 
         val now = SystemClock.uptimeMillis()
+
+        // If user moved cursor or selected text away from the end of active composing (e.g. tapped
+        // earlier in text while an uncertain word still had an underline), finish composing in place
+        // immediately so typing inserts right at the new cursor instead of jumping back to the end!
+        if (SelectionTapGuard.shouldDetachActiveComposing(
+                hasActiveClause = uiState.hasActiveClause,
+                isApplyingEngineEdit = isApplyingEngineEdit,
+                oldSelStart = oldSelStart,
+                newSelStart = newSelStart,
+                newSelEnd = newSelEnd,
+                candidatesStart = candidatesStart,
+                candidatesEnd = candidatesEnd,
+                nowMs = now,
+                inputStartedAtMs = inputStartedAtMs,
+                lastInternalEditAtMs = lastInternalEditAtMs,
+            )
+        ) {
+            detachActiveComposingInPlace()
+        }
+
         val action = SelectionTapGuard.classifySelectionChange(
             modeActive = uiState.mode == ActivationMode.ACTIVE,
             engineReady = engine.isInitialized,
@@ -921,7 +975,7 @@ class VoidInputImeService :
                 val localReady = OpenJevNative.isAvailable && modelFile != null
                 val wasReady = uiState.openjevConnected
                 uiState = uiState.copy(openjevConnected = localReady)
-                if (localReady && modelFile != null) {
+                if (OpenJevNative.isAvailable && modelFile != null) {
                     OpenJevLocalEngine.warmUp(modelFile.absolutePath)
                     if (!wasReady && engine.isInitialized) {
                         serviceScope.launch {
@@ -1748,6 +1802,34 @@ internal object SelectionTapGuard {
     const val INTERNAL_EDIT_ECHO_WINDOW_MS = 180L
     const val DOUBLE_TAP_WORD_SELECT_WINDOW_MS = 500L
     const val DOUBLE_TAP_COLLAPSED_WINDOW_MS = 620L
+
+    /**
+     * Returns true when the user manually moved the caret or made a text selection away from
+     * the end of an active composing span, so IME should finish composing in place immediately
+     * instead of letting subsequent typing jump the cursor back to the old composing end.
+     */
+    fun shouldDetachActiveComposing(
+        hasActiveClause: Boolean,
+        isApplyingEngineEdit: Boolean,
+        oldSelStart: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int,
+        nowMs: Long,
+        inputStartedAtMs: Long,
+        lastInternalEditAtMs: Long,
+    ): Boolean {
+        if (!hasActiveClause || isApplyingEngineEdit) return false
+        if (newSelStart < 0 || oldSelStart < 0) return false
+        if ((nowMs - inputStartedAtMs) < START_INPUT_GRACE_MS) return false
+        if ((nowMs - lastInternalEditAtMs) < INTERNAL_EDIT_ECHO_WINDOW_MS) return false
+        if (newSelStart != newSelEnd) return true
+        if (candidatesStart >= 0 && candidatesEnd > candidatesStart) {
+            return newSelStart != candidatesEnd
+        }
+        return newSelStart != oldSelStart
+    }
 
     fun classifySelectionChange(
         modeActive: Boolean,

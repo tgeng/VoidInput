@@ -26,6 +26,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Fill
@@ -651,6 +652,120 @@ object HoneycombLayoutEngine {
     }
 }
 
+internal data class HoneycombJoystickBounds(
+    val centerX: Float,
+    val centerY: Float,
+    val minX: Float,
+    val maxX: Float,
+    val minY: Float,
+    val maxY: Float,
+    val gainLeft: Float,
+    val gainRight: Float,
+    val gainUp: Float,
+    val gainDown: Float,
+)
+
+/**
+ * Pure-Kotlin virtual trackpad mapper for Spacebar-steered Honeycomb selection:
+ * - Dynamically scales directional gain based on available finger travel from the Spacebar
+ *   touchdown point to each screen edge (e.g. boosted downward gain right above the bottom bezel
+ *   and lateral gain on split keyboards) so EVERY tile is reachable without hitting the screen edge.
+ * - Clamps virtual cursor cleanly to the Honeycomb bounding box so reversing direction is instant.
+ * - Computes smooth screen-edge auto-glide velocity when holding a finger against any screen edge.
+ */
+internal object HoneycombJoystickMapper {
+    fun buildBounds(
+        cells: List<HoneycombCell>,
+        downRootX: Float,
+        downRootY: Float,
+        screenWidthPx: Float,
+        screenHeightPx: Float,
+        density: Float,
+    ): HoneycombJoystickBounds? {
+        val center = cells.firstOrNull { it.isCenter } ?: return null
+        var minX = center.centerX
+        var maxX = center.centerX
+        var minY = center.centerY
+        var maxY = center.centerY
+        for (c in cells) {
+            if (c.centerX < minX) minX = c.centerX
+            if (c.centerX > maxX) maxX = c.centerX
+            if (c.centerY < minY) minY = c.centerY
+            if (c.centerY > maxY) maxY = c.centerY
+        }
+        val maxLeft = (center.centerX - minX).coerceAtLeast(1f)
+        val maxRight = (maxX - center.centerX).coerceAtLeast(1f)
+        val maxUp = (center.centerY - minY).coerceAtLeast(1f)
+        val maxDown = (maxY - center.centerY).coerceAtLeast(1f)
+
+        val safeDensity = density.coerceAtLeast(1f)
+        val bezelPad = 12f * safeDensity
+        val availDown = (screenHeightPx - downRootY - bezelPad).coerceIn(22f * safeDensity, 64f * safeDensity)
+        val availUp = (downRootY - bezelPad).coerceIn(72f * safeDensity, 145f * safeDensity)
+        val availLeft = (downRootX - bezelPad).coerceIn(26f * safeDensity, 96f * safeDensity)
+        val availRight = (screenWidthPx - downRootX - bezelPad).coerceIn(26f * safeDensity, 96f * safeDensity)
+
+        // 1.18x ergonomic headroom so the user reaches the outermost Honeycomb tile comfortably
+        // BEFORE their finger scrapes the physical screen bezel, while stepAndClamp keeps the
+        // virtual cursor strictly inside the Honeycomb bounding box with zero reversal dead-zone.
+        val headroom = 1.18f
+        return HoneycombJoystickBounds(
+            centerX = center.centerX,
+            centerY = center.centerY,
+            minX = minX,
+            maxX = maxX,
+            minY = minY,
+            maxY = maxY,
+            gainLeft = (maxLeft * headroom / availLeft).coerceIn(1.55f, 3.8f),
+            gainRight = (maxRight * headroom / availRight).coerceIn(1.55f, 3.8f),
+            gainUp = (maxUp * headroom / availUp).coerceIn(1.45f, 2.8f),
+            gainDown = (maxDown * headroom / availDown).coerceIn(2.15f, 4.8f),
+        )
+    }
+
+    fun stepAndClamp(
+        curX: Float,
+        curY: Float,
+        stepX: Float,
+        stepY: Float,
+        bounds: HoneycombJoystickBounds,
+    ): Pair<Float, Float> {
+        val gx = if (stepX < 0f) bounds.gainLeft else bounds.gainRight
+        val gy = if (stepY < 0f) bounds.gainUp else bounds.gainDown
+        val nextX = (curX + stepX * gx).coerceIn(bounds.minX, bounds.maxX)
+        val nextY = (curY + stepY * gy).coerceIn(bounds.minY, bounds.maxY)
+        return Pair(nextX, nextY)
+    }
+
+    fun computeEdgeGlideDelta(
+        fingerRootX: Float,
+        fingerRootY: Float,
+        screenWidthPx: Float,
+        screenHeightPx: Float,
+        edgeZonePx: Float,
+        maxStepPerTickPx: Float,
+    ): Pair<Float, Float> {
+        if (screenWidthPx <= 0f || screenHeightPx <= 0f || edgeZonePx <= 0f) return Pair(0f, 0f)
+        var vx = 0f
+        var vy = 0f
+        if (fingerRootX < edgeZonePx) {
+            val t = ((edgeZonePx - fingerRootX) / edgeZonePx).coerceIn(0f, 1f)
+            vx = -maxStepPerTickPx * (0.4f + 0.6f * t)
+        } else if (fingerRootX > screenWidthPx - edgeZonePx) {
+            val t = ((fingerRootX - (screenWidthPx - edgeZonePx)) / edgeZonePx).coerceIn(0f, 1f)
+            vx = maxStepPerTickPx * (0.4f + 0.6f * t)
+        }
+        if (fingerRootY < edgeZonePx) {
+            val t = ((edgeZonePx - fingerRootY) / edgeZonePx).coerceIn(0f, 1f)
+            vy = -maxStepPerTickPx * (0.4f + 0.6f * t)
+        } else if (fingerRootY > screenHeightPx - edgeZonePx) {
+            val t = ((fingerRootY - (screenHeightPx - edgeZonePx)) / edgeZonePx).coerceIn(0f, 1f)
+            vy = maxStepPerTickPx * (0.4f + 0.6f * t)
+        }
+        return Pair(vx, vy)
+    }
+}
+
 private fun buildPointyHexPath(cx: Float, cy: Float, radius: Float): Path {
     val path = Path()
     for (i in 0 until 6) {
@@ -673,6 +788,8 @@ private fun buildPointyHexPath(cx: Float, cy: Float, radius: Float): Path {
 fun HoneycombRadialOverlay(
     cells: List<HoneycombCell>,
     hoveredCandidateIndex: Int?,
+    steerPointerX: Float? = null,
+    steerPointerY: Float? = null,
     wholeSpanEnIndex: Int? = null,
     wholeSpanEnText: String? = null,
     wholeSpanAltEnIndex: Int? = null,
@@ -846,6 +963,27 @@ fun HoneycombRadialOverlay(
                     path = hexPath,
                     color = strokeCol,
                     style = Stroke(width = strokeW),
+                )
+            }
+
+            // Pass 3: Subtle virtual pointer reticle during Spacebar joystick steering
+            if (steerPointerX != null && steerPointerY != null) {
+                val pt = Offset(steerPointerX, steerPointerY)
+                drawCircle(
+                    color = accentBorder.copy(alpha = 0.22f),
+                    radius = 14f * density.density,
+                    center = pt,
+                )
+                drawCircle(
+                    color = Color.White.copy(alpha = 0.92f),
+                    radius = 7f * density.density,
+                    center = pt,
+                    style = Stroke(width = 2f * density.density),
+                )
+                drawCircle(
+                    color = accentBorder,
+                    radius = 3.2f * density.density,
+                    center = pt,
                 )
             }
         }

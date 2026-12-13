@@ -609,4 +609,209 @@ class SpatialAndHoneycombTest {
             )
         )
     }
+
+    @Test
+    fun honeycombJoystickMapperReachesBottomTilesNearBezelAndAutoGlidesAtEdges() {
+        val candidates = (0 until 20).map { idx ->
+            ReselectCandidateUi(
+                index = idx,
+                text = "字$idx",
+                kind = "zh",
+                isCurrent = idx == 0,
+                priority = 1f - idx * 0.04f,
+            )
+        }
+        val cells = HoneycombLayoutEngine.buildCells(
+            centerText = "字0",
+            candidates = candidates,
+            anchorX = 540f,
+            anchorY = 700f,
+            viewportWidth = 1080f,
+            viewportHeight = 2000f,
+            baseRadiusPx = 60f,
+        )
+
+        // Finger touches Spacebar right above the bottom phone bezel (only 42dp of travel downward!)
+        val density = 3f
+        val bounds = HoneycombJoystickMapper.buildBounds(
+            cells = cells,
+            downRootX = 540f,
+            downRootY = 2000f - 42f * density,
+            screenWidthPx = 1080f,
+            screenHeightPx = 2000f,
+            density = density,
+        )
+        assertNotNull(bounds)
+        val b = bounds!!
+        assertTrue("Downward gain should be amplified near bottom bezel (${b.gainDown})", b.gainDown >= 2.0f)
+
+        // A short 28dp downward stroke MUST reach all the way to the bottom-most Honeycomb tile and clamp cleanly
+        val (_, afterDownY) = HoneycombJoystickMapper.stepAndClamp(
+            curX = b.centerX,
+            curY = b.centerY,
+            stepX = 0f,
+            stepY = 28f * density,
+            bounds = b,
+        )
+        val bottomMostY = cells.maxOf { it.centerY }
+        assertTrue(
+            "Expected short downward slide ($afterDownY) to reach bottom-most tile ($bottomMostY)",
+            afterDownY >= bottomMostY - 1f,
+        )
+        assertTrue("Virtual cursor must clamp strictly at maxY", afterDownY <= b.maxY + 0.01f)
+
+        // Pushing further past bounds clamps strictly so reversing direction moves back immediately with zero dead-zone
+        val (_, clampedDownY) = HoneycombJoystickMapper.stepAndClamp(
+            curX = b.centerX,
+            curY = afterDownY,
+            stepX = 0f,
+            stepY = 200f,
+            bounds = b,
+        )
+        assertEquals(b.maxY, clampedDownY, 0.01f)
+        val (_, reversedY) = HoneycombJoystickMapper.stepAndClamp(
+            curX = b.centerX,
+            curY = clampedDownY,
+            stepX = 0f,
+            stepY = -10f,
+            bounds = b,
+        )
+        assertTrue("Reversing direction must immediately move cursor upward", reversedY < clampedDownY)
+
+        // Screen-edge auto-glide: interior -> (0, 0); near bottom/left/right/top edges -> non-zero glide vector!
+        val edgeZone = 22f * density
+        val maxStep = 4.2f * density
+        val (midX, midY) = HoneycombJoystickMapper.computeEdgeGlideDelta(540f, 1000f, 1080f, 2000f, edgeZone, maxStep)
+        assertEquals(0f, midX, 1e-4f)
+        assertEquals(0f, midY, 1e-4f)
+
+        val (botX, botY) = HoneycombJoystickMapper.computeEdgeGlideDelta(540f, 1990f, 1080f, 2000f, edgeZone, maxStep)
+        assertEquals(0f, botX, 1e-4f)
+        assertTrue("Near bottom edge must auto-glide downward", botY > 0f)
+
+        val (leftX, _) = HoneycombJoystickMapper.computeEdgeGlideDelta(8f, 1000f, 1080f, 2000f, edgeZone, maxStep)
+        assertTrue("Near left edge must auto-glide leftward", leftX < 0f)
+
+        val (rightX, _) = HoneycombJoystickMapper.computeEdgeGlideDelta(1072f, 1000f, 1080f, 2000f, edgeZone, maxStep)
+        assertTrue("Near right edge must auto-glide rightward", rightX > 0f)
+
+        val (_, topY) = HoneycombJoystickMapper.computeEdgeGlideDelta(540f, 10f, 1080f, 2000f, edgeZone, maxStep)
+        assertTrue("Near top edge must auto-glide upward", topY < 0f)
+    }
+
+    @Test
+    fun selectionTapGuardDetachesActiveComposingWhenUserMovesCursorAway() {
+        val now = 10_000L
+        val startedLongAgo = now - 3_000L
+        val editedLongAgo = now - 2_000L
+
+        // 1. User taps earlier in the text (cursor moves from composing end 15 -> 4): MUST detach!
+        assertTrue(
+            SelectionTapGuard.shouldDetachActiveComposing(
+                hasActiveClause = true,
+                isApplyingEngineEdit = false,
+                oldSelStart = 15,
+                newSelStart = 4,
+                newSelEnd = 4,
+                candidatesStart = 10,
+                candidatesEnd = 15,
+                nowMs = now,
+                inputStartedAtMs = startedLongAgo,
+                lastInternalEditAtMs = editedLongAgo,
+            )
+        )
+
+        // 2. User taps inside composing span (10..15 -> 12): MUST detach so new typing inserts at 12, not 15!
+        assertTrue(
+            SelectionTapGuard.shouldDetachActiveComposing(
+                hasActiveClause = true,
+                isApplyingEngineEdit = false,
+                oldSelStart = 15,
+                newSelStart = 12,
+                newSelEnd = 12,
+                candidatesStart = 10,
+                candidatesEnd = 15,
+                nowMs = now,
+                inputStartedAtMs = startedLongAgo,
+                lastInternalEditAtMs = editedLongAgo,
+            )
+        )
+
+        // 3. User makes a range selection elsewhere (2..6): MUST detach!
+        assertTrue(
+            SelectionTapGuard.shouldDetachActiveComposing(
+                hasActiveClause = true,
+                isApplyingEngineEdit = false,
+                oldSelStart = 15,
+                newSelStart = 2,
+                newSelEnd = 6,
+                candidatesStart = 10,
+                candidatesEnd = 15,
+                nowMs = now,
+                inputStartedAtMs = startedLongAgo,
+                lastInternalEditAtMs = editedLongAgo,
+            )
+        )
+
+        // 4. Caret stays right at candidatesEnd (15): do NOT detach
+        assertFalse(
+            SelectionTapGuard.shouldDetachActiveComposing(
+                hasActiveClause = true,
+                isApplyingEngineEdit = false,
+                oldSelStart = 15,
+                newSelStart = 15,
+                newSelEnd = 15,
+                candidatesStart = 10,
+                candidatesEnd = 15,
+                nowMs = now,
+                inputStartedAtMs = startedLongAgo,
+                lastInternalEditAtMs = editedLongAgo,
+            )
+        )
+
+        // 5. Internal engine edit echo or no active clause or startup grace: MUST NOT detach
+        assertFalse(
+            SelectionTapGuard.shouldDetachActiveComposing(
+                hasActiveClause = true,
+                isApplyingEngineEdit = true,
+                oldSelStart = 15,
+                newSelStart = 4,
+                newSelEnd = 4,
+                candidatesStart = 10,
+                candidatesEnd = 15,
+                nowMs = now,
+                inputStartedAtMs = startedLongAgo,
+                lastInternalEditAtMs = editedLongAgo,
+            )
+        )
+        assertFalse(
+            SelectionTapGuard.shouldDetachActiveComposing(
+                hasActiveClause = true,
+                isApplyingEngineEdit = false,
+                oldSelStart = 15,
+                newSelStart = 4,
+                newSelEnd = 4,
+                candidatesStart = 10,
+                candidatesEnd = 15,
+                nowMs = now,
+                inputStartedAtMs = startedLongAgo,
+                lastInternalEditAtMs = now - 60L,
+            )
+        )
+        assertFalse(
+            SelectionTapGuard.shouldDetachActiveComposing(
+                hasActiveClause = false,
+                isApplyingEngineEdit = false,
+                oldSelStart = 15,
+                newSelStart = 4,
+                newSelEnd = 4,
+                candidatesStart = -1,
+                candidatesEnd = -1,
+                nowMs = now,
+                inputStartedAtMs = startedLongAgo,
+                lastInternalEditAtMs = editedLongAgo,
+            )
+        )
+    }
 }
+
