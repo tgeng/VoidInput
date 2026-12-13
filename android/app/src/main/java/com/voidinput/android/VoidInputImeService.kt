@@ -118,7 +118,9 @@ class VoidInputImeService :
     private var cursorScreenX: Float? = null
     private var cursorScreenY: Float? = null
     private var cursorLineHeightPx: Float = 0f
+    private var cursorMeasuredLinePitchPx: Float = 0f
     private var cursorEditorTextSizePx: Float = 0f
+    private var cursorCharWidthScale: Float = 0f
     private var cursorEditorBoundsScreen: LineBoundsF? = null
     private var cursorVisibleLineBounds: List<LineBoundsF> = emptyList()
     private var cursorAnchorWaiter: CompletableDeferred<Unit>? = null
@@ -492,10 +494,22 @@ class VoidInputImeService :
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val rawLines = cursorAnchorInfo.visibleLineBounds
             if (rawLines.isNotEmpty()) {
-                cursorVisibleLineBounds = rawLines.map { line ->
+                val mapped = rawLines.map { line ->
                     val rect = RectF(line)
                     mat?.mapRect(rect)
                     LineBoundsF(rect.left, rect.top, rect.right, rect.bottom)
+                }.sortedBy { it.top }
+                cursorVisibleLineBounds = mapped
+                if (mapped.size >= 2) {
+                    val pitches = ArrayList<Float>(mapped.size - 1)
+                    for (i in 0 until mapped.size - 1) {
+                        val dy = mapped[i + 1].top - mapped[i].top
+                        if (dy > 8f) pitches.add(dy)
+                    }
+                    if (pitches.isNotEmpty()) {
+                        pitches.sort()
+                        cursorMeasuredLinePitchPx = pitches[pitches.size / 2]
+                    }
                 }
             }
         }
@@ -503,6 +517,7 @@ class VoidInputImeService :
         val top = cursorAnchorInfo.insertionMarkerTop
         val bottom = cursorAnchorInfo.insertionMarkerBottom
         if (!x.isNaN() && !top.isNaN() && !bottom.isNaN()) {
+            val prevY = cursorScreenY
             val pts = floatArrayOf(x, (top + bottom) * 0.5f)
             val boundsPts = floatArrayOf(x, top, x, bottom)
             mat?.mapPoints(pts)
@@ -512,6 +527,50 @@ class VoidInputImeService :
             val mappedLineH = kotlin.math.abs(boundsPts[3] - boundsPts[1])
             if (mappedLineH > 4f) {
                 cursorLineHeightPx = mappedLineH
+            }
+            if (prevY != null && cursorVisibleLineBounds.size < 2 && cursorLineHeightPx > 8f) {
+                val dy = kotlin.math.abs(pts[1] - prevY)
+                if (dy in (cursorLineHeightPx * 0.90f)..(cursorLineHeightPx * 1.90f)) {
+                    cursorMeasuredLinePitchPx = if (cursorMeasuredLinePitchPx > 0f) {
+                        cursorMeasuredLinePitchPx * 0.6f + dy * 0.4f
+                    } else {
+                        dy
+                    }
+                }
+            }
+            // Calibrate character width directly from host's exact CharacterBounds when available!
+            val compText = cursorAnchorInfo.composingText?.toString()
+            val compStart = cursorAnchorInfo.composingTextStart
+            if (!compText.isNullOrEmpty() && compStart >= 0) {
+                val baseTextSize = when {
+                    cursorEditorTextSizePx > 6f -> cursorEditorTextSizePx
+                    cursorLineHeightPx > 8f -> cursorLineHeightPx * 0.67f
+                    else -> 16f * resources.displayMetrics.density
+                }
+                trackpadMeasurePaint.textSize = baseTextSize
+                var actualSum = 0f
+                var paintSum = 0f
+                var count = 0
+                for (i in compText.indices) {
+                    val ch = compText[i]
+                    if (ch == '\n' || ch == '\r') continue
+                    val rawBounds = cursorAnchorInfo.getCharacterBounds(compStart + i) ?: continue
+                    val mappedRect = RectF(rawBounds)
+                    mat?.mapRect(mappedRect)
+                    val w = mappedRect.width()
+                    val pw = trackpadMeasurePaint.measureText(ch.toString())
+                    if (w > 2f && pw > 2f) {
+                        actualSum += w
+                        paintSum += pw
+                        count++
+                    }
+                }
+                if (count >= 1 && paintSum > 2f) {
+                    val ratio = actualSum / paintSum
+                    if (ratio in 0.50f..1.85f) {
+                        cursorCharWidthScale = ratio
+                    }
+                }
             }
             cursorAnchorWaiter?.complete(Unit)
             cursorAnchorWaiter = null
@@ -902,6 +961,8 @@ class VoidInputImeService :
         cursorVisibleLineBounds = emptyList()
         cursorEditorBoundsScreen = null
         cursorEditorTextSizePx = 0f
+        cursorMeasuredLinePitchPx = 0f
+        cursorCharWidthScale = 0f
         trackpadLockedLineY = null
         lastTrackpadMoveWasHorizontal = false
         lastHorizontalDir = 0
@@ -2283,7 +2344,7 @@ class VoidInputImeService :
         val lineH = if (cursorLineHeightPx > 4f) cursorLineHeightPx else 22f * density
         val textSizePx = when {
             cursorEditorTextSizePx > 6f -> cursorEditorTextSizePx
-            cursorLineHeightPx > 8f -> cursorLineHeightPx * 0.76f
+            cursorLineHeightPx > 8f -> cursorLineHeightPx * 0.67f
             else -> 16f * density
         }
         trackpadMeasurePaint.textSize = textSizePx
@@ -2304,6 +2365,8 @@ class VoidInputImeService :
             viewportLeft = vpLeft,
             viewportRight = vpRight,
             measureCharWidth = { s -> trackpadMeasurePaint.measureText(s) },
+            measuredLinePitchPx = cursorMeasuredLinePitchPx,
+            charWidthCalibrationScale = cursorCharWidthScale,
         )
     }
 
@@ -2319,6 +2382,7 @@ class VoidInputImeService :
         val ic = currentInputConnection ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             var filter = InputConnection.CURSOR_UPDATE_FILTER_INSERTION_MARKER or
+                InputConnection.CURSOR_UPDATE_FILTER_CHARACTER_BOUNDS or
                 InputConnection.CURSOR_UPDATE_FILTER_EDITOR_BOUNDS or
                 InputConnection.CURSOR_UPDATE_FILTER_TEXT_APPEARANCE
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {

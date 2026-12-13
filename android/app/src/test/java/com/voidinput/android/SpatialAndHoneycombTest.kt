@@ -1142,6 +1142,117 @@ class SpatialAndHoneycombTest {
         assertTrue("Expected 't' to gain probability when traveling from left key 'e'", tProbAfterE > tProbAfterY)
         assertTrue("Expected 'r' to gain probability when traveling from right key 'y'", rProbAfterY > rProbAfterE)
     }
+
+    @Test
+    fun trackpadTextLayoutCalibratesUncalibratedPaintAcrossNewlineAndMultiLineSoftWrapWithZeroDrift() {
+        // 1. Exact repro of Screenshot_20261213-144332 ("我看现在好不好使呢\n拉拉两|"):
+        //    Compose bodyLarge renders at 16.5sp (49.5px/char @ 3x) while uncalibrated Paint measured 18.24sp (+14% wider!).
+        //    Previously, Line 0 dropped '我' and stretched 8 chars across 9 char widths (shifting '好' by +0.625 char!).
+        val realW = 49.5f
+        val wrongPaintW = 56.4f // +14% too wide!
+        val leftX = 100f
+        val text1 = "我看现在好不好使呢\n拉拉两"
+        val layout1 = TrackpadTextLayoutBuilder.build(
+            fullText = text1,
+            caretOffset = text1.length,
+            hasAbsoluteOffsets = true,
+            caretWindowX = leftX + 3f * realW,
+            caretWindowY = 200f + 72f + 36f,
+            lineHeightPx = 72f,
+            visibleLineBoundsWindow = listOf(
+                LineBoundsF(leftX, 200f, leftX + 9f * realW, 272f),
+                LineBoundsF(leftX, 272f, leftX + 3f * realW, 344f),
+            ),
+            viewportLeft = 52f, // Outer OutlinedTextField border 16dp left of inner text!
+            viewportRight = 980f,
+            measureCharWidth = { wrongPaintW },
+        )!!
+        assertEquals(2, layout1.lines.size)
+        val line0 = layout1.lines[0]
+        assertEquals("Line 0 must keep ALL 9 chars without dropping '我'", 0, line0.startOffset)
+        assertEquals(9, line0.endOffset)
+        assertEquals(9, line0.chars.size)
+        for (i in 0 until 9) {
+            val expectedLeft = leftX + i * realW
+            assertEquals("Char $i ('${text1[i]}') left must align within 1px", expectedLeft, line0.chars[i].left, 1.0f)
+            assertEquals("Char $i ('${text1[i]}') right must align within 1px", expectedLeft + realW, line0.chars[i].right, 1.0f)
+        }
+
+        // 2. Five-line soft-wrapped paragraph (75 chars, 15 chars/line, ZERO newlines) with +15% Paint width error:
+        //    Must maintain ZERO cumulative offset drift all the way from Line 4 up to Line 0!
+        val lineChars = 15
+        val fullSoft = "一二三四五六七八九十甲乙丙丁戊".repeat(5) // 75 chars across 5 lines
+        val softLineW = lineChars * realW
+        val visible5 = (0 until 5).map { li ->
+            val top = 100f + li * 72f
+            LineBoundsF(leftX, top, leftX + softLineW, top + 72f)
+        }
+        val layout5 = TrackpadTextLayoutBuilder.build(
+            fullText = fullSoft,
+            caretOffset = fullSoft.length,
+            hasAbsoluteOffsets = true,
+            caretWindowX = leftX + softLineW,
+            caretWindowY = 100f + 4 * 72f + 36f,
+            lineHeightPx = 72f,
+            visibleLineBoundsWindow = visible5,
+            viewportLeft = 52f,
+            viewportRight = leftX + softLineW + 40f,
+            measureCharWidth = { realW * 1.15f },
+        )!!
+        assertEquals(5, layout5.lines.size)
+        for (li in 0 until 5) {
+            assertEquals("Soft-wrap line $li startOffset", li * lineChars, layout5.lines[li].startOffset)
+            assertEquals("Soft-wrap line $li endOffset", (li + 1) * lineChars, layout5.lines[li].endOffset)
+            assertEquals("Soft-wrap line $li first char left", leftX, layout5.lines[li].chars.first().left, 1.5f)
+            assertEquals("Soft-wrap line $li mid char left", leftX + 7f * realW, layout5.lines[li].chars[7].left, 1.5f)
+        }
+    }
+
+    @Test
+    fun trackpadTextLayoutGuardsContainerWideLineBoundsAndFallbackInnerLeftMargin() {
+        val realW = 48f
+        val leftX = 110f
+        // 1. Container-wide visibleLineBounds (e.g. Android EditText returning full width 900px for 3-char line)
+        val text = "短行一\n拉拉两"
+        val layoutWide = TrackpadTextLayoutBuilder.build(
+            fullText = text,
+            caretOffset = text.length,
+            hasAbsoluteOffsets = true,
+            caretWindowX = leftX + 3f * realW,
+            caretWindowY = 200f + 72f + 36f,
+            lineHeightPx = 72f,
+            visibleLineBoundsWindow = listOf(
+                LineBoundsF(leftX, 200f, leftX + 800f, 272f),
+                LineBoundsF(leftX, 272f, leftX + 800f, 344f),
+            ),
+            viewportLeft = 60f,
+            viewportRight = 960f,
+            measureCharWidth = { realW * 1.12f },
+        )!!
+        // Line 0 ("短行一") must NOT be stretched across 800px!
+        val l0 = layoutWide.lines[0]
+        assertEquals(3, l0.chars.size)
+        assertEquals(leftX + 3f * realW, l0.chars.last().right, 2.0f)
+
+        // 2. Fallback layout (no visibleLineBounds): Line 0 must anchor to caretLineLeft (110f), NOT outer border (60f),
+        //    and vertical spacing must use measuredLinePitchPx (80f) instead of tight cursor bar height (60f)!
+        val fallback = TrackpadTextLayoutBuilder.build(
+            fullText = "我看现在好不好使呢\n拉拉两",
+            caretOffset = 13,
+            hasAbsoluteOffsets = true,
+            caretWindowX = leftX + 3f * realW,
+            caretWindowY = 300f,
+            lineHeightPx = 60f,
+            visibleLineBoundsWindow = emptyList(),
+            viewportLeft = 60f,
+            viewportRight = 960f,
+            measureCharWidth = { realW },
+            measuredLinePitchPx = 80f,
+        )!!
+        assertEquals(2, fallback.lines.size)
+        assertEquals("Fallback Line 0 must align to inner text left (110f), not outer border (60f)", leftX, fallback.lines[0].left, 1.0f)
+        assertEquals("Fallback Line 0 centerY must step by measuredLinePitchPx (80f)", 220f, fallback.lines[0].centerY, 1.0f)
+    }
 }
 
 

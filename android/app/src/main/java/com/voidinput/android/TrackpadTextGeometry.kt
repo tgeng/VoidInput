@@ -101,6 +101,8 @@ internal object TrackpadTextLayoutBuilder {
         viewportLeft: Float,
         viewportRight: Float,
         measureCharWidth: (String) -> Float,
+        measuredLinePitchPx: Float = 0f,
+        charWidthCalibrationScale: Float = 0f,
     ): TrackpadTextLayout? {
         if (fullText.isEmpty()) return null
         val safeCaret = caretOffset.coerceIn(0, fullText.length)
@@ -109,12 +111,13 @@ internal object TrackpadTextLayoutBuilder {
         val winStart = (safeCaret - MAX_WINDOW_SIDE_CHARS).coerceAtLeast(0)
         val winEnd = (safeCaret + MAX_WINDOW_SIDE_CHARS).coerceAtMost(fullText.length)
         val widths = FloatArray(winEnd - winStart)
+        val preScale = if (charWidthCalibrationScale in 0.45f..2.2f) charWidthCalibrationScale else 1f
         for (i in winStart until winEnd) {
             val ch = fullText[i]
             widths[i - winStart] = if (ch == '\n' || ch == '\r') {
                 0f
             } else {
-                measureCharWidth(ch.toString()).coerceAtLeast(2f)
+                (measureCharWidth(ch.toString()) * preScale).coerceAtLeast(2f)
             }
         }
         fun charWidth(idx: Int): Float =
@@ -135,10 +138,15 @@ internal object TrackpadTextLayoutBuilder {
                 caretWindowY = caretWindowY,
                 lineHeightPx = safeLineH,
                 visibleLines = sortedVisible,
-                charWidth = ::charWidth,
+                widths = widths,
             )
         }
 
+        val effectivePitch = if (measuredLinePitchPx > safeLineH * 0.85f && measuredLinePitchPx < safeLineH * 2.2f) {
+            measuredLinePitchPx
+        } else {
+            safeLineH
+        }
         return buildCaretAnchoredFallback(
             fullText = fullText,
             winStart = winStart,
@@ -148,10 +156,147 @@ internal object TrackpadTextLayoutBuilder {
             caretWindowX = caretWindowX,
             caretWindowY = caretWindowY,
             lineHeightPx = safeLineH,
+            linePitchPx = effectivePitch,
             wrapLeft = viewportLeft,
             wrapRight = viewportRight.coerceAtLeast(viewportLeft + 80f),
             charWidth = ::charWidth,
         )
+    }
+
+    private fun sumWidths(fullText: String, from: Int, to: Int, charWidth: (Int) -> Float): Float {
+        var sum = 0f
+        for (i in from until to) {
+            if (fullText[i] != '\n' && fullText[i] != '\r') {
+                sum += charWidth(i)
+            }
+        }
+        return sum
+    }
+
+    private fun findPrevNewlineAfter(fullText: String, minIdx: Int, fromExclusive: Int): Int {
+        var i = fromExclusive
+        while (i > minIdx) {
+            if (fullText[i - 1] == '\n') return i
+            i--
+        }
+        return minIdx
+    }
+
+    private fun findNextNewlineAtOrEnd(fullText: String, maxIdx: Int, fromInclusive: Int): Int {
+        var i = fromInclusive
+        while (i < maxIdx) {
+            if (fullText[i] == '\n') return i
+            i++
+        }
+        return maxIdx
+    }
+
+    /**
+     * Calibrate Paint-measured character widths against ground-truth visible line bounds and
+     * caret insertion X so font family, Compose letterSpacing (e.g. 0.5sp), and unpopulated
+     * textAppearanceInfo never cause cumulative multi-line wrapping drift!
+     */
+    private fun calibrateWidthsToVisibleLines(
+        fullText: String,
+        winStart: Int,
+        winEnd: Int,
+        safeCaret: Int,
+        caretWindowX: Float,
+        caretLineIdx: Int,
+        visibleLines: List<LineBoundsF>,
+        widths: FloatArray,
+    ): Float {
+        fun rawWidth(idx: Int): Float = if (idx in winStart until winEnd) widths[idx - winStart] else 0f
+
+        val caretLb = visibleLines[caretLineIdx]
+        val leftTargetW = (caretWindowX - caretLb.left).coerceAtLeast(0f)
+        val rightTargetW = (caretLb.right - caretWindowX).coerceAtLeast(0f)
+        val maxLineW = visibleLines.maxOfOrNull { it.width }?.coerceAtLeast(80f) ?: 300f
+
+        // Signal 1: Exact caret-line segment between previous '\n' (or 0) and safeCaret
+        // Whenever the text since previous '\n' clearly fits on 1 line (not wrapped across multiple lines),
+        // (caretWindowX - caretLb.left) / rawSum is an exact, zero-error measurement of this editor's font scale!
+        var caretSegScale: Float? = null
+        val prevNlStart = findPrevNewlineAfter(fullText, winStart, safeCaret)
+        if (safeCaret > prevNlStart && leftTargetW > 4f) {
+            val rawLeft = sumWidths(fullText, prevNlStart, safeCaret, ::rawWidth)
+            if (rawLeft > 2f) {
+                val cand = leftTargetW / rawLeft
+                val likelySingleLine = (caretLineIdx == 0 && prevNlStart == 0) ||
+                    (prevNlStart > winStart && fullText[prevNlStart - 1] == '\n' && rawLeft <= maxLineW * 1.32f) ||
+                    (prevNlStart == 0 && leftTargetW < maxLineW * 0.90f && rawLeft <= maxLineW * 1.25f)
+                if (likelySingleLine && cand in 0.50f..1.80f) {
+                    caretSegScale = cand
+                }
+            }
+        }
+        if (caretSegScale == null && rightTargetW > 4f) {
+            val nextNlEnd = findNextNewlineAtOrEnd(fullText, winEnd, safeCaret)
+            if (nextNlEnd > safeCaret) {
+                val rawRight = sumWidths(fullText, safeCaret, nextNlEnd, ::rawWidth)
+                if (rawRight > 2f) {
+                    val cand = rightTargetW / rawRight
+                    val likelySingleLine = (nextNlEnd == fullText.length || fullText[nextNlEnd] == '\n') &&
+                        (caretLineIdx == visibleLines.lastIndex || rawRight <= maxLineW * 1.25f)
+                    if (likelySingleLine && cand in 0.50f..1.80f) {
+                        caretSegScale = cand
+                    }
+                }
+            }
+        }
+
+        // Signal 2: Exact prefix width conservation from offset 0 through safeCaret!
+        // When text is not scrolled past top (winStart == 0) and visible line bounds are tight,
+        // the sum of visible line widths above caret + leftTargetW equals exactFontScale * sum(widths[0..caret]).
+        // This locks multi-line soft-wrapped paragraphs (2, 5, 10+ lines) to 0 cumulative drift!
+        var prefixScale: Float? = null
+        if (winStart == 0 && safeCaret > 0) {
+            val rawPrefix = sumWidths(fullText, 0, safeCaret, ::rawWidth)
+            var visPrefix = leftTargetW
+            var looksContainerPadded = false
+            for (li in 0 until caretLineIdx) {
+                visPrefix += visibleLines[li].width
+            }
+            // Detect Android EditText container-wide visibleLineBounds on short '\n' lines:
+            // if a '\n' exists before safeCaret and every visible line above has identical width >= maxLineW * 0.98f
+            // even though paragraph lengths vary wildly, prefer Signal 1 over Signal 2.
+            if (caretLineIdx >= 1) {
+                val nlCountBefore = fullText.substring(0, safeCaret).count { it == '\n' }
+                val allSameWide = (0 until caretLineIdx).all {
+                    abs(visibleLines[it].width - maxLineW) <= 2f
+                }
+                if (nlCountBefore > 0 && allSameWide && caretSegScale != null) {
+                    looksContainerPadded = true
+                }
+            }
+            if (!looksContainerPadded && rawPrefix > 2f && visPrefix > 4f) {
+                val cand = visPrefix / rawPrefix
+                if (cand in 0.52f..1.75f) {
+                    prefixScale = cand
+                }
+            }
+        }
+
+        val chosenScale = when {
+            caretSegScale != null && prefixScale != null -> {
+                // If both agree closely, prefixScale averages across more chars (higher precision);
+                // if they diverge (e.g. top lines scrolled off-screen), trust exact caretSegScale!
+                val relDiff = abs(prefixScale - caretSegScale) / caretSegScale
+                if (relDiff <= 0.14f) prefixScale else caretSegScale
+            }
+            prefixScale != null -> prefixScale
+            caretSegScale != null -> caretSegScale
+            else -> 1f
+        }
+
+        if (chosenScale != 1f) {
+            for (i in widths.indices) {
+                if (widths[i] > 0f) {
+                    widths[i] = (widths[i] * chosenScale).coerceAtLeast(1.5f)
+                }
+            }
+        }
+        return chosenScale
     }
 
     private fun buildFromVisibleLineBounds(
@@ -164,7 +309,7 @@ internal object TrackpadTextLayoutBuilder {
         caretWindowY: Float,
         lineHeightPx: Float,
         visibleLines: List<LineBoundsF>,
-        charWidth: (Int) -> Float,
+        widths: FloatArray,
     ): TrackpadTextLayout {
         // Locate the visible line containing the live caret
         var caretLineIdx = 0
@@ -181,6 +326,21 @@ internal object TrackpadTextLayoutBuilder {
             }
         }
 
+        // Calibrate Paint char widths against actual visibleLineBounds + caretWindowX BEFORE splitting lines!
+        calibrateWidthsToVisibleLines(
+            fullText = fullText,
+            winStart = winStart,
+            winEnd = winEnd,
+            safeCaret = safeCaret,
+            caretWindowX = caretWindowX,
+            caretLineIdx = caretLineIdx,
+            visibleLines = visibleLines,
+            widths = widths,
+        )
+
+        fun charWidth(idx: Int): Float =
+            if (idx in winStart until winEnd) widths[idx - winStart] else lineHeightPx * 0.6f
+
         val lineRanges = Array<Pair<Int, Int>?>(visibleLines.size) { null }
 
         // 1. Caret line: walk backward from safeCaret to match (caretWindowX - lb.left),
@@ -189,8 +349,25 @@ internal object TrackpadTextLayoutBuilder {
         val leftTargetW = (caretWindowX - caretLb.left).coerceAtLeast(0f)
         val rightTargetW = (caretLb.right - caretWindowX).coerceAtLeast(0f)
 
-        val caretLineStart = walkBackwardToWidth(fullText, winStart, safeCaret, leftTargetW, charWidth)
-        val caretLineEnd = walkForwardToWidth(fullText, winEnd, safeCaret, rightTargetW, charWidth)
+        var caretLineStart = walkBackwardToWidth(fullText, winStart, safeCaret, leftTargetW, ::charWidth)
+        // If caret line is within a single '\n'-bounded segment on line 0 (or fits cleanly within 1.18x target),
+        // snap cleanly to the paragraph start so leading characters are never orphaned!
+        val caretPrevNl = findPrevNewlineAfter(fullText, winStart, safeCaret)
+        if (caretLineStart > caretPrevNl) {
+            val fullLeftW = sumWidths(fullText, caretPrevNl, safeCaret, ::charWidth)
+            if (fullLeftW <= leftTargetW * 1.18f && (caretLineIdx == 0 || caretPrevNl > winStart)) {
+                caretLineStart = caretPrevNl
+            }
+        }
+
+        var caretLineEnd = walkForwardToWidth(fullText, winEnd, safeCaret, rightTargetW, ::charWidth)
+        val caretNextNl = findNextNewlineAtOrEnd(fullText, winEnd, safeCaret)
+        if (caretLineEnd < caretNextNl) {
+            val fullRightW = sumWidths(fullText, safeCaret, caretNextNl, ::charWidth)
+            if (fullRightW <= rightTargetW * 1.18f && (caretLineIdx == visibleLines.lastIndex || caretNextNl < winEnd)) {
+                caretLineEnd = caretNextNl
+            }
+        }
         lineRanges[caretLineIdx] = Pair(caretLineStart, caretLineEnd)
 
         // 2. Visible lines ABOVE caret line
@@ -204,13 +381,24 @@ internal object TrackpadTextLayoutBuilder {
                 cursorBack -= 1
             }
             val lineEnd = cursorBack
-            val lineStart = walkBackwardToWidth(
+            val lbW = visibleLines[li].width
+            var lineStart = walkBackwardToWidth(
                 fullText,
                 winStart,
                 lineEnd,
-                visibleLines[li].width,
-                charWidth,
+                lbW,
+                ::charWidth,
             )
+            // Snap cleanly to '\n' / text start when the entire paragraph fits this single visible line!
+            // (Eliminates dropping 1 char like '我' on '\n'-terminated lines when width is within a few pixels.)
+            val paraStart = findPrevNewlineAfter(fullText, winStart, lineEnd)
+            if (lineStart > paraStart) {
+                val paraW = sumWidths(fullText, paraStart, lineEnd, ::charWidth)
+                val isFirstLineAtStart = li == 0 && paraStart == 0
+                if (paraW <= lbW * (if (isFirstLineAtStart) 1.28f else 1.18f)) {
+                    lineStart = paraStart
+                }
+            }
             lineRanges[li] = Pair(lineStart, lineEnd)
             cursorBack = lineStart
         }
@@ -226,13 +414,22 @@ internal object TrackpadTextLayoutBuilder {
                 continue
             }
             val lineStart = cursorFwd
-            val lineEnd = walkForwardToWidth(
+            val lbW = visibleLines[li].width
+            var lineEnd = walkForwardToWidth(
                 fullText,
                 winEnd,
                 lineStart,
-                visibleLines[li].width,
-                charWidth,
+                lbW,
+                ::charWidth,
             )
+            val paraEnd = findNextNewlineAtOrEnd(fullText, winEnd, lineStart)
+            if (lineEnd < paraEnd) {
+                val paraW = sumWidths(fullText, lineStart, paraEnd, ::charWidth)
+                val isLastLineAtEnd = li == visibleLines.lastIndex && paraEnd == fullText.length
+                if (paraW <= lbW * (if (isLastLineAtEnd) 1.28f else 1.18f)) {
+                    lineEnd = paraEnd
+                }
+            }
             lineRanges[li] = Pair(lineStart, lineEnd)
             cursorFwd = lineEnd
         }
@@ -245,6 +442,7 @@ internal object TrackpadTextLayoutBuilder {
             val s = range.first.coerceIn(0, fullText.length)
             val e = range.second.coerceIn(s, fullText.length)
             val chars = ArrayList<TrackedCharBox>((e - s).coerceAtLeast(0))
+            val isHardLineEnd = e >= fullText.length || fullText[e] == '\n'
 
             if (li == caretLineIdx && safeCaret in s..e) {
                 // Pin caret offset strictly to caretWindowX so characters left & right of caret have 0px drift!
@@ -257,7 +455,8 @@ internal object TrackpadTextLayoutBuilder {
                     top = lb.top,
                     bottom = lb.bottom,
                     lineIndex = li,
-                    charWidth = charWidth,
+                    isHardLineEnd = false,
+                    charWidth = ::charWidth,
                     out = chars,
                 )
                 appendCalibratedSpan(
@@ -269,7 +468,8 @@ internal object TrackpadTextLayoutBuilder {
                     top = lb.top,
                     bottom = lb.bottom,
                     lineIndex = li,
-                    charWidth = charWidth,
+                    isHardLineEnd = isHardLineEnd,
+                    charWidth = ::charWidth,
                     out = chars,
                 )
             } else {
@@ -282,7 +482,8 @@ internal object TrackpadTextLayoutBuilder {
                     top = lb.top,
                     bottom = lb.bottom,
                     lineIndex = li,
-                    charWidth = charWidth,
+                    isHardLineEnd = isHardLineEnd,
+                    charWidth = ::charWidth,
                     out = chars,
                 )
             }
@@ -303,12 +504,17 @@ internal object TrackpadTextLayoutBuilder {
             )
         }
 
+        val realLinePitch = if (visibleLines.size >= 2) {
+            (visibleLines[1].top - visibleLines[0].top).takeIf { it > 8f } ?: lineHeightPx
+        } else {
+            lineHeightPx
+        }
         return TrackpadTextLayout(
             lines = trackedLines,
             caretOffset = safeCaret,
             totalTextLength = fullText.length,
             hasAbsoluteOffsets = hasAbsoluteOffsets,
-            lineHeightPx = lineHeightPx,
+            lineHeightPx = realLinePitch,
         )
     }
 
@@ -321,6 +527,7 @@ internal object TrackpadTextLayoutBuilder {
         caretWindowX: Float,
         caretWindowY: Float,
         lineHeightPx: Float,
+        linePitchPx: Float,
         wrapLeft: Float,
         wrapRight: Float,
         charWidth: (Int) -> Float,
@@ -334,6 +541,16 @@ internal object TrackpadTextLayoutBuilder {
         val curStart = walkBackwardToWidth(fullText, winStart, safeCaret, leftAvail, charWidth)
         val curEnd = walkForwardToWidth(fullText, winEnd, safeCaret, rightAvail, charWidth)
 
+        // Derive actual inner text left margin from caret line when curStart starts a paragraph
+        // (avoids 16dp OutlinedTextField outer-border offset on lines above/below!)
+        val caretLineLeftPx = if (curStart == 0 || (curStart > 0 && fullText[curStart - 1] == '\n')) {
+            val leftW = sumWidths(fullText, curStart, safeCaret, charWidth)
+            (caretWindowX - leftW).coerceIn(wrapLeft, caretWindowX)
+        } else {
+            wrapLeft
+        }
+        val effectiveLineW = (wrapRight - caretLineLeftPx).coerceAtLeast(80f)
+
         // Walk up to 6 lines above
         val aboveRanges = ArrayList<Pair<Int, Int>>()
         var back = curStart
@@ -341,7 +558,7 @@ internal object TrackpadTextLayoutBuilder {
         while (back > winStart && upCount < 6) {
             if (fullText[back - 1] == '\n') back -= 1
             val end = back
-            val start = walkBackwardToWidth(fullText, winStart, end, lineW, charWidth)
+            val start = walkBackwardToWidth(fullText, winStart, end, effectiveLineW, charWidth)
             aboveRanges.add(0, Pair(start, end))
             back = start
             upCount++
@@ -355,7 +572,7 @@ internal object TrackpadTextLayoutBuilder {
         while (fwd < winEnd && downCount < 6) {
             if (fullText[fwd] == '\n') fwd += 1
             val start = fwd
-            val end = walkForwardToWidth(fullText, winEnd, start, lineW, charWidth)
+            val end = walkForwardToWidth(fullText, winEnd, start, effectiveLineW, charWidth)
             belowRanges.add(Pair(start, end))
             fwd = end
             downCount++
@@ -375,7 +592,7 @@ internal object TrackpadTextLayoutBuilder {
         val trackedLines = ArrayList<TrackedLine>(allRanges.size)
         for ((idx, item) in allRanges.withIndex()) {
             val (relLine, s, e) = item
-            val cy = caretWindowY + relLine * lineHeightPx
+            val cy = caretWindowY + relLine * linePitchPx
             val top = cy - halfH
             val bottom = cy + halfH
             val chars = ArrayList<TrackedCharBox>((e - s).coerceAtLeast(0))
@@ -423,7 +640,7 @@ internal object TrackpadTextLayoutBuilder {
                     xRight = chRight
                 }
             } else {
-                var x = wrapLeft
+                var x = caretLineLeftPx
                 for (ci in s until e) {
                     val w = charWidth(ci)
                     chars.add(
@@ -442,7 +659,7 @@ internal object TrackpadTextLayoutBuilder {
                 }
             }
 
-            val lineLeft = chars.firstOrNull()?.left ?: wrapLeft
+            val lineLeft = chars.firstOrNull()?.left ?: caretLineLeftPx
             val lineRight = chars.lastOrNull()?.right ?: lineLeft
             trackedLines.add(
                 TrackedLine(
@@ -463,7 +680,7 @@ internal object TrackpadTextLayoutBuilder {
             caretOffset = safeCaret,
             totalTextLength = fullText.length,
             hasAbsoluteOffsets = hasAbsoluteOffsets,
-            lineHeightPx = lineHeightPx,
+            lineHeightPx = linePitchPx,
         )
     }
 
@@ -529,6 +746,7 @@ internal object TrackpadTextLayoutBuilder {
         top: Float,
         bottom: Float,
         lineIndex: Int,
+        isHardLineEnd: Boolean,
         charWidth: (Int) -> Float,
         out: MutableList<TrackedCharBox>,
     ) {
@@ -538,15 +756,21 @@ internal object TrackpadTextLayoutBuilder {
             rawSum += charWidth(ci)
         }
         val targetSpan = (spanRight - spanLeft).coerceAtLeast(1f)
-        val scale = if (rawSum > 0.5f) {
-            (targetSpan / rawSum).coerceIn(0.55f, 1.85f)
+        // Guard against Android EditText views reporting container-wide `visibleLineBounds.right`
+        // for short '\n'-terminated lines: if calibrated rawSum is much narrower than targetSpan,
+        // lay out characters at calibrated 1.0x width from spanLeft instead of stretching them!
+        val isContainerWidePadded = isHardLineEnd && rawSum > 1f && rawSum < targetSpan * 0.72f
+        val scale = if (isContainerWidePadded) {
+            1f
+        } else if (rawSum > 0.5f) {
+            (targetSpan / rawSum).coerceIn(0.68f, 1.48f)
         } else {
             1f
         }
         var x = spanLeft
         for (ci in from until to) {
             val w = charWidth(ci) * scale
-            val nextX = if (ci == to - 1 && abs((x + w) - spanRight) < w * 0.65f) {
+            val nextX = if (!isContainerWidePadded && ci == to - 1 && abs((x + w) - spanRight) < w * 0.65f) {
                 spanRight
             } else {
                 x + w

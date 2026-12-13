@@ -986,23 +986,29 @@ fun HoneycombRadialOverlay(
                 )
             }
 
-            // Pass 3: Subtle virtual pointer reticle during Spacebar joystick steering
+            // Pass 3: Sleek compact virtual mouse pointer dot during Spacebar joystick steering
             if (steerPointerX != null && steerPointerY != null) {
                 val pt = Offset(steerPointerX, steerPointerY)
                 drawCircle(
-                    color = accentBorder.copy(alpha = 0.22f),
-                    radius = 14f * density.density,
+                    color = accentBorder.copy(alpha = 0.20f),
+                    radius = 8.5f * density.density,
                     center = pt,
                 )
                 drawCircle(
-                    color = Color.White.copy(alpha = 0.92f),
-                    radius = 7f * density.density,
+                    color = accentBorder.copy(alpha = 0.72f),
+                    radius = 5.3f * density.density,
                     center = pt,
-                    style = Stroke(width = 2f * density.density),
+                    style = Stroke(width = 0.9f * density.density),
+                )
+                drawCircle(
+                    color = Color.White.copy(alpha = 0.94f),
+                    radius = 4.6f * density.density,
+                    center = pt,
+                    style = Stroke(width = 1.5f * density.density),
                 )
                 drawCircle(
                     color = accentBorder,
-                    radius = 3.2f * density.density,
+                    radius = 2.1f * density.density,
                     center = pt,
                 )
             }
