@@ -1039,23 +1039,31 @@ export function parseOpenJevSpanResponse(
     const breaksDictPhrase = brokenCheck.broken;
     const hasUncertainInsideMultiSegSpan =
       breaksDictPhrase && sp.startSegIndex < sp.endSegIndex && brokenCheck.allBrokenUncertain;
-    const effectiveMinConfidence = breaksDictPhrase
-      ? hasUncertainInsideMultiSegSpan
-        ? Math.max(minConfidence, 0.68)
-        : Math.max(minConfidence, 0.80)
-      : isSingleVerifiedDictReplacement
-        ? Math.max(minConfidence, 0.72)
-        : hasRightContext
-          ? minConfidence
-          : Math.max(minConfidence, 0.62);
-    const strongRelativeWin =
-      !breaksDictPhrase &&
-      !isSingleVerifiedDictReplacement &&
-      confidence !== undefined &&
-      currentProb !== undefined &&
-      currentProb > 0 &&
-      confidence >= (hasRightContext ? Math.min(minConfidence, 0.40) : 0.50) &&
-      confidence >= currentProb * 2.5;
+    const isTypoAlt = Boolean(sp.typoAlternatives?.includes(chosen));
+    const effectiveMinConfidence = isTypoAlt
+      ? Math.max(minConfidence, 0.72)
+      : breaksDictPhrase
+        ? hasUncertainInsideMultiSegSpan
+          ? Math.max(minConfidence, 0.68)
+          : Math.max(minConfidence, 0.80)
+        : isSingleVerifiedDictReplacement
+          ? Math.max(minConfidence, 0.72)
+          : hasRightContext
+            ? minConfidence
+            : Math.max(minConfidence, 0.62);
+    const strongRelativeWin = isTypoAlt
+      ? confidence !== undefined &&
+        currentProb !== undefined &&
+        currentProb > 0 &&
+        confidence >= 0.65 &&
+        confidence >= currentProb * 4.0
+      : !breaksDictPhrase &&
+        !isSingleVerifiedDictReplacement &&
+        confidence !== undefined &&
+        currentProb !== undefined &&
+        currentProb > 0 &&
+        confidence >= (hasRightContext ? Math.min(minConfidence, 0.40) : 0.50) &&
+        confidence >= currentProb * 2.5;
     if (confidence !== undefined && confidence < effectiveMinConfidence && !strongRelativeWin) {
       continue;
     }

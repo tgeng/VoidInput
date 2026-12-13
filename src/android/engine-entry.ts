@@ -80,8 +80,10 @@ export interface AndroidCommittedEdit {
   deleteBefore: number;
   /** UTF-16 characters to delete immediately after the current caret */
   deleteAfter: number;
-  /** Replacement text to commit at the caret (caret lands immediately after insertText) */
+  /** Replacement text to commit before the caret (caret lands immediately after insertText) */
   insertText: string;
+  /** Optional replacement text to commit immediately AFTER the caret (caret stays before insertAfterText) */
+  insertAfterText?: string;
 }
 
 export interface AndroidEngineSnapshot {
@@ -2124,7 +2126,60 @@ export class AndroidVoidInputEngine {
     };
 
     const removeCount = opt.endSegIndex - opt.startSegIndex + 1;
-    nextSegments.splice(opt.startSegIndex, removeCount, replacementSeg);
+    const pinnedMap = !isInitial ? opt.pinnedCharsInReplacement : undefined;
+    const pinnedIndices = new Set<number>(
+      pinnedMap ? Object.keys(pinnedMap).map((k) => Number(k)).filter((n) => Number.isInteger(n)) : []
+    );
+    const repChars = [...opt.replacementText];
+    const repRawLower = (opt.canonicalRaw || opt.raw).toLowerCase();
+    const canSplitAroundPins =
+      !isInitial &&
+      chosenLang === 'zh' &&
+      this.decoder != null &&
+      this.lexicon != null &&
+      repChars.length >= 2 &&
+      repRawLower.length === repChars.length * 2 &&
+      pinnedIndices.size > 0 &&
+      pinnedIndices.size < repChars.length;
+
+    if (canSplitAroundPins) {
+      const adapter = this.decoder!.getShuangpinAdapter();
+      const splitSegs: DecodedSegment[] = [];
+      for (let ci = 0; ci < repChars.length; ci++) {
+        const ch = repChars[ci];
+        const sylRaw = opt.raw.slice(ci * 2, ci * 2 + 2) || repRawLower.slice(ci * 2, ci * 2 + 2);
+        const canonSyl = adapter.toCanonicalPair(sylRaw.toLowerCase()) ?? sylRaw.toLowerCase();
+        const charEntries = this.lexicon!.chars[canonSyl] ?? [];
+        const charAlts = Array.from(
+          new Set([ch, ...charEntries.slice(0, 12).map(([c]) => c), sylRaw])
+        );
+        const isPinned = pinnedIndices.has(ci);
+        splitSegs.push({
+          ...firstReplaced,
+          id: `${firstReplaced.id}_p${ci}_${++this.requestCounter}`,
+          raw: sylRaw,
+          text: ch,
+          lang: 'zh',
+          alternatives: charAlts,
+          selectedIndex: 0,
+          uncertain: false,
+          userLocked: isPinned,
+          spaceBefore: ci === 0 ? firstReplaced.spaceBefore : false,
+          suppressedSpaceBefore: ci === 0 ? firstReplaced.suppressedSpaceBefore : false,
+          isDictPhrase: false,
+          dictPhrases: undefined,
+          pinnedChars: isPinned ? { 0: ch } : undefined,
+          aiResolved: false,
+          aiPass2Verified: false,
+          aiConfidence: undefined,
+          aiHadRightContext: undefined,
+          aiRightContextLen: undefined,
+        });
+      }
+      nextSegments.splice(opt.startSegIndex, removeCount, ...splitSegs);
+    } else {
+      nextSegments.splice(opt.startSegIndex, removeCount, replacementSeg);
+    }
 
     const rendered = renderSegmentsWithSpans(
       nextSegments,
@@ -2241,6 +2296,17 @@ export class AndroidVoidInputEngine {
     return this.buildSnapshot(true);
   }
 
+  private resetUnlockedAiStateForRescore(segments: DecodedSegment[]): void {
+    for (const seg of segments) {
+      if (seg.userLocked) continue;
+      seg.aiResolved = false;
+      seg.aiPass2Verified = false;
+      seg.aiConfidence = undefined;
+      seg.aiHadRightContext = undefined;
+      seg.aiRightContextLen = undefined;
+    }
+  }
+
   selectCandidate(optionIndex: number): AndroidEngineSnapshot {
     if (!this.reselect) {
       return this.buildSnapshot(false);
@@ -2259,6 +2325,7 @@ export class AndroidVoidInputEngine {
       return this.buildSnapshot(false);
     }
     const { nextSegments, replacementSeg, rendered } = built;
+    const textChanged = rendered.text !== this.reselect.baseRenderedText;
 
     const learnRaw = (opt.learnRaw || replacementSeg.raw).toLowerCase();
     const learnText = opt.learnText || replacementSeg.text;
@@ -2274,6 +2341,15 @@ export class AndroidVoidInputEngine {
       this.userLexiconDirty = true;
     }
 
+    // After the user manually corrects a character/word, clear settled AI flags on all OTHER
+    // unlocked segments so OpenJev immediately re-scores surrounding words using the newly
+    // userLocked choice as ground-truth context (while never overwriting userLocked segments!).
+    const shouldFollowUpRescore =
+      textChanged && nextSegments.length > 1 && replacementSeg.lang !== 'punct';
+    if (shouldFollowUpRescore) {
+      this.resetUnlockedAiStateForRescore(nextSegments);
+    }
+
     if (target) {
       const nextWindowText = this.extractCommittedWindowText(target, rendered.text);
       let edit: AndroidCommittedEdit | undefined;
@@ -2284,13 +2360,21 @@ export class AndroidVoidInputEngine {
           insertText: nextWindowText,
         };
       }
+      let rescoreId: number | undefined;
       if (target.historyRef) {
         target.historyRef.segments = nextSegments;
         target.historyRef.spans = rendered.spans;
         target.historyRef.renderedText = rendered.text;
+        if (
+          shouldFollowUpRescore &&
+          this.settings.openjevEnabled &&
+          this.hasOpenJevTargetsForSegments(nextSegments, true)
+        ) {
+          rescoreId = target.historyRef.id;
+        }
       }
       this.reselect = null;
-      return this.buildSnapshot(true, undefined, edit);
+      return this.buildSnapshot(true, undefined, edit, rescoreId);
     }
 
     this.clause!.segments = nextSegments;
@@ -2346,7 +2430,9 @@ export class AndroidVoidInputEngine {
     }));
 
     const spanCandidates = this.decoder
-      ? this.decoder.buildChineseSpanCandidates(segments)
+      ? this.decoder.buildChineseSpanCandidates(segments, 8, {
+          allowSingleDictPhrase: stabilizeMode,
+        })
       : [];
 
     return {
@@ -2662,22 +2748,102 @@ export class AndroidVoidInputEngine {
   }
 
   /**
-   * Apply a post-commit OpenJev response to committed record `historyId`.
-   * Only emits a surgical `committedEdit` if the host editor text immediately before the cursor
-   * still ends with the exact committed clause + trailing suffix (0% corruption, 0% hallucination).
+   * Map a UTF-16 caret offset inside `oldText` (described by `oldSegs`/`oldSpans`) to its logical
+   * position in `newText` (described by `newSegs`/`newSpans`), keeping the caret anchored right
+   * beside the same segment (e.g. right after a `userLocked` char the user just edited!).
+   */
+  private mapCaretOffsetAcrossSegments(
+    oldOffset: number,
+    oldText: string,
+    oldSegs: DecodedSegment[],
+    oldSpans: RenderedSpan[],
+    newText: string,
+    newSegs: DecodedSegment[],
+    newSpans: RenderedSpan[]
+  ): number {
+    if (oldOffset <= 0) return 0;
+    if (oldOffset >= oldText.length) return newText.length;
+
+    // 1. Exact segment-end match (most common: caret sits right after edited segment)
+    for (let i = 0; i < oldSpans.length && i < oldSegs.length; i++) {
+      if (oldSpans[i].end === oldOffset) {
+        const nextIdx = newSegs.findIndex((s) => s.id === oldSegs[i].id);
+        if (nextIdx >= 0 && newSpans[nextIdx]) {
+          return newSpans[nextIdx].end;
+        }
+      }
+    }
+    // 2. Exact segment-start match
+    for (let i = 0; i < oldSpans.length && i < oldSegs.length; i++) {
+      if (oldSpans[i].start === oldOffset) {
+        const nextIdx = newSegs.findIndex((s) => s.id === oldSegs[i].id);
+        if (nextIdx >= 0 && newSpans[nextIdx]) {
+          return newSpans[nextIdx].start;
+        }
+      }
+    }
+    // 3. Inside a segment
+    for (let i = 0; i < oldSpans.length && i < oldSegs.length; i++) {
+      const sp = oldSpans[i];
+      if (oldOffset > sp.start && oldOffset < sp.end) {
+        const nextIdx = newSegs.findIndex((s) => s.id === oldSegs[i].id);
+        if (nextIdx >= 0 && newSpans[nextIdx]) {
+          const rel = oldOffset - sp.start;
+          return Math.min(newSpans[nextIdx].start + rel, newSpans[nextIdx].end);
+        }
+      }
+    }
+    return Math.max(0, Math.min(oldOffset, newText.length));
+  }
+
+  /**
+   * Apply a post-commit or post-selection OpenJev response to committed record `historyId`.
+   * Verifies exact surrounding host text (at tail OR straddling the caret mid-clause) so it
+   * achieves 0% corruption and preserves the user's cursor position in place.
    */
   applyOpenJevResponseForCommitted(
     historyId: number,
     rawOpenJevJson: unknown,
-    currentTextBeforeCursor: string
+    currentTextBeforeCursor: string,
+    currentTextAfterCursor = ''
   ): AndroidEngineSnapshot | null {
     const rec = this.committedHistory.find((r) => r.id === historyId);
     if (!rec || !rec.lastOpenJevReq) return null;
     const req = rec.lastOpenJevReq;
     rec.lastOpenJevReq = null;
 
-    const expectedTail = `${rec.renderedText}${rec.trailingSuffix}`;
-    if (!expectedTail || !currentTextBeforeCursor.endsWith(expectedTail)) {
+    const oldRendered = rec.renderedText;
+    if (!oldRendered) return null;
+
+    // Locate `rec.renderedText` around the cursor:
+    // Priority 1: Classic end-of-clause tail match (`oldRendered + trailingSuffix` right before cursor).
+    // Priority 2: Mid-clause straddle match (cursor sits inside/around `oldRendered`, e.g. right after
+    //             the user corrected a mid-sentence character via Honeycomb!).
+    const expectedTail = `${oldRendered}${rec.trailingSuffix}`;
+    let matchedSplitPos = -1;
+    let includesSuffix = false;
+
+    if (expectedTail && currentTextBeforeCursor.endsWith(expectedTail)) {
+      matchedSplitPos = oldRendered.length;
+      includesSuffix = true;
+    } else if (oldRendered.length >= 2 || currentTextAfterCursor.startsWith(rec.trailingSuffix || '')) {
+      for (let split = oldRendered.length; split >= 0; split--) {
+        const beforePart = oldRendered.slice(0, split);
+        const afterPart = oldRendered.slice(split);
+        if (beforePart.length > 0 && !currentTextBeforeCursor.endsWith(beforePart)) continue;
+        if (afterPart.length > 0 && !currentTextAfterCursor.startsWith(afterPart)) continue;
+        // Require non-trivial anchor if caret sits at exact start of a very short clause
+        if (split === 0 && rec.leftContext.length > 0) {
+          const ctxTail = rec.leftContext.slice(-Math.min(4, rec.leftContext.length));
+          if (!currentTextBeforeCursor.endsWith(ctxTail)) continue;
+        }
+        matchedSplitPos = split;
+        includesSuffix = false;
+        break;
+      }
+    }
+
+    if (matchedSplitPos < 0) {
       return null;
     }
 
@@ -2727,17 +2893,68 @@ export class AndroidVoidInputEngine {
 
     const rendered = renderSegmentsWithSpans(nextSegs, this.settings.autoSpaceCjkLatin);
     const nextRenderedText = rendered.text;
-    const nextTail = `${nextRenderedText}${rec.trailingSuffix}`;
-    if (nextTail === expectedTail) return null;
+    if (nextRenderedText === oldRendered) return null;
 
+    const oldSegsSnapshot = rec.segments;
+    const oldSpansSnapshot = rec.spans;
     rec.segments = nextSegs;
     rec.spans = rendered.spans;
     rec.renderedText = nextRenderedText;
 
+    if (includesSuffix) {
+      const nextTail = `${nextRenderedText}${rec.trailingSuffix}`;
+      return this.buildSnapshot(true, undefined, {
+        deleteBefore: expectedTail.length,
+        deleteAfter: 0,
+        insertText: nextTail,
+      });
+    }
+
+    // Surgical cursor-preserving mid-clause diff:
+    // Trim unchanged prefix before cursor AND unchanged suffix after cursor!
+    const nextSplitPos = this.mapCaretOffsetAcrossSegments(
+      matchedSplitPos,
+      oldRendered,
+      oldSegsSnapshot,
+      oldSpansSnapshot,
+      nextRenderedText,
+      nextSegs,
+      rendered.spans
+    );
+    const oldLeft = oldRendered.slice(0, matchedSplitPos);
+    const oldRight = oldRendered.slice(matchedSplitPos);
+    const newLeft = nextRenderedText.slice(0, nextSplitPos);
+    const newRight = nextRenderedText.slice(nextSplitPos);
+
+    let leftCommon = 0;
+    const maxLeftCommon = Math.min(oldLeft.length, newLeft.length);
+    while (leftCommon < maxLeftCommon && oldLeft[leftCommon] === newLeft[leftCommon]) {
+      leftCommon++;
+    }
+
+    let rightCommon = 0;
+    const maxRightCommon = Math.min(oldRight.length, newRight.length);
+    while (
+      rightCommon < maxRightCommon &&
+      oldRight[oldRight.length - 1 - rightCommon] === newRight[newRight.length - 1 - rightCommon]
+    ) {
+      rightCommon++;
+    }
+
+    const deleteBefore = oldLeft.length - leftCommon;
+    const insertText = newLeft.slice(leftCommon);
+    const deleteAfter = oldRight.length - rightCommon;
+    const insertAfterText = newRight.slice(0, newRight.length - rightCommon);
+
+    if (deleteBefore === 0 && deleteAfter === 0 && !insertText && !insertAfterText) {
+      return null;
+    }
+
     return this.buildSnapshot(true, undefined, {
-      deleteBefore: expectedTail.length,
-      deleteAfter: 0,
-      insertText: nextTail,
+      deleteBefore,
+      deleteAfter,
+      insertText,
+      ...(insertAfterText ? { insertAfterText } : {}),
     });
   }
 }
@@ -2843,7 +3060,8 @@ const rpc = {
   applyOpenJevResponseForCommitted(
     historyId: number,
     rawResponseJson: string | null | undefined,
-    currentTextBeforeCursor: string
+    currentTextBeforeCursor: string,
+    currentTextAfterCursor = ''
   ): string {
     let parsedJson: unknown = null;
     if (rawResponseJson && rawResponseJson !== 'null') {
@@ -2856,7 +3074,8 @@ const rpc = {
     const res = engine.applyOpenJevResponseForCommitted(
       historyId,
       parsedJson,
-      currentTextBeforeCursor ?? ''
+      currentTextBeforeCursor ?? '',
+      currentTextAfterCursor ?? ''
     );
     return JSON.stringify(res);
   },

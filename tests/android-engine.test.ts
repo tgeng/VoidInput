@@ -827,4 +827,214 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     const qKeys = Object.keys((req!.body as { questions: Record<string, unknown> }).questions);
     expect(qKeys.length).toBeGreaterThanOrEqual(2);
   });
+
+  it('re-runs OpenJev on unlocked surrounding words after changing a candidate (composing & mid-clause committed) without moving caret or overwriting userLocked char', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, null, { openjevEnabled: true, openjevModel: 'qwen3-0.6b-q4' });
+
+    // Type "nihcma" (3-char Chinese clause) and commit it with punctuation "。"
+    for (const ch of 'nihcma') {
+      engine.onLetter(ch);
+    }
+    const committed = engine.onPunctuation('。');
+    const committedText = committed.commitText ?? '';
+    expect(committedText).toMatch(/^[\u4e00-\u9fff]{3}。$/);
+    expect(committed.committedRescoreId).toBeDefined();
+    const firstChar = committedText[0];
+    const restAfterFirst = committedText.slice(1);
+
+    // Now cursor moves right before the first char (index 0) and user edits it via Honeycomb!
+    const opened = engine.openReselectForCommittedText('', committedText);
+    expect(opened.reselectActive).toBe(true);
+    const altOpt = opened.reselectOptions.find((o) => !o.isCurrent && o.kind === 'zh' && o.text !== firstChar);
+    expect(altOpt).toBeDefined();
+    const pickedChar = altOpt!.text;
+
+    const selected = engine.selectCandidate(altOpt!.index);
+    expect(selected.reselectActive).toBe(false);
+    expect(selected.committedEdit).toBeDefined();
+    // MUST immediately schedule a follow-up OpenJev rescore on this committed clause!
+    expect(selected.committedRescoreId).toBe(committed.committedRescoreId);
+
+    // Build follow-up OpenJev request: MUST include unlocked neighbors, MUST NOT ask to change the userLocked char!
+    const followUpReq = engine.buildOpenJevScoreRequestForCommitted(
+      selected.committedRescoreId!,
+      'WeChat',
+      'qwen3-0.6b-q4'
+    );
+    expect(followUpReq).not.toBeNull();
+    const questions = (
+      followUpReq!.body as {
+        questions: Record<string, { options: string[]; prefix?: string }>;
+      }
+    ).questions;
+    const slotKeys = Object.keys(questions).filter((k) => !k.startsWith('span:'));
+    expect(slotKeys.length).toBeGreaterThanOrEqual(1);
+    // Request context MUST see the newly chosen `pickedChar` as ground-truth context!
+    expect(JSON.stringify(followUpReq!.body)).toContain(pickedChar);
+
+    // Mock OpenJev choosing an alternative for the FIRST unlocked neighbor slot after `pickedChar`!
+    const targetSlotKey = slotKeys[0];
+    const targetChoices = questions[targetSlotKey].options;
+    expect(targetChoices.length).toBeGreaterThanOrEqual(2);
+    const newNeighborChar = targetChoices[1];
+    const mockOpenJevResp = {
+      answers: {
+        [targetSlotKey]: {
+          type: 'choice',
+          answer: newNeighborChar,
+          confidence: 0.92,
+          probabilities: { [newNeighborChar]: 0.92, [targetChoices[0]]: 0.08 },
+        },
+      },
+    };
+
+    // After selectCandidate applied `edit`, simulate the exact host editor state before/after caret!
+    const editApplied = selected.committedEdit!;
+    const editorBefore = editApplied.insertText;
+    const editorAfter = committedText.slice(editApplied.deleteAfter);
+    const patched = engine.applyOpenJevResponseForCommitted(
+      selected.committedRescoreId!,
+      mockOpenJevResp,
+      editorBefore,
+      editorAfter
+    );
+    expect(patched).not.toBeNull();
+    expect(patched!.committedEdit).toBeDefined();
+    const edit = patched!.committedEdit!;
+
+    // Simulate Android InputConnection applying deleteSurroundingText + commitText(insertText, 1) + commitText(insertAfterText, 0):
+    const beforeAfterPatch = editorBefore.slice(0, editorBefore.length - edit.deleteBefore) + edit.insertText;
+    const afterAfterPatch = (edit.insertAfterText ?? '') + editorAfter.slice(edit.deleteAfter);
+    const fullHealed = beforeAfterPatch + afterAfterPatch;
+    // User's manually chosen `pickedChar` is 100% intact, and neighbor healed to `newNeighborChar`!
+    expect(fullHealed.startsWith(pickedChar)).toBe(true);
+    expect(fullHealed).toContain(newNeighborChar);
+    expect(fullHealed.endsWith('。')).toBe(true);
+
+    // Also verify mid-clause caret-pinned healing when cursor sits strictly BETWEEN `pickedChar` and unlocked right text!
+    const followUpReq2 = engine.buildOpenJevScoreRequestForCommitted(
+      selected.committedRescoreId!,
+      'WeChat',
+      'qwen3-0.6b-q4'
+    );
+    expect(followUpReq2).not.toBeNull();
+    const q2 = (
+      followUpReq2!.body as {
+        questions: Record<string, { options: string[] }>;
+      }
+    ).questions;
+    const k2 = Object.keys(q2).find((k) => !k.startsWith('span:'))!;
+    const c2 = q2[k2].options;
+    const pickedBack = c2.find((c) => c !== newNeighborChar) ?? c2[0];
+    const midResp = {
+      answers: {
+        [k2]: {
+          type: 'choice',
+          answer: pickedBack,
+          confidence: 0.95,
+          probabilities: { [pickedBack]: 0.95, [newNeighborChar]: 0.05 },
+        },
+      },
+    };
+    const midRest = fullHealed.slice(pickedChar.length);
+    const midPatched = engine.applyOpenJevResponseForCommitted(
+      selected.committedRescoreId!,
+      midResp,
+      pickedChar,
+      midRest
+    );
+    expect(midPatched).not.toBeNull();
+    expect(midPatched!.committedEdit).toBeDefined();
+    // Must ONLY touch text AFTER caret, preserving cursor pinned right after `pickedChar`!
+    expect(midPatched!.committedEdit!.deleteBefore).toBe(0);
+    expect(midPatched!.committedEdit!.insertText).toBe('');
+    expect(midPatched!.committedEdit!.deleteAfter).toBeGreaterThan(0);
+    expect(midPatched!.committedEdit!.insertAfterText).toBe(pickedBack);
+
+    // Also verify active-composing candidate edit triggers follow-up live OpenJev (`needsRescore === true`)
+    engine.reset();
+    for (const ch of 'nihcma') {
+      engine.onLetter(ch);
+    }
+    const openComp = engine.openReselect(0, true, false);
+    const compAlt = openComp.reselectOptions.find((o) => !o.isCurrent && o.kind === 'zh' && o.text !== '你');
+    expect(compAlt).toBeDefined();
+    const compSelected = engine.selectCandidate(compAlt!.index);
+    expect(compSelected.needsRescore).toBe(true);
+    expect(compSelected.composingText.startsWith(compAlt!.text)).toBe(true);
+  });
+
+  it('includes 1-key QWERTY adjacent-key typo phrases in OpenJev span candidates (输突发/数突发 uutufa -> 输入法) with strict confidence gating', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, null, { openjevEnabled: true, openjevModel: 'qwen3-0.6b-q4' });
+
+    // 1. Standalone 3-char mis-tap: uutufa (t is adjacent to r on QWERTY!) -> MUST offer "输入法" to OpenJev!
+    let snap = engine.onLetter('u');
+    for (const ch of 'utufa') {
+      snap = engine.onLetter(ch);
+    }
+    expect(snap.composingText).toMatch(/突发$/);
+    expect(snap.needsRescore).toBe(true);
+
+    const req = engine.buildOpenJevScoreRequest('这个', 'WeChat', 'qwen3-0.6b-q4');
+    expect(req).not.toBeNull();
+    const questions = (
+      req!.body as {
+        questions: Record<string, { options: string[] }>;
+      }
+    ).questions;
+    const spanKey = Object.keys(questions).find((k) => k.startsWith('span:'));
+    expect(spanKey).toBeDefined();
+    const choices = questions[spanKey!].options;
+    expect(choices).toContain('输入法');
+
+    // High-confidence OpenJev choice (0.94) MUST heal "数突发"/"输突发" -> "输入法"!
+    const highConfResp = {
+      answers: {
+        [spanKey!]: {
+          type: 'choice',
+          answer: '输入法',
+          confidence: 0.94,
+          probabilities: { 输入法: 0.94, [choices[0]]: 0.04 },
+        },
+      },
+    };
+    const healed = engine.applyOpenJevScoreResponse(req!.revision, highConfResp);
+    expect(healed).not.toBeNull();
+    expect(healed!.composingText).toBe('输入法');
+
+    // 2. Embedded inside a longer span: "用数突发" (ysuutufa, ys="用") -> MUST offer "用输入法" to OpenJev!
+    engine.reset();
+    for (const ch of 'ysuutufa') {
+      engine.onLetter(ch);
+    }
+    const reqLong = engine.buildOpenJevScoreRequest('我平时', 'WeChat', 'qwen3-0.6b-q4');
+    expect(reqLong).not.toBeNull();
+    const longQuestions = (
+      reqLong!.body as {
+        questions: Record<string, { options: string[] }>;
+      }
+    ).questions;
+    const longSpanKey = Object.keys(longQuestions).find((k) => k.startsWith('span:'));
+    expect(longSpanKey).toBeDefined();
+    const longChoices = longQuestions[longSpanKey!].options;
+    expect(longChoices).toContain('用输入法');
+
+    // 3. Low-confidence OpenJev typo pick (0.52 vs current 0.40) MUST be rejected by strict typo gate (0% false positives)!
+    const lowConfResp = {
+      answers: {
+        [longSpanKey!]: {
+          type: 'choice',
+          answer: '用输入法',
+          confidence: 0.52,
+          probabilities: { 用输入法: 0.52, [longChoices[0]]: 0.40 },
+        },
+      },
+    };
+    const rejected = engine.applyOpenJevScoreResponse(reqLong!.revision, lowConfResp);
+    expect(rejected!.composingText).not.toBe('用输入法');
+  });
 });
+
+

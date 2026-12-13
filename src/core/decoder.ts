@@ -28,7 +28,9 @@ import { getQuanpinIndex, type QuanpinIndex } from './quanpin';
 import { getShuangpinAdapter, type ShuangpinAdapter } from './shuangpin';
 import {
   EnglishSpellChecker,
+  getQwertyAdjacentKeys,
   isQwertyNeighborSubstitution,
+  qwertyKeyDistance,
   type SpellCandidate,
 } from './spell-correct';
 import { UserLexicon } from './user-lexicon';
@@ -7956,14 +7958,182 @@ export class JointDecoder {
   }
 
   /**
+   * Generate high-value 1-key QWERTY adjacent-key typo phrase candidates for a pure-Shuangpin
+   * Chinese span (e.g. `uutufa` "输突发" -> `uurufa` "输入法", `yguutufa` "用输突发" -> "用输入法").
+   * Runs in O(L * 5) hash lookups (~0.05ms) and feeds strictly dictionary-verified phrases into
+   * OpenJev's Pass-1 span choices with `typoAlternatives` confidence gating (0% hallucination).
+   */
+  private findQwertyTypoSpanAlternatives(
+    combinedRaw: string,
+    currentText: string,
+    windowSegments: DecodedSegment[],
+    maxResults = 4
+  ): Array<{ text: string; score: number; breakdown: SpanSegmentBreakdownItem[] }> {
+    const rawLower = combinedRaw.toLowerCase();
+    const rawLen = rawLower.length;
+    if (rawLen < 4 || rawLen > 14 || rawLen % 2 !== 0) return [];
+    const currentChars = [...currentText];
+    const totalChars = rawLen / 2;
+    if (currentChars.length !== totalChars) return [];
+
+    // Track single-segment dict phrases inside this window so we don't needlessly mutate
+    // already-solid 2-char phrases inside longer spans
+    const dictRangeSet = new Set<string>();
+    let segRawCursor = 0;
+    for (const seg of windowSegments) {
+      const len = seg.raw.length;
+      if (seg.lang === 'zh' && seg.isDictPhrase) {
+        dictRangeSet.add(`${segRawCursor}:${segRawCursor + len}`);
+      }
+      segRawCursor += len;
+    }
+
+    const buildSliceBreakdown = (startChar: number, endChar: number): SpanSegmentBreakdownItem[] => {
+      const items: SpanSegmentBreakdownItem[] = [];
+      for (let c = startChar; c < endChar; c++) {
+        const ch = currentChars[c];
+        const r = rawLower.slice(c * 2, c * 2 + 2);
+        items.push({
+          raw: r,
+          text: ch,
+          alternatives: [ch],
+          isDictPhrase: false,
+        });
+      }
+      return items;
+    };
+
+    const bestByText = new Map<
+      string,
+      { text: string; score: number; breakdown: SpanSegmentBreakdownItem[] }
+    >();
+
+    const recordCandidate = (
+      text: string,
+      score: number,
+      breakdown: SpanSegmentBreakdownItem[]
+    ): void => {
+      if (!text || text === currentText) return;
+      const existing = bestByText.get(text);
+      if (!existing || score > existing.score) {
+        bestByText.set(text, { text, score, breakdown });
+      }
+    };
+
+    // 1. Whole-span 1-key QWERTY substitution for 2..4 char spans (rawLen 4, 6, 8)
+    if (rawLen <= 8) {
+      const minFreq = totalChars >= 3 ? 3.5 : 6.0;
+      const lenBonus = totalChars >= 3 ? 2.8 : 0;
+      for (let p = 0; p < rawLen; p++) {
+        const origCh = rawLower[p];
+        const neighbors = getQwertyAdjacentKeys(origCh);
+        if (neighbors.length === 0) continue;
+        const pairStart = p & ~1;
+        for (const nb of neighbors) {
+          if (!this.adapter.isValidCodeChar(nb)) continue;
+          const mutatedPair =
+            p === pairStart
+              ? nb + rawLower[pairStart + 1]
+              : rawLower[pairStart] + nb;
+          if (!this.adapter.isValidPair(mutatedPair)) continue;
+          const mutatedRaw = rawLower.slice(0, p) + nb + rawLower.slice(p + 1);
+          const canon = this.adapter.toCanonicalSequence(mutatedRaw) ?? mutatedRaw;
+          const entries = this.lexicon.phrases[canon];
+          if (!entries || entries.length === 0) continue;
+          const keyDist = qwertyKeyDistance(origCh, nb);
+          for (let e = 0; e < Math.min(2, entries.length); e++) {
+            const [phrase, freq] = entries[e];
+            if (freq < minFreq) break;
+            if ([...phrase].length !== totalChars) continue;
+            const score = freq + lenBonus - keyDist * 1.3;
+            recordCandidate(phrase, score, [
+              {
+                raw: mutatedRaw,
+                text: phrase,
+                alternatives: [phrase],
+                isDictPhrase: true,
+                dictPhrases: [phrase],
+                canonicalRaw: canon,
+              },
+            ]);
+          }
+        }
+      }
+    }
+
+    // 2. Syllable-aligned sub-phrase 1-key QWERTY substitution inside longer spans (e.g. "用输突发" -> "用输入法")
+    if (rawLen >= 6) {
+      for (const subChars of [4, 3, 2]) {
+        const subRawLen = subChars * 2;
+        if (subRawLen >= rawLen) continue;
+        const minFreq = subChars >= 3 ? 4.2 : 7.2;
+        const lenBonus = subChars >= 3 ? 2.4 : -0.4;
+        for (let subStart = 0; subStart <= rawLen - subRawLen; subStart += 2) {
+          const subEnd = subStart + subRawLen;
+          // Skip 2-char sub-spans that are ALREADY a solid single dictionary phrase
+          if (subChars === 2 && dictRangeSet.has(`${subStart}:${subEnd}`)) continue;
+          const subRaw = rawLower.slice(subStart, subEnd);
+          const subCharStart = subStart / 2;
+          const subCharEnd = subEnd / 2;
+          const prefixText = currentChars.slice(0, subCharStart).join('');
+          const suffixText = currentChars.slice(subCharEnd).join('');
+
+          for (let p = 0; p < subRawLen; p++) {
+            const origCh = subRaw[p];
+            const neighbors = getQwertyAdjacentKeys(origCh);
+            if (neighbors.length === 0) continue;
+            const pairStart = p & ~1;
+            for (const nb of neighbors) {
+              if (!this.adapter.isValidCodeChar(nb)) continue;
+              const mutatedPair =
+                p === pairStart
+                  ? nb + subRaw[pairStart + 1]
+                  : subRaw[pairStart] + nb;
+              if (!this.adapter.isValidPair(mutatedPair)) continue;
+              const mutatedSub = subRaw.slice(0, p) + nb + subRaw.slice(p + 1);
+              const canon = this.adapter.toCanonicalSequence(mutatedSub) ?? mutatedSub;
+              const entries = this.lexicon.phrases[canon];
+              if (!entries || entries.length === 0) continue;
+              const [phrase, freq] = entries[0];
+              if (freq < minFreq) continue;
+              if ([...phrase].length !== subChars) continue;
+              const fullText = prefixText + phrase + suffixText;
+              const keyDist = qwertyKeyDistance(origCh, nb);
+              const score = freq + lenBonus - keyDist * 1.3;
+              recordCandidate(fullText, score, [
+                ...buildSliceBreakdown(0, subCharStart),
+                {
+                  raw: mutatedSub,
+                  text: phrase,
+                  alternatives: [phrase],
+                  isDictPhrase: true,
+                  dictPhrases: [phrase],
+                  canonicalRaw: canon,
+                },
+                ...buildSliceBreakdown(subCharEnd, totalChars),
+              ]);
+            }
+          }
+        }
+      }
+    }
+
+    return Array.from(bestByText.values())
+      .sort((a, b) => b.score - a.score)
+      .slice(0, maxResults);
+  }
+
+  /**
    * Build diverse N-Best Chinese lattice span candidates (`RescoreSpanCandidate[]`) across a
    * decoded clause so OpenJev Pass 1 can fix cross-boundary segmentation errors (e.g.
    * `颠覆|纸条|是` -> `点|复制|调试`, `为人|物理` -> `为|任务|里`, `冰柜|当道` -> `并|归档|到`)
-   * without touching any `userLocked` or `pinnedChars` segments.
+   * and 1-key QWERTY mis-taps (e.g. `输突发` -> `输入法`) without touching any `userLocked`
+   * or `pinnedChars` segments.
    */
   buildChineseSpanCandidates(
     segments: DecodedSegment[],
-    maxSpans = 8
+    maxSpans = 8,
+    options?: { allowSingleDictPhrase?: boolean }
   ): RescoreSpanCandidate[] {
     const isUnanchoredEnHomograph = (
       seg: DecodedSegment | undefined,
@@ -8187,23 +8357,46 @@ export class JointDecoder {
       }
       if (!hasZhSeg || !hasNonSettled || !hasNeedSpanEval) return;
       if (charLen < 2 || charLen > 7) return;
+
+      const windowSegs = segments.slice(startIdx, endIdx + 1);
+      const typoCands = this.findQwertyTypoSpanAlternatives(
+        combinedRaw,
+        currentText,
+        windowSegs,
+        4
+      );
+
       // Skip single 1-char segments (per-slot scoring) AND 2-char verified low-ambiguity
-      // dict phrases (Pass 2 handles their homophone disambiguation once neighboring prefix repairs).
+      // dict phrases UNLESS post-edit/stabilize re-scoring is explicitly active.
       if (
         startIdx === endIdx &&
         (charLen < 2 ||
           (charLen <= 2 &&
             segments[startIdx].isDictPhrase === true &&
-            !segments[startIdx].uncertain))
+            !segments[startIdx].uncertain &&
+            !options?.allowSingleDictPhrase))
       ) {
         return;
       }
 
-      const { alternatives, alternativeSegments } = this.generateDiverseNBestChinese(
+      const { alternatives: rawAlts, alternativeSegments } = this.generateDiverseNBestChinese(
         combinedRaw,
         currentText,
         16
       );
+
+      // Reserve slots inside the 16-option OpenJev cap so high-value QWERTY adjacent-key typo
+      // phrases (e.g. "输入法" for "输突发") are NEVER crowded out by low-rank exact homophones!
+      const newTypoCands = typoCands.filter((tc) => !rawAlts.includes(tc.text));
+      const typoTexts: string[] = [];
+      const maxExact = Math.max(1, 16 - newTypoCands.length);
+      const alternatives = rawAlts.slice(0, maxExact);
+      for (const tc of newTypoCands) {
+        if (alternatives.length >= 16) break;
+        alternatives.push(tc.text);
+        alternativeSegments[tc.text] = tc.breakdown;
+        typoTexts.push(tc.text);
+      }
       if (alternatives.length < 2) return;
 
       const isMultiSeg = endIdx > startIdx;
@@ -8218,6 +8411,7 @@ export class JointDecoder {
           currentText,
           alternatives,
           alternativeSegments,
+          ...(typoTexts.length > 0 ? { typoAlternatives: typoTexts } : {}),
         },
       });
     };

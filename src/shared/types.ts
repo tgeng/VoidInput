@@ -256,6 +256,8 @@ export interface RescoreSpanCandidate {
   alternativeSegments?: Record<string, SpanSegmentBreakdownItem[]>;
   /** True when this Pass-1 span represents a recovered single-dropped-key window */
   isOneDropSpan?: boolean;
+  /** Subset of `alternatives` originating from 1-key QWERTY adjacent-key typo recovery (uses stricter OpenJev confidence gate) */
+  typoAlternatives?: string[];
 }
 
 export interface RescoreRequest {

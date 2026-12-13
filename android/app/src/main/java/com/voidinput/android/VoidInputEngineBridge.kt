@@ -14,6 +14,7 @@ data class CommittedEditOp(
     val deleteBefore: Int,
     val deleteAfter: Int,
     val insertText: String,
+    val insertAfterText: String = "",
 )
 
 data class EngineSnapshot(
@@ -288,11 +289,12 @@ class VoidInputEngineBridge(private val context: Context) {
         historyId: Int,
         rawResponseJson: String?,
         currentTextBeforeCursor: String,
+        currentTextAfterCursor: String = "",
     ): EngineSnapshot? = withContext(jsDispatcher) {
         val qjs = quickJs ?: return@withContext null
         val arg = if (rawResponseJson.isNullOrBlank()) "null" else JSONObject.quote(rawResponseJson)
         val raw = qjs.evaluate<String>(
-            "VoidInputEngine.applyOpenJevResponseForCommitted($historyId, $arg, ${JSONObject.quote(currentTextBeforeCursor)})"
+            "VoidInputEngine.applyOpenJevResponseForCommitted($historyId, $arg, ${JSONObject.quote(currentTextBeforeCursor)}, ${JSONObject.quote(currentTextAfterCursor)})"
         )
         if (raw == "null" || raw.isBlank()) return@withContext null
         parseSnapshot(raw)
@@ -378,6 +380,7 @@ class VoidInputEngineBridge(private val context: Context) {
                 deleteBefore = committedEditObj.optInt("deleteBefore", 0).coerceAtLeast(0),
                 deleteAfter = committedEditObj.optInt("deleteAfter", 0).coerceAtLeast(0),
                 insertText = committedEditObj.optString("insertText", ""),
+                insertAfterText = committedEditObj.optString("insertAfterText", ""),
             )
         } else {
             null

@@ -48,6 +48,22 @@ export function qwertyKeyDistance(a: string, b: string): number {
   return Math.hypot(dx, dy);
 }
 
+const QWERTY_ADJACENT_MAP: Record<string, readonly string[]> = (() => {
+  const keys = Object.keys(QWERTY_COORDS);
+  const map: Record<string, string[]> = {};
+  for (const k of keys) {
+    map[k] = keys
+      .filter((other) => other !== k && qwertyKeyDistance(k, other) <= 1.45)
+      .sort((a, b) => qwertyKeyDistance(k, a) - qwertyKeyDistance(k, b));
+  }
+  return map;
+})();
+
+/** Return physically adjacent QWERTY keys (<= 1.45 key-widths) ordered closest-first. */
+export function getQwertyAdjacentKeys(ch: string): readonly string[] {
+  return QWERTY_ADJACENT_MAP[ch.toLowerCase()] ?? [];
+}
+
 /**
  * Returns true if `a` and `b` have the same length and differ at exactly one index
  * whose letters are physical QWERTY neighbors (horizontal, vertical, or diagonal thumb slip).

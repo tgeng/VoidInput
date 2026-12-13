@@ -1103,6 +1103,9 @@ class VoidInputImeService :
                     if (committedEdit.insertText.isNotEmpty()) {
                         ic.commitText(committedEdit.insertText, 1)
                     }
+                    if (committedEdit.insertAfterText.isNotEmpty()) {
+                        ic.commitText(committedEdit.insertAfterText, 0)
+                    }
                 }
                 if (commitText != null) {
                     ic.commitText(commitText, 1)
@@ -1262,12 +1265,14 @@ class VoidInputImeService :
             val curGhost = uiState.ghostKey
             val curDisplayed = curComposing + curGhost
             val textBefore = ic.getTextBeforeCursor(220 + curDisplayed.length, 0)?.toString().orEmpty()
+            val textAfter = ic.getTextAfterCursor(220, 0)?.toString().orEmpty()
 
             if (curDisplayed.isEmpty()) {
                 val patched = engine.applyOpenJevResponseForCommitted(
                     historyId = pending.historyId,
                     rawResponseJson = rawResp,
                     currentTextBeforeCursor = textBefore,
+                    currentTextAfterCursor = textAfter,
                 )
                 if (patched?.committedEdit != null) {
                     applySnapshotToInputConnection(patched, allowRescore = false)
@@ -1278,8 +1283,10 @@ class VoidInputImeService :
                     historyId = pending.historyId,
                     rawResponseJson = rawResp,
                     currentTextBeforeCursor = committedBefore,
+                    currentTextAfterCursor = "",
                 )
                 val edit = patched?.committedEdit ?: return@launch
+                if (edit.deleteAfter > 0 || edit.insertAfterText.isNotEmpty()) return@launch
                 // Atomically patch the just-committed clause right behind the active composing text!
                 isApplyingEngineEdit = true
                 lastInternalEditAtMs = SystemClock.uptimeMillis()

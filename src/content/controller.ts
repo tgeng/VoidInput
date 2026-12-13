@@ -8724,7 +8724,8 @@ export class VoidInputController {
    */
   private scheduleBoundedFollowUpPass2(
     clause: ActiveClause,
-    changedSegIds: Set<string>
+    changedSegIds: Set<string>,
+    forceFromUserEdit = false
   ): boolean {
     if (!this.mounted || !this.isClauseTracked(clause)) return false;
     const openjevLikelyActive =
@@ -8744,6 +8745,7 @@ export class VoidInputController {
       if (seg.userLocked || seg.lang === 'punct' || seg.lang === 'raw') return false;
       const conf = seg.aiConfidence ?? 0;
       if (
+        !forceFromUserEdit &&
         seg.aiPass2Verified === true &&
         !seg.uncertain &&
         (conf >= 0.95 || (conf >= 0.90 && seg.aiHadRightContext === true))
@@ -8766,7 +8768,10 @@ export class VoidInputController {
       }
       if (!eligible) return false;
 
-      if (isSettledAiSegment(seg, idx, clause.segments.length, clause.segments)) {
+      if (
+        !forceFromUserEdit &&
+        isSettledAiSegment(seg, idx, clause.segments.length, clause.segments)
+      ) {
         const minDist =
           changedIndices.length > 0
             ? Math.min(...changedIndices.map((ci) => Math.abs(idx - ci)))
@@ -8782,6 +8787,9 @@ export class VoidInputController {
     for (let i = 0; i < clause.segments.length; i++) {
       const seg = clause.segments[i];
       if (!targetIds.has(seg.id)) continue;
+      if (forceFromUserEdit) {
+        seg.aiResolved = false;
+      }
       seg.aiPass2Verified = false;
       seg.aiConfidence = undefined;
       seg.aiRightContextLen = undefined;
@@ -9317,7 +9325,7 @@ export class VoidInputController {
       this.updateHighlightsForElement(session.clause.element);
       if (session.clause.segments.length > 1 && chosenSeg?.lang !== 'punct') {
         const changedIds = new Set<string>(chosenSeg ? [chosenSeg.id] : []);
-        this.scheduleBoundedFollowUpPass2(session.clause, changedIds);
+        this.scheduleBoundedFollowUpPass2(session.clause, changedIds, true);
       }
     } else {
       this.logDebug('previewConfirm', 'dirty=false');
