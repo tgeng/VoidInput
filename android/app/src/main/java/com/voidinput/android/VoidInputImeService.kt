@@ -1216,7 +1216,7 @@ class VoidInputImeService :
             val leftCtx = getLeftContext()
             val appLabel = currentPackageName ?: "Android"
             val modelLabel = activeOpenJevModelName()
-            val pending = engine.buildOpenJevRequest(leftCtx, appLabel, modelLabel)
+            var pending = engine.buildOpenJevRequest(leftCtx, appLabel, modelLabel)
             if (pending == null) {
                 val fallback = engine.rescoreOffline(leftCtx, appLabel, targetRevision)
                 if (fallback != null) {
@@ -1226,24 +1226,33 @@ class VoidInputImeService :
             }
             if (pending.revision != targetRevision) return@launch
 
-            val rawResp: String? = runOpenJevScore(pending.bodyJson, isCommitted = false)
+            var pass = 0
+            while (pending != null && pass < 4 && isActive && !uiState.reselectActive) {
+                if (pending.revision != targetRevision) return@launch
+                val rawResp: String? = runOpenJevScore(pending.bodyJson, isCommitted = false)
+                if (!isActive || uiState.reselectActive) return@launch
 
-            if (!isActive) return@launch
-            val patched = if (rawResp != null) {
-                engine.applyOpenJevResponse(pending.revision, rawResp)
-            } else {
-                engine.rescoreOffline(leftCtx, appLabel, pending.revision)
-            }
-            if (patched != null) {
+                val patched = if (rawResp != null) {
+                    engine.applyOpenJevResponse(pending.revision, rawResp)
+                } else if (pass == 0) {
+                    engine.rescoreOffline(leftCtx, appLabel, pending.revision)
+                } else {
+                    null
+                }
+                if (patched == null) break
                 applySnapshotToInputConnection(patched, allowRescore = false)
+                if (!patched.hasMorePasses) break
+                pass++
+                pending = engine.buildNextOpenJevRequest(targetRevision, leftCtx, appLabel, modelLabel)
             }
         }
     }
 
     /**
-     * Post-commit OpenJev rescoring: runs immediately (0ms delay) after punctuation or Space commits
-     * a Chinese clause, is protected from keystroke cancellation, and atomically patches behind any
-     * newly started composing text so rapid continuous typists STILL get full local Qwen3-0.6B healing!
+     * Post-commit & post-selection OpenJev fixpoint rescoring:
+     * Runs immediately (0ms delay), iterates up to 4 passes (Pass 1 Span+Slot -> neighbor convergence
+     * -> Pillar 3 coupled 2-slot joint scoring) until fixpoint, is protected from keystroke cancellation,
+     * and atomically patches either at the cursor (preserving caret mid-clause) or behind active composing!
      */
     private fun scheduleCommittedOpenJevRescore(historyId: Int) {
         committedRescoreJob?.cancel()
@@ -1254,58 +1263,69 @@ class VoidInputImeService :
             if (!isActive || !engine.isInitialized) return@launch
             val appLabel = currentPackageName ?: "Android"
             val modelLabel = activeOpenJevModelName()
-            val pending = engine.buildOpenJevRequestForCommitted(historyId, appLabel, modelLabel)
-                ?: return@launch
+            var pending = engine.buildOpenJevRequestForCommitted(historyId, appLabel, modelLabel)
+            var pass = 0
 
-            val rawResp = runOpenJevScore(pending.bodyJson, isCommitted = true)
-            if (!isActive || uiState.reselectActive) return@launch
+            while (pending != null && pass < 4 && isActive && !uiState.reselectActive) {
+                val rawResp = runOpenJevScore(pending.bodyJson, isCommitted = true)
+                if (!isActive || uiState.reselectActive) return@launch
 
-            val ic = currentInputConnection ?: return@launch
-            val curComposing = uiState.composingText
-            val curGhost = uiState.ghostKey
-            val curDisplayed = curComposing + curGhost
-            val textBefore = ic.getTextBeforeCursor(220 + curDisplayed.length, 0)?.toString().orEmpty()
-            val textAfter = ic.getTextAfterCursor(220, 0)?.toString().orEmpty()
+                val ic = currentInputConnection ?: return@launch
+                val curComposing = uiState.composingText
+                val curGhost = uiState.ghostKey
+                val curDisplayed = curComposing + curGhost
+                val textBefore = ic.getTextBeforeCursor(220 + curDisplayed.length, 0)?.toString().orEmpty()
+                val textAfter = ic.getTextAfterCursor(220, 0)?.toString().orEmpty()
 
-            if (curDisplayed.isEmpty()) {
-                val patched = engine.applyOpenJevResponseForCommitted(
-                    historyId = pending.historyId,
-                    rawResponseJson = rawResp,
-                    currentTextBeforeCursor = textBefore,
-                    currentTextAfterCursor = textAfter,
-                )
-                if (patched?.committedEdit != null) {
-                    applySnapshotToInputConnection(patched, allowRescore = false)
-                }
-            } else if (textBefore.endsWith(curDisplayed)) {
-                val committedBefore = textBefore.dropLast(curDisplayed.length)
-                val patched = engine.applyOpenJevResponseForCommitted(
-                    historyId = pending.historyId,
-                    rawResponseJson = rawResp,
-                    currentTextBeforeCursor = committedBefore,
-                    currentTextAfterCursor = "",
-                )
-                val edit = patched?.committedEdit ?: return@launch
-                if (edit.deleteAfter > 0 || edit.insertAfterText.isNotEmpty()) return@launch
-                // Atomically patch the just-committed clause right behind the active composing text!
-                isApplyingEngineEdit = true
-                lastInternalEditAtMs = SystemClock.uptimeMillis()
-                ic.beginBatchEdit()
-                try {
-                    ic.finishComposingText()
-                    ic.deleteSurroundingText(edit.deleteBefore + curDisplayed.length, edit.deleteAfter)
-                    if (edit.insertText.isNotEmpty()) {
-                        ic.commitText(edit.insertText, 1)
-                    }
-                    ic.setComposingText(
-                        buildComposingSpannable(curComposing, curGhost, lastAppliedUncertainRanges),
-                        1,
+                val patched: EngineSnapshot? = if (curDisplayed.isEmpty()) {
+                    val snap = engine.applyOpenJevResponseForCommitted(
+                        historyId = pending.historyId,
+                        rawResponseJson = rawResp,
+                        currentTextBeforeCursor = textBefore,
+                        currentTextAfterCursor = textAfter,
                     )
-                } finally {
-                    ic.endBatchEdit()
-                    lastInternalEditAtMs = SystemClock.uptimeMillis()
-                    isApplyingEngineEdit = false
+                    if (snap?.committedEdit != null) {
+                        applySnapshotToInputConnection(snap, allowRescore = false)
+                    }
+                    snap
+                } else if (textBefore.endsWith(curDisplayed)) {
+                    val committedBefore = textBefore.dropLast(curDisplayed.length)
+                    val snap = engine.applyOpenJevResponseForCommitted(
+                        historyId = pending.historyId,
+                        rawResponseJson = rawResp,
+                        currentTextBeforeCursor = committedBefore,
+                        currentTextAfterCursor = "",
+                    )
+                    val edit = snap?.committedEdit
+                    if (edit != null && edit.deleteAfter == 0 && edit.insertAfterText.isEmpty()) {
+                        // Atomically patch the just-committed clause right behind the active composing text!
+                        isApplyingEngineEdit = true
+                        lastInternalEditAtMs = SystemClock.uptimeMillis()
+                        ic.beginBatchEdit()
+                        try {
+                            ic.finishComposingText()
+                            ic.deleteSurroundingText(edit.deleteBefore + curDisplayed.length, edit.deleteAfter)
+                            if (edit.insertText.isNotEmpty()) {
+                                ic.commitText(edit.insertText, 1)
+                            }
+                            ic.setComposingText(
+                                buildComposingSpannable(curComposing, curGhost, lastAppliedUncertainRanges),
+                                1,
+                            )
+                        } finally {
+                            ic.endBatchEdit()
+                            lastInternalEditAtMs = SystemClock.uptimeMillis()
+                            isApplyingEngineEdit = false
+                        }
+                    }
+                    snap
+                } else {
+                    null
                 }
+
+                if (patched == null || !patched.hasMorePasses) break
+                pass++
+                pending = engine.buildNextOpenJevRequestForCommitted(pending.historyId, appLabel, modelLabel)
             }
         }
     }
@@ -1639,9 +1659,32 @@ class VoidInputImeService :
                 }
                 lastInternalEditAtMs = SystemClock.uptimeMillis()
                 if (dx != 0) {
-                    val keyX = if (dx < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
-                    repeat(kotlin.math.abs(dx).coerceAtMost(8)) {
-                        sendDownUpKeyEvents(keyX)
+                    val ic = currentInputConnection
+                    val clampedRequested = dx.coerceIn(-8, 8)
+                    val safeDx = if (ic != null) {
+                        val beforeText = if (clampedRequested < 0) {
+                            ic.getTextBeforeCursor(24, 0) ?: ""
+                        } else {
+                            ""
+                        }
+                        val afterText = if (clampedRequested > 0) {
+                            ic.getTextAfterCursor(24, 0) ?: ""
+                        } else {
+                            ""
+                        }
+                        CursorMoveGuard.clampHorizontalSteps(
+                            dx = clampedRequested,
+                            charsBefore = CursorMoveGuard.countLogicalChars(beforeText),
+                            charsAfter = CursorMoveGuard.countLogicalChars(afterText),
+                        )
+                    } else {
+                        clampedRequested
+                    }
+                    if (safeDx != 0) {
+                        val keyX = if (safeDx < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+                        repeat(kotlin.math.abs(safeDx)) {
+                            sendDownUpKeyEvents(keyX)
+                        }
                     }
                 }
                 if (dy != 0) {
@@ -1922,3 +1965,38 @@ internal fun stripTrailingComposingFromLeftContext(
     }
     return if (stripped.length > maxChars) stripped.takeLast(maxChars) else stripped
 }
+
+internal object CursorMoveGuard {
+    /**
+     * Count logical Unicode code points (treating surrogate pairs such as emojis as 1 cursor step)
+     * so clamping DPAD_LEFT/DPAD_RIGHT never overshoots offset 0 or text end!
+     */
+    fun countLogicalChars(s: CharSequence): Int {
+        if (s.isEmpty()) return 0
+        return Character.codePointCount(s, 0, s.length)
+    }
+
+    /**
+     * Clamp horizontal DPAD steps strictly to available characters before/after the cursor.
+     * Prevents sending KEYCODE_DPAD_LEFT at offset 0 (which triggers Android ViewRootImpl focus
+     * traversal in WeChat to jump out of the EditText onto the Voice button, making the cursor
+     * disappear!) or KEYCODE_DPAD_RIGHT past the end of the text.
+     */
+    fun clampHorizontalSteps(dx: Int, charsBefore: Int, charsAfter: Int): Int {
+        if (dx < 0) {
+            val avail = charsBefore.coerceAtLeast(0)
+            if (avail == 0) return 0
+            // When very close to start (<= 2 chars), cap to 1 step per tick to avoid async overshoot
+            val maxLeft = if (avail <= 2) 1 else avail
+            return -kotlin.math.min(-dx, maxLeft)
+        }
+        if (dx > 0) {
+            val avail = charsAfter.coerceAtLeast(0)
+            if (avail == 0) return 0
+            val maxRight = if (avail <= 2) 1 else avail
+            return kotlin.math.min(dx, maxRight)
+        }
+        return 0
+    }
+}
+

@@ -813,5 +813,30 @@ class SpatialAndHoneycombTest {
             )
         )
     }
+
+    @Test
+    fun cursorMoveGuardClampsHorizontalStepsAtStartAndEndIncludingEmojis() {
+        // At offset 0 (charsBefore == 0): MUST return 0 so WeChat never jumps focus out to Voice button!
+        assertEquals(0, CursorMoveGuard.clampHorizontalSteps(dx = -1, charsBefore = 0, charsAfter = 10))
+        assertEquals(0, CursorMoveGuard.clampHorizontalSteps(dx = -8, charsBefore = 0, charsAfter = 10))
+
+        // At end of text (charsAfter == 0): MUST return 0!
+        assertEquals(0, CursorMoveGuard.clampHorizontalSteps(dx = 1, charsBefore = 10, charsAfter = 0))
+        assertEquals(0, CursorMoveGuard.clampHorizontalSteps(dx = 6, charsBefore = 10, charsAfter = 0))
+
+        // Near boundary (<= 2 chars): cap to 1 step per tick to prevent async overshoot
+        assertEquals(-1, CursorMoveGuard.clampHorizontalSteps(dx = -5, charsBefore = 2, charsAfter = 10))
+        assertEquals(1, CursorMoveGuard.clampHorizontalSteps(dx = 5, charsBefore = 10, charsAfter = 2))
+
+        // Surrogate-pair emoji counts as 1 logical character (not 2 UTF-16 code units!)
+        assertEquals(1, CursorMoveGuard.countLogicalChars("😀"))
+        assertEquals(2, CursorMoveGuard.countLogicalChars("你😀"))
+        assertEquals(-1, CursorMoveGuard.clampHorizontalSteps(dx = -3, charsBefore = CursorMoveGuard.countLogicalChars("😀"), charsAfter = 5))
+
+        // Mid-text: allows full requested step up to available chars
+        assertEquals(-4, CursorMoveGuard.clampHorizontalSteps(dx = -4, charsBefore = 10, charsAfter = 10))
+        assertEquals(3, CursorMoveGuard.clampHorizontalSteps(dx = 3, charsBefore = 10, charsAfter = 10))
+    }
 }
+
 

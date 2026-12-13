@@ -1,10 +1,14 @@
 import { rescoreHeuristically } from '../ai/heuristic-rescorer';
 import {
+  buildOpenJevJointPairRequest,
   buildOpenJevRequestForSlots,
   buildOpenJevSpanRequest,
   getOpenJevTargetSlots,
-  parseOpenJevResponseWithConfirmations,
+  parseOpenJevJointPairResponse,
+  parseOpenJevResponseDetailed,
   parseOpenJevSpanResponse,
+  type OpenJevJointPairMeta,
+  type OpenJevSlotTelemetry,
 } from '../ai/openjev';
 import {
   JointDecoder,
@@ -119,10 +123,26 @@ export interface AndroidEngineSnapshot {
   needsRescore: boolean;
   /** Non-null when a just-committed clause (on punct/Space) should run a post-commit OpenJev pass */
   committedRescoreId?: number;
+  /** True when the iterative OpenJev fixpoint loop has another neighbor/joint pass queued */
+  hasMorePasses?: boolean;
   /** Serialized UserLexicon JSON when dirty after manual candidate selection */
   userLexiconDirty?: boolean;
   /** Resolved intended key sequence for online personal touch-offset EMA calibration */
   resolvedLastRaw?: string;
+}
+
+interface OpenJevFixpointSession {
+  req: RescoreRequest;
+  model: string;
+  iteration: number;
+  phase: 'main' | 'neighbor' | 'joint';
+  telemetry: Map<string, OpenJevSlotTelemetry>;
+  seenStates: Set<string>;
+  oscillatingIds: Set<string>;
+  jointMetas?: OpenJevJointPairMeta[];
+  hasMorePasses: boolean;
+  lastChangedIds: Set<string>;
+  jointAttempted: boolean;
 }
 
 interface ActiveAndroidClause {
@@ -155,6 +175,7 @@ interface CommittedClauseRecord {
   tokens: ClauseToken[];
   tokenTouchStreams: (TouchKeyDistribution[] | null)[];
   lastOpenJevReq?: RescoreRequest | null;
+  fixpointSession?: OpenJevFixpointSession | null;
 }
 
 interface CommittedReselectTarget {
@@ -257,6 +278,7 @@ export class AndroidVoidInputEngine {
   private committedHistory: CommittedClauseRecord[] = [];
   private userLexiconDirty = false;
   private lastRescoreReq: RescoreRequest | null = null;
+  private liveFixpointSession: OpenJevFixpointSession | null = null;
   private lastLeftContext = '';
   private requestCounter = 0;
   private pendingEnglishAfterSpace = false;
@@ -485,7 +507,8 @@ export class AndroidVoidInputEngine {
     handled: boolean,
     commitText?: string,
     committedEdit?: AndroidCommittedEdit,
-    committedRescoreId?: number
+    committedRescoreId?: number,
+    hasMorePasses?: boolean
   ): AndroidEngineSnapshot {
     const c = this.clause;
     const uncertainRanges: [number, number][] = [];
@@ -573,6 +596,7 @@ export class AndroidVoidInputEngine {
       revision: c?.revision ?? 0,
       needsRescore,
       committedRescoreId,
+      ...(hasMorePasses ? { hasMorePasses: true } : {}),
       userLexiconDirty: this.userLexiconDirty || undefined,
       resolvedLastRaw: c?.resolvedLastRaw,
     };
@@ -2648,6 +2672,315 @@ export class AndroidVoidInputEngine {
     return changed ? this.buildSnapshot(true) : null;
   }
 
+  private static readonly MAX_FIXPOINT_FOLLOWUP_ITERS = 3;
+
+  private createFixpointSession(
+    req: RescoreRequest,
+    model: string,
+    initialText: string
+  ): OpenJevFixpointSession {
+    return {
+      req,
+      model,
+      iteration: 0,
+      phase: 'main',
+      telemetry: new Map<string, OpenJevSlotTelemetry>(),
+      seenStates: new Set<string>(initialText ? [initialText] : []),
+      oscillatingIds: new Set<string>(),
+      hasMorePasses: false,
+      lastChangedIds: new Set<string>(),
+      jointAttempted: false,
+    };
+  }
+
+  /**
+   * Shared fixpoint response processor for both live composing and committed clauses:
+   * - Parses slot + span (or coupled 2-slot joint) OpenJev answers & collects per-slot telemetry.
+   * - Detects & blocks 2-cycle oscillations (A -> B -> A), handing oscillating pairs to Pillar 3 joint scoring.
+   * - Decides whether another fixpoint iteration (neighbor convergence or coupled 2-slot joint) should run.
+   */
+  private processFixpointPassOnSegments(
+    currentSegments: DecodedSegment[],
+    currentRenderedText: string,
+    session: OpenJevFixpointSession,
+    rawOpenJevJson: unknown,
+    leftContext: string,
+    pageSummary: string
+  ): {
+    nextSegments: DecodedSegment[];
+    nextRendered: ReturnType<typeof renderSegmentsWithSpans>;
+    changed: boolean;
+    hasMorePasses: boolean;
+    schemaValid: boolean;
+  } {
+    const nextSegs = cloneSegments(currentSegments);
+    const changedIds = new Set<string>();
+    let schemaValid = false;
+
+    if (session.phase === 'joint') {
+      const jointParsed =
+        rawOpenJevJson == null || !session.jointMetas?.length
+          ? null
+          : parseOpenJevJointPairResponse(
+              rawOpenJevJson,
+              session.req,
+              session.jointMetas,
+              this.settings.openjevMinConfidence
+            );
+      if (jointParsed) {
+        schemaValid = true;
+        for (const p of jointParsed.patches) {
+          const seg = nextSegs.find((s) => s.id === p.segmentId);
+          if (seg && !seg.userLocked && seg.text !== p.newText && seg.alternatives.includes(p.newText)) {
+            changedIds.add(seg.id);
+          }
+        }
+        this.applySegmentPatchesToList(nextSegs, jointParsed.patches, jointParsed.confirmations);
+      }
+    } else {
+      const detailed =
+        rawOpenJevJson == null
+          ? null
+          : parseOpenJevResponseDetailed(
+              rawOpenJevJson,
+              session.req,
+              this.settings.openjevMinConfidence
+            );
+      const spanPatches =
+        rawOpenJevJson == null
+          ? null
+          : parseOpenJevSpanResponse(
+              rawOpenJevJson,
+              session.req,
+              this.settings.openjevMinConfidence
+            );
+      if (detailed || spanPatches) {
+        schemaValid = true;
+      }
+      if (detailed) {
+        for (const [segId, tel] of detailed.telemetry.entries()) {
+          session.telemetry.set(segId, tel);
+        }
+        for (const p of detailed.patches) {
+          const seg = nextSegs.find((s) => s.id === p.segmentId);
+          if (seg && !seg.userLocked && seg.text !== p.newText && seg.alternatives.includes(p.newText)) {
+            changedIds.add(seg.id);
+          }
+        }
+        this.applySegmentPatchesToList(nextSegs, detailed.patches, detailed.confirmations);
+      }
+      if (spanPatches && spanPatches.length > 0) {
+        const spanRes = this.applySpanPatchesToSegments(nextSegs, spanPatches);
+        if (spanRes.changed) {
+          nextSegs.splice(0, nextSegs.length, ...spanRes.segments);
+          // Mark replaced/merged segments so the follow-up neighbor pass re-evaluates their surroundings!
+          for (const sp of spanPatches) {
+            const merged = nextSegs[sp.startSegIndex];
+            if (merged) changedIds.add(merged.id);
+          }
+        }
+      }
+    }
+
+    const nextRendered = renderSegmentsWithSpans(nextSegs, this.settings.autoSpaceCjkLatin);
+    const nextText = nextRendered.text;
+
+    // 2-cycle oscillation guard (A -> B -> A): block reverting to an already-visited sentence state
+    // and escalate the oscillating slot(s) to Pillar 3 coupled 2-slot joint scoring!
+    if (nextText !== currentRenderedText && session.seenStates.has(nextText)) {
+      for (const id of changedIds) {
+        session.oscillatingIds.add(id);
+      }
+      session.lastChangedIds.clear();
+      const canTryJoint =
+        !session.jointAttempted &&
+        session.iteration < AndroidVoidInputEngine.MAX_FIXPOINT_FOLLOWUP_ITERS &&
+        this.canBuildJointPairForSegments(currentSegments, leftContext, pageSummary, session);
+      session.hasMorePasses = canTryJoint;
+      return {
+        nextSegments: currentSegments,
+        nextRendered: renderSegmentsWithSpans(currentSegments, this.settings.autoSpaceCjkLatin),
+        changed: false,
+        hasMorePasses: canTryJoint,
+        schemaValid,
+      };
+    }
+
+    const actuallyChanged = nextText !== currentRenderedText;
+    if (actuallyChanged) {
+      session.seenStates.add(nextText);
+      session.lastChangedIds = changedIds.size > 0 ? changedIds : new Set(nextSegs.filter((s) => !s.userLocked).map((s) => s.id));
+    } else {
+      session.lastChangedIds.clear();
+    }
+
+    // Decide if another fixpoint pass should run:
+    // 1. If any segment flipped and we have remaining iterations -> re-evaluate unlocked neighbors with new context!
+    // 2. Otherwise if Pillar 3 coupled 2-slot joint scoring hasn't run yet and coupled ambiguous pairs exist -> run joint pass!
+    let hasMorePasses = false;
+    if (schemaValid && session.iteration < AndroidVoidInputEngine.MAX_FIXPOINT_FOLLOWUP_ITERS) {
+      if (actuallyChanged && nextSegs.length > 1) {
+        const hasUnlockedNeighbor = nextSegs.some(
+          (s) => !s.userLocked && s.lang !== 'punct' && s.lang !== 'raw' && !session.lastChangedIds.has(s.id)
+        );
+        if (hasUnlockedNeighbor) {
+          hasMorePasses = true;
+        }
+      }
+      if (
+        !hasMorePasses &&
+        !session.jointAttempted &&
+        this.canBuildJointPairForSegments(nextSegs, leftContext, pageSummary, session)
+      ) {
+        hasMorePasses = true;
+      }
+    }
+    session.hasMorePasses = hasMorePasses;
+
+    return {
+      nextSegments: actuallyChanged ? nextSegs : currentSegments,
+      nextRendered: actuallyChanged
+        ? nextRendered
+        : renderSegmentsWithSpans(currentSegments, this.settings.autoSpaceCjkLatin),
+      changed: actuallyChanged,
+      hasMorePasses,
+      schemaValid,
+    };
+  }
+
+  private canBuildJointPairForSegments(
+    segments: DecodedSegment[],
+    leftContext: string,
+    pageSummary: string,
+    session: OpenJevFixpointSession
+  ): boolean {
+    if (segments.length < 2) return false;
+    const req = this.buildRescoreRequestFromSegments(
+      segments,
+      leftContext,
+      pageSummary,
+      session.model,
+      true
+    );
+    if (!req) return false;
+    return (
+      buildOpenJevJointPairRequest(
+        req,
+        session.model,
+        session.telemetry,
+        session.oscillatingIds
+      ) != null
+    );
+  }
+
+  /**
+   * Build the next OpenJev `/v1/systemone` payload in an active fixpoint session:
+   * - Path A: Neighbor convergence pass (distance <= 2 around recently flipped slots + any new spans)
+   * - Path B: Pillar 3 coupled adjacent 2-slot joint scoring for local-optimum / oscillating pairs
+   */
+  private buildNextFixpointBody(
+    segments: DecodedSegment[],
+    leftContext: string,
+    pageSummary: string,
+    model: string,
+    session: OpenJevFixpointSession
+  ): Record<string, unknown> | null {
+    if (
+      !session.hasMorePasses ||
+      session.iteration >= AndroidVoidInputEngine.MAX_FIXPOINT_FOLLOWUP_ITERS ||
+      segments.length === 0
+    ) {
+      session.hasMorePasses = false;
+      return null;
+    }
+
+    const req = this.buildRescoreRequestFromSegments(
+      segments,
+      leftContext,
+      pageSummary,
+      model,
+      true
+    );
+    if (!req) {
+      session.hasMorePasses = false;
+      return null;
+    }
+
+    // Path A: Focused neighbor convergence after previous pass changed >= 1 segment
+    if (session.lastChangedIds.size > 0) {
+      const changedIndices: number[] = [];
+      for (let i = 0; i < req.segments.length; i++) {
+        if (session.lastChangedIds.has(req.segments[i].id)) {
+          changedIndices.push(i);
+        }
+      }
+      const allSlots = getOpenJevTargetSlots(req, true, { ignoreSettled: true });
+      const neighborSlots =
+        changedIndices.length > 0
+          ? allSlots.filter(({ seg, index }) => {
+              if (session.lastChangedIds.has(seg.id)) return false;
+              const minDist = Math.min(...changedIndices.map((ci) => Math.abs(index - ci)));
+              return minDist <= 2;
+            })
+          : allSlots;
+
+      const slotBody =
+        neighborSlots.length > 0 ? buildOpenJevRequestForSlots(req, model, neighborSlots) : null;
+      const spanBody =
+        (req.spanCandidates?.length ?? 0) > 0 ? buildOpenJevSpanRequest(req, model) : null;
+
+      if (slotBody || spanBody) {
+        const base = (slotBody ?? spanBody)!;
+        const mergedQuestions: Record<string, unknown> = {};
+        if (spanBody) {
+          for (const [k, v] of Object.entries(spanBody.questions)) {
+            mergedQuestions[k] = v;
+          }
+        }
+        if (slotBody) {
+          for (const [k, v] of Object.entries(slotBody.questions)) {
+            mergedQuestions[k] = v;
+          }
+        }
+        session.req = req;
+        session.model = model;
+        session.phase = 'neighbor';
+        session.jointMetas = undefined;
+        session.iteration += 1;
+        session.hasMorePasses = false;
+        session.lastChangedIds.clear();
+        return {
+          ...base,
+          questions: mergedQuestions,
+        };
+      }
+      session.lastChangedIds.clear();
+    }
+
+    // Path B: Pillar 3 coupled adjacent 2-slot joint scoring
+    if (!session.jointAttempted) {
+      session.jointAttempted = true;
+      const jointBuilt = buildOpenJevJointPairRequest(
+        req,
+        model,
+        session.telemetry,
+        session.oscillatingIds
+      );
+      if (jointBuilt) {
+        session.req = req;
+        session.model = model;
+        session.phase = 'joint';
+        session.jointMetas = jointBuilt.pairMetas;
+        session.iteration += 1;
+        session.hasMorePasses = false;
+        return jointBuilt.payload as unknown as Record<string, unknown>;
+      }
+    }
+
+    session.hasMorePasses = false;
+    return null;
+  }
+
   buildOpenJevScoreRequest(
     leftContext: string,
     pageSummary = this.settings.pageSummary || 'Android',
@@ -2663,6 +2996,25 @@ export class AndroidVoidInputEngine {
     const body = this.buildMergedOpenJevBody(req, model);
     if (!body) return null;
     this.lastRescoreReq = req;
+    const baseText = c.trailingSpace ? c.renderedText.trimEnd() : c.renderedText;
+    this.liveFixpointSession = this.createFixpointSession(req, model, baseText);
+    return { revision: c.revision, body };
+  }
+
+  buildNextOpenJevScoreRequest(
+    expectedRevision: number,
+    leftContext: string,
+    pageSummary = this.settings.pageSummary || 'Android',
+    model = this.settings.openjevModel || 'qwen3-0.6b-q4'
+  ): { revision: number; body: Record<string, unknown> } | null {
+    const c = this.clause;
+    const session = this.liveFixpointSession;
+    if (!c || !session || c.revision !== expectedRevision) return null;
+    this.lastLeftContext = leftContext;
+
+    const body = this.buildNextFixpointBody(c.segments, leftContext, pageSummary, model, session);
+    if (!body) return null;
+    this.lastRescoreReq = session.req;
     return { revision: c.revision, body };
   }
 
@@ -2675,54 +3027,51 @@ export class AndroidVoidInputEngine {
       return null;
     }
 
-    const slotParsed =
-      rawOpenJevJson == null
-        ? null
-        : parseOpenJevResponseWithConfirmations(
-            rawOpenJevJson,
-            this.lastRescoreReq,
-            this.settings.openjevMinConfidence
-          );
-    const spanPatches =
-      rawOpenJevJson == null
-        ? null
-        : parseOpenJevSpanResponse(
-            rawOpenJevJson,
-            this.lastRescoreReq,
-            this.settings.openjevMinConfidence
-          );
-
-    if (!slotParsed && !spanPatches) {
-      // OpenJev failed/timed out or returned invalid schema -> instant 0-MB heuristic fallback!
-      this.applyHeuristicOffline(
-        this.lastRescoreReq.leftContext,
-        this.lastRescoreReq.pageSummary
+    const baseText = c.trailingSpace ? c.renderedText.trimEnd() : c.renderedText;
+    const session =
+      this.liveFixpointSession ??
+      this.createFixpointSession(
+        this.lastRescoreReq,
+        this.settings.openjevModel || 'qwen3-0.6b-q4',
+        baseText
       );
-      return this.buildSnapshot(true);
+    this.liveFixpointSession = session;
+
+    const result = this.processFixpointPassOnSegments(
+      c.segments,
+      baseText,
+      session,
+      rawOpenJevJson,
+      session.req.leftContext,
+      session.req.pageSummary
+    );
+
+    if (!result.schemaValid) {
+      // OpenJev failed/timed out or returned invalid schema on Pass 1 -> instant 0-MB heuristic fallback!
+      session.hasMorePasses = false;
+      if (session.iteration === 0) {
+        this.applyHeuristicOffline(
+          this.lastRescoreReq.leftContext,
+          this.lastRescoreReq.pageSummary
+        );
+      }
+      return this.buildSnapshot(true, undefined, undefined, undefined, false);
     }
 
-    // Apply slot patches first (matching original segment IDs), then multi-segment span patches
-    if (slotParsed) {
-      this.applySegmentPatches(slotParsed.patches, slotParsed.confirmations);
+    if (result.changed) {
+      c.segments = result.nextSegments;
+      c.spans = result.nextRendered.spans;
+      c.renderedText = c.trailingSpace
+        ? `${result.nextRendered.text} `
+        : result.nextRendered.text;
     }
-    if (spanPatches && spanPatches.length > 0) {
-      const spanApplied = this.applySpanPatchesToSegments(c.segments, spanPatches);
-      if (spanApplied.changed) {
-        c.segments = spanApplied.segments;
-        const rendered = renderSegmentsWithSpans(
-          c.segments,
-          this.settings.autoSpaceCjkLatin
-        );
-        c.spans = rendered.spans;
-        c.renderedText = c.trailingSpace ? `${rendered.text} ` : rendered.text;
-      }
-    }
-    return this.buildSnapshot(true);
+
+    return this.buildSnapshot(true, undefined, undefined, undefined, result.hasMorePasses);
   }
 
   /**
    * Build an OpenJev `/v1/systemone` request for a recently committed clause (e.g. right after
-   * punctuation `,` / `。` or Space committed Chinese) so local Qwen3-0.6B heals completed sentences too!
+   * punctuation `,` / `。`, Space committed Chinese, or Honeycomb candidate selection).
    */
   buildOpenJevScoreRequestForCommitted(
     historyId: number,
@@ -2744,6 +3093,28 @@ export class AndroidVoidInputEngine {
     const body = this.buildMergedOpenJevBody(req, model);
     if (!body) return null;
     rec.lastOpenJevReq = req;
+    rec.fixpointSession = this.createFixpointSession(req, model, rec.renderedText);
+    return { historyId: rec.id, body };
+  }
+
+  buildNextOpenJevScoreRequestForCommitted(
+    historyId: number,
+    pageSummary = this.settings.pageSummary || 'Android',
+    model = this.settings.openjevModel || 'qwen3-0.6b-q4'
+  ): { historyId: number; body: Record<string, unknown> } | null {
+    const rec = this.committedHistory.find((r) => r.id === historyId);
+    const session = rec?.fixpointSession;
+    if (!rec || !session || rec.segments.length === 0) return null;
+
+    const body = this.buildNextFixpointBody(
+      rec.segments,
+      rec.leftContext,
+      pageSummary,
+      model,
+      session
+    );
+    if (!body) return null;
+    rec.lastOpenJevReq = session.req;
     return { historyId: rec.id, body };
   }
 
@@ -2844,74 +3215,114 @@ export class AndroidVoidInputEngine {
     }
 
     if (matchedSplitPos < 0) {
+      if (rec.fixpointSession) rec.fixpointSession.hasMorePasses = false;
       return null;
     }
 
-    const slotParsed =
-      rawOpenJevJson == null
-        ? null
-        : parseOpenJevResponseWithConfirmations(
-            rawOpenJevJson,
-            req,
-            this.settings.openjevMinConfidence
-          );
-    const spanPatches =
-      rawOpenJevJson == null
-        ? null
-        : parseOpenJevSpanResponse(
-            rawOpenJevJson,
-            req,
-            this.settings.openjevMinConfidence
-          );
+    const session =
+      rec.fixpointSession ??
+      this.createFixpointSession(
+        req,
+        this.settings.openjevModel || 'qwen3-0.6b-q4',
+        oldRendered
+      );
+    rec.fixpointSession = session;
 
-    const nextSegs = cloneSegments(rec.segments);
-    let anyChanged = false;
+    const result = this.processFixpointPassOnSegments(
+      rec.segments,
+      oldRendered,
+      session,
+      rawOpenJevJson,
+      rec.leftContext,
+      req.pageSummary
+    );
 
-    if (!slotParsed && !spanPatches) {
+    if (!result.schemaValid && session.iteration === 0) {
+      // Heuristic fallback when OpenJev failed/timed out on Pass 1
       const heurPatches = rescoreHeuristically(req);
       if (heurPatches.length > 0) {
-        anyChanged = this.applySegmentPatchesToList(nextSegs, heurPatches);
-      }
-    } else {
-      if (slotParsed && slotParsed.patches.length > 0) {
-        anyChanged = this.applySegmentPatchesToList(
-          nextSegs,
-          slotParsed.patches,
-          slotParsed.confirmations
-        );
-      }
-      if (spanPatches && spanPatches.length > 0) {
-        const spanRes = this.applySpanPatchesToSegments(nextSegs, spanPatches);
-        if (spanRes.changed) {
-          nextSegs.splice(0, nextSegs.length, ...spanRes.segments);
-          anyChanged = true;
+        const heurSegs = cloneSegments(rec.segments);
+        if (this.applySegmentPatchesToList(heurSegs, heurPatches)) {
+          const heurRendered = renderSegmentsWithSpans(heurSegs, this.settings.autoSpaceCjkLatin);
+          if (heurRendered.text !== oldRendered) {
+            const oldSegsSnapshot = rec.segments;
+            const oldSpansSnapshot = rec.spans;
+            rec.segments = heurSegs;
+            rec.spans = heurRendered.spans;
+            rec.renderedText = heurRendered.text;
+            const edit = this.buildCommittedDiffEdit(
+              oldRendered,
+              heurRendered.text,
+              rec.trailingSuffix,
+              matchedSplitPos,
+              includesSuffix,
+              oldSegsSnapshot,
+              oldSpansSnapshot,
+              heurSegs,
+              heurRendered.spans
+            );
+            return edit ? this.buildSnapshot(true, undefined, edit, undefined, false) : null;
+          }
         }
       }
+      return null;
     }
 
-    if (!anyChanged) return null;
-
-    const rendered = renderSegmentsWithSpans(nextSegs, this.settings.autoSpaceCjkLatin);
-    const nextRenderedText = rendered.text;
-    if (nextRenderedText === oldRendered) return null;
+    if (!result.changed) {
+      // No visual change on this pass — still signal `hasMorePasses = true` if Pillar 3 joint pass is queued!
+      return result.hasMorePasses
+        ? this.buildSnapshot(true, undefined, undefined, undefined, true)
+        : null;
+    }
 
     const oldSegsSnapshot = rec.segments;
     const oldSpansSnapshot = rec.spans;
-    rec.segments = nextSegs;
-    rec.spans = rendered.spans;
-    rec.renderedText = nextRenderedText;
+    rec.segments = result.nextSegments;
+    rec.spans = result.nextRendered.spans;
+    rec.renderedText = result.nextRendered.text;
 
+    const edit = this.buildCommittedDiffEdit(
+      oldRendered,
+      result.nextRendered.text,
+      rec.trailingSuffix,
+      matchedSplitPos,
+      includesSuffix,
+      oldSegsSnapshot,
+      oldSpansSnapshot,
+      result.nextSegments,
+      result.nextRendered.spans
+    );
+    if (!edit) {
+      return result.hasMorePasses
+        ? this.buildSnapshot(true, undefined, undefined, undefined, true)
+        : null;
+    }
+
+    return this.buildSnapshot(true, undefined, edit, undefined, result.hasMorePasses);
+  }
+
+  private buildCommittedDiffEdit(
+    oldRendered: string,
+    nextRenderedText: string,
+    trailingSuffix: string,
+    matchedSplitPos: number,
+    includesSuffix: boolean,
+    oldSegsSnapshot: DecodedSegment[],
+    oldSpansSnapshot: RenderedSpan[],
+    nextSegs: DecodedSegment[],
+    nextSpans: RenderedSpan[]
+  ): AndroidCommittedEdit | null {
     if (includesSuffix) {
-      const nextTail = `${nextRenderedText}${rec.trailingSuffix}`;
-      return this.buildSnapshot(true, undefined, {
+      const expectedTail = `${oldRendered}${trailingSuffix}`;
+      const nextTail = `${nextRenderedText}${trailingSuffix}`;
+      if (nextTail === expectedTail) return null;
+      return {
         deleteBefore: expectedTail.length,
         deleteAfter: 0,
         insertText: nextTail,
-      });
+      };
     }
 
-    // Surgical cursor-preserving mid-clause diff:
-    // Trim unchanged prefix before cursor AND unchanged suffix after cursor!
     const nextSplitPos = this.mapCaretOffsetAcrossSegments(
       matchedSplitPos,
       oldRendered,
@@ -2919,7 +3330,7 @@ export class AndroidVoidInputEngine {
       oldSpansSnapshot,
       nextRenderedText,
       nextSegs,
-      rendered.spans
+      nextSpans
     );
     const oldLeft = oldRendered.slice(0, matchedSplitPos);
     const oldRight = oldRendered.slice(matchedSplitPos);
@@ -2950,12 +3361,12 @@ export class AndroidVoidInputEngine {
       return null;
     }
 
-    return this.buildSnapshot(true, undefined, {
+    return {
       deleteBefore,
       deleteAfter,
       insertText,
       ...(insertAfterText ? { insertAfterText } : {}),
-    });
+    };
   }
 }
 
@@ -3039,6 +3450,16 @@ const rpc = {
   buildOpenJevScoreRequest(leftContext = '', pageSummary = 'Android', model?: string): string {
     return JSON.stringify(engine.buildOpenJevScoreRequest(leftContext, pageSummary, model));
   },
+  buildNextOpenJevScoreRequest(
+    expectedRevision: number,
+    leftContext = '',
+    pageSummary = 'Android',
+    model?: string
+  ): string {
+    return JSON.stringify(
+      engine.buildNextOpenJevScoreRequest(expectedRevision, leftContext, pageSummary, model)
+    );
+  },
   applyOpenJevScoreResponse(expectedRevision: number, rawResponseJson?: string | null): string {
     let parsedJson: unknown = null;
     if (rawResponseJson && rawResponseJson !== 'null') {
@@ -3056,6 +3477,15 @@ const rpc = {
   },
   buildOpenJevScoreRequestForCommitted(historyId: number, pageSummary = 'Android', model?: string): string {
     return JSON.stringify(engine.buildOpenJevScoreRequestForCommitted(historyId, pageSummary, model));
+  },
+  buildNextOpenJevScoreRequestForCommitted(
+    historyId: number,
+    pageSummary = 'Android',
+    model?: string
+  ): string {
+    return JSON.stringify(
+      engine.buildNextOpenJevScoreRequestForCommitted(historyId, pageSummary, model)
+    );
   },
   applyOpenJevResponseForCommitted(
     historyId: number,

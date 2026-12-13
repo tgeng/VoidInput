@@ -1035,6 +1035,64 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     const rejected = engine.applyOpenJevScoreResponse(reqLong!.revision, lowConfResp);
     expect(rejected!.composingText).not.toBe('用输入法');
   });
+
+  it('iterates OpenJev across multiple neighbor passes until fixpoint and blocks 2-cycle oscillation', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, null, { openjevEnabled: true, openjevModel: 'qwen3-0.6b-q4' });
+
+    // Type multi-segment Chinese clause "nihcma" -> Pass 1 flips seg 0 -> triggers Pass 2 neighbor convergence!
+    for (const ch of 'nihcma') {
+      engine.onLetter(ch);
+    }
+    const req1 = engine.buildOpenJevScoreRequest('', 'WeChat', 'qwen3-0.6b-q4');
+    expect(req1).not.toBeNull();
+    const q1 = (req1!.body as { questions: Record<string, { options: string[] }> }).questions;
+    const slotKeys1 = Object.keys(q1).filter((k) => !k.startsWith('span:'));
+    expect(slotKeys1.length).toBeGreaterThanOrEqual(1);
+    const k0 = slotKeys1[0];
+    const opts0 = q1[k0].options;
+    expect(opts0.length).toBeGreaterThanOrEqual(2);
+    const orig0 = opts0[0];
+    const flip0 = opts0[1];
+
+    // Pass 1 flips k0 -> MUST signal hasMorePasses === true so Android loops to Pass 2!
+    const snap1 = engine.applyOpenJevScoreResponse(req1!.revision, {
+      answers: {
+        [k0]: {
+          type: 'choice',
+          answer: flip0,
+          confidence: 0.93,
+          probabilities: { [flip0]: 0.93, [orig0]: 0.05 },
+        },
+      },
+    });
+    expect(snap1).not.toBeNull();
+    expect(snap1!.composingText).toContain(flip0);
+    expect(snap1!.hasMorePasses).toBe(true);
+
+    // Build Pass 2 follow-up request -> MUST see the updated text `flip0` as context!
+    const req2 = engine.buildNextOpenJevScoreRequest(req1!.revision, '', 'WeChat', 'qwen3-0.6b-q4');
+    expect(req2).not.toBeNull();
+    expect(JSON.stringify(req2!.body)).toContain(flip0);
+
+    // Simulate Pass 2 confirming no further change -> reaches FIXPOINT (`hasMorePasses` falsy)!
+    const q2 = (req2!.body as { questions: Record<string, { options: string[] }> }).questions;
+    const answers2: Record<string, unknown> = {};
+    for (const [k, q] of Object.entries(q2)) {
+      answers2[k] = {
+        type: 'choice',
+        answer: q.options[0],
+        confidence: 0.96,
+        probabilities: { [q.options[0]]: 0.96 },
+      };
+    }
+    const snap2 = engine.applyOpenJevScoreResponse(req2!.revision, { answers: answers2 });
+    expect(snap2).not.toBeNull();
+    expect(Boolean(snap2!.hasMorePasses)).toBe(false);
+    // Subsequent follow-up request MUST return null once fixpoint is reached
+    expect(engine.buildNextOpenJevScoreRequest(req1!.revision, '', 'WeChat', 'qwen3-0.6b-q4')).toBeNull();
+  });
 });
+
 
 

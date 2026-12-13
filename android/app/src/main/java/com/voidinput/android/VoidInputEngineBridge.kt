@@ -35,6 +35,7 @@ data class EngineSnapshot(
     val revision: Int = 0,
     val needsRescore: Boolean = false,
     val committedRescoreId: Int? = null,
+    val hasMorePasses: Boolean = false,
     val userLexiconDirty: Boolean = false,
     val resolvedLastRaw: String? = null,
 )
@@ -253,6 +254,26 @@ class VoidInputEngineBridge(private val context: Context) {
         OpenJevPendingRequest(revision = rev, bodyJson = body)
     }
 
+    suspend fun buildNextOpenJevRequest(
+        expectedRevision: Int,
+        leftContext: String,
+        appLabel: String,
+        model: String? = null,
+    ): OpenJevPendingRequest? = withContext(jsDispatcher) {
+        val qjs = quickJs ?: return@withContext null
+        val callExpr = if (!model.isNullOrBlank()) {
+            "VoidInputEngine.buildNextOpenJevScoreRequest($expectedRevision, ${JSONObject.quote(leftContext)}, ${JSONObject.quote(appLabel)}, ${JSONObject.quote(model)})"
+        } else {
+            "VoidInputEngine.buildNextOpenJevScoreRequest($expectedRevision, ${JSONObject.quote(leftContext)}, ${JSONObject.quote(appLabel)})"
+        }
+        val raw = qjs.evaluate<String>(callExpr)
+        if (raw == "null" || raw.isBlank()) return@withContext null
+        val obj = JSONObject(raw)
+        val rev = obj.getInt("revision")
+        val body = obj.getJSONObject("body").toString()
+        OpenJevPendingRequest(revision = rev, bodyJson = body)
+    }
+
     suspend fun applyOpenJevResponse(
         expectedRevision: Int,
         rawResponseJson: String?,
@@ -276,6 +297,25 @@ class VoidInputEngineBridge(private val context: Context) {
             "VoidInputEngine.buildOpenJevScoreRequestForCommitted($historyId, ${JSONObject.quote(appLabel)}, ${JSONObject.quote(model)})"
         } else {
             "VoidInputEngine.buildOpenJevScoreRequestForCommitted($historyId, ${JSONObject.quote(appLabel)})"
+        }
+        val raw = qjs.evaluate<String>(callExpr)
+        if (raw == "null" || raw.isBlank()) return@withContext null
+        val obj = JSONObject(raw)
+        val id = obj.getInt("historyId")
+        val body = obj.getJSONObject("body").toString()
+        OpenJevCommittedRequest(historyId = id, bodyJson = body)
+    }
+
+    suspend fun buildNextOpenJevRequestForCommitted(
+        historyId: Int,
+        appLabel: String,
+        model: String? = null,
+    ): OpenJevCommittedRequest? = withContext(jsDispatcher) {
+        val qjs = quickJs ?: return@withContext null
+        val callExpr = if (!model.isNullOrBlank()) {
+            "VoidInputEngine.buildNextOpenJevScoreRequestForCommitted($historyId, ${JSONObject.quote(appLabel)}, ${JSONObject.quote(model)})"
+        } else {
+            "VoidInputEngine.buildNextOpenJevScoreRequestForCommitted($historyId, ${JSONObject.quote(appLabel)})"
         }
         val raw = qjs.evaluate<String>(callExpr)
         if (raw == "null" || raw.isBlank()) return@withContext null
@@ -435,6 +475,7 @@ class VoidInputEngineBridge(private val context: Context) {
             revision = obj.optInt("revision", 0),
             needsRescore = obj.optBoolean("needsRescore", false),
             committedRescoreId = committedRescoreId,
+            hasMorePasses = obj.optBoolean("hasMorePasses", false),
             userLexiconDirty = obj.optBoolean("userLexiconDirty", false),
             resolvedLastRaw = resolvedRaw,
         )
