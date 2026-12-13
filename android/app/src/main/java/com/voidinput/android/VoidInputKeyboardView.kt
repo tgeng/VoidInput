@@ -118,13 +118,13 @@ interface KeyboardCallbacks {
     fun onMoveCursor2D(dx: Int, dy: Int)
     fun onOpenSettings()
     fun onKeyboardHeightChanged(heightPx: Int)
-    fun onToggleFloatingKeyboard()
-    fun onFloatingBoundsChanged(rect: AndroidRect)
+    fun onToggleFloatingKeyboard(isSplit: Boolean)
+    fun onFloatingBoundsChanged(rects: List<AndroidRect>)
     fun onFloatingLayoutChanged(isSplit: Boolean, layout: FloatingKeyboardLayout, commitToPrefs: Boolean)
     fun onFloatingManipulationChanged(active: Boolean)
 }
 
-private fun resolveIsSplitKeyboard(splitMode: SplitKeyboardMode, config: Configuration): Boolean =
+internal fun resolveIsSplitKeyboard(splitMode: SplitKeyboardMode, config: Configuration): Boolean =
     when (splitMode) {
         SplitKeyboardMode.ALWAYS -> true
         SplitKeyboardMode.OFF -> false
@@ -200,6 +200,9 @@ fun VoidInputImeRootView(
     val palette = rememberKeyboardPalette()
 
     val isSplit = resolveIsSplitKeyboard(state.splitMode, config)
+    val isSplitFloating = isSplit && state.splitFloatingKeyboard
+    val isCompactFloating = !isSplit && state.floatingKeyboard
+    val isFloatingActive = isSplitFloating || isCompactFloating
     val activeFloatingLayout = if (isSplit) state.floatingSplitLayout else state.floatingCompactLayout
 
     var rootWidthPx by remember { mutableFloatStateOf(0f) }
@@ -212,7 +215,7 @@ fun VoidInputImeRootView(
     val navBarBottomPx = with(density) { WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding().toPx() }
     val hexRadiusPx = with(density) { 27.dp.toPx() }
 
-    // Floating geometry in root px
+    // Compact floating geometry in root px
     val minCardW = minOf(rootWidthPx * FloatingKeyboardLayout.MIN_WIDTH_FRACTION, with(density) { 270.dp.toPx() })
         .coerceAtLeast(with(density) { 220.dp.toPx() })
     val maxCardW = (rootWidthPx - with(density) { 12.dp.toPx() }).coerceAtLeast(minCardW)
@@ -235,7 +238,7 @@ fun VoidInputImeRootView(
         state.reselectOptions,
         state.honeycombAnchorX,
         state.honeycombAnchorY,
-        state.floatingKeyboard,
+        isFloatingActive,
         floatingCardTopPx,
         rootWidthPx,
         rootHeightPx,
@@ -244,13 +247,13 @@ fun VoidInputImeRootView(
         if (!state.reselectActive || state.reselectOptions.isEmpty() || rootWidthPx <= 0f || rootHeightPx <= 0f) {
             emptyList()
         } else {
-            val overlayHeightPx = if (state.floatingKeyboard) {
+            val overlayHeightPx = if (isFloatingActive) {
                 rootHeightPx.coerceAtLeast(hexRadiusPx * 4f)
             } else {
                 (rootHeightPx - keyboardHeightPx).coerceAtLeast(hexRadiusPx * 4f)
             }
             val defaultAnchorX = rootWidthPx * 0.5f
-            val defaultAnchorY = if (state.floatingKeyboard && floatingCardTopPx > hexRadiusPx * 3f) {
+            val defaultAnchorY = if (isFloatingActive && floatingCardTopPx > hexRadiusPx * 3f) {
                 (floatingCardTopPx - hexRadiusPx * 2.5f).coerceAtLeast(hexRadiusPx * 2.5f)
             } else {
                 (overlayHeightPx - hexRadiusPx * 2.5f).coerceAtLeast(hexRadiusPx * 2.5f)
@@ -321,9 +324,28 @@ fun VoidInputImeRootView(
                     rootHeightPx = coords.size.height.toFloat()
                 }
         ) {
-            if (state.floatingKeyboard && rootWidthPx > 0f) {
-                // In Floating mode, place Honeycomb behind the floating card so every key on the
-                // floating keyboard stays 100% directly tappable in 1 tap while Honeycomb floats around text!
+            if (isSplitFloating && rootWidthPx > 0f) {
+                // iPad-style True Left/Right Split Floating Keyboard:
+                // Two independent floating cards on left & right edges with REAL transparent
+                // click-through space in the middle, corner-drag resize, and vertical/horizontal move!
+                renderHoneycombOverlay(Modifier.fillMaxSize())
+
+                IpadSplitFloatingKeyboard(
+                    state = state,
+                    layout = state.floatingSplitLayout,
+                    spatialModel = spatialModel,
+                    hapticEnabled = hapticEnabled,
+                    palette = palette,
+                    rootWidthPx = rootWidthPx,
+                    topSafePx = topSafePx,
+                    bottomSafePx = bottomSafePx,
+                    callbacks = callbacks,
+                    onTopChanged = { topPx ->
+                        if (topPx > 0f) floatingCardTopPx = topPx
+                    },
+                )
+            } else if (isCompactFloating && rootWidthPx > 0f) {
+                // Single Compact Floating Card (phone/cover screen)
                 renderHoneycombOverlay(Modifier.fillMaxSize())
 
                 val latestLayout by rememberUpdatedState(activeFloatingLayout)
@@ -356,11 +378,13 @@ fun VoidInputImeRootView(
                                 floatingCardTopPx = b.top
                             }
                             callbacks.onFloatingBoundsChanged(
-                                AndroidRect(
-                                    b.left.roundToInt(),
-                                    b.top.roundToInt(),
-                                    b.right.roundToInt(),
-                                    b.bottom.roundToInt(),
+                                listOf(
+                                    AndroidRect(
+                                        b.left.roundToInt(),
+                                        b.top.roundToInt(),
+                                        b.right.roundToInt(),
+                                        b.bottom.roundToInt(),
+                                    )
                                 )
                             )
                         }
@@ -530,12 +554,11 @@ fun VoidInputImeRootView(
                                             if (hapticEnabled) {
                                                 view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                                             }
-                                            val def = if (isSplit) {
-                                                FloatingKeyboardLayout.DEFAULT_SPLIT
-                                            } else {
-                                                FloatingKeyboardLayout.DEFAULT_COMPACT
-                                            }
-                                            callbacks.onFloatingLayoutChanged(isSplit, def, true)
+                                            callbacks.onFloatingLayoutChanged(
+                                                false,
+                                                FloatingKeyboardLayout.DEFAULT_COMPACT,
+                                                true,
+                                            )
                                         }
                                         .padding(horizontal = 5.dp, vertical = 2.dp),
                                 )
@@ -550,7 +573,7 @@ fun VoidInputImeRootView(
                                             if (hapticEnabled) {
                                                 view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                                             }
-                                            callbacks.onToggleFloatingKeyboard()
+                                            callbacks.onToggleFloatingKeyboard(false)
                                         }
                                         .padding(horizontal = 5.dp, vertical = 2.dp),
                                 )
@@ -1160,10 +1183,11 @@ fun VoidInputKeyboardView(
                         }
                     }
 
+                    val rightFooterEndPad = if (config.screenWidthDp >= 480) 110.dp else 100.dp
                     Row(
                         modifier = Modifier
                             .align(Alignment.CenterEnd)
-                            .padding(end = 82.dp),
+                            .padding(end = rightFooterEndPad),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
@@ -1173,9 +1197,9 @@ fun VoidInputKeyboardView(
                                 .background(palette.chipBg)
                                 .clickable {
                                     tapHaptic()
-                                    callbacks.onToggleFloatingKeyboard()
+                                    callbacks.onToggleFloatingKeyboard(isSplit)
                                 }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                .padding(horizontal = 7.dp, vertical = 4.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -1194,7 +1218,7 @@ fun VoidInputKeyboardView(
                                     tapHaptic()
                                     callbacks.onOpenSettings()
                                 }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                .padding(horizontal = 7.dp, vertical = 4.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -1568,5 +1592,884 @@ private fun SpaceCursorSliderKey(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+/**
+ * iPad-Style True Left/Right Split Floating Keyboard for Foldables & Tablets:
+ * - Renders TWO separate floating rounded keyboard cards anchored on the left & right sides
+ *   with REAL transparent click-through app space in between!
+ * - Inner bottom-corner resize grips (`◢` on Left Half inner corner, `◣` on Right Half inner corner)
+ *   smoothly resize BOTH halves' width (`0.24..0.46`) and height (`0.65..1.25`) without colliding
+ *   with Android's left/right screen-edge back gesture!
+ * - Bottom drag handles (`━━`) on EITHER half smoothly glide BOTH halves vertically up/down and
+ *   horizontally inward/outward together!
+ * - Both halves register keys in unified root coordinates so 2D Gaussian spatial typo healing and
+ *   personal EMA touch calibration work seamlessly across both thumbs!
+ */
+@Composable
+private fun IpadSplitFloatingKeyboard(
+    state: KeyboardUiState,
+    layout: FloatingKeyboardLayout,
+    spatialModel: SpatialTouchModel,
+    hapticEnabled: Boolean,
+    palette: KeyboardPalette,
+    rootWidthPx: Float,
+    topSafePx: Float,
+    bottomSafePx: Float,
+    callbacks: KeyboardCallbacks,
+    onTopChanged: (Float) -> Unit,
+) {
+    val view = LocalView.current
+    val density = LocalDensity.current
+
+    fun tapHaptic() {
+        if (hapticEnabled) {
+            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        }
+    }
+
+    val clampedLayout = layout.clampedForSplit()
+    val keyHeight = (46.dp * clampedLayout.heightScale).coerceIn(30.dp, 62.dp)
+    val rowGap = if (clampedLayout.heightScale < 0.82f) 3.dp else 5.dp
+
+    val minHalfW = with(density) { 165.dp.toPx() }.coerceAtMost(rootWidthPx * 0.44f)
+    val maxHalfW = (rootWidthPx * FloatingKeyboardLayout.MAX_SPLIT_HALF_WIDTH_FRACTION).coerceAtLeast(minHalfW)
+    val halfWidthPx = (rootWidthPx * clampedLayout.widthFraction).coerceIn(minHalfW, maxHalfW)
+
+    val maxEdgeInsetPx = ((rootWidthPx - halfWidthPx * 2f - with(density) { 16.dp.toPx() }) * 0.5f)
+        .coerceAtLeast(with(density) { 4.dp.toPx() })
+    val minEdgeInsetPx = with(density) { 4.dp.toPx() }
+    val edgeInsetPx = (rootWidthPx * clampedLayout.offsetXFraction).coerceIn(minEdgeInsetPx, maxEdgeInsetPx)
+
+    var leftHalfHeightPx by remember { mutableFloatStateOf(0f) }
+    var rightHalfHeightPx by remember { mutableFloatStateOf(0f) }
+    val sharedHalfHeightPx = maxOf(leftHalfHeightPx, rightHalfHeightPx)
+
+    val freeY = (bottomSafePx - topSafePx - sharedHalfHeightPx).coerceAtLeast(0f)
+    val posY = (topSafePx + freeY * clampedLayout.offsetYFraction)
+        .coerceIn(topSafePx, (bottomSafePx - sharedHalfHeightPx).coerceAtLeast(topSafePx))
+    val leftX = edgeInsetPx
+    val rightX = (rootWidthPx - edgeInsetPx - halfWidthPx).coerceAtLeast(leftX + halfWidthPx + with(density) { 12.dp.toPx() })
+
+    var leftBoundsRect by remember { mutableStateOf<AndroidRect?>(null) }
+    var rightBoundsRect by remember { mutableStateOf<AndroidRect?>(null) }
+
+    fun publishBounds() {
+        val list = buildList {
+            leftBoundsRect?.takeIf { !it.isEmpty }?.let { add(it) }
+            rightBoundsRect?.takeIf { !it.isEmpty }?.let { add(it) }
+        }
+        if (list.isNotEmpty()) {
+            callbacks.onFloatingBoundsChanged(list)
+        }
+    }
+
+    // Clear stale key geometries whenever split half dimensions or active scheme rows change
+    val showSemicolonKey = state.usesSemicolon && state.mode == ActivationMode.ACTIVE
+    LaunchedEffect(
+        clampedLayout.widthFraction,
+        clampedLayout.heightScale,
+        clampedLayout.offsetXFraction,
+        clampedLayout.offsetYFraction,
+        showSemicolonKey,
+    ) {
+        spatialModel.clearGeometries()
+    }
+
+    val latestLayout by rememberUpdatedState(clampedLayout)
+    val latestFreeY by rememberUpdatedState(freeY)
+    val latestRootW by rememberUpdatedState(rootWidthPx)
+    val latestHalfH by rememberUpdatedState(sharedHalfHeightPx)
+
+    val borderStroke = BorderStroke(
+        width = if (state.isManipulatingFloatingKeyboard) 1.5.dp else 1.dp,
+        color = if (state.isManipulatingFloatingKeyboard) {
+            palette.accentBg
+        } else {
+            palette.hintText.copy(alpha = 0.28f)
+        },
+    )
+
+    val halfWidthDp = with(density) { halfWidthPx.toDp() }
+
+    // === LEFT FLOATING HALF ===
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = palette.bg,
+        shadowElevation = 10.dp,
+        border = borderStroke,
+        modifier = Modifier
+            .offset { IntOffset(leftX.roundToInt(), posY.roundToInt()) }
+            .width(halfWidthDp)
+            .onGloballyPositioned { coords ->
+                val b = coords.boundsInRoot()
+                val h = coords.size.height.toFloat()
+                if (h > 0f) {
+                    leftHalfHeightPx = h
+                    onTopChanged(b.top)
+                }
+                leftBoundsRect = AndroidRect(
+                    b.left.roundToInt(),
+                    b.top.roundToInt(),
+                    b.right.roundToInt(),
+                    b.bottom.roundToInt(),
+                )
+                publishBounds()
+            },
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            SplitHalfKeyboardContent(
+                isLeftHalf = true,
+                state = state,
+                spatialModel = spatialModel,
+                keyHeight = keyHeight,
+                rowGap = rowGap,
+                palette = palette,
+                hapticEnabled = hapticEnabled,
+                callbacks = callbacks,
+            )
+
+            // Left Half Bottom Control Bar: [忘/EN + AI]  [━━ drag move]  [◢ inner-corner resize]
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(28.dp)
+                    .background(palette.barBg)
+                    .padding(horizontal = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Text(
+                    text = when (state.mode) {
+                        ActivationMode.ACTIVE -> "忘 / EN"
+                        ActivationMode.INACTIVE -> "EN / 忘"
+                        ActivationMode.BYPASSED -> "🔒"
+                    },
+                    color = if (state.mode == ActivationMode.ACTIVE) palette.accentBg else palette.keyText,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(
+                            if (state.mode == ActivationMode.ACTIVE) {
+                                palette.accentBg.copy(alpha = 0.16f)
+                            } else {
+                                palette.chipBg
+                            }
+                        )
+                        .clickable(enabled = state.mode != ActivationMode.BYPASSED) {
+                            tapHaptic()
+                            callbacks.onToggleMode()
+                        }
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                )
+
+                if (state.openjevConnected && state.mode == ActivationMode.ACTIVE) {
+                    Text(
+                        text = "AI",
+                        color = Color(0xFF2EA043),
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+
+                // Drag handle: moves BOTH halves up/down & inward/outward
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(26.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .pointerInput(Unit) {
+                            var draft = latestLayout
+                            detectDragGestures(
+                                onDragStart = {
+                                    draft = latestLayout
+                                    callbacks.onFloatingManipulationChanged(true)
+                                },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    val rw = latestRootW.coerceAtLeast(360f)
+                                    val nextOffX = draft.offsetXFraction + dragAmount.x / rw
+                                    val nextOffY = if (latestFreeY > 1f) {
+                                        draft.offsetYFraction + dragAmount.y / latestFreeY
+                                    } else {
+                                        draft.offsetYFraction
+                                    }
+                                    draft = draft.copy(
+                                        offsetXFraction = nextOffX,
+                                        offsetYFraction = nextOffY,
+                                    ).clampedForSplit()
+                                    callbacks.onFloatingLayoutChanged(true, draft, false)
+                                },
+                                onDragEnd = {
+                                    callbacks.onFloatingLayoutChanged(true, draft, true)
+                                    callbacks.onFloatingManipulationChanged(false)
+                                },
+                                onDragCancel = {
+                                    callbacks.onFloatingLayoutChanged(true, draft, true)
+                                    callbacks.onFloatingManipulationChanged(false)
+                                },
+                            )
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(34.dp)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(palette.hintText.copy(alpha = 0.55f))
+                    )
+                }
+
+                // Inner Bottom-Right Resize Grip (drag right toward center = wider, drag down = taller!)
+                // Positioned on inner edge to stay 100% clear of Android's left-edge back gesture!
+                Box(
+                    modifier = Modifier
+                        .width(34.dp)
+                        .height(26.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .pointerInput(Unit) {
+                            var draft = latestLayout
+                            detectDragGestures(
+                                onDragStart = {
+                                    draft = latestLayout
+                                    callbacks.onFloatingManipulationChanged(true)
+                                },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    val rw = latestRootW.coerceAtLeast(360f)
+                                    val ch = latestHalfH.coerceAtLeast(180f)
+                                    val dW = dragAmount.x / rw * 1.15f
+                                    val dH = dragAmount.y / ch * 0.9f
+                                    draft = draft.copy(
+                                        widthFraction = draft.widthFraction + dW,
+                                        heightScale = draft.heightScale + dH,
+                                    ).clampedForSplit()
+                                    callbacks.onFloatingLayoutChanged(true, draft, false)
+                                },
+                                onDragEnd = {
+                                    callbacks.onFloatingLayoutChanged(true, draft, true)
+                                    callbacks.onFloatingManipulationChanged(false)
+                                },
+                                onDragCancel = {
+                                    callbacks.onFloatingLayoutChanged(true, draft, true)
+                                    callbacks.onFloatingManipulationChanged(false)
+                                },
+                            )
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "◢",
+                        color = palette.hintText,
+                        fontSize = 12.sp,
+                    )
+                }
+            }
+        }
+    }
+
+    // === RIGHT FLOATING HALF ===
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = palette.bg,
+        shadowElevation = 10.dp,
+        border = borderStroke,
+        modifier = Modifier
+            .offset { IntOffset(rightX.roundToInt(), posY.roundToInt()) }
+            .width(halfWidthDp)
+            .onGloballyPositioned { coords ->
+                val b = coords.boundsInRoot()
+                val h = coords.size.height.toFloat()
+                if (h > 0f) {
+                    rightHalfHeightPx = h
+                    onTopChanged(b.top)
+                }
+                rightBoundsRect = AndroidRect(
+                    b.left.roundToInt(),
+                    b.top.roundToInt(),
+                    b.right.roundToInt(),
+                    b.bottom.roundToInt(),
+                )
+                publishBounds()
+            },
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            SplitHalfKeyboardContent(
+                isLeftHalf = false,
+                state = state,
+                spatialModel = spatialModel,
+                keyHeight = keyHeight,
+                rowGap = rowGap,
+                palette = palette,
+                hapticEnabled = hapticEnabled,
+                callbacks = callbacks,
+            )
+
+            // Right Half Bottom Control Bar: [◣ inner-corner resize]  [━━ drag move]  [↺] [⤓] [⚙]
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(28.dp)
+                    .background(palette.barBg)
+                    .padding(horizontal = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                // Inner Bottom-Left Resize Grip (drag left toward center = wider, drag down = taller!)
+                // Positioned on inner edge to stay 100% clear of Android's right-edge back gesture!
+                Box(
+                    modifier = Modifier
+                        .width(34.dp)
+                        .height(26.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .pointerInput(Unit) {
+                            var draft = latestLayout
+                            detectDragGestures(
+                                onDragStart = {
+                                    draft = latestLayout
+                                    callbacks.onFloatingManipulationChanged(true)
+                                },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    val rw = latestRootW.coerceAtLeast(360f)
+                                    val ch = latestHalfH.coerceAtLeast(180f)
+                                    val dW = -dragAmount.x / rw * 1.15f
+                                    val dH = dragAmount.y / ch * 0.9f
+                                    draft = draft.copy(
+                                        widthFraction = draft.widthFraction + dW,
+                                        heightScale = draft.heightScale + dH,
+                                    ).clampedForSplit()
+                                    callbacks.onFloatingLayoutChanged(true, draft, false)
+                                },
+                                onDragEnd = {
+                                    callbacks.onFloatingLayoutChanged(true, draft, true)
+                                    callbacks.onFloatingManipulationChanged(false)
+                                },
+                                onDragCancel = {
+                                    callbacks.onFloatingLayoutChanged(true, draft, true)
+                                    callbacks.onFloatingManipulationChanged(false)
+                                },
+                            )
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "◣",
+                        color = palette.hintText,
+                        fontSize = 12.sp,
+                    )
+                }
+
+                // Drag handle: moves BOTH halves up/down & inward/outward
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(26.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .pointerInput(Unit) {
+                            var draft = latestLayout
+                            detectDragGestures(
+                                onDragStart = {
+                                    draft = latestLayout
+                                    callbacks.onFloatingManipulationChanged(true)
+                                },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    val rw = latestRootW.coerceAtLeast(360f)
+                                    val nextOffX = draft.offsetXFraction - dragAmount.x / rw
+                                    val nextOffY = if (latestFreeY > 1f) {
+                                        draft.offsetYFraction + dragAmount.y / latestFreeY
+                                    } else {
+                                        draft.offsetYFraction
+                                    }
+                                    draft = draft.copy(
+                                        offsetXFraction = nextOffX,
+                                        offsetYFraction = nextOffY,
+                                    ).clampedForSplit()
+                                    callbacks.onFloatingLayoutChanged(true, draft, false)
+                                },
+                                onDragEnd = {
+                                    callbacks.onFloatingLayoutChanged(true, draft, true)
+                                    callbacks.onFloatingManipulationChanged(false)
+                                },
+                                onDragCancel = {
+                                    callbacks.onFloatingLayoutChanged(true, draft, true)
+                                    callbacks.onFloatingManipulationChanged(false)
+                                },
+                            )
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(34.dp)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(palette.hintText.copy(alpha = 0.55f))
+                    )
+                }
+
+                Text(
+                    text = "↺",
+                    color = palette.hintText,
+                    fontSize = 12.5.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable {
+                            tapHaptic()
+                            callbacks.onFloatingLayoutChanged(
+                                true,
+                                FloatingKeyboardLayout.DEFAULT_SPLIT,
+                                true,
+                            )
+                        }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+
+                Text(
+                    text = "⤓",
+                    color = palette.accentBg,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable {
+                            tapHaptic()
+                            callbacks.onToggleFloatingKeyboard(true)
+                        }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+
+                Text(
+                    text = "⚙",
+                    color = palette.hintText,
+                    fontSize = 12.5.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable {
+                            tapHaptic()
+                            callbacks.onOpenSettings()
+                        }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SplitHalfKeyboardContent(
+    isLeftHalf: Boolean,
+    state: KeyboardUiState,
+    spatialModel: SpatialTouchModel,
+    keyHeight: Dp,
+    rowGap: Dp,
+    palette: KeyboardPalette,
+    hapticEnabled: Boolean,
+    callbacks: KeyboardCallbacks,
+) {
+    val view = LocalView.current
+    val showHints = state.showXiaoheHints && state.mode == ActivationMode.ACTIVE
+    val showSemicolonKey = state.usesSemicolon && state.mode == ActivationMode.ACTIVE
+
+    fun tapHaptic() {
+        if (hapticEnabled) {
+            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        }
+    }
+
+    var halfPadRootPos by remember { mutableStateOf(Offset.Zero) }
+    val activePointerKeys = remember { mutableStateMapOf<PointerId, String>() }
+    var edgeButtonBoundsRoot by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(rowGap),
+    ) {
+        if (state.layer == KeyboardLayer.ALPHA) {
+            // Spatial Multi-Touch Keypad Surface registering & classifying in unified ROOT coordinates!
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onGloballyPositioned { coords ->
+                        halfPadRootPos = coords.positionInRoot()
+                    }
+                    .pointerInput(isLeftHalf, state.shiftOnce) {
+                        awaitEachGesture {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                for (change in event.changes) {
+                                    val rootX = halfPadRootPos.x + change.position.x
+                                    val rootY = halfPadRootPos.y + change.position.y
+                                    val inEdgeBtn = edgeButtonBoundsRoot?.contains(Offset(rootX, rootY)) == true
+                                    if (change.changedToDownIgnoreConsumed()) {
+                                        if (inEdgeBtn) continue
+                                        val nearest = spatialModel.findNearestKey(rootX, rootY, isSplit = true)
+                                        if (nearest != null) {
+                                            activePointerKeys[change.id] = nearest
+                                            change.consume()
+                                        }
+                                    } else if (change.changedToUpIgnoreConsumed()) {
+                                        val wasTracked = activePointerKeys.remove(change.id) != null
+                                        if (wasTracked) {
+                                            change.consume()
+                                            val dist = spatialModel.classifyTouch(
+                                                x = rootX,
+                                                y = rootY,
+                                                isSplit = true,
+                                                uppercase = state.shiftOnce,
+                                            )
+                                            val primary = dist.firstOrNull()?.key
+                                            if (primary != null) {
+                                                tapHaptic()
+                                                callbacks.onSpatialLetter(
+                                                    primaryKey = primary,
+                                                    distribution = dist,
+                                                    padX = rootX,
+                                                    padY = rootY,
+                                                    isSplit = true,
+                                                )
+                                            }
+                                        }
+                                    } else if (change.pressed) {
+                                        if (activePointerKeys.containsKey(change.id)) {
+                                            val nearest = spatialModel.findNearestKey(rootX, rootY, isSplit = true)
+                                            if (nearest != null) {
+                                                activePointerKeys[change.id] = nearest
+                                            }
+                                        }
+                                    } else {
+                                        activePointerKeys.remove(change.id)
+                                    }
+                                }
+                                if (event.changes.none { it.pressed }) {
+                                    activePointerKeys.clear()
+                                    break
+                                }
+                            }
+                        }
+                    },
+            ) {
+                val pressedSet = activePointerKeys.values.toSet()
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(rowGap),
+                ) {
+                    val row1 = if (isLeftHalf) ALPHA_ROW_1.subList(0, 5) else ALPHA_ROW_1.subList(5, 10)
+                    val row2 = if (isLeftHalf) {
+                        ALPHA_ROW_2.subList(0, 5)
+                    } else if (showSemicolonKey) {
+                        ALPHA_ROW_2.subList(5, 9) + ";"
+                    } else {
+                        ALPHA_ROW_2.subList(5, 9)
+                    }
+                    val row3 = if (isLeftHalf) ALPHA_ROW_3.subList(0, 4) else ALPHA_ROW_3.subList(4, 7)
+
+                    // Row 1
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        row1.forEach { raw ->
+                            SpatialLetterKey(
+                                rawKey = raw,
+                                letter = if (state.shiftOnce) raw.uppercase() else raw,
+                                hint = if (showHints) state.keyHints[raw] else null,
+                                pressed = raw in pressedSet,
+                                height = keyHeight,
+                                palette = palette,
+                                padRootPos = Offset.Zero,
+                                spatialModel = spatialModel,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+
+                    // Row 2
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = if (!isLeftHalf && !showSemicolonKey) 10.dp else 0.dp),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        row2.forEach { raw ->
+                            SpatialLetterKey(
+                                rawKey = raw,
+                                letter = if (state.shiftOnce) raw.uppercase() else raw,
+                                hint = if (showHints) state.keyHints[raw] else null,
+                                pressed = raw in pressedSet,
+                                height = keyHeight,
+                                palette = palette,
+                                padRootPos = Offset.Zero,
+                                spatialModel = spatialModel,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+
+                    // Row 3 (Left: Shift + z x c v | Right: b n m + Backspace)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (isLeftHalf) {
+                            FuncKey(
+                                label = if (state.shiftOnce) "⇧" else "↑",
+                                bg = if (state.shiftOnce) palette.accentBg else palette.funcKeyBg,
+                                fg = if (state.shiftOnce) palette.accentText else palette.keyText,
+                                height = keyHeight,
+                                modifier = Modifier
+                                    .weight(1.25f)
+                                    .onGloballyPositioned { edgeButtonBoundsRoot = it.boundsInRoot() },
+                                onClick = {
+                                    tapHaptic()
+                                    callbacks.onShiftTap()
+                                },
+                            )
+                        }
+
+                        row3.forEach { raw ->
+                            SpatialLetterKey(
+                                rawKey = raw,
+                                letter = if (state.shiftOnce) raw.uppercase() else raw,
+                                hint = if (showHints) state.keyHints[raw] else null,
+                                pressed = raw in pressedSet,
+                                height = keyHeight,
+                                palette = palette,
+                                padRootPos = Offset.Zero,
+                                spatialModel = spatialModel,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+
+                        if (!isLeftHalf) {
+                            RepeatingBackspaceKey(
+                                height = keyHeight,
+                                palette = palette,
+                                modifier = Modifier
+                                    .weight(1.45f)
+                                    .onGloballyPositioned { edgeButtonBoundsRoot = it.boundsInRoot() },
+                                onStep = {
+                                    tapHaptic()
+                                    callbacks.onBackspace()
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            // Gboard-Exact Symbol Page 1 (?123) & Page 2 (=\<) Split Across Left & Right Halves
+            val isPage2 = state.layer == KeyboardLayer.SYMBOLS_EXT
+            val symRow1 = if (isPage2) GBOARD_SYMBOL_P2_ROW_1 else GBOARD_SYMBOL_P1_ROW_1
+            val symRow2 = if (isPage2) GBOARD_SYMBOL_P2_ROW_2 else GBOARD_SYMBOL_P1_ROW_2
+            val symRow3 = if (isPage2) GBOARD_SYMBOL_P2_ROW_3 else GBOARD_SYMBOL_P1_ROW_3
+
+            val r1 = if (isLeftHalf) symRow1.subList(0, 5) else symRow1.subList(5, 10)
+            val r2 = if (isLeftHalf) symRow2.subList(0, 5) else symRow2.subList(5, 10)
+            val r3 = if (isLeftHalf) symRow3.subList(0, 4) else symRow3.subList(4, 7)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                r1.forEach { sym ->
+                    FuncKey(
+                        label = sym,
+                        bg = palette.keyBg,
+                        fg = palette.keyText,
+                        height = keyHeight,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            tapHaptic()
+                            callbacks.onSymbol(sym)
+                        },
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                r2.forEach { sym ->
+                    FuncKey(
+                        label = sym,
+                        bg = palette.keyBg,
+                        fg = palette.keyText,
+                        height = keyHeight,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            tapHaptic()
+                            callbacks.onSymbol(sym)
+                        },
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (isLeftHalf) {
+                    FuncKey(
+                        label = if (isPage2) "?123" else "=\\<",
+                        bg = palette.funcKeyBg,
+                        fg = palette.keyText,
+                        height = keyHeight,
+                        modifier = Modifier.weight(1.25f),
+                        onClick = {
+                            tapHaptic()
+                            callbacks.onToggleSymbolPage()
+                        },
+                    )
+                }
+
+                r3.forEach { sym ->
+                    FuncKey(
+                        label = sym,
+                        bg = palette.keyBg,
+                        fg = palette.keyText,
+                        height = keyHeight,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            tapHaptic()
+                            callbacks.onSymbol(sym)
+                        },
+                    )
+                }
+
+                if (!isLeftHalf) {
+                    RepeatingBackspaceKey(
+                        height = keyHeight,
+                        palette = palette,
+                        modifier = Modifier.weight(1.45f),
+                        onStep = {
+                            tapHaptic()
+                            callbacks.onBackspace()
+                        },
+                    )
+                }
+            }
+        }
+
+        // Row 4: Left Half [?123] [,] [Space] | Right Half [Space] [。/.] [Enter]
+        val spaceLabel = when {
+            state.ghostKey.isNotEmpty() -> state.ghostKey
+            state.mode == ActivationMode.ACTIVE -> "忘筌"
+            state.mode == ActivationMode.BYPASSED -> "🔒 EN"
+            else -> "Space"
+        }
+        val enterLabel = when (state.enterAction) {
+            EnterAction.SEND -> "发送"
+            EnterAction.SEARCH -> "搜索"
+            EnterAction.GO -> "前往"
+            EnterAction.NEXT -> "下一项"
+            EnterAction.DONE -> "完成"
+            EnterAction.NEWLINE -> "换行"
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (isLeftHalf) {
+                FuncKey(
+                    label = if (state.layer == KeyboardLayer.ALPHA) "?123" else "ABC",
+                    bg = palette.funcKeyBg,
+                    fg = palette.keyText,
+                    height = keyHeight,
+                    modifier = Modifier.weight(1.3f),
+                    onClick = {
+                        tapHaptic()
+                        callbacks.onToggleLayer()
+                    },
+                )
+                FuncKey(
+                    label = if (state.layer == KeyboardLayer.ALPHA && state.mode == ActivationMode.ACTIVE) "，" else ",",
+                    bg = palette.keyBg,
+                    fg = palette.keyText,
+                    height = keyHeight,
+                    modifier = Modifier.weight(0.95f),
+                    onClick = {
+                        tapHaptic()
+                        callbacks.onSymbol(",")
+                    },
+                )
+                SpaceCursorSliderKey(
+                    label = spaceLabel,
+                    height = keyHeight,
+                    palette = palette,
+                    modifier = Modifier.weight(2.75f),
+                    onTap = {
+                        tapHaptic()
+                        callbacks.onSpace()
+                    },
+                    onTrackpadActivateHaptic = {
+                        if (hapticEnabled) {
+                            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        }
+                    },
+                    onCursorMove2D = { dx, dy ->
+                        if (hapticEnabled) {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        }
+                        callbacks.onMoveCursor2D(dx, dy)
+                    },
+                )
+            } else {
+                SpaceCursorSliderKey(
+                    label = spaceLabel,
+                    height = keyHeight,
+                    palette = palette,
+                    modifier = Modifier.weight(2.35f),
+                    onTap = {
+                        tapHaptic()
+                        callbacks.onSpace()
+                    },
+                    onTrackpadActivateHaptic = {
+                        if (hapticEnabled) {
+                            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        }
+                    },
+                    onCursorMove2D = { dx, dy ->
+                        if (hapticEnabled) {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        }
+                        callbacks.onMoveCursor2D(dx, dy)
+                    },
+                )
+                FuncKey(
+                    label = if (state.layer == KeyboardLayer.ALPHA && state.mode == ActivationMode.ACTIVE) "。" else ".",
+                    bg = palette.keyBg,
+                    fg = palette.keyText,
+                    height = keyHeight,
+                    modifier = Modifier.weight(0.95f),
+                    onClick = {
+                        tapHaptic()
+                        callbacks.onSymbol(".")
+                    },
+                )
+                FuncKey(
+                    label = enterLabel,
+                    bg = palette.accentBg,
+                    fg = palette.accentText,
+                    height = keyHeight,
+                    modifier = Modifier.weight(1.7f),
+                    onClick = {
+                        tapHaptic()
+                        callbacks.onEnter()
+                    },
+                )
+            }
+        }
     }
 }

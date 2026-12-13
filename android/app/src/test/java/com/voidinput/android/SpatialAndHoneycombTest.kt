@@ -497,4 +497,33 @@ class SpatialAndHoneycombTest {
         assertEquals(0f, clamped.offsetXFraction, 1e-4f)
         assertEquals(1f, clamped.offsetYFraction, 1e-4f)
     }
+
+    @Test
+    fun floatingKeyboardSplitLayoutClampsTwoHalfValuesCleanly() {
+        val defaultSplit = FloatingKeyboardLayout.DEFAULT_SPLIT
+        assertEquals(0.35f, defaultSplit.widthFraction, 1e-4f)
+        assertEquals(defaultSplit, defaultSplit.clampedForSplit())
+
+        val lowClamped = FloatingKeyboardLayout(
+            widthFraction = 0.10f,
+            heightScale = 0.20f,
+            offsetXFraction = -0.10f,
+            offsetYFraction = -0.30f,
+        ).clampedForSplit()
+        assertEquals(FloatingKeyboardLayout.MIN_SPLIT_HALF_WIDTH_FRACTION, lowClamped.widthFraction, 1e-4f)
+        assertEquals(FloatingKeyboardLayout.MIN_HEIGHT_SCALE, lowClamped.heightScale, 1e-4f)
+        assertEquals(0f, lowClamped.offsetXFraction, 1e-4f)
+        assertEquals(0f, lowClamped.offsetYFraction, 1e-4f)
+
+        val highClamped = FloatingKeyboardLayout(
+            widthFraction = 0.85f,
+            heightScale = 2.00f,
+            offsetXFraction = 0.50f,
+            offsetYFraction = 1.50f,
+        ).clampedForSplit()
+        assertEquals(FloatingKeyboardLayout.MAX_SPLIT_HALF_WIDTH_FRACTION, highClamped.widthFraction, 1e-4f)
+        assertEquals(FloatingKeyboardLayout.MAX_HEIGHT_SCALE, highClamped.heightScale, 1e-4f)
+        assertEquals(FloatingKeyboardLayout.MAX_SPLIT_EDGE_INSET_FRACTION, highClamped.offsetXFraction, 1e-4f)
+        assertEquals(1f, highClamped.offsetYFraction, 1e-4f)
+    }
 }

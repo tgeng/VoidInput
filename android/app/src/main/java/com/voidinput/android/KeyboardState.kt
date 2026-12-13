@@ -90,6 +90,7 @@ data class KeyboardUiState(
     val keyHints: Map<String, String> = DEFAULT_XIAOHE_HINTS,
     val splitMode: SplitKeyboardMode = SplitKeyboardMode.AUTO,
     val floatingKeyboard: Boolean = false,
+    val splitFloatingKeyboard: Boolean = true,
     val floatingCompactLayout: FloatingKeyboardLayout = FloatingKeyboardLayout.DEFAULT_COMPACT,
     val floatingSplitLayout: FloatingKeyboardLayout = FloatingKeyboardLayout.DEFAULT_SPLIT,
     val isManipulatingFloatingKeyboard: Boolean = false,

@@ -4,9 +4,11 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.graphics.Rect
+import android.graphics.Region
 import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.SystemClock
+import android.text.InputType
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.UnderlineSpan
@@ -14,6 +16,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.CursorAnchorInfo
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -92,8 +95,8 @@ class VoidInputImeService :
     /** Measured height of the docked keyboard panel so `onComputeInsets` keeps top area 100% click-through */
     private var measuredKeyboardHeightPx: Int = 0
 
-    /** Live root-window bounding rect of the floating keyboard card for `TOUCHABLE_INSETS_REGION` */
-    private var floatingKeyboardBoundsRect: Rect? = null
+    /** Live root-window bounding rects of the floating keyboard card(s) (1 compact or 2 iPad split halves) */
+    private var floatingTouchableRects: List<Rect> = emptyList()
 
     /** Live on-screen caret coordinates reported by host app via `CursorAnchorInfo` */
     private var cursorScreenX: Float? = null
@@ -106,6 +109,11 @@ class VoidInputImeService :
     private var lastAppliedUncertainRanges: List<IntRange> = emptyList()
 
     private var uiState by mutableStateOf(KeyboardUiState())
+
+    private fun isActiveFloatingMode(config: Configuration = resources.configuration): Boolean {
+        val isSplit = resolveIsSplitKeyboard(uiState.splitMode, config)
+        return if (isSplit) uiState.splitFloatingKeyboard else uiState.floatingKeyboard
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -127,6 +135,7 @@ class VoidInputImeService :
             usesSemicolon = initialScheme.usesSemicolon,
             splitMode = settings.splitMode,
             floatingKeyboard = settings.floatingKeyboard,
+            splitFloatingKeyboard = settings.splitFloatingKeyboard,
             floatingCompactLayout = prefs.loadFloatingLayout(isSplit = false),
             floatingSplitLayout = prefs.loadFloatingLayout(isSplit = true),
         )
@@ -175,6 +184,10 @@ class VoidInputImeService :
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         configureNavigationBarAppearance(config = newConfig, configureEdgeToEdge = false)
+        // Clear stale touchable rects & key geometries immediately when folding/unfolding Pixel Fold
+        floatingTouchableRects = emptyList()
+        spatialModel.clearGeometries()
+        window?.window?.decorView?.requestLayout()
     }
 
     private fun configureNavigationBarAppearance(
@@ -202,9 +215,10 @@ class VoidInputImeService :
      * Critical IME insets contract:
      * - Docked mode: host apps resize for `measuredKeyboardHeightPx`, top area is 100% click-through
      *   (`TOUCHABLE_INSETS_CONTENT`) when Honeycomb is closed, `TOUCHABLE_INSETS_FRAME` when open.
-     * - Floating mode: host apps remain full-screen (`contentTopInsets = decorHeight`); ONLY the floating
-     *   card rect is touchable (`TOUCHABLE_INSETS_REGION`), expanding to `TOUCHABLE_INSETS_FRAME` while
-     *   dragging/resizing the card or interacting with Honeycomb!
+     * - Floating mode (single compact card OR iPad-style two-half split floating cards): host apps
+     *   remain full-screen (`contentTopInsets = decorHeight`); ONLY the floating card rect(s) are
+     *   touchable via `TOUCHABLE_INSETS_REGION` (transparent center gap & outside area stay 100%
+     *   click-through!), expanding to `TOUCHABLE_INSETS_FRAME` while dragging/resizing or in Honeycomb!
      */
     override fun onComputeInsets(outInsets: Insets) {
         super.onComputeInsets(outInsets)
@@ -213,19 +227,21 @@ class VoidInputImeService :
             return
         }
 
-        if (uiState.floatingKeyboard) {
+        if (isActiveFloatingMode()) {
             outInsets.contentTopInsets = decorHeight
             outInsets.visibleTopInsets = decorHeight
             if (uiState.reselectActive || uiState.isManipulatingFloatingKeyboard) {
                 outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_FRAME
-            } else {
-                val bounds = floatingKeyboardBoundsRect
-                if (bounds != null && !bounds.isEmpty) {
-                    outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
-                    outInsets.touchableRegion.set(bounds)
-                } else {
-                    outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_CONTENT
+            } else if (floatingTouchableRects.isNotEmpty()) {
+                outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
+                outInsets.touchableRegion.setEmpty()
+                for (r in floatingTouchableRects) {
+                    if (!r.isEmpty) {
+                        outInsets.touchableRegion.op(r, Region.Op.UNION)
+                    }
                 }
+            } else {
+                outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_CONTENT
             }
             return
         }
@@ -439,6 +455,7 @@ class VoidInputImeService :
             usesSemicolon = schemeOpt.usesSemicolon,
             splitMode = settings.splitMode,
             floatingKeyboard = settings.floatingKeyboard,
+            splitFloatingKeyboard = settings.splitFloatingKeyboard,
             floatingCompactLayout = prefs.loadFloatingLayout(isSplit = false),
             floatingSplitLayout = prefs.loadFloatingLayout(isSplit = true),
             isManipulatingFloatingKeyboard = false,
@@ -505,7 +522,9 @@ class VoidInputImeService :
             OpenJevLocalEngine.unload()
         }
 
-        val floatingChanged = latest.floatingKeyboard != settings.floatingKeyboard
+        val layoutChanged = latest.floatingKeyboard != settings.floatingKeyboard ||
+            latest.splitFloatingKeyboard != settings.splitFloatingKeyboard ||
+            latest.splitMode != settings.splitMode
         settings = latest
         val schemeOpt = ShuangpinSchemeOption.fromId(settings.inputScheme)
         uiState = uiState.copy(
@@ -514,8 +533,10 @@ class VoidInputImeService :
             usesSemicolon = schemeOpt.usesSemicolon,
             splitMode = settings.splitMode,
             floatingKeyboard = settings.floatingKeyboard,
+            splitFloatingKeyboard = settings.splitFloatingKeyboard,
         )
-        if (floatingChanged) {
+        if (layoutChanged) {
+            floatingTouchableRects = emptyList()
             window?.window?.decorView?.requestLayout()
         }
 
@@ -1274,6 +1295,14 @@ class VoidInputImeService :
             onMoveCursor2D(delta, 0)
         }
 
+        private fun visualWidthUnits(s: String): Int {
+            var units = 0
+            for (ch in s) {
+                units += if (ch.code > 0x7F) 2 else 1
+            }
+            return units
+        }
+
         override fun onMoveCursor2D(dx: Int, dy: Int) {
             if (dx == 0 && dy == 0) return
             val hadReselect = uiState.reselectActive
@@ -1296,9 +1325,66 @@ class VoidInputImeService :
                     }
                 }
                 if (dy != 0) {
-                    val keyY = if (dy < 0) KeyEvent.KEYCODE_DPAD_UP else KeyEvent.KEYCODE_DPAD_DOWN
-                    repeat(kotlin.math.abs(dy).coerceAtMost(6)) {
-                        sendDownUpKeyEvents(keyY)
+                    val ic = currentInputConnection
+                    val before = ic?.getTextBeforeCursor(800, 0)?.toString().orEmpty()
+                    val after = ic?.getTextAfterCursor(800, 0)?.toString().orEmpty()
+                    val inputType = currentEditorInfo?.inputType ?: 0
+                    val isMultiLine = (inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0 ||
+                        (inputType and InputType.TYPE_TEXT_FLAG_IME_MULTI_LINE) != 0 ||
+                        ('\n' in before) || ('\n' in after)
+
+                    // Single-line fields never move vertically (prevents UP from jumping to offset 0!)
+                    if (!isMultiLine) return@launch
+
+                    val steps = kotlin.math.abs(dy).coerceAtMost(6)
+                    if (dy < 0) {
+                        for (i in 0 until steps) {
+                            val curBefore = ic?.getTextBeforeCursor(800, 0)?.toString().orEmpty()
+                            if (curBefore.isEmpty()) break
+                            // Short top line with no preceding newline -> already on line 1; never jump to offset 0!
+                            if ('\n' !in curBefore && visualWidthUnits(curBefore) < 24) break
+
+                            val extBefore = ic?.getExtractedText(ExtractedTextRequest(), 0)
+                            val prevSelStart = extBefore?.selectionStart ?: -1
+                            lastInternalEditAtMs = SystemClock.uptimeMillis()
+                            sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_UP)
+
+                            if (ic != null && prevSelStart > 0 && curBefore.lastOrNull() != '\n') {
+                                delay(24)
+                                val extAfter = ic.getExtractedText(ExtractedTextRequest(), 0)
+                                val afterSelStart = extAfter?.selectionStart ?: -1
+                                // Android EditText jumps to offset 0 when DPAD_UP hits the very top line;
+                                // restore the column cleanly instead of yanking cursor to the far left!
+                                if (afterSelStart == 0) {
+                                    lastInternalEditAtMs = SystemClock.uptimeMillis()
+                                    ic.setSelection(prevSelStart, prevSelStart)
+                                    break
+                                }
+                            }
+                        }
+                    } else {
+                        for (i in 0 until steps) {
+                            val curAfter = ic?.getTextAfterCursor(800, 0)?.toString().orEmpty()
+                            if (curAfter.isEmpty()) break
+                            if ('\n' !in curAfter && visualWidthUnits(curAfter) < 24) break
+
+                            val extBefore = ic?.getExtractedText(ExtractedTextRequest(), 0)
+                            val prevSelEnd = extBefore?.selectionEnd ?: -1
+                            val totalLen = extBefore?.text?.length ?: -1
+                            lastInternalEditAtMs = SystemClock.uptimeMillis()
+                            sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_DOWN)
+
+                            if (ic != null && prevSelEnd in 0 until totalLen && curAfter.firstOrNull() != '\n') {
+                                delay(24)
+                                val extAfter = ic.getExtractedText(ExtractedTextRequest(), 0)
+                                val afterSelEnd = extAfter?.selectionEnd ?: -1
+                                if (afterSelEnd == totalLen) {
+                                    lastInternalEditAtMs = SystemClock.uptimeMillis()
+                                    ic.setSelection(prevSelEnd, prevSelEnd)
+                                    break
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1318,24 +1404,34 @@ class VoidInputImeService :
             }
         }
 
-        override fun onToggleFloatingKeyboard() {
-            val next = !uiState.floatingKeyboard
-            settings = settings.copy(floatingKeyboard = next)
-            prefs.setFloatingKeyboard(next)
-            if (!next) {
-                floatingKeyboardBoundsRect = null
+        override fun onToggleFloatingKeyboard(isSplit: Boolean) {
+            if (isSplit) {
+                val next = !uiState.splitFloatingKeyboard
+                settings = settings.copy(splitFloatingKeyboard = next)
+                prefs.setSplitFloatingKeyboard(next)
+                floatingTouchableRects = emptyList()
+                uiState = uiState.copy(
+                    splitFloatingKeyboard = next,
+                    isManipulatingFloatingKeyboard = false,
+                )
+            } else {
+                val next = !uiState.floatingKeyboard
+                settings = settings.copy(floatingKeyboard = next)
+                prefs.setFloatingKeyboard(next)
+                floatingTouchableRects = emptyList()
+                uiState = uiState.copy(
+                    floatingKeyboard = next,
+                    isManipulatingFloatingKeyboard = false,
+                )
             }
-            uiState = uiState.copy(
-                floatingKeyboard = next,
-                isManipulatingFloatingKeyboard = false,
-            )
             window?.window?.decorView?.requestLayout()
         }
 
-        override fun onFloatingBoundsChanged(rect: Rect) {
-            if (!rect.isEmpty && rect != floatingKeyboardBoundsRect) {
-                floatingKeyboardBoundsRect = Rect(rect)
-                if (uiState.floatingKeyboard && !uiState.isManipulatingFloatingKeyboard) {
+        override fun onFloatingBoundsChanged(rects: List<Rect>) {
+            val cleaned = rects.filter { !it.isEmpty }.map { Rect(it) }
+            if (cleaned.isNotEmpty() && cleaned != floatingTouchableRects) {
+                floatingTouchableRects = cleaned
+                if (isActiveFloatingMode() && !uiState.isManipulatingFloatingKeyboard) {
                     window?.window?.decorView?.requestLayout()
                 }
             }
@@ -1346,7 +1442,7 @@ class VoidInputImeService :
             layout: FloatingKeyboardLayout,
             commitToPrefs: Boolean,
         ) {
-            val clamped = layout.clamped()
+            val clamped = if (isSplit) layout.clampedForSplit() else layout.clamped()
             uiState = if (isSplit) {
                 uiState.copy(floatingSplitLayout = clamped)
             } else {

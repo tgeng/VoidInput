@@ -310,7 +310,12 @@ private fun VoidInputSetupScreen(
                     }
 
                     SettingSwitchRow(
-                        title = "浮动键盘（可自由拖拽移动与边角缩放）",
+                        title = "大屏左右分体悬浮（类 iPad，中间透明可点击、边角缩放）",
+                        checked = settings.splitFloatingKeyboard,
+                        onCheckedChange = { updateSettings(settings.copy(splitFloatingKeyboard = it)) },
+                    )
+                    SettingSwitchRow(
+                        title = "小屏单手悬浮键盘（可自由拖拽与缩放）",
                         checked = settings.floatingKeyboard,
                         onCheckedChange = { updateSettings(settings.copy(floatingKeyboard = it)) },
                     )
