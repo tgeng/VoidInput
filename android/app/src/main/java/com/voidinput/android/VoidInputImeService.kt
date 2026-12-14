@@ -99,8 +99,6 @@ class VoidInputImeService :
     private val pendingLetters = ArrayDeque<PendingSpatialLetter>()
     /** Cached leftContext for the active composing clause (avoids synchronous Binder IPC on every keystroke) */
     private var cachedClauseLeftContext: String? = null
-    /** Direct reference to our ComposeView for exact screen-to-window coordinate conversion */
-    private var inputComposeView: ComposeView? = null
 
     /** Guard timestamps & flags so onUpdateSelection only fires on deliberate double-taps */
     private var inputStartedAtMs: Long = 0L
@@ -222,7 +220,7 @@ class VoidInputImeService :
                     callbacks = keyboardCallbacks,
                 )
             }
-        }.also { inputComposeView = it }
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -1111,7 +1109,6 @@ class VoidInputImeService :
         trackpadLandJob?.cancel()
         letterDrainJob?.cancel()
         pendingLetters.clear()
-        inputComposeView = null
         OpenJevLocalEngine.unload()
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
@@ -1316,12 +1313,12 @@ class VoidInputImeService :
     private fun resolveCursorAnchorInImeWindow(): Pair<Float?, Float?> {
         val sx = cursorScreenX ?: return Pair(null, null)
         val sy = cursorScreenY ?: return Pair(null, null)
-        val anchorView: View = inputComposeView ?: window?.window?.decorView ?: return Pair(null, null)
+        val decor = window?.window?.decorView ?: return Pair(null, null)
         val loc = IntArray(2)
-        anchorView.getLocationOnScreen(loc)
+        decor.getLocationOnScreen(loc)
         val localX = sx - loc[0]
         val localY = sy - loc[1]
-        val valid = localX >= 0f && localX <= anchorView.width && localY >= 0f && localY <= anchorView.height
+        val valid = localX >= 0f && localX <= decor.width && localY >= 0f && localY <= decor.height
         return if (valid) Pair(localX, localY) else Pair(null, null)
     }
 
@@ -2300,10 +2297,10 @@ class VoidInputImeService :
                 )
             }
 
-            val anchorView: View? = inputComposeView ?: window?.window?.decorView
+            val decorView = window?.window?.decorView
             val winLoc = IntArray(2)
-            if (anchorView != null) {
-                anchorView.getLocationOnScreen(winLoc)
+            if (decorView != null) {
+                decorView.getLocationOnScreen(winLoc)
             }
             val targetScreenX = targetWindowX + winLoc[0]
             val targetScreenY = targetWindowY + winLoc[1]
@@ -2370,8 +2367,6 @@ class VoidInputImeService :
                     if (hoverTarget?.isAtSentenceEnd == true) {
                         landed = tryLandAtSentenceEnd(ic)
                     } else if (openHoneycomb) {
-                        // Prefer visual servoing BEFORE SelectGesture so landing on a red-underlined
-                        // SuggestionSpan word never pops up Android's system spell-check menu & hides IME!
                         landed = tryLandViaVisualServoing(
                             ic = ic,
                             targetScreenX = targetScreenX,
@@ -2388,6 +2383,28 @@ class VoidInputImeService :
                             targetScreenY = targetScreenY,
                             landOnCharLeft = false,
                         )
+                    }
+                    if (!landed) {
+                        // Focus-safe relative fallback when host app provides zero CursorAnchorInfo:
+                        // horizontal steps are strictly clamped to charsBefore/charsAfter; vertical
+                        // steps only fire when there is genuinely text above/below!
+                        val density = resources.displayMetrics.density
+                        val dx = ((targetWindowX - startWindowX) / (14f * density)).toInt().coerceIn(-8, 8)
+                        val rawDy = ((targetWindowY - startWindowY) / (24f * density)).toInt().coerceIn(-6, 6)
+                        val safeDy = when {
+                            rawDy < 0 -> {
+                                val b = ic.getTextBeforeCursor(200, 0)?.toString().orEmpty()
+                                if ('\n' in b || b.length >= 16) rawDy else 0
+                            }
+                            rawDy > 0 -> {
+                                val a = ic.getTextAfterCursor(200, 0)?.toString().orEmpty()
+                                if ('\n' in a || a.length >= 16) rawDy else 0
+                            }
+                            else -> 0
+                        }
+                        if (dx != 0 || safeDy != 0) {
+                            onMoveCursor2D(dx, safeDy)
+                        }
                     }
                     landedOffset = lastTextTapSelStart
                 }
@@ -2520,10 +2537,10 @@ class VoidInputImeService :
         }
         if (fullText.isEmpty()) return null
 
-        val anchorView: View? = inputComposeView ?: window?.window?.decorView
+        val decorView = window?.window?.decorView
         val winLoc = IntArray(2)
-        if (anchorView != null) {
-            anchorView.getLocationOnScreen(winLoc)
+        if (decorView != null) {
+            decorView.getLocationOnScreen(winLoc)
         }
         val winX = winLoc[0].toFloat()
         val winY = winLoc[1].toFloat()
@@ -2545,7 +2562,7 @@ class VoidInputImeService :
         }
         trackpadMeasurePaint.textSize = textSizePx
 
-        val decorW = (anchorView?.width ?: resources.displayMetrics.widthPixels).toFloat()
+        val decorW = (decorView?.width ?: resources.displayMetrics.widthPixels).toFloat()
         val editorWin = cursorEditorBoundsScreen
         val vpLeft = if (editorWin != null) (editorWin.left - winX).coerceAtLeast(8f * density) else 16f * density
         val vpRight = if (editorWin != null) (editorWin.right - winX).coerceAtMost(decorW - 8f * density) else (decorW - 16f * density)
@@ -2576,6 +2593,7 @@ class VoidInputImeService :
 
     private fun requestRichCursorUpdates() {
         val ic = currentInputConnection ?: return
+        var accepted = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             var filter = InputConnection.CURSOR_UPDATE_FILTER_INSERTION_MARKER or
                 InputConnection.CURSOR_UPDATE_FILTER_CHARACTER_BOUNDS or
@@ -2584,11 +2602,14 @@ class VoidInputImeService :
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 filter = filter or InputConnection.CURSOR_UPDATE_FILTER_VISIBLE_LINE_BOUNDS
             }
-            ic.requestCursorUpdates(
+            accepted = ic.requestCursorUpdates(
                 InputConnection.CURSOR_UPDATE_IMMEDIATE or InputConnection.CURSOR_UPDATE_MONITOR,
                 filter,
             )
-        } else {
+        }
+        // CRITICAL: Many WebView/Chrome/WeChat/custom InputConnections return `false` on the
+        // 2-arg API 33+ filter overload without delegating to the 1-arg method! Always fall back!
+        if (!accepted) {
             ic.requestCursorUpdates(
                 InputConnection.CURSOR_UPDATE_IMMEDIATE or InputConnection.CURSOR_UPDATE_MONITOR
             )
@@ -2732,13 +2753,12 @@ class VoidInputImeService :
                 val curAfter = if (!movingUp) ic.getTextAfterCursor(800, 0)?.toString().orEmpty() else ""
                 if (movingUp && curBefore.isEmpty()) break
                 if (!movingUp && curAfter.isEmpty()) break
-                // Never press DPAD_UP on top-most visible line or DPAD_DOWN on bottom-most visible line!
+                // Never press DPAD_DOWN on the genuine last line (prevents focus jumping to Send button!)
                 val visLines = cursorVisibleLineBounds
                 if (visLines.isNotEmpty()) {
-                    if (movingUp && curY <= visLines.first().bottom + 2f) break
-                    if (!movingUp && curY >= visLines.last().top - 2f) break
+                    if (!movingUp && curY >= visLines.last().top - 2f && '\n' !in curAfter && curAfter.length < 32) break
+                    if (movingUp && curY <= visLines.first().bottom + 2f && '\n' !in curBefore && curBefore.length < 32) break
                 } else {
-                    // Without visibleLineBounds, avoid blind DPAD_DOWN/UP when no newline & short remaining text
                     if (movingUp && '\n' !in curBefore && curBefore.length < 10) break
                     if (!movingUp && '\n' !in curAfter && curAfter.length < 10) break
                 }

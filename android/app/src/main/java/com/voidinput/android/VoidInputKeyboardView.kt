@@ -1081,8 +1081,8 @@ fun VoidInputImeRootView(
             if (isTrackpadActive && rootWidthPx > 0f && rootHeightPx > 0f) {
                 val b = resolveTrackpadBounds()
                 val ptr = trackpadPointerPos ?: Offset(
-                    (state.trackpadCursorX ?: (rootWidthPx * 0.5f)).coerceIn(b.left, b.right),
-                    (state.trackpadCursorY ?: (b.bottom - with(density) { 24.dp.toPx() })).coerceIn(b.top, b.bottom),
+                    (state.trackpadCursorX ?: state.liveCursorX ?: (rootWidthPx * 0.5f)).coerceIn(b.left, b.right),
+                    (state.trackpadCursorY ?: state.liveCursorY ?: (b.bottom - with(density) { 24.dp.toPx() })).coerceIn(b.top, b.bottom),
                 )
                 val horizEdgePx = with(density) { 44.dp.toPx() }
                 val topEdgePx = with(density) { 48.dp.toPx() }
