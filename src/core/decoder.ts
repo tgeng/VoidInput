@@ -7740,6 +7740,16 @@ export class JointDecoder {
     const beams: NBestNode[][] = Array.from({ length: n + 1 }, () => []);
     beams[0].push({ score: 0, sliceRaw: '', text: '', segShape: '', prev: null });
 
+    const verifiedPhraseCache = new Map<string, boolean>();
+    const isVerifiedCached = (rl: string, text: string): boolean => {
+      const key = `${rl}\u0000${text}`;
+      const cached = verifiedPhraseCache.get(key);
+      if (cached !== undefined) return cached;
+      const res = this.isVerifiedChinesePhrase(rl, text);
+      verifiedPhraseCache.set(key, res);
+      return res;
+    };
+
     const materialize = (
       nd: NBestNode
     ): {
@@ -7754,7 +7764,7 @@ export class JointDecoder {
         } else {
           const rl = p.sliceRaw.toLowerCase();
           const chars = [...p.text];
-          if (rl.length === 4 && chars.length === 2 && !this.isVerifiedChinesePhrase(rl, p.text)) {
+          if (rl.length === 4 && chars.length === 2 && !isVerifiedCached(rl, p.text)) {
             segs.push({ raw: p.sliceRaw.slice(2, 4), text: chars[1] });
             segs.push({ raw: p.sliceRaw.slice(0, 2), text: chars[0] });
           } else {
@@ -7820,7 +7830,7 @@ export class JointDecoder {
           if (
             s.isDictPhrase === true ||
             (s.isDictPhrase === undefined &&
-              this.isVerifiedChinesePhrase(s.raw.toLowerCase(), s.text))
+              isVerifiedCached(s.raw.toLowerCase(), s.text))
           ) {
             count++;
           }

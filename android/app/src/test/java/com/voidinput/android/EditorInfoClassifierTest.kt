@@ -78,9 +78,12 @@ class EditorInfoClassifierTest {
             stripTrailingComposingFromLeftContext("zenm", "zenm")
         )
         val longPrefix = "a".repeat(250)
+        val chunked = stripTrailingComposingFromLeftContext(longPrefix + "zenm", "zenm", 220)
+        assertTrue(chunked.length in 100..220)
+        assertEquals("a".repeat(chunked.length), chunked)
         assertEquals(
             "a".repeat(220),
-            stripTrailingComposingFromLeftContext(longPrefix + "zenm", "zenm", 220)
+            stripTrailingComposingFromLeftContext(longPrefix + "zenm", "zenm", 220, strideChars = 1)
         )
         assertEquals(
             "unchanged",

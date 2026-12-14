@@ -582,11 +582,17 @@ export function decodeClauseWithSpatialModel(
     }
 
     // 3. Mixed Chinese-prefix + English-suffix spatial split (e.g. "womdysreavt" -> "我们用 React")
-    // Skip when the exact nearest-key token itself is already an in-lexicon English word (>= 5 chars)
+    // Skip when the exact nearest-key token itself is already an in-lexicon English word (>= 5 chars).
+    // Check the <=16-char English suffix FIRST before running the Chinese beam so long Chinese runs
+    // never execute O(N) wasted Chinese beams on non-English suffixes!
     const isExactLongEnWord =
       targetTok.raw.length >= 5 && lexicon.english[targetTok.raw.toLowerCase()] !== undefined;
     if (normDists.length >= 6 && !isExactLongEnWord) {
-      for (let split = 2; split <= normDists.length - 2; split += 2) {
+      const minSplit = Math.max(2, normDists.length - 16);
+      const startSplit = minSplit % 2 === 0 ? minSplit : minSplit + 1;
+      for (let split = startSplit; split <= normDists.length - 2; split += 2) {
+        const enSuffix = generateEnglishSpatialHypotheses(normDists.slice(split), lexicon);
+        if (enSuffix.length === 0) continue;
         const zhPrefix = generateChineseSpatialHypotheses(
           normDists.slice(0, split),
           lexicon,
@@ -594,8 +600,6 @@ export function decodeClauseWithSpatialModel(
           lastWordIdx === 0 ? initialLeftZh : ''
         );
         if (zhPrefix.length === 0) continue;
-        const enSuffix = generateEnglishSpatialHypotheses(normDists.slice(split), lexicon);
-        if (enSuffix.length === 0) continue;
         const bestZh = zhPrefix[0];
         const bestEn = enSuffix[0];
         const combinedRaw = bestZh.raw + bestEn.raw;
@@ -625,13 +629,15 @@ export function decodeClauseWithSpatialModel(
     return { segments: baseSegments };
   }
 
+  const maxEvalForLen =
+    targetTok.raw.length > 24 ? 3 : targetTok.raw.length > 16 ? 5 : MAX_EVAL_HYPOTHESES;
   const hypotheses = Array.from(candidateMap.values())
     .sort(
       (a, b) =>
         b.spatialLogProb * SPATIAL_LAMBDA + b.priorBonus -
         (a.spatialLogProb * SPATIAL_LAMBDA + a.priorBonus)
     )
-    .slice(0, MAX_EVAL_HYPOTHESES);
+    .slice(0, maxEvalForLen);
 
   // Ensure literal nearest-key baseline is always evaluated
   if (!hypotheses.some((h) => h.raw === targetTok.raw && !h.splitTokens)) {

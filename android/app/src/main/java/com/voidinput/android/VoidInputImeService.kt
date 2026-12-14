@@ -57,6 +57,11 @@ private data class RecordedSpatialTap(
     val isSplit: Boolean,
 )
 
+private data class PendingSpatialLetter(
+    val primaryKey: String,
+    val distribution: List<TouchKeyProb>,
+)
+
 class VoidInputImeService :
     InputMethodService(),
     LifecycleOwner,
@@ -88,6 +93,14 @@ class VoidInputImeService :
     private var cursorCatcherDisarmJob: Job? = null
     private var trackpadLayoutJob: Job? = null
     private var trackpadLandJob: Job? = null
+    private var letterDrainJob: Job? = null
+
+    /** Coalesced UI-thread letter queue so rapid bursts decode in 1 batch instead of trickling 1-by-1 */
+    private val pendingLetters = ArrayDeque<PendingSpatialLetter>()
+    /** Cached leftContext for the active composing clause (avoids synchronous Binder IPC on every keystroke) */
+    private var cachedClauseLeftContext: String? = null
+    /** Direct reference to our ComposeView for exact screen-to-window coordinate conversion */
+    private var inputComposeView: ComposeView? = null
 
     /** Guard timestamps & flags so onUpdateSelection only fires on deliberate double-taps */
     private var inputStartedAtMs: Long = 0L
@@ -209,7 +222,7 @@ class VoidInputImeService :
                     callbacks = keyboardCallbacks,
                 )
             }
-        }
+        }.also { inputComposeView = it }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -269,6 +282,7 @@ class VoidInputImeService :
             if (uiState.reselectActive) return null
             val cx = uiState.cursorCatcherX?.toInt() ?: return null
             val cy = uiState.cursorCatcherY?.toInt() ?: return null
+            if (cy >= maxBottomPx - (8f * density).toInt()) return null
             val left = (cx - halfCatcherW).coerceIn(0, decorWidth)
             val right = (cx + halfCatcherW).coerceIn(left, decorWidth)
             val top = (cy - halfCatcherH).coerceIn(0, maxBottomPx)
@@ -538,7 +552,9 @@ class VoidInputImeService :
                     }
                 }
             }
-            // Calibrate character width directly from host's exact CharacterBounds when available!
+            // Calibrate CJK character width directly from host's exact CharacterBounds when available!
+            // Strictly filter to CJK glyphs (ch.code > 0x7F) so narrow ASCII words with letterSpacing
+            // (like "jev") NEVER inflate CJK width calibration across a multi-line Chinese paragraph!
             val compText = cursorAnchorInfo.composingText?.toString()
             val compStart = cursorAnchorInfo.composingTextStart
             if (!compText.isNullOrEmpty() && compStart >= 0) {
@@ -553,7 +569,7 @@ class VoidInputImeService :
                 var count = 0
                 for (i in compText.indices) {
                     val ch = compText[i]
-                    if (ch == '\n' || ch == '\r') continue
+                    if (ch.code <= 0x7F || ch == '\n' || ch == '\r') continue
                     val rawBounds = cursorAnchorInfo.getCharacterBounds(compStart + i) ?: continue
                     val mappedRect = RectF(rawBounds)
                     mat?.mapRect(mappedRect)
@@ -567,26 +583,36 @@ class VoidInputImeService :
                 }
                 if (count >= 1 && paintSum > 2f) {
                     val ratio = actualSum / paintSum
-                    if (ratio in 0.50f..1.85f) {
-                        cursorCharWidthScale = ratio
+                    if (ratio in 0.62f..1.45f) {
+                        cursorCharWidthScale = if (cursorCharWidthScale in 0.62f..1.45f) {
+                            cursorCharWidthScale * 0.65f + ratio * 0.35f
+                        } else {
+                            ratio
+                        }
                     }
                 }
             }
             cursorAnchorWaiter?.complete(Unit)
             cursorAnchorWaiter = null
 
+            val (liveCx, liveCy) = resolveCursorAnchorInImeWindow()
             if (uiState.trackpadActive) {
-                val (cx, cy) = resolveCursorAnchorInImeWindow()
                 val refreshedLayout = buildLiveTrackpadTextLayout()
-                if (cx != null && cy != null) {
+                if (liveCx != null && liveCy != null) {
                     uiState = uiState.copy(
-                        trackpadCursorX = cx,
-                        trackpadCursorY = cy,
+                        liveCursorX = liveCx,
+                        liveCursorY = liveCy,
+                        trackpadCursorX = liveCx,
+                        trackpadCursorY = liveCy,
                         trackpadTextLayout = refreshedLayout ?: uiState.trackpadTextLayout,
                     )
                 } else if (refreshedLayout != null) {
                     uiState = uiState.copy(trackpadTextLayout = refreshedLayout)
                 }
+            } else if (liveCx != null && liveCy != null &&
+                (uiState.liveCursorX != liveCx || uiState.liveCursorY != liveCy)
+            ) {
+                uiState = uiState.copy(liveCursorX = liveCx, liveCursorY = liveCy)
             }
 
             // Refresh armed 48x40dp cursor double-tap catcher with fresh post-Tap-1 coordinates
@@ -775,6 +801,9 @@ class VoidInputImeService :
         inputStartedAtMs = SystemClock.uptimeMillis()
         selectionReselectJob?.cancel()
         committedRescoreJob?.cancel()
+        letterDrainJob?.cancel()
+        pendingLetters.clear()
+        cachedClauseLeftContext = null
         disarmTapCatchers(clearLastTap = true)
         honeycombFollowsCursor = false
         currentEditorInfo = attribute
@@ -791,9 +820,7 @@ class VoidInputImeService :
         lastResolvedRaw = null
         lastAppliedUncertainRanges = emptyList()
 
-        currentInputConnection?.requestCursorUpdates(
-            InputConnection.CURSOR_UPDATE_IMMEDIATE or InputConnection.CURSOR_UPDATE_MONITOR
-        )
+        requestRichCursorUpdates()
 
         settings = prefs.loadSettings()
 
@@ -826,8 +853,11 @@ class VoidInputImeService :
             honeycombAnchorX = null,
             honeycombAnchorY = null,
             trackpadActive = false,
+            liveCursorX = null,
+            liveCursorY = null,
             trackpadCursorX = null,
             trackpadCursorY = null,
+            trackpadTextLayout = null,
             postTrackpadArmed = false,
             trackpadCatcherX = null,
             trackpadCatcherY = null,
@@ -863,13 +893,79 @@ class VoidInputImeService :
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         OpenJevLocalEngine.cancelIdleUnload()
+        if (lifecycleRegistry.currentState != Lifecycle.State.RESUMED) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        }
+        clearTransientOverlaysForWindowChange()
         reloadSettingsIfChanged()
         warmUpLocalModelIfReady()
+        requestRichCursorUpdates()
+        window?.window?.decorView?.requestLayout()
+    }
+
+    override fun onWindowShown() {
+        super.onWindowShown()
+        OpenJevLocalEngine.cancelIdleUnload()
+        if (lifecycleRegistry.currentState != Lifecycle.State.RESUMED) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        }
+        requestRichCursorUpdates()
+        window?.window?.decorView?.requestLayout()
+    }
+
+    override fun onWindowHidden() {
+        super.onWindowHidden()
+        clearTransientOverlaysForWindowChange()
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
+        clearTransientOverlaysForWindowChange()
         OpenJevLocalEngine.scheduleIdleUnload()
+    }
+
+    /**
+     * Reset transient overlays, catchers, trackpad state, and touchable insets whenever the IME
+     * window hides or re-opens (e.g. after Android's system spell-checker popup temporarily takes
+     * focus), ensuring keyboard touches are 100% responsive immediately on return!
+     */
+    private fun clearTransientOverlaysForWindowChange() {
+        rescoreJob?.cancel()
+        selectionReselectJob?.cancel()
+        trackpadLayoutJob?.cancel()
+        trackpadLandJob?.cancel()
+        letterDrainJob?.cancel()
+        pendingLetters.clear()
+        cachedClauseLeftContext = null
+        disarmTapCatchers(clearLastTap = true)
+        honeycombFollowsCursor = false
+        trackpadLockedLineY = null
+        lastTrackpadMoveWasHorizontal = false
+        lastHorizontalDir = 0
+        softWrapBlockedDir = 0
+        softWrapBounceRemaining = 0
+        val needsUiReset = uiState.reselectActive ||
+            uiState.trackpadActive ||
+            uiState.isManipulatingFloatingKeyboard ||
+            uiState.trackpadTextLayout != null ||
+            uiState.trackpadCursorX != null ||
+            uiState.trackpadCursorY != null
+        if (needsUiReset) {
+            uiState = uiState.copy(
+                reselectActive = false,
+                reselectCenterText = "",
+                reselectOptions = emptyList(),
+                hoveredCandidateIndex = null,
+                honeycombAnchorX = null,
+                honeycombAnchorY = null,
+                trackpadActive = false,
+                trackpadCursorX = null,
+                trackpadCursorY = null,
+                trackpadTextLayout = null,
+                isManipulatingFloatingKeyboard = false,
+            )
+            window?.window?.decorView?.requestLayout()
+        }
     }
 
     private fun warmUpLocalModelIfReady() {
@@ -954,6 +1050,9 @@ class VoidInputImeService :
         rescoreJob?.cancel()
         committedRescoreJob?.cancel()
         selectionReselectJob?.cancel()
+        letterDrainJob?.cancel()
+        pendingLetters.clear()
+        cachedClauseLeftContext = null
         disarmTapCatchers(clearLastTap = true)
         honeycombFollowsCursor = false
         trackpadLayoutJob?.cancel()
@@ -988,6 +1087,8 @@ class VoidInputImeService :
             honeycombAnchorX = null,
             honeycombAnchorY = null,
             trackpadActive = false,
+            liveCursorX = null,
+            liveCursorY = null,
             trackpadCursorX = null,
             trackpadCursorY = null,
             trackpadTextLayout = null,
@@ -1008,6 +1109,9 @@ class VoidInputImeService :
         cursorCatcherDisarmJob?.cancel()
         trackpadLayoutJob?.cancel()
         trackpadLandJob?.cancel()
+        letterDrainJob?.cancel()
+        pendingLetters.clear()
+        inputComposeView = null
         OpenJevLocalEngine.unload()
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
@@ -1076,8 +1180,18 @@ class VoidInputImeService :
     private fun getLeftContext(): String {
         val ic = currentInputConnection ?: return ""
         val displayed = uiState.composingText + uiState.ghostKey
-        val raw = ic.getTextBeforeCursor(220 + displayed.length, 0)?.toString().orEmpty()
-        return stripTrailingComposingFromLeftContext(raw, displayed, 220)
+        val raw = ic.getTextBeforeCursor(1600 + displayed.length, 0)?.toString().orEmpty()
+        return stripTrailingComposingFromLeftContext(raw, displayed, maxChars = 240, strideChars = 120)
+    }
+
+    private fun getCachedOrLiveLeftContext(): String {
+        if (uiState.hasActiveClause) {
+            val cached = cachedClauseLeftContext
+            if (cached != null) return cached
+        }
+        val fresh = getLeftContext()
+        cachedClauseLeftContext = fresh
+        return fresh
     }
 
     private fun buildComposingSpannable(
@@ -1202,12 +1316,12 @@ class VoidInputImeService :
     private fun resolveCursorAnchorInImeWindow(): Pair<Float?, Float?> {
         val sx = cursorScreenX ?: return Pair(null, null)
         val sy = cursorScreenY ?: return Pair(null, null)
-        val decor = window?.window?.decorView ?: return Pair(null, null)
+        val anchorView: View = inputComposeView ?: window?.window?.decorView ?: return Pair(null, null)
         val loc = IntArray(2)
-        decor.getLocationOnScreen(loc)
+        anchorView.getLocationOnScreen(loc)
         val localX = sx - loc[0]
         val localY = sy - loc[1]
-        val valid = localX >= 0f && localX <= decor.width && localY >= 0f && localY <= decor.height
+        val valid = localX >= 0f && localX <= anchorView.width && localY >= 0f && localY <= anchorView.height
         return if (valid) Pair(localX, localY) else Pair(null, null)
     }
 
@@ -1374,13 +1488,13 @@ class VoidInputImeService :
         }
         rescoreJob = serviceScope.launch {
             val debounceMs = if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL && OpenJevLocalEngine.isModelLoaded()) {
-                110L
+                280L
             } else {
-                160L
+                320L
             }
             delay(debounceMs)
-            if (!isActive || !engine.isInitialized || uiState.reselectActive) return@launch
-            val leftCtx = getLeftContext()
+            if (!isActive || !engine.isInitialized || uiState.reselectActive || pendingLetters.isNotEmpty()) return@launch
+            val leftCtx = getCachedOrLiveLeftContext()
             val appLabel = currentPackageName ?: "Android"
             val modelLabel = activeOpenJevModelName()
             var pending = engine.buildOpenJevRequest(leftCtx, appLabel, modelLabel)
@@ -1391,13 +1505,13 @@ class VoidInputImeService :
                 }
                 return@launch
             }
-            if (pending.revision != targetRevision) return@launch
+            if (pending.revision != targetRevision || pendingLetters.isNotEmpty()) return@launch
 
             var pass = 0
-            while (pending != null && pass < 8 && isActive && !uiState.reselectActive) {
+            while (pending != null && pass < 8 && isActive && !uiState.reselectActive && pendingLetters.isEmpty()) {
                 if (pending.revision != targetRevision) return@launch
                 val rawResp: String? = runOpenJevScore(pending.bodyJson, isCommitted = false)
-                if (!isActive || uiState.reselectActive) return@launch
+                if (!isActive || uiState.reselectActive || pendingLetters.isNotEmpty()) return@launch
 
                 val patched = if (rawResp != null) {
                     engine.applyOpenJevResponse(pending.revision, rawResp)
@@ -1417,10 +1531,8 @@ class VoidInputImeService :
 
     /**
      * Post-commit & post-selection OpenJev fixpoint rescoring:
-     * Runs immediately (0ms delay), iterates across multi-batch long-sentence slots + fixpoint
-     * convergence (Pass 1 Span+Slot -> neighbor convergence -> Pillar 3 coupled 2-slot joint),
-     * is protected from keystroke cancellation, and atomically patches either at the cursor
-     * (preserving caret mid-clause) or behind active composing!
+     * Iterates across multi-batch long-sentence slots + fixpoint convergence, protected from
+     * keystroke cancellation while yielding gracefully if the user is actively typing a new burst.
      */
     private fun scheduleCommittedOpenJevRescore(historyId: Int) {
         committedRescoreJob?.cancel()
@@ -1435,6 +1547,8 @@ class VoidInputImeService :
             var pass = 0
 
             while (pending != null && pass < 8 && isActive && !uiState.reselectActive) {
+                // If user is actively typing a new clause, finish up to 2 passes without starving keystrokes
+                if (pass >= 2 && (pendingLetters.isNotEmpty() || uiState.hasActiveClause)) break
                 val rawResp = runOpenJevScore(pending.bodyJson, isCommitted = true)
                 if (!isActive || uiState.reselectActive) return@launch
 
@@ -1517,6 +1631,69 @@ class VoidInputImeService :
         else -> null
     }
 
+    private fun startPendingLettersDrain() {
+        if (letterDrainJob?.isActive == true) return
+        letterDrainJob = serviceScope.launch {
+            try {
+                while (pendingLetters.isNotEmpty() && isActive) {
+                    val batch = ArrayList<PendingSpatialLetter>(pendingLetters.size)
+                    while (pendingLetters.isNotEmpty()) {
+                        batch.add(pendingLetters.removeFirst())
+                    }
+                    if (!engine.isInitialized) {
+                        for (item in batch) {
+                            currentInputConnection?.commitText(item.primaryKey, 1)
+                        }
+                        continue
+                    }
+                    val leftCtx = getCachedOrLiveLeftContext()
+                    val snap = if (batch.size == 1) {
+                        val single = batch[0]
+                        engine.onLetter(single.primaryKey, leftCtx, single.distribution)
+                    } else {
+                        engine.onLettersBatch(
+                            items = batch.map { it.primaryKey to it.distribution },
+                            leftContext = leftCtx,
+                        )
+                    }
+                    if (snap.handled) {
+                        applySnapshotToInputConnection(snap, allowRescore = pendingLetters.isEmpty())
+                    } else {
+                        lastInternalEditAtMs = SystemClock.uptimeMillis()
+                        val rawFallback = batch.joinToString("") { it.primaryKey }
+                        currentInputConnection?.commitText(rawFallback, 1)
+                    }
+                }
+            } finally {
+                if (pendingLetters.isEmpty()) {
+                    letterDrainJob = null
+                }
+            }
+        }
+    }
+
+    /** Ensure any queued rapid letters finish decoding BEFORE a control key (Space/Symbol/Backspace/Enter) runs. */
+    private suspend fun flushPendingLettersBeforeControl() {
+        letterDrainJob?.join()
+        if (pendingLetters.isNotEmpty() && engine.isInitialized) {
+            val batch = ArrayList<PendingSpatialLetter>(pendingLetters.size)
+            while (pendingLetters.isNotEmpty()) {
+                batch.add(pendingLetters.removeFirst())
+            }
+            val leftCtx = getCachedOrLiveLeftContext()
+            val snap = if (batch.size == 1) {
+                engine.onLetter(batch[0].primaryKey, leftCtx, batch[0].distribution)
+            } else {
+                engine.onLettersBatch(batch.map { it.primaryKey to it.distribution }, leftCtx)
+            }
+            if (snap.handled) {
+                applySnapshotToInputConnection(snap, allowRescore = false)
+            } else {
+                currentInputConnection?.commitText(batch.joinToString("") { it.primaryKey }, 1)
+            }
+        }
+    }
+
     private val keyboardCallbacks = object : KeyboardCallbacks {
         override fun onSpatialLetter(
             primaryKey: String,
@@ -1527,6 +1704,11 @@ class VoidInputImeService :
         ) {
             disarmTapCatchers(clearLastTap = true)
             dismissReselectUiIfNeeded()
+            // Cancel live OpenJev IMMEDIATELY on UI thread (0ms) so llama.cpp stops competing with typing!
+            rescoreJob?.cancel()
+            if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
+                OpenJevLocalEngine.cancelLiveInFlight()
+            }
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             val wasShift = uiState.shiftOnce
             if (wasShift) {
@@ -1539,21 +1721,14 @@ class VoidInputImeService :
             }
 
             recentWordTaps.add(RecordedSpatialTap(padX, padY, isSplit))
-
-            serviceScope.launch {
-                val snap = engine.onLetter(primaryKey, getLeftContext(), distribution)
-                if (snap.handled) {
-                    applySnapshotToInputConnection(snap)
-                } else {
-                    lastInternalEditAtMs = SystemClock.uptimeMillis()
-                    currentInputConnection?.commitText(primaryKey, 1)
-                }
-            }
+            pendingLetters.addLast(PendingSpatialLetter(primaryKey, distribution))
+            startPendingLettersDrain()
         }
 
         override fun onSymbol(ch: String) {
             disarmTapCatchers(clearLastTap = true)
             dismissReselectUiIfNeeded()
+            rescoreJob?.cancel()
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             flushSpatialCalibration()
             if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) {
@@ -1562,6 +1737,8 @@ class VoidInputImeService :
             }
 
             serviceScope.launch {
+                flushPendingLettersBeforeControl()
+                cachedClauseLeftContext = null
                 val snap = engine.onPunctuation(ch, getLeftContext())
                 if (snap.handled) {
                     applySnapshotToInputConnection(snap)
@@ -1579,6 +1756,7 @@ class VoidInputImeService :
         override fun onSpace() {
             disarmTapCatchers(clearLastTap = true)
             dismissReselectUiIfNeeded()
+            rescoreJob?.cancel()
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             flushSpatialCalibration()
             if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) {
@@ -1586,6 +1764,8 @@ class VoidInputImeService :
                 return
             }
             serviceScope.launch {
+                flushPendingLettersBeforeControl()
+                cachedClauseLeftContext = null
                 val snap = engine.onSpace(getLeftContext())
                 if (snap.handled) {
                     applySnapshotToInputConnection(snap)
@@ -1599,19 +1779,30 @@ class VoidInputImeService :
         override fun onBackspace(isRepeat: Boolean) {
             disarmTapCatchers(clearLastTap = true)
             dismissReselectUiIfNeeded()
+            rescoreJob?.cancel()
+            if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
+                OpenJevLocalEngine.cancelLiveInFlight()
+            }
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             if (recentWordTaps.isNotEmpty()) {
                 recentWordTaps.removeAt(recentWordTaps.lastIndex)
+            }
+            // Fast path: if an undrained letter is sitting at the tail of pendingLetters, drop it in 0ms!
+            if (pendingLetters.isNotEmpty()) {
+                pendingLetters.removeLast()
+                return
             }
             if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) {
                 sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
                 return
             }
             serviceScope.launch {
+                flushPendingLettersBeforeControl()
                 val snap = engine.onBackspace(isRepeat = isRepeat)
                 if (snap.handled) {
                     applySnapshotToInputConnection(snap)
                 } else {
+                    cachedClauseLeftContext = null
                     lastInternalEditAtMs = SystemClock.uptimeMillis()
                     sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
                 }
@@ -1622,10 +1813,13 @@ class VoidInputImeService :
             disarmTapCatchers(clearLastTap = true)
             val hadReselect = uiState.reselectActive
             dismissReselectUiIfNeeded()
+            rescoreJob?.cancel()
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             flushSpatialCalibration()
             val ic = currentInputConnection ?: return
             serviceScope.launch {
+                flushPendingLettersBeforeControl()
+                cachedClauseLeftContext = null
                 if (hadReselect && !uiState.hasActiveClause && engine.isInitialized) {
                     engine.closeReselect()
                 }
@@ -2035,6 +2229,8 @@ class VoidInputImeService :
                 // Commit any active composing clause immediately on entering trackpad mode so
                 // ExtractedText offsets & committedHistory stay 100% locked while aiming!
                 trackpadLayoutJob = serviceScope.launch {
+                    flushPendingLettersBeforeControl()
+                    cachedClauseLeftContext = null
                     if (uiState.hasActiveClause && engine.isInitialized) {
                         val committed = engine.commit(preserveSpace = false)
                         applySnapshotToInputConnection(committed, allowRescore = false)
@@ -2044,6 +2240,8 @@ class VoidInputImeService :
                     val (cx1, cy1) = resolveCursorAnchorInImeWindow()
                     if (uiState.trackpadActive) {
                         uiState = uiState.copy(
+                            liveCursorX = cx1 ?: uiState.liveCursorX,
+                            liveCursorY = cy1 ?: uiState.liveCursorY,
                             trackpadCursorX = cx1 ?: uiState.trackpadCursorX,
                             trackpadCursorY = cy1 ?: uiState.trackpadCursorY,
                             trackpadTextLayout = freshLayout ?: uiState.trackpadTextLayout,
@@ -2053,6 +2251,8 @@ class VoidInputImeService :
                         val (cx2, cy2) = resolveCursorAnchorInImeWindow()
                         val updated = buildLiveTrackpadTextLayout()
                         uiState = uiState.copy(
+                            liveCursorX = cx2 ?: uiState.liveCursorX,
+                            liveCursorY = cy2 ?: uiState.liveCursorY,
                             trackpadCursorX = cx2 ?: uiState.trackpadCursorX,
                             trackpadCursorY = cy2 ?: uiState.trackpadCursorY,
                             trackpadTextLayout = updated ?: uiState.trackpadTextLayout,
@@ -2100,16 +2300,18 @@ class VoidInputImeService :
                 )
             }
 
-            val decorView = window?.window?.decorView
+            val anchorView: View? = inputComposeView ?: window?.window?.decorView
             val winLoc = IntArray(2)
-            if (decorView != null) {
-                decorView.getLocationOnScreen(winLoc)
+            if (anchorView != null) {
+                anchorView.getLocationOnScreen(winLoc)
             }
             val targetScreenX = targetWindowX + winLoc[0]
             val targetScreenY = targetWindowY + winLoc[1]
 
             trackpadLandJob?.cancel()
             trackpadLandJob = serviceScope.launch {
+                flushPendingLettersBeforeControl()
+                cachedClauseLeftContext = null
                 val hadReselect = uiState.reselectActive
                 dismissReselectUiIfNeeded()
                 lastInternalEditAtMs = SystemClock.uptimeMillis()
@@ -2168,14 +2370,16 @@ class VoidInputImeService :
                     if (hoverTarget?.isAtSentenceEnd == true) {
                         landed = tryLandAtSentenceEnd(ic)
                     } else if (openHoneycomb) {
-                        landed = tryLandViaSelectGesture(ic, targetScreenX, targetScreenY)
+                        // Prefer visual servoing BEFORE SelectGesture so landing on a red-underlined
+                        // SuggestionSpan word never pops up Android's system spell-check menu & hides IME!
+                        landed = tryLandViaVisualServoing(
+                            ic = ic,
+                            targetScreenX = targetScreenX,
+                            targetScreenY = targetScreenY,
+                            landOnCharLeft = true,
+                        )
                         if (!landed) {
-                            landed = tryLandViaVisualServoing(
-                                ic = ic,
-                                targetScreenX = targetScreenX,
-                                targetScreenY = targetScreenY,
-                                landOnCharLeft = true,
-                            )
+                            landed = tryLandViaSelectGesture(ic, targetScreenX, targetScreenY)
                         }
                     } else {
                         landed = tryLandViaVisualServoing(
@@ -2184,14 +2388,6 @@ class VoidInputImeService :
                             targetScreenY = targetScreenY,
                             landOnCharLeft = false,
                         )
-                    }
-                    if (!landed) {
-                        val density = resources.displayMetrics.density
-                        val dx = ((targetWindowX - startWindowX) / (14f * density)).toInt().coerceIn(-8, 8)
-                        val dy = ((targetWindowY - startWindowY) / (24f * density)).toInt().coerceIn(-6, 6)
-                        if (dx != 0 || dy != 0) {
-                            onMoveCursor2D(dx, dy)
-                        }
                     }
                     landedOffset = lastTextTapSelStart
                 }
@@ -2324,10 +2520,10 @@ class VoidInputImeService :
         }
         if (fullText.isEmpty()) return null
 
-        val decorView = window?.window?.decorView
+        val anchorView: View? = inputComposeView ?: window?.window?.decorView
         val winLoc = IntArray(2)
-        if (decorView != null) {
-            decorView.getLocationOnScreen(winLoc)
+        if (anchorView != null) {
+            anchorView.getLocationOnScreen(winLoc)
         }
         val winX = winLoc[0].toFloat()
         val winY = winLoc[1].toFloat()
@@ -2349,7 +2545,7 @@ class VoidInputImeService :
         }
         trackpadMeasurePaint.textSize = textSizePx
 
-        val decorW = (decorView?.width ?: resources.displayMetrics.widthPixels).toFloat()
+        val decorW = (anchorView?.width ?: resources.displayMetrics.widthPixels).toFloat()
         val editorWin = cursorEditorBoundsScreen
         val vpLeft = if (editorWin != null) (editorWin.left - winX).coerceAtLeast(8f * density) else 16f * density
         val vpRight = if (editorWin != null) (editorWin.right - winX).coerceAtMost(decorW - 8f * density) else (decorW - 16f * density)
@@ -2427,19 +2623,37 @@ class VoidInputImeService :
             lastTextTapSelStart = endPos
             return true
         }
-        // Fallback for WebViews/Chrome without ExtractedText: advance cleanly to exact text end!
-        var steps = 0
-        while (steps < 60) {
-            val after = ic.getTextAfterCursor(800, 0)?.toString().orEmpty()
-            if (after.isEmpty()) break
-            val hasMoreLines = '\n' in after || after.length > 18
+        // Tier 1 (Focus-Safe Direct Selection): compute full length from before+after and try setSelection
+        // FIRST! Never triggers ViewRootImpl DPAD focus escape onto Send buttons / toolbars!
+        val beforeAll = ic.getTextBeforeCursor(4000, 0)?.toString().orEmpty()
+        val afterAll = ic.getTextAfterCursor(4000, 0)?.toString().orEmpty()
+        if (afterAll.isEmpty()) return true
+        val estEnd = beforeAll.length + afterAll.length
+        isApplyingEngineEdit = true
+        lastInternalEditAtMs = SystemClock.uptimeMillis()
+        try {
+            ic.setSelection(estEnd, estEnd)
+        } finally {
             lastInternalEditAtMs = SystemClock.uptimeMillis()
-            if (hasMoreLines) {
-                sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_DOWN)
-            } else {
-                val moveCount = after.length.coerceAtMost(8)
-                repeat(moveCount) { sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_RIGHT) }
-            }
+            isApplyingEngineEdit = false
+        }
+        val remainingAfter = ic.getTextAfterCursor(4, 0)?.toString().orEmpty()
+        if (remainingAfter.isEmpty()) {
+            lastTextTapSelStart = estEnd
+            return true
+        }
+        // Tier 2 (WebView fallback): advance strictly with DPAD_RIGHT (NEVER blind DPAD_DOWN, which
+        // escapes focus out of the EditText onto the Send button and hides the keyboard!)
+        var steps = 0
+        while (steps < 80) {
+            val after = ic.getTextAfterCursor(200, 0)?.toString().orEmpty()
+            if (after.isEmpty()) break
+            val logicalAfter = CursorMoveGuard.countLogicalChars(after)
+            if (logicalAfter <= 0) break
+            // When > 2 chars remain, step safely (leaving at least 1 char guard); finish final 1-2 chars 1-by-1!
+            val burst = if (logicalAfter > 3) (logicalAfter - 1).coerceAtMost(6) else 1
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
+            repeat(burst) { sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_RIGHT) }
             ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
             awaitNextCursorAnchor(24L)
             steps++
@@ -2500,7 +2714,8 @@ class VoidInputImeService :
         val density = resources.displayMetrics.density
         val lineH = if (cursorLineHeightPx > 4f) cursorLineHeightPx else 22f * density
 
-        // Phase A: Vertical line alignment (multi-line editors only; top/bottom guards keep column intact)
+        // Phase A: Vertical line alignment (multi-line editors only; strict boundary guards so
+        // DPAD_UP/DPAD_DOWN NEVER escape focus out of the EditText and hide the keyboard!)
         val beforeAll = ic.getTextBeforeCursor(800, 0)?.toString().orEmpty()
         val afterAll = ic.getTextAfterCursor(800, 0)?.toString().orEmpty()
         val inputType = currentEditorInfo?.inputType ?: 0
@@ -2517,6 +2732,16 @@ class VoidInputImeService :
                 val curAfter = if (!movingUp) ic.getTextAfterCursor(800, 0)?.toString().orEmpty() else ""
                 if (movingUp && curBefore.isEmpty()) break
                 if (!movingUp && curAfter.isEmpty()) break
+                // Never press DPAD_UP on top-most visible line or DPAD_DOWN on bottom-most visible line!
+                val visLines = cursorVisibleLineBounds
+                if (visLines.isNotEmpty()) {
+                    if (movingUp && curY <= visLines.first().bottom + 2f) break
+                    if (!movingUp && curY >= visLines.last().top - 2f) break
+                } else {
+                    // Without visibleLineBounds, avoid blind DPAD_DOWN/UP when no newline & short remaining text
+                    if (movingUp && '\n' !in curBefore && curBefore.length < 10) break
+                    if (!movingUp && '\n' !in curAfter && curAfter.length < 10) break
+                }
 
                 val extBefore = ic.getExtractedText(ExtractedTextRequest(), 0)
                 val prevSelStart = extBefore?.selectionStart ?: -1
@@ -2750,14 +2975,19 @@ internal object SelectionTapGuard {
 internal fun stripTrailingComposingFromLeftContext(
     raw: String,
     composing: String,
-    maxChars: Int = 220,
+    maxChars: Int = 240,
+    strideChars: Int = 120,
 ): String {
     val stripped = if (composing.isNotEmpty() && raw.endsWith(composing)) {
         raw.dropLast(composing.length)
     } else {
         raw
     }
-    return if (stripped.length > maxChars) stripped.takeLast(maxChars) else stripped
+    if (stripped.length <= maxChars || maxChars <= 0) return stripped
+    val safeStride = strideChars.coerceIn(1, maxChars)
+    val blocks = (stripped.length - maxChars + safeStride - 1) / safeStride
+    val drop = (blocks * safeStride).coerceAtMost(stripped.length - 1)
+    return stripped.substring(drop)
 }
 
 internal object CursorMoveGuard {

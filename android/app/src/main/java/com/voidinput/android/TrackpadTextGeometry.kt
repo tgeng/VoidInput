@@ -191,6 +191,158 @@ internal object TrackpadTextLayoutBuilder {
         return maxIdx
     }
 
+    private fun isProhibitedLineStartPunct(ch: Char): Boolean =
+        ch == '，' || ch == '。' || ch == '！' || ch == '？' || ch == '；' || ch == '：' ||
+            ch == '、' || ch == '）' || ch == '》' || ch == '」' || ch == '】' || ch == '”' ||
+            ch == '’' || ch == ',' || ch == '.' || ch == '!' || ch == '?' || ch == ';' ||
+            ch == ':' || ch == ')' || ch == ']' || ch == '}'
+
+    private fun isAsciiWordCh(ch: Char): Boolean =
+        (ch in 'a'..'z') || (ch in 'A'..'Z') || (ch in '0'..'9') || ch == '_'
+
+    /**
+     * Globally optimal O(K * N) dynamic-programming line partitioner:
+     * Assigns `fullText[rangeStart..rangeEnd)` across `targetWidths.size` consecutive visual lines
+     * minimizing total squared width discrepancy while respecting hard `\n` breaks, English whole-word
+     * wrapping, and CJK kinsoku closing-punctuation rules. Eliminates cumulative multi-line drift!
+     */
+    private fun partitionLinesGlobally(
+        fullText: String,
+        rangeStart: Int,
+        rangeEnd: Int,
+        targetWidths: FloatArray,
+        charWidth: (Int) -> Float,
+        avgCharW: Float,
+        allowShortLastLine: Boolean,
+    ): List<Pair<Int, Int>>? {
+        val k = targetWidths.size
+        val n = rangeEnd - rangeStart
+        if (k <= 0 || n < 0 || k > 24 || n > 640) return null
+        if (k == 1) return listOf(Pair(rangeStart, rangeEnd))
+
+        val prefixW = FloatArray(n + 1)
+        val nlPrefix = IntArray(n + 1)
+        for (i in 0 until n) {
+            val ch = fullText[rangeStart + i]
+            prefixW[i + 1] = prefixW[i] + if (ch == '\n' || ch == '\r') 0f else charWidth(rangeStart + i)
+            nlPrefix[i + 1] = nlPrefix[i] + if (ch == '\n') 1 else 0
+        }
+
+        val inf = Float.POSITIVE_INFINITY
+        // dp[li][pos] = min cost to cover rangeStart..(rangeStart+pos) using lines 0..li
+        // where `pos` is the start index of line (li + 1), already skipping any '\n' that ended line li.
+        val dp = Array(k + 1) { FloatArray(n + 1) { inf } }
+        val prevPos = Array(k + 1) { IntArray(n + 1) { -1 } }
+        val lineEndPos = Array(k + 1) { IntArray(n + 1) { -1 } }
+        dp[0][0] = 0f
+
+        val safeAvgW = avgCharW.coerceAtLeast(8f)
+        val kinsokuPen = (safeAvgW * 0.95f) * (safeAvgW * 0.95f)
+        val midWordPen = (safeAvgW * 1.65f) * (safeAvgW * 1.65f)
+
+        for (li in 0 until k) {
+            val targetW = targetWidths[li].coerceAtLeast(0f)
+            val isLast = li == k - 1
+            for (start in 0..n) {
+                val baseCost = dp[li][start]
+                if (!baseCost.isFinite()) continue
+
+                if (isLast) {
+                    // Last line must consume everything to `n` without crossing any remaining '\n'
+                    if (nlPrefix[n] > nlPrefix[start]) continue
+                    val w = prefixW[n] - prefixW[start]
+                    val diff = if (allowShortLastLine && w <= targetW) 0f else (w - targetW)
+                    var cost = baseCost + diff * diff
+                    if (w > targetW * 1.18f + safeAvgW) {
+                        val over = w - (targetW * 1.18f + safeAvgW)
+                        cost += over * over * 2f
+                    }
+                    if (cost < dp[k][n]) {
+                        dp[k][n] = cost
+                        prevPos[k][n] = start
+                        lineEndPos[k][n] = n
+                    }
+                    continue
+                }
+
+                // Candidate 1: hard newline inside this paragraph (stops immediately at first '\n' after `start`)
+                var firstNl = -1
+                for (p in start until n) {
+                    if (fullText[rangeStart + p] == '\n') {
+                        firstNl = p
+                        break
+                    }
+                }
+                val maxEnd = if (firstNl >= 0) firstNl else n
+                if (firstNl >= 0) {
+                    val w = prefixW[firstNl] - prefixW[start]
+                    // A hard '\n' line can be legitimately shorter than container width (zero underfill cost)
+                    val over = (w - targetW * 1.06f).coerceAtLeast(0f)
+                    val cost = baseCost + over * over * 2.5f
+                    val nextStart = firstNl + 1
+                    if (cost < dp[li + 1][nextStart]) {
+                        dp[li + 1][nextStart] = cost
+                        prevPos[li + 1][nextStart] = start
+                        lineEndPos[li + 1][nextStart] = firstNl
+                    }
+                }
+
+                // Candidate 2: soft-wrap breaks within [start..maxEnd] around targetW
+                // Binary search approximate index where prefixW[end] - prefixW[start] ~= targetW
+                val wantW = prefixW[start] + targetW
+                var lo = start
+                var hi = maxEnd
+                while (lo < hi) {
+                    val mid = (lo + hi) ushr 1
+                    if (prefixW[mid] < wantW) lo = mid + 1 else hi = mid
+                }
+                val winLo = (lo - 6).coerceAtLeast(start)
+                val winHi = (lo + 6).coerceAtMost(maxEnd)
+                for (end in winLo..winHi) {
+                    if (end == firstNl) continue // already evaluated as hard newline
+                    val w = prefixW[end] - prefixW[start]
+                    val diff = w - targetW
+                    var cost = baseCost + diff * diff
+                    if (w > targetW * 1.14f + safeAvgW * 0.5f) {
+                        val over = w - (targetW * 1.14f + safeAvgW * 0.5f)
+                        cost += over * over * 2.5f
+                    }
+                    if (end in (start + 1) until maxEnd) {
+                        val prevCh = fullText[rangeStart + end - 1]
+                        val nextCh = fullText[rangeStart + end]
+                        if (isProhibitedLineStartPunct(nextCh)) {
+                            cost += kinsokuPen
+                        }
+                        if (isAsciiWordCh(prevCh) && isAsciiWordCh(nextCh)) {
+                            cost += midWordPen
+                        }
+                        if (prevCh == ' ') {
+                            cost -= safeAvgW * safeAvgW * 0.08f
+                        }
+                    }
+                    if (cost < dp[li + 1][end]) {
+                        dp[li + 1][end] = cost
+                        prevPos[li + 1][end] = start
+                        lineEndPos[li + 1][end] = end
+                    }
+                }
+            }
+        }
+
+        if (!dp[k][n].isFinite()) return null
+        val out = ArrayList<Pair<Int, Int>>(k)
+        var cur = n
+        for (li in k downTo 1) {
+            val s = prevPos[li][cur]
+            val e = lineEndPos[li][cur]
+            if (s < 0 || e < s) return null
+            out.add(Pair(rangeStart + s, rangeStart + e))
+            cur = s
+        }
+        out.reverse()
+        return out
+    }
+
     /**
      * Calibrate Paint-measured character widths against ground-truth visible line bounds and
      * caret insertion X so font family, Compose letterSpacing (e.g. 0.5sp), and unpopulated
@@ -343,96 +495,162 @@ internal object TrackpadTextLayoutBuilder {
 
         val lineRanges = Array<Pair<Int, Int>?>(visibleLines.size) { null }
 
-        // 1. Caret line: walk backward from safeCaret to match (caretWindowX - lb.left),
-        //    and forward from safeCaret to match (lb.right - caretWindowX).
         val caretLb = visibleLines[caretLineIdx]
         val leftTargetW = (caretWindowX - caretLb.left).coerceAtLeast(0f)
         val rightTargetW = (caretLb.right - caretWindowX).coerceAtLeast(0f)
 
-        var caretLineStart = walkBackwardToWidth(fullText, winStart, safeCaret, leftTargetW, ::charWidth)
-        // If caret line is within a single '\n'-bounded segment on line 0 (or fits cleanly within 1.18x target),
-        // snap cleanly to the paragraph start so leading characters are never orphaned!
-        val caretPrevNl = findPrevNewlineAfter(fullText, winStart, safeCaret)
-        if (caretLineStart > caretPrevNl) {
-            val fullLeftW = sumWidths(fullText, caretPrevNl, safeCaret, ::charWidth)
-            if (fullLeftW <= leftTargetW * 1.18f && (caretLineIdx == 0 || caretPrevNl > winStart)) {
-                caretLineStart = caretPrevNl
+        // 1 & 2. Prefix [0..safeCaret] across visibleLines[0..caretLineIdx]:
+        // Prefer global optimal DP line partitioning when offset 0 is visible (not scrolled past top),
+        // preventing any small per-line rounding error from piling up onto Line 0!
+        var caretLineStart = -1
+        if (winStart == 0 && caretLineIdx >= 1 && safeCaret > 0) {
+            val prefixTargets = FloatArray(caretLineIdx + 1) { li ->
+                if (li < caretLineIdx) visibleLines[li].width else leftTargetW
+            }
+            val visPrefixSum = prefixTargets.sum()
+            val rawPrefixSum = sumWidths(fullText, 0, safeCaret, ::charWidth)
+            val nlCountBefore = fullText.substring(0, safeCaret).count { it == '\n' }
+            val topLooksVisible = nlCountBefore <= caretLineIdx &&
+                visPrefixSum > 4f &&
+                rawPrefixSum > 0f &&
+                rawPrefixSum <= visPrefixSum * 1.22f &&
+                (nlCountBefore > 0 || rawPrefixSum >= visPrefixSum * 0.78f)
+            if (topLooksVisible) {
+                val solved = partitionLinesGlobally(
+                    fullText = fullText,
+                    rangeStart = 0,
+                    rangeEnd = safeCaret,
+                    targetWidths = prefixTargets,
+                    charWidth = ::charWidth,
+                    avgCharW = lineHeightPx * 0.72f,
+                    allowShortLastLine = false,
+                )
+                if (solved != null && solved.size == caretLineIdx + 1) {
+                    for (li in 0 until caretLineIdx) {
+                        lineRanges[li] = solved[li]
+                    }
+                    caretLineStart = solved[caretLineIdx].first
+                }
             }
         }
 
-        var caretLineEnd = walkForwardToWidth(fullText, winEnd, safeCaret, rightTargetW, ::charWidth)
-        val caretNextNl = findNextNewlineAtOrEnd(fullText, winEnd, safeCaret)
-        if (caretLineEnd < caretNextNl) {
-            val fullRightW = sumWidths(fullText, safeCaret, caretNextNl, ::charWidth)
-            if (fullRightW <= rightTargetW * 1.18f && (caretLineIdx == visibleLines.lastIndex || caretNextNl < winEnd)) {
-                caretLineEnd = caretNextNl
+        if (caretLineStart < 0) {
+            caretLineStart = walkBackwardToWidth(fullText, winStart, safeCaret, leftTargetW, ::charWidth)
+            val caretPrevNl = findPrevNewlineAfter(fullText, winStart, safeCaret)
+            if (caretLineStart > caretPrevNl) {
+                val fullLeftW = sumWidths(fullText, caretPrevNl, safeCaret, ::charWidth)
+                if (fullLeftW <= leftTargetW * 1.18f && (caretLineIdx == 0 || caretPrevNl > winStart)) {
+                    caretLineStart = caretPrevNl
+                }
+            }
+
+            // Visible lines ABOVE caret line (fallback when top lines scrolled off-screen)
+            var cursorBack = caretLineStart
+            for (li in caretLineIdx - 1 downTo 0) {
+                if (cursorBack <= winStart) {
+                    lineRanges[li] = Pair(cursorBack, cursorBack)
+                    continue
+                }
+                if (fullText[cursorBack - 1] == '\n') {
+                    cursorBack -= 1
+                }
+                val lineEnd = cursorBack
+                val lbW = visibleLines[li].width
+                var lineStart = walkBackwardToWidth(
+                    fullText,
+                    winStart,
+                    lineEnd,
+                    lbW,
+                    ::charWidth,
+                )
+                val paraStart = findPrevNewlineAfter(fullText, winStart, lineEnd)
+                if (lineStart > paraStart) {
+                    val paraW = sumWidths(fullText, paraStart, lineEnd, ::charWidth)
+                    val isFirstLineAtStart = li == 0 && paraStart == 0
+                    if (paraW <= lbW * (if (isFirstLineAtStart) 1.24f else 1.16f)) {
+                        lineStart = paraStart
+                    }
+                }
+                lineRanges[li] = Pair(lineStart, lineEnd)
+                cursorBack = lineStart
+            }
+        }
+
+        // 3. Suffix [safeCaret..winEnd] across visibleLines[caretLineIdx..last]:
+        var caretLineEnd = -1
+        val linesBelowCount = visibleLines.lastIndex - caretLineIdx
+        if (winEnd == fullText.length && linesBelowCount >= 1 && safeCaret < fullText.length) {
+            val suffixTargets = FloatArray(linesBelowCount + 1) { idx ->
+                if (idx == 0) rightTargetW else visibleLines[caretLineIdx + idx].width
+            }
+            val visSuffixSum = suffixTargets.sum()
+            val rawSuffixSum = sumWidths(fullText, safeCaret, fullText.length, ::charWidth)
+            val nlCountAfter = fullText.substring(safeCaret).count { it == '\n' }
+            val bottomLooksVisible = nlCountAfter <= linesBelowCount &&
+                visSuffixSum > 4f &&
+                rawSuffixSum > 0f &&
+                rawSuffixSum <= visSuffixSum * 1.22f
+            if (bottomLooksVisible) {
+                val solved = partitionLinesGlobally(
+                    fullText = fullText,
+                    rangeStart = safeCaret,
+                    rangeEnd = fullText.length,
+                    targetWidths = suffixTargets,
+                    charWidth = ::charWidth,
+                    avgCharW = lineHeightPx * 0.72f,
+                    allowShortLastLine = true,
+                )
+                if (solved != null && solved.size == linesBelowCount + 1) {
+                    caretLineEnd = solved[0].second
+                    for (idx in 1 until solved.size) {
+                        lineRanges[caretLineIdx + idx] = solved[idx]
+                    }
+                }
+            }
+        }
+
+        if (caretLineEnd < 0) {
+            caretLineEnd = walkForwardToWidth(fullText, winEnd, safeCaret, rightTargetW, ::charWidth)
+            val caretNextNl = findNextNewlineAtOrEnd(fullText, winEnd, safeCaret)
+            if (caretLineEnd < caretNextNl) {
+                val fullRightW = sumWidths(fullText, safeCaret, caretNextNl, ::charWidth)
+                if (fullRightW <= rightTargetW * 1.18f && (caretLineIdx == visibleLines.lastIndex || caretNextNl < winEnd)) {
+                    caretLineEnd = caretNextNl
+                }
+            }
+
+            // Visible lines BELOW caret line (fallback when bottom lines scrolled off-screen)
+            var cursorFwd = caretLineEnd
+            for (li in caretLineIdx + 1 until visibleLines.size) {
+                if (cursorFwd < winEnd && fullText[cursorFwd] == '\n') {
+                    cursorFwd += 1
+                }
+                if (cursorFwd >= winEnd) {
+                    lineRanges[li] = Pair(cursorFwd, cursorFwd)
+                    continue
+                }
+                val lineStart = cursorFwd
+                val lbW = visibleLines[li].width
+                var lineEnd = walkForwardToWidth(
+                    fullText,
+                    winEnd,
+                    lineStart,
+                    lbW,
+                    ::charWidth,
+                )
+                val paraEnd = findNextNewlineAtOrEnd(fullText, winEnd, lineStart)
+                if (lineEnd < paraEnd) {
+                    val paraW = sumWidths(fullText, lineStart, paraEnd, ::charWidth)
+                    val isLastLineAtEnd = li == visibleLines.lastIndex && paraEnd == fullText.length
+                    if (paraW <= lbW * (if (isLastLineAtEnd) 1.24f else 1.16f)) {
+                        lineEnd = paraEnd
+                    }
+                }
+                lineRanges[li] = Pair(lineStart, lineEnd)
+                cursorFwd = lineEnd
             }
         }
         lineRanges[caretLineIdx] = Pair(caretLineStart, caretLineEnd)
-
-        // 2. Visible lines ABOVE caret line
-        var cursorBack = caretLineStart
-        for (li in caretLineIdx - 1 downTo 0) {
-            if (cursorBack <= winStart) {
-                lineRanges[li] = Pair(cursorBack, cursorBack)
-                continue
-            }
-            if (fullText[cursorBack - 1] == '\n') {
-                cursorBack -= 1
-            }
-            val lineEnd = cursorBack
-            val lbW = visibleLines[li].width
-            var lineStart = walkBackwardToWidth(
-                fullText,
-                winStart,
-                lineEnd,
-                lbW,
-                ::charWidth,
-            )
-            // Snap cleanly to '\n' / text start when the entire paragraph fits this single visible line!
-            // (Eliminates dropping 1 char like '我' on '\n'-terminated lines when width is within a few pixels.)
-            val paraStart = findPrevNewlineAfter(fullText, winStart, lineEnd)
-            if (lineStart > paraStart) {
-                val paraW = sumWidths(fullText, paraStart, lineEnd, ::charWidth)
-                val isFirstLineAtStart = li == 0 && paraStart == 0
-                if (paraW <= lbW * (if (isFirstLineAtStart) 1.28f else 1.18f)) {
-                    lineStart = paraStart
-                }
-            }
-            lineRanges[li] = Pair(lineStart, lineEnd)
-            cursorBack = lineStart
-        }
-
-        // 3. Visible lines BELOW caret line
-        var cursorFwd = caretLineEnd
-        for (li in caretLineIdx + 1 until visibleLines.size) {
-            if (cursorFwd < winEnd && fullText[cursorFwd] == '\n') {
-                cursorFwd += 1
-            }
-            if (cursorFwd >= winEnd) {
-                lineRanges[li] = Pair(cursorFwd, cursorFwd)
-                continue
-            }
-            val lineStart = cursorFwd
-            val lbW = visibleLines[li].width
-            var lineEnd = walkForwardToWidth(
-                fullText,
-                winEnd,
-                lineStart,
-                lbW,
-                ::charWidth,
-            )
-            val paraEnd = findNextNewlineAtOrEnd(fullText, winEnd, lineStart)
-            if (lineEnd < paraEnd) {
-                val paraW = sumWidths(fullText, lineStart, paraEnd, ::charWidth)
-                val isLastLineAtEnd = li == visibleLines.lastIndex && paraEnd == fullText.length
-                if (paraW <= lbW * (if (isLastLineAtEnd) 1.28f else 1.18f)) {
-                    lineEnd = paraEnd
-                }
-            }
-            lineRanges[li] = Pair(lineStart, lineEnd)
-            cursorFwd = lineEnd
-        }
 
         // 4. Calibrate character boxes strictly onto each visible line's exact [left, right] pixels!
         val trackedLines = ArrayList<TrackedLine>(visibleLines.size)

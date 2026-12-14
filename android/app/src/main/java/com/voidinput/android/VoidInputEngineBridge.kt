@@ -249,6 +249,35 @@ class VoidInputEngineBridge(private val context: Context) {
         )
     }
 
+    suspend fun onLettersBatch(
+        items: List<Pair<String, List<TouchKeyProb>?>>,
+        leftContext: String,
+    ): EngineSnapshot {
+        if (items.isEmpty()) return EngineSnapshot(handled = false)
+        if (items.size == 1) {
+            return onLetter(items[0].first, leftContext, items[0].second)
+        }
+        val arr = JSONArray()
+        for ((ch, dist) in items) {
+            val obj = JSONObject()
+            obj.put("ch", ch)
+            if (!dist.isNullOrEmpty()) {
+                val distArr = JSONArray()
+                for (c in dist) {
+                    val cObj = JSONObject()
+                    cObj.put("key", c.key)
+                    cObj.put("logProb", c.logProb)
+                    distArr.put(cObj)
+                }
+                obj.put("touchDist", distArr)
+            }
+            arr.put(obj)
+        }
+        return callSnapshot(
+            "VoidInputEngine.onLettersBatch(${JSONObject.quote(arr.toString())}, ${JSONObject.quote(leftContext)})"
+        )
+    }
+
     suspend fun onSpace(leftContext: String): EngineSnapshot =
         callSnapshot("VoidInputEngine.onSpace(${JSONObject.quote(leftContext)})")
 

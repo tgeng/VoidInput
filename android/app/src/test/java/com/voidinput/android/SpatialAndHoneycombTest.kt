@@ -1405,7 +1405,82 @@ class SpatialAndHoneycombTest {
         )
         assertTrue("Sliding above keyboard top must auto-glide up (vy=$upVy)", upVy < -5f)
     }
+
+    @Test
+    fun globalDpLinePartitionKeepsFiveLineParagraphZeroDriftEvenWithSmallPaintError() {
+        // Exact 5-line screenshot scenario: 24 + 24 + 24 + 24 + 8 chars = 104 chars,
+        // caret at end of Line 5 ("股脑交给 jev|"). Simulate Paint measuring CJK 4% wider than host!
+        val l1 = "好的！现在还有个问题是，有的时候按住空格滑动的初" // 24 chars
+        val l2 = "始位置是屏幕的最下面而不是输入框里面当前光标所在" // 24 chars
+        val l3 = "的地方。除此之外，现在在大戏快乐以后输入法会慢慢" // 24 chars
+        val l4 = "的一点一点的把字上屏，而不是直接把全部的字一起一" // 24 chars
+        val l5 = "股脑交给 jev" // 8 chars (4 CJK + space + 3 ASCII)
+        val fullText = l1 + l2 + l3 + l4 + l5
+
+        val trueCjkW = 42f
+        val trueLineW = 24 * trueCjkW // 1008f
+        val trueL5W = 4 * trueCjkW + 12f + 10f + 22f + 22f // 234f
+        val visibleLines = listOf(
+            LineBoundsF(48f, 1300f, 48f + trueLineW, 1362f),
+            LineBoundsF(48f, 1362f, 48f + trueLineW, 1424f),
+            LineBoundsF(48f, 1424f, 48f + trueLineW, 1486f),
+            LineBoundsF(48f, 1486f, 48f + trueLineW, 1548f),
+            LineBoundsF(48f, 1548f, 48f + trueL5W, 1610f),
+        )
+
+        // Deliberately introduce Paint bias (+5% CJK, +15% ASCII) to verify DP prevents drift onto Line 0!
+        val layout = TrackpadTextLayoutBuilder.build(
+            fullText = fullText,
+            caretOffset = fullText.length,
+            hasAbsoluteOffsets = true,
+            caretWindowX = 48f + trueL5W,
+            caretWindowY = 1579f,
+            lineHeightPx = 62f,
+            visibleLineBoundsWindow = visibleLines,
+            viewportLeft = 48f,
+            viewportRight = 48f + trueLineW,
+            measureCharWidth = { s ->
+                val ch = s[0]
+                when {
+                    ch == ' ' -> 13f
+                    ch == 'j' -> 12f
+                    ch.code <= 0x7F -> 25f
+                    else -> trueCjkW * 1.05f
+                }
+            },
+        )
+        assertNotNull(layout)
+        layout!!
+        assertEquals(5, layout.lines.size)
+        // Line 0 MUST contain EXACTLY 24 chars (NOT 26 crammed chars!)
+        assertEquals("Line 0 startOffset must be 0", 0, layout.lines[0].startOffset)
+        assertEquals("Line 0 endOffset must be 24 (zero cumulative drift!)", 24, layout.lines[0].endOffset)
+        assertEquals("Line 4 startOffset must be 96 ('股')", 96, layout.lines[4].startOffset)
+
+        // Character index 4 ('在') on Line 0 MUST align within < 2px of true position (48 + 4 * 42 = 216f)!
+        val zaiBox = layout.lines[0].chars[4]
+        assertEquals('在', zaiBox.char)
+        assertEquals(48f + 4 * trueCjkW, zaiBox.left, 2.5f)
+        assertEquals(48f + 5 * trueCjkW, zaiBox.right, 2.5f)
+    }
+
+    @Test
+    fun stripTrailingComposingKeepsChunkAlignedPrefixForKvCacheHits() {
+        val sb = StringBuilder()
+        for (i in 0 until 360) {
+            sb.append((0x4E00 + (i % 200)).toChar())
+        }
+        val text = sb.toString()
+        val c245 = stripTrailingComposingFromLeftContext(text.substring(0, 245) + "测试", "测试", maxChars = 240, strideChars = 120)
+        val c290 = stripTrailingComposingFromLeftContext(text.substring(0, 290) + "测试", "测试", maxChars = 240, strideChars = 120)
+        val c355 = stripTrailingComposingFromLeftContext(text.substring(0, 355) + "测试", "测试", maxChars = 240, strideChars = 120)
+        assertTrue(c245.length <= 240)
+        assertTrue(c355.length <= 240)
+        assertTrue("KV prefix must remain identical from 245 -> 290", c290.startsWith(c245))
+        assertTrue("KV prefix must remain identical from 290 -> 355", c355.startsWith(c290))
+    }
 }
+
 
 
 

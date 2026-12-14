@@ -26,11 +26,27 @@ export { isSettledAiSegment };
 const MAX_OPENJEV_OPTIONS = 16;
 const MAX_OPENJEV_SLOTS = 16;
 const MAX_STATE_SUMMARY_LEN = 200;
-const MAX_STATE_LEFT_LEN = 180;
+const MAX_STATE_LEFT_LEN = 240;
+const LEFT_KV_STRIDE_LEN = 120;
 const MAX_STATE_CONTEXT_LEN = 360;
+const CONTEXT_KV_STRIDE_LEN = 140;
 const MAX_STATE_HOTWORDS = 24;
 const CJK_RE = /[\u4e00-\u9fff]/;
 const ASCII_WORD_RE = /^[A-Za-z0-9_.-]+$/;
+
+/**
+ * Chunk-aligned tail window for LLM KV prefix cache stability:
+ * Instead of sliding the window start forward by 1 char on every clause (which causes a 0% KV
+ * prefix cache hit and forces full re-prefill once a paragraph exceeds `maxLen`), advance the
+ * start offset only in fixed `stride` jumps so the KV cache stays 100% warm for `stride` chars!
+ */
+export function snapPrefixForKvCache(raw: string, maxLen: number, stride: number): string {
+  if (raw.length <= maxLen || maxLen <= 0) return raw;
+  const safeStride = Math.max(1, Math.min(stride, maxLen));
+  const blocks = Math.ceil((raw.length - maxLen) / safeStride);
+  const drop = Math.min(raw.length - 1, blocks * safeStride);
+  return raw.slice(drop).trimStart();
+}
 
 function formatOpenJevState(req: RescoreRequest, sentenceLine: string): { state: string; left: string } {
   const summary = (req.pageSummary || '')
@@ -38,15 +54,9 @@ function formatOpenJevState(req: RescoreRequest, sentenceLine: string): { state:
     .trim()
     .slice(0, MAX_STATE_SUMMARY_LEN);
   const leftRaw = (req.leftContext || '').replace(/\s+/g, ' ').trim();
-  const left =
-    leftRaw.length > MAX_STATE_LEFT_LEN
-      ? leftRaw.slice(-MAX_STATE_LEFT_LEN).trimStart()
-      : leftRaw;
+  const left = snapPrefixForKvCache(leftRaw, MAX_STATE_LEFT_LEN, LEFT_KV_STRIDE_LEN);
   const ctxRaw = (req.recentContext || '').replace(/\s+/g, ' ').trim();
-  const recentCtx =
-    ctxRaw.length > MAX_STATE_CONTEXT_LEN
-      ? ctxRaw.slice(-MAX_STATE_CONTEXT_LEN).trimStart()
-      : ctxRaw;
+  const recentCtx = snapPrefixForKvCache(ctxRaw, MAX_STATE_CONTEXT_LEN, CONTEXT_KV_STRIDE_LEN);
   const keywords = Array.isArray(req.hotwords)
     ? Array.from(new Set(req.hotwords.map((w) => w.trim()).filter(Boolean)))
         .slice(0, MAX_STATE_HOTWORDS)

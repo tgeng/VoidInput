@@ -363,6 +363,8 @@ fun VoidInputImeRootView(
     var trackpadPointerPos by remember { mutableStateOf<Offset?>(null) }
     var trackpadStartPos by remember { mutableStateOf<Offset?>(null) }
     var trackpadHasMoved by remember { mutableStateOf(false) }
+    var trackpadAnchoredToRealCursor by remember { mutableStateOf(false) }
+    var trackpadPreAnchorDelta by remember { mutableStateOf(Offset.Zero) }
     var trackpadHoverTarget by remember { mutableStateOf<TrackpadHoverTarget?>(null) }
     val liftStabilizer = remember { TrackpadLiftStabilizer() }
     val isTrackpadActive = trackpadActiveLocal || state.trackpadActive
@@ -404,19 +406,41 @@ fun VoidInputImeRootView(
     }
 
     // If fresh CursorAnchorInfo or TrackpadTextLayout arrives right after trackpad activation,
-    // snap the pointer (before first thumb move) and refresh the live ON_CHAR / BETWEEN_CHARS visual!
-    LaunchedEffect(state.trackpadCursorX, state.trackpadCursorY, state.trackpadTextLayout, trackpadActiveLocal) {
+    // snap the pointer to the real caret (preserving any thumb delta already dragged before
+    // CursorAnchorInfo arrived so the pointer NEVER gets stuck starting at the bottom of the screen!)
+    LaunchedEffect(
+        state.trackpadCursorX,
+        state.trackpadCursorY,
+        state.liveCursorX,
+        state.liveCursorY,
+        state.trackpadTextLayout,
+        trackpadActiveLocal,
+    ) {
         if (trackpadActiveLocal && rootWidthPx > 0f && rootHeightPx > 0f) {
             val b = resolveTrackpadBounds()
-            if (!trackpadHasMoved) {
-                val cx = state.trackpadCursorX
-                val cy = state.trackpadCursorY
-                if (cx != null && cy != null) {
+            val cx = state.trackpadCursorX ?: state.liveCursorX
+            val cy = state.trackpadCursorY ?: state.liveCursorY
+            if (cx != null && cy != null) {
+                if (!trackpadHasMoved) {
                     val snapped = Offset(cx.coerceIn(b.left, b.right), cy.coerceIn(b.top, b.bottom))
                     trackpadPointerPos = snapped
                     trackpadStartPos = snapped
+                    trackpadAnchoredToRealCursor = true
+                    trackpadPreAnchorDelta = Offset.Zero
                     liftStabilizer.reset()
                     liftStabilizer.record(SystemClock.uptimeMillis(), snapped.x, snapped.y)
+                } else if (!trackpadAnchoredToRealCursor) {
+                    val startSnapped = Offset(cx.coerceIn(b.left, b.right), cy.coerceIn(b.top, b.bottom))
+                    val reAnchored = Offset(
+                        (startSnapped.x + trackpadPreAnchorDelta.x).coerceIn(b.left, b.right),
+                        (startSnapped.y + trackpadPreAnchorDelta.y).coerceIn(b.top, b.bottom),
+                    )
+                    trackpadStartPos = startSnapped
+                    trackpadPointerPos = reAnchored
+                    trackpadAnchoredToRealCursor = true
+                    trackpadPreAnchorDelta = Offset.Zero
+                    liftStabilizer.reset()
+                    liftStabilizer.record(SystemClock.uptimeMillis(), reAnchored.x, reAnchored.y)
                 }
             }
             val cur = trackpadPointerPos
@@ -433,21 +457,29 @@ fun VoidInputImeRootView(
         val b = resolveTrackpadBounds()
         val nowMs = SystemClock.uptimeMillis()
         if (active && !wasActive) {
-            val initX = (state.trackpadCursorX ?: (rootWidthPx * 0.5f)).coerceIn(b.left, b.right)
-            val initY = (state.trackpadCursorY ?: (b.bottom - with(density) { 24.dp.toPx() })).coerceIn(b.top, b.bottom)
+            val realX = state.trackpadCursorX ?: state.liveCursorX
+            val realY = state.trackpadCursorY ?: state.liveCursorY
+            val hasRealAnchor = realX != null && realY != null
+            val initX = (realX ?: (rootWidthPx * 0.5f)).coerceIn(b.left, b.right)
+            val initY = (realY ?: (b.bottom - with(density) { 24.dp.toPx() })).coerceIn(b.top, b.bottom)
             val initPos = Offset(initX, initY)
             trackpadPointerPos = initPos
             trackpadStartPos = initPos
             trackpadHasMoved = false
+            trackpadAnchoredToRealCursor = hasRealAnchor
+            trackpadPreAnchorDelta = Offset.Zero
             liftStabilizer.reset()
             liftStabilizer.record(nowMs, initPos.x, initPos.y)
             updateTrackpadHover(initPos, emitHaptic = false)
             callbacks.onTrackpadStateChanged(active = true, releaseRootX = null, releaseRootY = null)
         } else if (active && deltaPx != Offset.Zero) {
             trackpadHasMoved = true
+            if (!trackpadAnchoredToRealCursor) {
+                trackpadPreAnchorDelta += deltaPx
+            }
             val cur = trackpadPointerPos ?: Offset(
-                (state.trackpadCursorX ?: (rootWidthPx * 0.5f)).coerceIn(b.left, b.right),
-                (state.trackpadCursorY ?: (b.bottom - with(density) { 24.dp.toPx() })).coerceIn(b.top, b.bottom),
+                (state.trackpadCursorX ?: state.liveCursorX ?: (rootWidthPx * 0.5f)).coerceIn(b.left, b.right),
+                (state.trackpadCursorY ?: state.liveCursorY ?: (b.bottom - with(density) { 24.dp.toPx() })).coerceIn(b.top, b.bottom),
             )
             val nextPos = Offset(
                 (cur.x + deltaPx.x).coerceIn(b.left, b.right),
@@ -463,6 +495,8 @@ fun VoidInputImeRootView(
             trackpadPointerPos = null
             trackpadStartPos = null
             trackpadHasMoved = false
+            trackpadAnchoredToRealCursor = false
+            trackpadPreAnchorDelta = Offset.Zero
             trackpadHoverTarget = null
             if (finalPtr != null && thumbPos != null) {
                 // Anti-lift-drift stabilization: roll back ~45ms capacitive lift-off roll so

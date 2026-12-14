@@ -84,6 +84,8 @@ data class KeyboardUiState(
     val honeycombAnchorX: Float? = null,
     val honeycombAnchorY: Float? = null,
     val trackpadActive: Boolean = false,
+    val liveCursorX: Float? = null,
+    val liveCursorY: Float? = null,
     val trackpadCursorX: Float? = null,
     val trackpadCursorY: Float? = null,
     val trackpadTextLayout: TrackpadTextLayout? = null,

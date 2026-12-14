@@ -8,6 +8,7 @@ import {
   parseOpenJevJointPairResponse,
   parseOpenJevResponseDetailed,
   parseOpenJevSpanResponse,
+  snapPrefixForKvCache,
   type OpenJevJointPairMeta,
   type OpenJevSlotTelemetry,
   type OpenJevTargetSlot,
@@ -490,7 +491,7 @@ export class AndroidVoidInputEngine {
       id: ++this.committedIdCounter,
       renderedText: trimmedText,
       trailingSuffix,
-      leftContext: leftContext.slice(-220),
+      leftContext: snapPrefixForKvCache(leftContext, 240, 120),
       segments: cloneSegments(clause.segments),
       spans: clause.spans.map((sp) => ({ ...sp })),
       tokens: clause.tokens.map((t) => ({ ...t })),
@@ -801,6 +802,60 @@ export class AndroidVoidInputEngine {
     );
   }
 
+  /**
+   * O(N) zero-allocation check used inside `buildSnapshot()` on every keystroke so typing NEVER
+   * runs `buildChineseSpanCandidates()` / `generateDiverseNBestChinese()` synchronously per key!
+   * The full span/slot request is built lazily ONLY once when the post-typing debounce fires.
+   */
+  private hasQuickOpenJevTargets(segments: DecodedSegment[]): boolean {
+    if (!this.decoder || segments.length === 0) return false;
+    const scheme = this.decoder.getPinyinScheme();
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (!seg || this.isSegUserPinned(seg) || seg.lang === 'punct') continue;
+      if (seg.lang === 'zh') {
+        // Unlocked Chinese segment that hasn't completed Pass-2 verification or gained new right context
+        if (!seg.aiPass2Verified) return true;
+        let rightNonPunct = 0;
+        for (let k = i + 1; k < segments.length; k++) {
+          const ns = segments[k];
+          if (ns && ns.lang !== 'punct') {
+            rightNonPunct += [...ns.text].length;
+            if (rightNonPunct >= 2) break;
+          }
+        }
+        if (!seg.aiHadRightContext && rightNonPunct > 0) return true;
+        if (seg.aiRightContextLen !== undefined && seg.aiRightContextLen < 2 && rightNonPunct >= 2) {
+          return true;
+        }
+        continue;
+      }
+      if (
+        seg.uncertain &&
+        seg.alternatives.length > 1 &&
+        !isCasingOnlyEnSegment(seg, scheme)
+      ) {
+        return true;
+      }
+      if (
+        seg.lang === 'en' &&
+        !seg.aiHadRightContext &&
+        seg.raw.length === 2 &&
+        seg.raw === seg.raw.toLowerCase()
+      ) {
+        const prev = i > 0 ? segments[i - 1] : undefined;
+        const next = i + 1 < segments.length ? segments[i + 1] : undefined;
+        if (
+          (prev && prev.lang === 'zh' && !seg.spaceBefore) ||
+          (next && next.lang === 'zh' && !next.spaceBefore)
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   private buildSnapshot(
     handled: boolean,
     commitText?: string,
@@ -830,7 +885,7 @@ export class AndroidVoidInputEngine {
       // When local/remote OpenJev is enabled, ALSO trigger on confident-looking Chinese homophones & spans
       // (e.g. "是一是"->"试一试", "多因子"->"同音字", "问题是处在"->"问题是出在"), matching Chrome!
       if (!needsRescore && this.settings.openjevEnabled && c.segments.length > 0) {
-        needsRescore = this.hasOpenJevTargetsForSegments(c.segments);
+        needsRescore = this.hasQuickOpenJevTargets(c.segments);
       }
     }
 
@@ -998,6 +1053,106 @@ export class AndroidVoidInputEngine {
     }
     this.redecodeClause(leftContext);
     this.markZhSyllableLandedIfApplicable(c);
+    return this.buildSnapshot(true);
+  }
+
+  /**
+   * Coalesce a burst of queued rapid taps into a SINGLE `redecodeClause()` pass while
+   * preserving exact Shuangpin ghostKey & per-key TouchKeyDistribution semantics.
+   */
+  onLettersBatch(
+    items: Array<{ ch: string; touchDist?: TouchKeyDistribution | null }>,
+    leftContext = ''
+  ): AndroidEngineSnapshot {
+    if (!this.decoder || items.length === 0) {
+      return this.buildSnapshot(false);
+    }
+    if (items.length === 1) {
+      return this.onLetter(items[0].ch, leftContext, items[0].touchDist);
+    }
+
+    const adapter = this.decoder.getShuangpinAdapter();
+    this.reselect = null;
+    this.lastLeftContext = leftContext;
+    const c = this.ensureClause(leftContext);
+    c.shrunkFromEnglish = false;
+
+    let anyHandled = false;
+    let needsDecode = false;
+
+    for (const item of items) {
+      const ch = item.ch;
+      const isCodeKey = isLetter(ch) || (adapter.usesSemicolon && ch === ';');
+      if (!isCodeKey) continue;
+      anyHandled = true;
+      const effectiveDist: TouchKeyDistribution =
+        item.touchDist && item.touchDist.length > 0 ? item.touchDist : [{ key: ch, logProb: 0 }];
+      const lastIdx = c.tokens.length - 1;
+      const lastTok = c.tokens[lastIdx];
+      const isLower = ch >= 'a' && ch <= 'z';
+
+      if (c.ghostKey) {
+        const gKey = c.ghostKey;
+        const gDist = c.ghostTouchDist ?? [{ key: gKey, logProb: 0 }];
+        c.ghostKey = '';
+        c.ghostTouchDist = null;
+        const combined = gKey + ch;
+        if (lastTok && lastTok.kind === 'word') {
+          lastTok.raw += combined;
+          c.lastWordTouchStream.push(gDist, effectiveDist);
+          c.tokenTouchStreams[lastIdx] = c.lastWordTouchStream;
+        } else {
+          const stream = [gDist, effectiveDist];
+          c.tokens.push({ kind: 'word', raw: combined });
+          c.tokenTouchStreams.push(stream);
+          c.lastWordTouchStream = stream;
+        }
+        needsDecode = true;
+        continue;
+      }
+
+      const lastSeg = c.segments[c.segments.length - 1];
+      const canHoldOddGhost =
+        isLower &&
+        (!lastTok ||
+          lastTok.kind === 'space' ||
+          lastTok.kind === 'punct' ||
+          (lastTok.kind === 'word' &&
+            (!lastSeg || lastSeg.lang === 'zh') &&
+            adapter.isCompleteSequence(lastTok.raw)));
+
+      if (canHoldOddGhost) {
+        c.ghostKey = ch;
+        c.ghostTouchDist = effectiveDist;
+        continue;
+      }
+
+      if (lastTok && lastTok.kind === 'word') {
+        lastTok.raw += ch;
+        c.lastWordTouchStream.push(effectiveDist);
+        c.tokenTouchStreams[lastIdx] = c.lastWordTouchStream;
+      } else {
+        const stream = [effectiveDist];
+        c.tokens.push({ kind: 'word', raw: ch });
+        c.tokenTouchStreams.push(stream);
+        c.lastWordTouchStream = stream;
+      }
+      needsDecode = true;
+    }
+
+    if (!anyHandled) {
+      return this.buildSnapshot(false);
+    }
+    if (needsDecode) {
+      this.redecodeClause(leftContext);
+      if (!c.ghostKey) {
+        this.markZhSyllableLandedIfApplicable(c);
+      } else {
+        this.lastZhSyllableLandedAt = 0;
+      }
+    } else {
+      this.lastZhSyllableLandedAt = 0;
+    }
     return this.buildSnapshot(true);
   }
 
@@ -3088,7 +3243,7 @@ export class AndroidVoidInputEngine {
           id: ++this.committedIdCounter,
           renderedText: rendered.text,
           trailingSuffix: '',
-          leftContext: this.lastLeftContext.slice(-220),
+          leftContext: snapPrefixForKvCache(this.lastLeftContext, 240, 120),
           segments: cloneSegments(nextSegments),
           spans: rendered.spans.map((sp) => ({ ...sp })),
           tokens: rebuildTokensFromSegments(nextSegments),
@@ -3181,7 +3336,7 @@ export class AndroidVoidInputEngine {
       requestId: `android-${++this.requestCounter}`,
       pageSummary,
       domainKind: 'generic',
-      leftContext: leftContext.slice(-220),
+      leftContext: snapPrefixForKvCache(leftContext, 240, 120),
       segments: segInputs,
       ...(spanCandidates.length > 0 ? { spanCandidates } : {}),
       ...(stabilizeMode ? { stabilizeMode: true } : {}),
@@ -4210,6 +4365,13 @@ const rpc = {
   onLetter(ch: string, leftContext = '', touchDistJson?: string): string {
     const dist = touchDistJson ? (JSON.parse(touchDistJson) as TouchKeyDistribution) : null;
     return JSON.stringify(engine.onLetter(ch, leftContext, dist));
+  },
+  onLettersBatch(batchJson: string, leftContext = ''): string {
+    const rawItems = JSON.parse(batchJson) as Array<{
+      ch: string;
+      touchDist?: TouchKeyDistribution | null;
+    }>;
+    return JSON.stringify(engine.onLettersBatch(rawItems, leftContext));
   },
   onSpace(leftContext = ''): string {
     return JSON.stringify(engine.onSpace(leftContext));
