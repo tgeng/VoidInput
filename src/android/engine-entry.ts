@@ -24,6 +24,7 @@ import {
   decodeClauseWithSpatialModel,
   type TouchKeyDistribution,
 } from '../core/spatial-decoder';
+import { scoreChineseBigram, setNativeLmBackend } from '../core/bigram';
 import {
   isShuangpinSchemeId,
   SHUANGPIN_SCHEMES,
@@ -165,6 +166,7 @@ interface ActiveAndroidClause {
   revision: number;
   lockedChoices: Map<string, string>;
   aiOverrides: AiSpanOverride[];
+  userLockedOverrides: AiSpanOverride[];
   resolvedLastRaw?: string;
   preferEnglishAfterSpace?: boolean;
   shrunkFromEnglish?: boolean;
@@ -405,6 +407,27 @@ export class AndroidVoidInputEngine {
     userLexiconData?: UserLexiconData | null,
     settings?: Partial<AndroidEngineSettings>
   ): void {
+    const g = globalThis as unknown as {
+      __voidinputNativeLmLookup?: (tableId: number, left: string, right: string) => number;
+      __voidinputNativeLmSizes?: () => string;
+    };
+    if (typeof g.__voidinputNativeLmLookup === 'function') {
+      const nativeLookup = g.__voidinputNativeLmLookup;
+      const nativeSizes = g.__voidinputNativeLmSizes;
+      setNativeLmBackend({
+        lookup(tableId, left, right) {
+          const val = nativeLookup(tableId, left, right);
+          return typeof val === 'number' && !Number.isNaN(val) ? val : undefined;
+        },
+        getTableSizes:
+          typeof nativeSizes === 'function'
+            ? () =>
+                nativeSizes()
+                  .split(',')
+                  .map((s) => parseInt(s, 10) || 0)
+            : undefined,
+      });
+    }
     this.lexicon = lexicon;
     this.settings = { ...DEFAULT_ANDROID_SETTINGS, ...(settings ?? {}) };
     const scheme = resolveAndroidScheme(this.settings.inputScheme);
@@ -504,10 +527,18 @@ export class AndroidVoidInputEngine {
         revision: 0,
         lockedChoices: new Map(),
         aiOverrides: [],
+        userLockedOverrides: [],
         preferEnglishAfterSpace: preferEnAfterSpace,
       };
     }
     return this.clause;
+  }
+
+  private isSegUserPinned(seg: DecodedSegment | undefined): boolean {
+    if (!seg) return false;
+    if (seg.userLocked) return true;
+    if (seg.synthesizedFromDom) return false;
+    return Boolean(seg.pinnedChars && Object.keys(seg.pinnedChars).length > 0);
   }
 
   private isChineseContext(leftContext = ''): boolean {
@@ -529,25 +560,100 @@ export class AndroidVoidInputEngine {
   }
 
   private getSpanPriorsForClause(c: ActiveAndroidClause): AiSpanPrior[] {
-    if (c.aiOverrides.length === 0) return [];
+    if (c.userLockedOverrides.length === 0 && c.aiOverrides.length === 0) return [];
     const streamText = getAndroidTokenStreamText(c.tokens);
-    c.aiOverrides = c.aiOverrides.filter((ov) =>
+    c.userLockedOverrides = c.userLockedOverrides.filter((ov) =>
       isAndroidOverrideValidForTokens(ov, c.tokens, streamText)
     );
-    return c.aiOverrides.map((ov) => ({
-      start: ov.rawStart,
-      end: ov.rawEnd,
-      raw: ov.raw,
-      text: ov.text,
-      lang: ov.lang,
-      confidence: ov.confidence,
-      pass2Verified: ov.pass2Verified,
-      hadRightContext: ov.hadRightContext,
-      ...(ov.rightContextLen !== undefined ? { rightContextLen: ov.rightContextLen } : {}),
-      ...(ov.uncertain !== undefined ? { uncertain: ov.uncertain } : {}),
-      ...(ov.canonicalRaw ? { canonicalRaw: ov.canonicalRaw } : {}),
-      ...(ov.isOneDrop ? { isOneDrop: true } : {}),
-    }));
+    c.aiOverrides = c.aiOverrides.filter(
+      (ov) =>
+        isAndroidOverrideValidForTokens(ov, c.tokens, streamText) &&
+        !c.userLockedOverrides.some(
+          (u) => u.rawStart < ov.rawEnd && u.rawEnd > ov.rawStart
+        )
+    );
+    const out: AiSpanPrior[] = [];
+    for (const ov of c.userLockedOverrides) {
+      out.push({
+        start: ov.rawStart,
+        end: ov.rawEnd,
+        raw: ov.raw,
+        text: ov.text,
+        lang: ov.lang,
+        userLocked: true,
+        pass2Verified: true,
+        hadRightContext: true,
+        uncertain: false,
+        ...(ov.canonicalRaw ? { canonicalRaw: ov.canonicalRaw } : {}),
+        ...(ov.isOneDrop ? { isOneDrop: true } : {}),
+      });
+    }
+    for (const ov of c.aiOverrides) {
+      out.push({
+        start: ov.rawStart,
+        end: ov.rawEnd,
+        raw: ov.raw,
+        text: ov.text,
+        lang: ov.lang,
+        confidence: ov.confidence,
+        pass2Verified: ov.pass2Verified,
+        hadRightContext: ov.hadRightContext,
+        ...(ov.rightContextLen !== undefined ? { rightContextLen: ov.rightContextLen } : {}),
+        ...(ov.uncertain !== undefined ? { uncertain: ov.uncertain } : {}),
+        ...(ov.canonicalRaw ? { canonicalRaw: ov.canonicalRaw } : {}),
+        ...(ov.isOneDrop ? { isOneDrop: true } : {}),
+      });
+    }
+    return out;
+  }
+
+  private persistClauseUserLockedOverrides(c: ActiveAndroidClause): void {
+    const ranges = computeAndroidSegmentStreamRanges(c.tokens, c.segments);
+    if (!ranges) return;
+    const nextLocked: AiSpanOverride[] = [];
+    for (let i = 0; i < c.segments.length; i++) {
+      const seg = c.segments[i];
+      const range = ranges[i];
+      if (!range) continue;
+      if (seg.lang !== 'zh' && seg.lang !== 'en' && seg.lang !== 'punct') continue;
+      const pinEntries = seg.pinnedChars ? Object.entries(seg.pinnedChars) : [];
+      if (seg.userLocked) {
+        upsertAndroidAiOverride(nextLocked, {
+          rawStart: range.rawStart,
+          rawEnd: range.rawEnd,
+          raw: seg.raw,
+          text: seg.text,
+          lang: seg.lang,
+          pass2Verified: true,
+          hadRightContext: true,
+          uncertain: false,
+          sourceRevision: c.revision,
+          ...(seg.canonicalRaw ? { canonicalRaw: seg.canonicalRaw } : {}),
+          ...(seg.isOneDrop ? { isOneDrop: true } : {}),
+        });
+      } else if (seg.lang === 'zh' && pinEntries.length > 0 && seg.raw.length === [...seg.text].length * 2) {
+        // Persist individual pinned characters inside partially locked multi-char segments
+        for (const [relKey, ch] of pinEntries) {
+          const ci = Number(relKey);
+          if (!Number.isInteger(ci) || ci < 0 || !ch) continue;
+          const charStart = range.rawStart + ci * 2;
+          const charEnd = charStart + 2;
+          if (charEnd > range.rawEnd) continue;
+          upsertAndroidAiOverride(nextLocked, {
+            rawStart: charStart,
+            rawEnd: charEnd,
+            raw: seg.raw.slice(ci * 2, ci * 2 + 2),
+            text: ch,
+            lang: 'zh',
+            pass2Verified: true,
+            hadRightContext: true,
+            uncertain: false,
+            sourceRevision: c.revision,
+          });
+        }
+      }
+    }
+    c.userLockedOverrides = nextLocked;
   }
 
   private persistClauseAiOverrides(c: ActiveAndroidClause): void {
@@ -556,7 +662,7 @@ export class AndroidVoidInputEngine {
     for (let i = 0; i < c.segments.length; i++) {
       const seg = c.segments[i];
       const range = ranges[i];
-      if (!range || seg.userLocked || !seg.aiPass2Verified) continue;
+      if (!range || this.isSegUserPinned(seg) || !seg.aiPass2Verified) continue;
       if (seg.lang !== 'zh' && seg.lang !== 'en' && seg.lang !== 'punct') continue;
       upsertAndroidAiOverride(c.aiOverrides, {
         rawStart: range.rawStart,
@@ -589,6 +695,7 @@ export class AndroidVoidInputEngine {
       c.trailingSpace = false;
       c.resolvedLastRaw = undefined;
       c.aiOverrides = [];
+      c.userLockedOverrides = [];
       c.revision += 1;
       return;
     }
@@ -603,6 +710,7 @@ export class AndroidVoidInputEngine {
         autoPunctuation: this.settings.autoPunctuation,
         autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
         preferEnglishAfterSpace: Boolean(c.preferEnglishAfterSpace),
+        leftContext,
         ...(spanPriors.length > 0 ? { spanPriors } : {}),
       }
     );
@@ -1392,7 +1500,8 @@ export class AndroidVoidInputEngine {
     preferRight: boolean,
     slot: SlotMachineCandidates,
     tokens?: ClauseToken[],
-    tokenTouchStreams?: (TouchKeyDistribution[] | null)[]
+    tokenTouchStreams?: (TouchKeyDistribution[] | null)[],
+    surroundingChars?: { leftChar?: string; rightChar?: string }
   ): {
     options: ReselectOption[];
     optionMeta: ReselectOptionMeta[];
@@ -1617,14 +1726,57 @@ export class AndroidVoidInputEngine {
       return options.length - 1;
     };
 
-    // 1. Expand primary Chinese syllable homophones (up to 48 chars) for rich organic multi-ring growth
+    // Build a pinnedChars map preserving every already-pinned char inside `seg` plus the newly chosen char
+    const buildPinnedRecordForTargetSeg = (chosenCh: string): Record<number, string> => {
+      const nextPinned: Record<number, string> = {};
+      const existingEntries = seg.pinnedChars ? Object.entries(seg.pinnedChars) : [];
+      if (existingEntries.length > 0) {
+        for (const [k, v] of existingEntries) {
+          const ci = Number(k);
+          if (Number.isInteger(ci) && ci >= 0 && ci < chars.length && v) {
+            nextPinned[ci] = v;
+          }
+        }
+      } else if (seg.userLocked) {
+        for (let ci = 0; ci < chars.length; ci++) {
+          nextPinned[ci] = chars[ci];
+        }
+      }
+      nextPinned[targetCharIdx] = chosenCh;
+      return nextPinned;
+    };
+
+    // 1. Expand primary Chinese syllable homophones (up to 64 chars) for rich organic multi-ring growth,
+    //    promoting any homophone with strong contextual bigram affinity to the immediate left/right char
+    //    (e.g. "自动|一动" -> "移" + "动" = 移动 -> Ring 1!)
     if (isShuangpinZhSeg && primarySyl && adapter.isValidPair(primarySyl)) {
-      const extraChars = this.decoder!.getZhCharCandidates(primarySyl).slice(0, 48);
+      const leftNeighbor =
+        targetCharIdx > 0
+          ? chars[targetCharIdx - 1]
+          : surroundingChars?.leftChar ||
+            (targetSegIdx > 0 && baseSegments[targetSegIdx - 1].lang === 'zh'
+              ? [...baseSegments[targetSegIdx - 1].text].slice(-1)[0]
+              : '');
+      const rightNeighbor =
+        targetCharIdx + 1 < chars.length
+          ? chars[targetCharIdx + 1]
+          : surroundingChars?.rightChar ||
+            (targetSegIdx + 1 < baseSegments.length && baseSegments[targetSegIdx + 1].lang === 'zh'
+              ? [...baseSegments[targetSegIdx + 1].text][0]
+              : '');
+      const extraChars = this.decoder!.getZhCharCandidates(primarySyl).slice(0, 64);
       for (const cand of extraChars) {
         const nextSegText =
           chars.slice(0, targetCharIdx).join('') +
           cand.text +
           chars.slice(targetCharIdx + 1).join('');
+        let ctxBoost = 0;
+        if (leftNeighbor && /[\u4e00-\u9fff]/.test(leftNeighbor)) {
+          if (scoreChineseBigram(leftNeighbor, cand.text) >= 0.9) ctxBoost += 2;
+        }
+        if (rightNeighbor && /[\u4e00-\u9fff]/.test(rightNeighbor)) {
+          if (scoreChineseBigram(cand.text, rightNeighbor) >= 0.9) ctxBoost += 2;
+        }
         pushOption(
           {
             text: cand.text,
@@ -1635,9 +1787,12 @@ export class AndroidVoidInputEngine {
             kind: 'char',
             learnRaw: primarySyl,
             learnText: cand.text,
+            highlightRangeInReplacement: { start: targetCharIdx, end: targetCharIdx + 1 },
+            pinnedCharsInReplacement: buildPinnedRecordForTargetSeg(cand.text),
           },
           primaryZhGroupId,
-          primaryZhLabel
+          primaryZhLabel,
+          ctxBoost
         );
       }
     }
@@ -1742,6 +1897,8 @@ export class AndroidVoidInputEngine {
               kind: 'char',
               learnRaw: pair.syl,
               learnText: cand.text,
+              highlightRangeInReplacement: { start: targetCharIdx, end: targetCharIdx + 1 },
+              pinnedCharsInReplacement: buildPinnedRecordForTargetSeg(cand.text),
             },
             altGid,
             pair.syl
@@ -2328,19 +2485,28 @@ export class AndroidVoidInputEngine {
       return null;
     };
 
-    // Pass 1: Match recently committed VoidInput clauses (prefer longest match, tie-break newest)
+    // Pass 1: Match recently committed VoidInput clauses (prefer records carrying userLocked pins,
+    // then longest match, tie-breaking newest) so manually selected characters NEVER lose their locks!
     let bestHistMatch: {
       rec: CommittedClauseRecord;
       startPos: number;
       resolved: { segIdx: number; charOffset: number };
+      hasLocks: boolean;
     } | null = null;
 
     for (let h = this.committedHistory.length - 1; h >= 0; h--) {
       const rec = this.committedHistory[h];
       const needle = rec.renderedText;
       if (!needle) continue;
-      if (bestHistMatch && needle.length <= bestHistMatch.rec.renderedText.length) {
-        continue;
+      const recHasLocks = rec.segments.some((s) => this.isSegUserPinned(s));
+      if (bestHistMatch) {
+        if (bestHistMatch.hasLocks && !recHasLocks) continue;
+        if (
+          bestHistMatch.hasLocks === recHasLocks &&
+          needle.length <= bestHistMatch.rec.renderedText.length
+        ) {
+          continue;
+        }
       }
 
       let searchFrom = 0;
@@ -2358,7 +2524,7 @@ export class AndroidVoidInputEngine {
             !preferRight
           );
           if (resolved) {
-            bestHistMatch = { rec, startPos: pos, resolved };
+            bestHistMatch = { rec, startPos: pos, resolved, hasLocks: recHasLocks };
             break;
           }
         }
@@ -2423,7 +2589,11 @@ export class AndroidVoidInputEngine {
       preferRight,
       slot,
       historyRef?.tokens,
-      historyRef?.tokenTouchStreams
+      historyRef?.tokenTouchStreams,
+      {
+        leftChar: safeBefore.length > 0 ? safeBefore[safeBefore.length - 1] : '',
+        rightChar: safeAfter.length > 1 ? safeAfter[1] : '',
+      }
     );
 
     if (grouped.options.length <= 1) {
@@ -2504,6 +2674,68 @@ export class AndroidVoidInputEngine {
 
     const chosenLang: DecodedSegment['lang'] =
       opt.kind === 'en' ? 'en' : opt.kind === 'raw' ? 'raw' : 'zh';
+    const repChars = [...opt.replacementText];
+    const removeCount = opt.endSegIndex - opt.startSegIndex + 1;
+
+    // Collect EVERY previously user-locked / pinned character across the replaced range
+    // AND union with `opt.pinnedCharsInReplacement` so a manually selected char can NEVER be unpinned!
+    const pinnedIndices = new Set<number>();
+    if (!isInitial && chosenLang === 'zh') {
+      if (opt.pinnedCharsInReplacement) {
+        for (const k of Object.keys(opt.pinnedCharsInReplacement)) {
+          const ci = Number(k);
+          if (Number.isInteger(ci) && ci >= 0 && ci < repChars.length) {
+            pinnedIndices.add(ci);
+          }
+        }
+      }
+      // Belt-and-suspenders: carry forward existing pins from baseSegments when char count aligns
+      let totalBaseChars = 0;
+      for (let i = opt.startSegIndex; i <= opt.endSegIndex && i < nextSegments.length; i++) {
+        totalBaseChars += [...nextSegments[i].text].length;
+      }
+      if (totalBaseChars === repChars.length) {
+        let baseOffset = 0;
+        for (let i = opt.startSegIndex; i <= opt.endSegIndex && i < nextSegments.length; i++) {
+          const bs = nextSegments[i];
+          const bChars = [...bs.text];
+          const bPins = bs.pinnedChars ? Object.entries(bs.pinnedChars) : [];
+          if (bPins.length > 0) {
+            for (const [k] of bPins) {
+              const rel = Number(k);
+              if (Number.isInteger(rel) && rel >= 0 && rel < bChars.length) {
+                pinnedIndices.add(baseOffset + rel);
+              }
+            }
+          } else if (bs.userLocked) {
+            for (let k = 0; k < bChars.length; k++) {
+              pinnedIndices.add(baseOffset + k);
+            }
+          }
+          baseOffset += bChars.length;
+        }
+      }
+      if (pinnedIndices.size === 0 && opt.highlightRangeInReplacement) {
+        for (
+          let ci = opt.highlightRangeInReplacement.start;
+          ci < opt.highlightRangeInReplacement.end && ci < repChars.length;
+          ci++
+        ) {
+          if (ci >= 0) pinnedIndices.add(ci);
+        }
+      }
+    }
+
+    const fullPinnedRecord: Record<number, string> | undefined =
+      !isInitial && chosenLang === 'zh' && repChars.length > 0
+        ? Object.fromEntries(
+            (pinnedIndices.size > 0
+              ? Array.from(pinnedIndices)
+              : repChars.map((_, idx) => idx)
+            ).map((idx) => [idx, repChars[idx]])
+          )
+        : undefined;
+
     const replacementSeg: DecodedSegment = {
       ...firstReplaced,
       raw: opt.raw,
@@ -2515,14 +2747,9 @@ export class AndroidVoidInputEngine {
       selectedIndex: 0,
       uncertain: isInitial ? firstReplaced.uncertain : false,
       userLocked: isInitial ? firstReplaced.userLocked : true,
+      ...(fullPinnedRecord ? { pinnedChars: fullPinnedRecord } : {}),
     };
 
-    const removeCount = opt.endSegIndex - opt.startSegIndex + 1;
-    const pinnedMap = !isInitial ? opt.pinnedCharsInReplacement : undefined;
-    const pinnedIndices = new Set<number>(
-      pinnedMap ? Object.keys(pinnedMap).map((k) => Number(k)).filter((n) => Number.isInteger(n)) : []
-    );
-    const repChars = [...opt.replacementText];
     const repRawLower = (opt.canonicalRaw || opt.raw).toLowerCase();
     const canSplitAroundPins =
       !isInitial &&
@@ -2769,7 +2996,7 @@ export class AndroidVoidInputEngine {
 
   private resetUnlockedAiStateForRescore(segments: DecodedSegment[]): void {
     for (const seg of segments) {
-      if (seg.userLocked) continue;
+      if (this.isSegUserPinned(seg)) continue;
       seg.aiResolved = false;
       seg.aiPass2Verified = false;
       seg.aiConfidence = undefined;
@@ -2854,13 +3081,9 @@ export class AndroidVoidInputEngine {
         ) {
           rescoreId = target.historyRef.id;
         }
-      } else if (
-        shouldFollowUpRescore &&
-        this.settings.openjevEnabled &&
-        this.hasOpenJevTargetsForSegments(nextSegments, true)
-      ) {
-        // Text was edited outside recent committedHistory (e.g. pasted or older paragraph synthesized
-        // from surrounding text) -> promote into committedHistory so OpenJev still heals neighbors!
+      } else {
+        // ALWAYS promote edited committed text into committedHistory (even when OpenJev is off!)
+        // so subsequent character edits in the same sentence ALWAYS remember every userLocked pin!
         const promoted: CommittedClauseRecord = {
           id: ++this.committedIdCounter,
           renderedText: rendered.text,
@@ -2878,7 +3101,13 @@ export class AndroidVoidInputEngine {
             this.committedHistory.length - AndroidVoidInputEngine.MAX_COMMITTED_HISTORY
           );
         }
-        rescoreId = promoted.id;
+        if (
+          shouldFollowUpRescore &&
+          this.settings.openjevEnabled &&
+          this.hasOpenJevTargetsForSegments(nextSegments, true)
+        ) {
+          rescoreId = promoted.id;
+        }
       }
       this.reselect = null;
       return this.buildSnapshot(true, undefined, edit, rescoreId);
@@ -2901,6 +3130,7 @@ export class AndroidVoidInputEngine {
       `${opt.startSegIndex}:${replacementSeg.raw}`,
       replacementSeg.text
     );
+    this.persistClauseUserLockedOverrides(this.clause!);
     this.clause!.revision += 1;
 
     this.reselect = null;
@@ -2927,7 +3157,7 @@ export class AndroidVoidInputEngine {
       lang: s.lang,
       alternatives: s.alternatives,
       uncertain: s.uncertain,
-      userLocked: s.userLocked,
+      userLocked: this.isSegUserPinned(s),
       spaceBefore: s.spaceBefore,
       aiResolved: s.aiResolved,
       aiConfidence: s.aiConfidence,
@@ -3036,7 +3266,7 @@ export class AndroidVoidInputEngine {
       let combinedRaw = '';
       let oldText = '';
       for (let k = sp.startSegIndex; k <= sp.endSegIndex; k++) {
-        if (next[k].userLocked) {
+        if (this.isSegUserPinned(next[k])) {
           hasLocked = true;
           break;
         }
@@ -3075,7 +3305,7 @@ export class AndroidVoidInputEngine {
     for (const patch of patches) {
       const segIdx = segments.findIndex((s) => s.id === patch.segmentId);
       const seg = segIdx >= 0 ? segments[segIdx] : undefined;
-      if (!seg || seg.userLocked) continue;
+      if (!seg || this.isSegUserPinned(seg)) continue;
       if (!seg.alternatives.includes(patch.newText)) continue;
       if (seg.text !== patch.newText) {
         const nextLang: DecodedSegment['lang'] =
@@ -3104,7 +3334,7 @@ export class AndroidVoidInputEngine {
       for (const conf of confirmations) {
         const segIdx = segments.findIndex((s) => s.id === conf.segmentId);
         const seg = segIdx >= 0 ? segments[segIdx] : undefined;
-        if (seg && !seg.userLocked && conf.confidence >= this.settings.openjevMinConfidence) {
+        if (seg && !this.isSegUserPinned(seg) && conf.confidence >= this.settings.openjevMinConfidence) {
           const rightLen = countRightNonPunctChars(segments, segIdx);
           seg.uncertain = false;
           seg.aiResolved = true;
@@ -3229,7 +3459,7 @@ export class AndroidVoidInputEngine {
         schemaValid = true;
         for (const p of jointParsed.patches) {
           const seg = nextSegs.find((s) => s.id === p.segmentId);
-          if (seg && !seg.userLocked && seg.text !== p.newText && seg.alternatives.includes(p.newText)) {
+          if (seg && !this.isSegUserPinned(seg) && seg.text !== p.newText && seg.alternatives.includes(p.newText)) {
             changedIds.add(seg.id);
           }
         }
@@ -3261,7 +3491,7 @@ export class AndroidVoidInputEngine {
         }
         for (const p of detailed.patches) {
           const seg = nextSegs.find((s) => s.id === p.segmentId);
-          if (seg && !seg.userLocked && seg.text !== p.newText && seg.alternatives.includes(p.newText)) {
+          if (seg && !this.isSegUserPinned(seg) && seg.text !== p.newText && seg.alternatives.includes(p.newText)) {
             changedIds.add(seg.id);
           }
         }
@@ -3311,7 +3541,7 @@ export class AndroidVoidInputEngine {
       const idsToAdd =
         changedIds.size > 0
           ? changedIds
-          : new Set(nextSegs.filter((s) => !s.userLocked).map((s) => s.id));
+          : new Set(nextSegs.filter((s) => !this.isSegUserPinned(s)).map((s) => s.id));
       if (session.phase === 'batch') {
         for (const id of idsToAdd) session.lastChangedIds.add(id);
       } else {
@@ -3333,7 +3563,7 @@ export class AndroidVoidInputEngine {
         if ((actuallyChanged || session.lastChangedIds.size > 0) && nextSegs.length > 1) {
           const hasUnlockedNeighbor = nextSegs.some(
             (s) =>
-              !s.userLocked &&
+              !this.isSegUserPinned(s) &&
               s.lang !== 'punct' &&
               s.lang !== 'raw' &&
               !session.lastChangedIds.has(s.id)

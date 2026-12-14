@@ -42,10 +42,21 @@ const MAX_WORD_SCORE = 520;
 
 // Char-pair PMI thresholds
 const MIN_CHAR_POS_PMI = 0.85;
+const MIN_FUNC_CHAR_POS_PMI = 0.55; // Captures 新的 (+1.14), 做的 (+0.86), 弱了 (+0.74), etc.
 const MAX_CHAR_POS_PMI = 3.2;
 const MAX_CHAR_NEG_PMI = -1.45;
 const MIN_CHAR_NEG_PMI = -1.8;
 const TOP_NEG_LEFT_UNI_FLOOR = -8000;
+const FUNC_RIGHT_CHARS = new Set([
+  '的', '了', '着', '过', '到', '在', '来', '去', '得', '地', '们', '上', '下', '里', '中',
+]);
+
+// Word trigram & char trigram residual gain thresholds
+const MIN_WORD_TRIGRAM_SCORE = 330;
+const MAX_WORD_TRIGRAM_SCORE = 510;
+const MIN_CHAR_TRI_GAIN = 1.35; // log P(c3|c1,c2) - log P(c3|c2) >= 1.35 (strong orthogonal trigram signal)
+const MAX_CHAR_TRI_GAIN = 3.6;
+const MIN_BOS2_SCORE = -6900; // High-confidence sentence-initial 2-char starters (e.g. 请先, 请问, 加一)
 
 // Modern word frequency thresholds (score = round(100 * log10(1 + occurrences)))
 // Require strong modern evidence (general + conversation, or high general >= 340) so obscure
@@ -194,53 +205,89 @@ async function main() {
       `gz=${(statSync(MODERN_WORDS_OUT_PATH).size / 1024).toFixed(1)} KB`
   );
 
-  // 2. Parse word-pair transitions (dict_lm_transition_sc.txt)
+  // 2. Parse word-pair bigrams AND 3-word trigrams (dict_lm_transition_sc.txt)
   /** @type {Map<string, Map<string, number>>} */
   const wordGroups = new Map();
+  /** @type {Map<string, Map<string, number>>} */
+  const wordTriGroups = new Map();
   let wordPairCount = 0;
+  let wordTriCount = 0;
   {
     const rl = createInterface({ input: createReadStream(transPath, 'utf8'), crlfDelay: Infinity });
     for await (const line of rl) {
       const parts = line.split('\t');
       if (parts.length !== 3) continue;
       const sc = Number(parts[2]);
-      if (!Number.isFinite(sc) || sc < MIN_WORD_SCORE_COMMON) continue;
+      if (!Number.isFinite(sc)) continue;
       const seq = parts[1].split('|');
-      if (seq.length !== 2) continue;
-      const [w1, w2] = seq;
-      if (!isPureCjk(w1) || !isPureCjk(w2)) continue;
-      const f1 = termFreq.get(w1);
-      const f2 = termFreq.get(w2);
-      if (f1 === undefined || f2 === undefined) continue;
-      const bothCommon = f1 >= COMMON_TERM_FREQ_FLOOR && f2 >= COMMON_TERM_FREQ_FLOOR;
-      if (!bothCommon && sc < MIN_WORD_SCORE_GENERAL) continue;
 
-      // Map 395..520 -> tenths 8..26 (+0.8 .. +2.6 natural-log transition bonus)
-      const norm = Math.max(0, Math.min(1, (sc - MIN_WORD_SCORE_COMMON) / (MAX_WORD_SCORE - MIN_WORD_SCORE_COMMON)));
-      const tenths = Math.round(8 + norm * 18);
+      if (seq.length === 2) {
+        if (sc < MIN_WORD_SCORE_COMMON) continue;
+        const [w1, w2] = seq;
+        if (!isPureCjk(w1) || !isPureCjk(w2)) continue;
+        const f1 = termFreq.get(w1);
+        const f2 = termFreq.get(w2);
+        if (f1 === undefined || f2 === undefined) continue;
+        const bothCommon = f1 >= COMMON_TERM_FREQ_FLOOR && f2 >= COMMON_TERM_FREQ_FLOOR;
+        if (!bothCommon && sc < MIN_WORD_SCORE_GENERAL) continue;
 
-      let inner = wordGroups.get(w1);
-      if (!inner) {
-        inner = new Map();
-        wordGroups.set(w1, inner);
-      }
-      const prev = inner.get(w2) ?? 0;
-      if (tenths > prev) {
-        if (prev === 0) wordPairCount++;
-        inner.set(w2, tenths);
+        // Map 405..520 -> tenths 8..26 (+0.8 .. +2.6 natural-log transition bonus)
+        const norm = Math.max(0, Math.min(1, (sc - MIN_WORD_SCORE_COMMON) / (MAX_WORD_SCORE - MIN_WORD_SCORE_COMMON)));
+        const tenths = Math.round(8 + norm * 18);
+
+        let inner = wordGroups.get(w1);
+        if (!inner) {
+          inner = new Map();
+          wordGroups.set(w1, inner);
+        }
+        const prev = inner.get(w2) ?? 0;
+        if (tenths > prev) {
+          if (prev === 0) wordPairCount++;
+          inner.set(w2, tenths);
+        }
+      } else if (seq.length === 3) {
+        if (sc < MIN_WORD_TRIGRAM_SCORE) continue;
+        const [w1, w2, w3] = seq;
+        if (!isPureCjk(w1) || !isPureCjk(w2) || !isPureCjk(w3)) continue;
+        if (!termFreq.has(w1) || !termFreq.has(w2) || !termFreq.has(w3)) continue;
+
+        const norm = Math.max(
+          0,
+          Math.min(1, (sc - MIN_WORD_TRIGRAM_SCORE) / (MAX_WORD_TRIGRAM_SCORE - MIN_WORD_TRIGRAM_SCORE))
+        );
+        const tenths = Math.round(10 + norm * 18);
+        const ctxKey = `${w1}|${w2}`;
+        let inner = wordTriGroups.get(ctxKey);
+        if (!inner) {
+          inner = new Map();
+          wordTriGroups.set(ctxKey, inner);
+        }
+        const prev = inner.get(w3) ?? 0;
+        if (tenths > prev) {
+          if (prev === 0) wordTriCount++;
+          inner.set(w3, tenths);
+        }
       }
     }
   }
 
-  // 3. Parse char-level unigrams, bigrams (PMI), and BOS (\x02) priors (dict_char_lm_sc.txt)
+  // 3. Parse char-level unigrams, bigrams (PMI), char trigrams (residual gain), BOS (\x02) & BOS-2 (\x02XY)
   /** @type {Map<string, number>} */
   const charUni = new Map();
+  /** @type {Map<string, number>} */
+  const charBiRaw = new Map();
   /** @type {Map<string, number>} */
   const charBosRaw = new Map();
   /** @type {Map<string, Map<string, number>>} */
   const charGroups = new Map();
+  /** @type {Map<string, Map<string, number>>} */
+  const charTriGroups = new Map();
+  /** @type {Map<string, Map<string, number>>} */
+  const bos2Groups = new Map();
   let charPosCount = 0;
   let charNegCount = 0;
+  let charTriCount = 0;
+  let bos2Count = 0;
   {
     const rl = createInterface({ input: createReadStream(charLmPath, 'utf8'), crlfDelay: Infinity });
     let firstLine = true;
@@ -266,11 +313,13 @@ async function main() {
           continue;
         }
         if (!validChars.has(c1) || !validChars.has(c2)) continue;
+        charBiRaw.set(ng, sc);
         const u2 = charUni.get(c2);
         if (u2 === undefined) continue;
         const pmi = (sc - u2) / 1000;
+        const minPos = FUNC_RIGHT_CHARS.has(c2) ? MIN_FUNC_CHAR_POS_PMI : MIN_CHAR_POS_PMI;
         let tenths = 0;
-        if (pmi >= MIN_CHAR_POS_PMI) {
+        if (pmi >= minPos) {
           tenths = Math.round(Math.min(MAX_CHAR_POS_PMI, pmi) * 10);
           charPosCount++;
         } else if (pmi <= MAX_CHAR_NEG_PMI) {
@@ -291,6 +340,42 @@ async function main() {
           charGroups.set(c1, inner);
         }
         inner.set(c2, tenths);
+      } else if (ng.length === 3) {
+        const c1 = ng[0];
+        const c2 = ng[1];
+        const c3 = ng[2];
+        if (c1 === '\x02') {
+          if (c2 === '\x02' || !validChars.has(c2) || !validChars.has(c3)) continue;
+          if (sc < MIN_BOS2_SCORE) continue;
+          // Map -6900..-1500 -> tenths 4..18
+          const norm = Math.max(0, Math.min(1, (sc - MIN_BOS2_SCORE) / (-1500 - MIN_BOS2_SCORE)));
+          const tenths = Math.round(4 + norm * 14);
+          if (tenths <= 0) continue;
+          let inner = bos2Groups.get(c2);
+          if (!inner) {
+            inner = new Map();
+            bos2Groups.set(c2, inner);
+          }
+          if (!inner.has(c3)) bos2Count++;
+          inner.set(c3, tenths);
+          continue;
+        }
+        if (!validChars.has(c1) || !validChars.has(c2) || !validChars.has(c3)) continue;
+        const biSc = charBiRaw.get(c2 + c3);
+        if (biSc === undefined) continue;
+        // Residual trigram gain: how much more likely c3 is given (c1, c2) than given (c2) alone
+        const gain = (sc - biSc) / 1000;
+        if (gain < MIN_CHAR_TRI_GAIN) continue;
+        const tenths = Math.round(Math.min(MAX_CHAR_TRI_GAIN, gain) * 10);
+        if (tenths <= 0) continue;
+        const ctx2 = c1 + c2;
+        let inner = charTriGroups.get(ctx2);
+        if (!inner) {
+          inner = new Map();
+          charTriGroups.set(ctx2, inner);
+        }
+        if (!inner.has(c3)) charTriCount++;
+        inner.set(c3, tenths);
       }
     }
   }
@@ -315,30 +400,42 @@ async function main() {
     }
   }
 
-  // 4. Serialize deterministically
-  const outLines = [];
-  const sortedW1 = [...wordGroups.keys()].sort();
-  for (const w1 of sortedW1) {
-    const inner = wordGroups.get(w1);
-    const items = [...inner.entries()]
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .map(([w2, s]) => `${w2}:${s}`)
-      .join(',');
-    outLines.push(`${w1}\t${items}`);
-  }
-  outLines.push('\x01');
-  const sortedC1 = [...charGroups.keys()].sort();
-  for (const c1 of sortedC1) {
-    const inner = charGroups.get(c1);
-    const items = [...inner.entries()]
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .map(([c2, s]) => `${c2}:${s}`)
-      .join(',');
-    outLines.push(`${c1}\t${items}`);
-  }
-  outLines.push('\x01');
+  // 4. Serialize deterministically (6 sections separated by \x01)
+  const serializeGrouped = (groups) => {
+    const lines = [];
+    const sortedKeys = [...groups.keys()].sort();
+    for (const k of sortedKeys) {
+      const inner = groups.get(k);
+      const items = [...inner.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .map(([w2, s]) => `${w2}:${s}`)
+        .join(',');
+      lines.push(`${k}\t${items}`);
+    }
+    return { lines, groupCount: sortedKeys.length };
+  };
+
+  const sec1 = serializeGrouped(wordGroups);
+  const sec2 = serializeGrouped(charGroups);
   bosEntries.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  outLines.push(bosEntries.map(([ch, s]) => `${ch}:${s}`).join(','));
+  const sec3Line = bosEntries.map(([ch, s]) => `${ch}:${s}`).join(',');
+  const sec4 = serializeGrouped(wordTriGroups);
+  const sec5 = serializeGrouped(charTriGroups);
+  const sec6 = serializeGrouped(bos2Groups);
+
+  const outLines = [
+    ...sec1.lines,
+    '\x01',
+    ...sec2.lines,
+    '\x01',
+    sec3Line,
+    '\x01',
+    ...sec4.lines,
+    '\x01',
+    ...sec5.lines,
+    '\x01',
+    ...sec6.lines,
+  ];
 
   const rawText = outLines.join('\n');
   const gzBuf = gzipSync(Buffer.from(rawText, 'utf8'), { level: 9 });
@@ -347,9 +444,14 @@ async function main() {
   const rawMb = (Buffer.byteLength(rawText, 'utf8') / (1024 * 1024)).toFixed(2);
   const gzMb = (statSync(BIGRAM_OUT_PATH).size / (1024 * 1024)).toFixed(2);
   console.log(
-    `[import-bigram] Wrote ${BIGRAM_OUT_PATH}: ${wordPairCount} word bigrams (${sortedW1.length} groups) + ` +
-      `${charPosCount} pos / ${charNegCount} neg char PMI bigrams (${sortedC1.length} groups) + ` +
-      `${bosEntries.length} BOS priors | raw=${rawMb} MB, gz=${gzMb} MB`
+    `[import-bigram] Wrote ${BIGRAM_OUT_PATH}: ` +
+      `${wordPairCount} word bigrams (${sec1.groupCount}g) + ` +
+      `${charPosCount}/${charNegCount} char PMI (${sec2.groupCount}g) + ` +
+      `${bosEntries.length} BOS1 + ` +
+      `${wordTriCount} word trigrams (${sec4.groupCount}g) + ` +
+      `${charTriCount} char trigrams (${sec5.groupCount}g) + ` +
+      `${bos2Count} BOS2 (${sec6.groupCount}g) | ` +
+      `raw=${rawMb} MB, gz=${gzMb} MB`
   );
 }
 

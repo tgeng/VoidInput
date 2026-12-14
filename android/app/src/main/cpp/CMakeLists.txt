@@ -61,3 +61,17 @@ target_link_libraries(voidinput_openjev PRIVATE
 
 # Enforce 16KB ELF LOAD segment alignment for Android 15/16 devices.
 target_link_options(voidinput_openjev PRIVATE "-Wl,-z,max-page-size=16384")
+
+# Lightweight C++17 zero-copy mmap binary N-gram language model engine
+add_library(voidinput_lm SHARED
+    voidinput_lm_jni.cpp
+)
+
+target_compile_options(voidinput_lm PRIVATE -Wall -Wextra -O3)
+
+target_link_libraries(voidinput_lm PRIVATE
+    ${LOG_LIB}
+)
+
+target_link_options(voidinput_lm PRIVATE "-Wl,-z,max-page-size=16384")
+

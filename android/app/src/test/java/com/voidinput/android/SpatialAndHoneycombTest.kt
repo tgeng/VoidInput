@@ -1253,6 +1253,160 @@ class SpatialAndHoneycombTest {
         assertEquals("Fallback Line 0 must align to inner text left (110f), not outer border (60f)", leftX, fallback.lines[0].left, 1.0f)
         assertEquals("Fallback Line 0 centerY must step by measuredLinePitchPx (80f)", 220f, fallback.lines[0].centerY, 1.0f)
     }
+
+    @Test
+    fun spatialTouchModelUses2x2MahalanobisThumbArcCovarianceAndPerPosturePersistence() {
+        val model = SpatialTouchModel()
+        // Place left-hand key 'f' (middle row -> zero row vertical shift) and right-hand key 'j' far apart,
+        // each with an identical symmetric companion so relative logProb reflects covariance tilt cleanly.
+        model.updateKeyGeometry(KeyGeometry("f", 200f, 200f, 100f, 100f))
+        model.updateKeyGeometry(KeyGeometry("g", 300f, 200f, 100f, 100f))
+        model.updateKeyGeometry(KeyGeometry("j", 800f, 200f, 100f, 100f))
+        model.updateKeyGeometry(KeyGeometry("k", 900f, 200f, 100f, 100f))
+
+        // 1. Ergonomic left-thumb `/` arc prior (covXY < 0 in screen Y-down):
+        //    Tap at (250, 160) is (+0.5, -0.4) from 'f' (ALONG `/` arc) and (-0.5, -0.4) from 'g' (PERPENDICULAR to `/` arc).
+        //    Therefore 'f' MUST outscore 'g' at (250, 160), whereas at (250, 240) 'g' MUST outscore 'f'!
+        val upMid = model.classifyTouch(250f, 160f, isSplit = false)
+        val downMid = model.classifyTouch(250f, 240f, isSplit = false)
+        assertEquals("Left-thumb `/` arc must favor 'f' at up-right midpoint", "f", upMid.first().key)
+        assertEquals("Left-thumb `/` arc must favor 'g' at down-left midpoint", "g", downMid.first().key)
+
+        // 2. Ergonomic right-thumb `\` arc prior (covXY > 0 in screen Y-down):
+        //    At (850, 160): (+0.5, -0.4) from 'j' (perpendicular) vs (-0.5, -0.4) from 'k' (ALONG `\` arc) -> favors 'k'!
+        val rightUpMid = model.classifyTouch(850f, 160f, isSplit = false)
+        val rightDownMid = model.classifyTouch(850f, 240f, isSplit = false)
+        assertEquals("Right-thumb `\\` arc must favor 'k' at up-left midpoint", "k", rightUpMid.first().key)
+        assertEquals("Right-thumb `\\` arc must favor 'j' at down-right midpoint", "j", rightDownMid.first().key)
+
+        // 3. Separate Compact (folded) vs Split (unfolded) online Bayesian variance/covariance learning
+        repeat(35) { i ->
+            // In compact posture, user taps tightly near center of 'f'
+            val d = if (i % 2 == 0) 5f else -5f
+            model.recordCalibration(isSplit = false, x = 200f + d, y = 200f + d, intendedKey = "f")
+            // In split posture, user taps widely along X on 'f'
+            val ds = if (i % 2 == 0) 35f else -35f
+            model.recordCalibration(isSplit = true, x = 200f + ds, y = 200f - 5f, intendedKey = "f")
+        }
+        val compactF = model.getKeyStats(isSplit = false, key = "f")!!
+        val splitF = model.getKeyStats(isSplit = true, key = "f")!!
+        assertEquals(35, compactF.count)
+        assertEquals(35, splitF.count)
+        assertTrue(
+            "Split posture varX (${splitF.varX}) should exceed tight compact posture varX (${compactF.varX})",
+            splitF.varX > compactF.varX
+        )
+
+        // 4. Full 6-element JSON round-trip AND backwards-compatible legacy 2-element [dx, dy] migration
+        val exportedCompact = model.exportPersonalOffsets(isSplit = false)
+        val reloaded = SpatialTouchModel()
+        reloaded.loadPersonalOffsets(
+            compactJson = exportedCompact,
+            splitJson = """{"f": [0.12, -0.08]}"""
+        )
+        val reloadedCompactF = reloaded.getKeyStats(isSplit = false, key = "f")!!
+        assertEquals(35, reloadedCompactF.count)
+        assertEquals(compactF.varX, reloadedCompactF.varX, 1e-4f)
+        assertEquals(compactF.covXY, reloadedCompactF.covXY, 1e-4f)
+
+        val migratedSplitF = reloaded.getKeyStats(isSplit = true, key = "f")!!
+        assertEquals(0.12f, migratedSplitF.dx, 1e-4f)
+        assertEquals(-0.08f, migratedSplitF.dy, 1e-4f)
+        assertEquals(0, migratedSplitF.count)
+    }
+
+    @Test
+    fun honeycombGuaranteesCommonCharsOnPage0MovesRareCharsToSecondaryPageAndSupports4WayEdgeGlide() {
+        // 1. 55 `yi` homophones anchored near RIGHT screen edge (like Screenshot_20261213-153321):
+        val yiChars = listOf(
+            "以", "意", "已", "义", "议", "医", "易", "依", "衣", "疑",
+            "伊", "益", "异", "艺", "遗", "移", "亦", "亿", "忆", "仪",
+            "译", "役", "宜", "翼", "椅", "抑", "疫", "乙",
+            // Rare chars beyond top 28 -> go cleanly to Page 1 secondary menu
+            "毅", "谊", "姨", "矣", "夷", "逸", "艾", "蚁", "溢", "怡",
+            "翌", "胰", "倚", "懿", "臆", "沂", "屹", "佚", "蜴", "驿",
+            "彝", "裔", "揖", "绎", "贻", "咦", "诣",
+        )
+        val candidates = buildList {
+            add(ReselectCandidateUi(0, "一", "一", "zh", true, 1f, "zh:yi", "yi", 0.8f))
+            yiChars.forEachIndexed { idx, ch ->
+                add(ReselectCandidateUi(idx + 1, ch, ch, "zh", false, 0.98f - idx * 0.015f, "zh:yi", "yi", 0.8f))
+            }
+            add(ReselectCandidateUi(100, "yi", "yi", "en", false, 0.9f, "en", "EN", 0.2f))
+        }
+
+        // Page 0: MUST guarantee all 28 common chars (including `移`) stay visible & uncluttered + `更多` tile!
+        val page0 = HoneycombLayoutEngine.buildCells(
+            centerText = "一",
+            candidates = candidates,
+            anchorX = 1020f, // Right edge anchor
+            anchorY = 980f,
+            viewportWidth = 1080f,
+            viewportHeight = 1400f,
+            baseRadiusPx = 68f,
+            page = 0,
+        )
+        val page0Labels = page0.map { it.label }.toSet()
+        assertTrue("Common char '移' MUST appear on Page 0", "移" in page0Labels)
+        assertTrue("Page 0 MUST show '更多' overflow tile when rare chars exist", page0.any { it.candidateIndex == HoneycombLayoutEngine.PAGE_NEXT_INDEX })
+        assertFalse("Rare char '漪'/'诣' MUST be deferred off Page 0", "诣" in page0Labels)
+        assertFalse("Page 0 MUST NOT show '↩常用' back tile", page0.any { it.candidateIndex == HoneycombLayoutEngine.PAGE_PREV_INDEX })
+
+        // Page 1 (Secondary menu): MUST show rare chars (`毅`..`诣`) + `↩常用` return tile!
+        val page1 = HoneycombLayoutEngine.buildCells(
+            centerText = "一",
+            candidates = candidates,
+            anchorX = 1020f,
+            anchorY = 980f,
+            viewportWidth = 1080f,
+            viewportHeight = 1400f,
+            baseRadiusPx = 68f,
+            page = 1,
+        )
+        val page1Labels = page1.map { it.label }.toSet()
+        assertTrue("Rare char '诣' MUST appear on Page 1 secondary menu", "诣" in page1Labels)
+        assertTrue("Page 1 MUST include '↩常用' return tile", page1.any { it.candidateIndex == HoneycombLayoutEngine.PAGE_PREV_INDEX })
+
+        // 2. 4-Way Edge Auto-Glide: triggers smoothly near left/right 44dp edge, below Spacebar, and above keyboard!
+        val (leftVx, _) = HoneycombJoystickMapper.computeEdgeGlideDelta(
+            fingerRootX = 40f,
+            fingerRootY = 2000f,
+            screenWidthPx = 1080f,
+            screenHeightPx = 2400f,
+            edgeZonePx = 132f, // 44dp @ 3x
+            maxStepPerTickPx = 22f,
+            topEdgeY = 1450f,
+            bottomEdgeY = 2220f,
+        )
+        assertTrue("Sliding near left screen edge must glide left (vx=$leftVx)", leftVx < -10f)
+
+        val (rightVx, downVy) = HoneycombJoystickMapper.computeEdgeGlideDelta(
+            fingerRootX = 1030f,
+            fingerRootY = 2250f, // Below Spacebar bottomEdgeY=2220
+            screenWidthPx = 1080f,
+            screenHeightPx = 2400f,
+            edgeZonePx = 132f,
+            maxStepPerTickPx = 22f,
+            topEdgeY = 1450f,
+            bottomEdgeY = 2220f,
+        )
+        assertTrue("Sliding near right screen edge must glide right (vx=$rightVx)", rightVx > 10f)
+        assertTrue("Sliding below Spacebar must auto-glide down (vy=$downVy)", downVy > 5f)
+
+        val (_, upVy) = HoneycombJoystickMapper.computeEdgeGlideDelta(
+            fingerRootX = 540f,
+            fingerRootY = 1380f, // Above keyboard topEdgeY=1450
+            screenWidthPx = 1080f,
+            screenHeightPx = 2400f,
+            edgeZonePx = 132f,
+            maxStepPerTickPx = 22f,
+            topEdgeY = 1450f,
+            bottomEdgeY = 2220f,
+        )
+        assertTrue("Sliding above keyboard top must auto-glide up (vy=$upVy)", upVy < -5f)
+    }
 }
+
+
 
 

@@ -23,7 +23,13 @@ import type {
   ShuangpinSchemeId,
   SpanSegmentBreakdownItem,
 } from '../shared/types';
-import { initStatisticalBigrams, scoreChineseBigram, scoreChineseBos } from './bigram';
+import {
+  initStatisticalBigrams,
+  scoreChineseBigram,
+  scoreChineseBos,
+  scoreChineseBos2,
+  scoreChineseTrigram,
+} from './bigram';
 import { getQuanpinIndex, type QuanpinIndex } from './quanpin';
 import { getShuangpinAdapter, type ShuangpinAdapter } from './shuangpin';
 import {
@@ -2005,6 +2011,29 @@ export class JointDecoder {
       }
     };
 
+    const scoreZhTransition = (
+      prev: BeamNode,
+      pos: number,
+      candText: string,
+      code: string
+    ): number => {
+      if (prev.chosenText && prev.lang === 'zh') {
+        const prev2Text =
+          prev.prevNode && prev.prevNode.lang === 'zh' ? prev.prevNode.chosenText : '';
+        const isBos2 =
+          prev.prevPos === 0 &&
+          evenLen >= 4 &&
+          (!prev.prevNode || prev.prevNode.chosenText === '');
+        return (
+          scoreChineseBigram(prev.chosenText, candText) +
+          scoreChineseTrigram(prev2Text, prev.chosenText, candText) +
+          (isBos2 ? scoreChineseBos2(prev.chosenText, candText) : 0) +
+          this.userLexicon.getBigramBoost(prev.chosenText, code, candText)
+        );
+      }
+      return pos === 0 && evenLen >= 4 ? scoreChineseBos(candText) : 0;
+    };
+
     const stepInc = allowFaultTolerant || hasOddZhPrior ? 1 : 2;
     for (let pos = 0; pos < evenLen; pos += stepInc) {
       const curBeam = beams[pos];
@@ -2031,11 +2060,7 @@ export class JointDecoder {
           : [{ text: pinnedZh.text, score: 50 }, ...baseCands];
         const charCount = Math.max(1, Math.floor(codeForCands.length / 2));
         for (const prev of curBeam) {
-          const bigramBonus =
-            prev.chosenText && prev.lang === 'zh'
-              ? scoreChineseBigram(prev.chosenText, pinnedZh.text) +
-                this.userLexicon.getBigramBoost(prev.chosenText, codeForCands, pinnedZh.text)
-              : 0;
+          const bigramBonus = scoreZhTransition(prev, pos, pinnedZh.text, codeForCands);
           const edgeScore = 50 + bigramBonus;
           insertBeam(pinnedZh.end, {
             score: prev.score + edgeScore,
@@ -2073,25 +2098,13 @@ export class JointDecoder {
           for (const prev of curBeam) {
             for (let ci = 0; ci < limit; ci++) {
               const cand = effectiveCharCands[ci];
-              const bigramBonus =
-                prev.chosenText && prev.lang === 'zh'
-                  ? scoreChineseBigram(prev.chosenText, cand.text) +
-                    this.userLexicon.getBigramBoost(prev.chosenText, code2, cand.text)
-                  : pos === 0 && evenLen >= 4
-                    ? scoreChineseBos(cand.text)
-                    : 0;
+              const bigramBonus = scoreZhTransition(prev, pos, cand.text, code2);
               const edgeScore = cand.score - CHAR_BASELINE + joinPenalty + bigramBonus;
               let secondEdgeScore = edgeScore - 8.0;
               for (let cj = 0; cj < limit; cj++) {
                 if (cj === ci) continue;
                 const altCand = effectiveCharCands[cj];
-                const altBigram =
-                  prev.chosenText && prev.lang === 'zh'
-                    ? scoreChineseBigram(prev.chosenText, altCand.text) +
-                      this.userLexicon.getBigramBoost(prev.chosenText, code2, altCand.text)
-                    : pos === 0 && evenLen >= 4
-                      ? scoreChineseBos(altCand.text)
-                      : 0;
+                const altBigram = scoreZhTransition(prev, pos, altCand.text, code2);
                 const altScore = altCand.score - CHAR_BASELINE + joinPenalty + altBigram;
                 if (altScore > secondEdgeScore) secondEdgeScore = altScore;
               }
@@ -2140,16 +2153,15 @@ export class JointDecoder {
           let top1CompScore = -Infinity;
           let top2CompScore = -Infinity;
           if (edgeLen === 4) {
+            const prevZh = prev.chosenText && prev.lang === 'zh' ? prev.chosenText : '';
             for (const c1 of compC1s) {
-              const bg1 =
-                prev.chosenText && prev.lang === 'zh'
-                  ? scoreChineseBigram(prev.chosenText, c1.text) +
-                    this.userLexicon.getBigramBoost(prev.chosenText, syl1Code, c1.text)
-                  : 0;
+              const bg1 = scoreZhTransition(prev, pos, c1.text, syl1Code);
               const s1 = c1.score - CHAR_BASELINE + c1Join + bg1;
               for (const c2 of compC2s) {
                 const bg2 =
                   scoreChineseBigram(c1.text, c2.text) +
+                  scoreChineseTrigram(prevZh, c1.text, c2.text) +
+                  (pos === 0 && evenLen >= 4 ? scoreChineseBos2(c1.text, c2.text) : 0) +
                   this.userLexicon.getBigramBoost(c1.text, syl2Code, c2.text);
                 const s11 = s1 + (c2.score - CHAR_BASELINE - 0.9 + bg2);
                 const pairText = c1.text + c2.text;
@@ -2168,25 +2180,13 @@ export class JointDecoder {
 
           for (let ci = 0; ci < limit; ci++) {
             const cand = phraseCands[ci];
-            const bigramBonus =
-              prev.chosenText && prev.lang === 'zh'
-                ? scoreChineseBigram(prev.chosenText, cand.text) +
-                  this.userLexicon.getBigramBoost(prev.chosenText, phraseCode, cand.text)
-                : pos === 0 && evenLen >= 4
-                  ? scoreChineseBos(cand.text)
-                  : 0;
+            const bigramBonus = scoreZhTransition(prev, pos, cand.text, phraseCode);
             const edgeScore = cand.score - PHRASE_BASELINE + bonus + bigramBonus;
             let secondEdgeScore = edgeScore - 8.0;
             for (let cj = 0; cj < limit; cj++) {
               if (cj === ci) continue;
               const altCand = phraseCands[cj];
-              const altBigram =
-                prev.chosenText && prev.lang === 'zh'
-                  ? scoreChineseBigram(prev.chosenText, altCand.text) +
-                    this.userLexicon.getBigramBoost(prev.chosenText, phraseCode, altCand.text)
-                  : pos === 0 && evenLen >= 4
-                    ? scoreChineseBos(altCand.text)
-                    : 0;
+              const altBigram = scoreZhTransition(prev, pos, altCand.text, phraseCode);
               const altScore = altCand.score - PHRASE_BASELINE + bonus + altBigram;
               if (altScore > secondEdgeScore) secondEdgeScore = altScore;
             }
@@ -2247,11 +2247,7 @@ export class JointDecoder {
         for (const prev of curBeam) {
           for (let ci = 0; ci < limit; ci++) {
             const cand = constructCands[ci];
-            const bigramBonus =
-              prev.chosenText && prev.lang === 'zh'
-                ? scoreChineseBigram(prev.chosenText, cand.text) +
-                  this.userLexicon.getBigramBoost(prev.chosenText, sliceLower, cand.text)
-                : 0;
+            const bigramBonus = scoreZhTransition(prev, pos, cand.text, sliceLower);
             const edgeScore = cand.score - PHRASE_BASELINE + bonus + bigramBonus;
             const secondEdgeScore =
               constructCands.length > 1
@@ -2335,13 +2331,7 @@ export class JointDecoder {
               for (const prev of curBeam) {
                 if (prev.skipCount >= MAX_RAW_SKIPS) continue;
                 for (const h of healedList) {
-                  const bigramBonus =
-                    prev.chosenText && prev.lang === 'zh'
-                      ? scoreChineseBigram(prev.chosenText, h.cand.text) +
-                        this.userLexicon.getBigramBoost(prev.chosenText, h.healedCode, h.cand.text)
-                      : pos === 0
-                        ? scoreChineseBos(h.cand.text)
-                        : 0;
+                  const bigramBonus = scoreZhTransition(prev, pos, h.cand.text, h.healedCode);
                   const edgeScore =
                     h.cand.score - PHRASE_BASELINE + bonus + bigramBonus + QWERTY_TYPO_PENALTY;
                   insertBeam(targetPos, {
@@ -4374,8 +4364,9 @@ export class JointDecoder {
 
     const tryRelax = (fromPos: number, toPos: number, seg: SegmentDraft, edgeScore: number): void => {
       if (fromPos === 0) {
+        const bosBonus = seg.lang === 'zh' && len >= 4 ? scoreChineseBos(seg.text) : 0;
         pushMixedNode(toPos, {
-          score: edgeScore,
+          score: edgeScore + bosBonus,
           prevPos: 0,
           prevIdx: -1,
           seg,
@@ -4393,16 +4384,23 @@ export class JointDecoder {
         if (prev.seg.lang !== seg.lang && prev.seg.lang !== 'raw' && seg.lang !== 'raw') {
           switchPen = INTRA_SWITCH_PENALTY;
         }
-        const bigramBonus =
-          prev.seg.lang === 'zh' && seg.lang === 'zh'
-            ? scoreChineseBigram(prev.seg.text, seg.text) +
-              this.userLexicon.getBigramBoost(
-                prev.seg.text,
-                seg.canonicalRaw ?? seg.raw.toLowerCase(),
-                seg.text,
-                seg.canonicalRaw ? 'xiaohe' : 'quanpin'
-              )
-            : 0;
+        let bigramBonus = 0;
+        if (prev.seg.lang === 'zh' && seg.lang === 'zh') {
+          const prev2Node =
+            prev.prevIdx >= 0 && prev.prevPos >= 0 ? dp[prev.prevPos]?.[prev.prevIdx] : null;
+          const prev2Text = prev2Node && prev2Node.seg.lang === 'zh' ? prev2Node.seg.text : '';
+          const isBos2 = prev.prevIdx === -1 && prev.prevPos === 0 && len >= 4;
+          bigramBonus =
+            scoreChineseBigram(prev.seg.text, seg.text) +
+            scoreChineseTrigram(prev2Text, prev.seg.text, seg.text) +
+            (isBos2 ? scoreChineseBos2(prev.seg.text, seg.text) : 0) +
+            this.userLexicon.getBigramBoost(
+              prev.seg.text,
+              seg.canonicalRaw ?? seg.raw.toLowerCase(),
+              seg.text,
+              seg.canonicalRaw ? 'xiaohe' : 'quanpin'
+            );
+        }
         const nextScore = prev.score + edgeScore + switchPen + bigramBonus;
         pushMixedNode(toPos, {
           score: nextScore,
@@ -7254,8 +7252,9 @@ export class JointDecoder {
           globalCharIdx = segBaseOffset + targetCharIdxInSeg;
         }
         // Carry forward EVERY previously user-pinned character in this run as a hard lock!
-        if (s.pinnedChars) {
-          for (const [relKey, ch] of Object.entries(s.pinnedChars)) {
+        const pinnedEntries = s.pinnedChars ? Object.entries(s.pinnedChars) : [];
+        if (pinnedEntries.length > 0) {
+          for (const [relKey, ch] of pinnedEntries) {
             const relIdx = Number(relKey);
             if (Number.isInteger(relIdx) && relIdx >= 0 && relIdx < sc.length && ch) {
               basePinned.set(segBaseOffset + relIdx, ch);

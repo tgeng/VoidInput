@@ -14,4 +14,6 @@ android/app/.cxx/
 android/local.properties
 android/app/src/main/assets/voidinput-core.js
 android/app/src/main/assets/lexicon.json
+android/app/src/main/assets/voidinput-lm.bin
+
 

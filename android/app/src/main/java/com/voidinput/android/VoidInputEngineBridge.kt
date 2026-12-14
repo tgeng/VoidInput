@@ -1,7 +1,9 @@
 package com.voidinput.android
 
 import android.content.Context
+import android.util.Log
 import com.dokar.quickjs.QuickJs
+import com.dokar.quickjs.binding.FunctionBinding
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
@@ -60,7 +62,8 @@ data class SchemeMeta(
 
 /**
  * Thread-safe bridge hosting VoidInput's exact TypeScript `JointDecoder` + `SpatialTouchDecoder`
- * + `UserLexicon` bundle (`assets/voidinput-core.js`) inside an in-process QuickJS runtime.
+ * + `UserLexicon` bundle (`assets/voidinput-core.js`) inside an in-process QuickJS runtime,
+ * backed by C++17 zero-copy `mmap` binary N-gram LM (`voidinput-lm.bin`) and bytecode caching.
  */
 class VoidInputEngineBridge(private val context: Context) {
     private val jsDispatcher: ExecutorCoroutineDispatcher =
@@ -80,11 +83,37 @@ class VoidInputEngineBridge(private val context: Context) {
         if (isInitialized && quickJs != null) return@withContext
 
         val qjs = QuickJs.create(jobDispatcher = jsDispatcher)
+
+        // 1. Mount zero-copy C++17 mmap binary LM host binding before initializing JS decoder
+        if (VoidInputLmNative.ensureLoaded(context)) {
+            qjs.defineBinding(
+                "__voidinputNativeLmLookup",
+                object : FunctionBinding<Double> {
+                    override fun invoke(args: Array<Any?>): Double {
+                        val tableId = (args.getOrNull(0) as? Number)?.toInt() ?: return Double.NaN
+                        val left = args.getOrNull(1) as? String ?: return Double.NaN
+                        val right = args.getOrNull(2) as? String ?: ""
+                        return VoidInputLmNative.lookup(tableId, left, right)
+                    }
+                }
+            )
+            qjs.defineBinding(
+                "__voidinputNativeLmSizes",
+                object : FunctionBinding<String> {
+                    override fun invoke(args: Array<Any?>): String {
+                        val sizes = VoidInputLmNative.getTableSizes()
+                        return sizes.joinToString(",")
+                    }
+                }
+            )
+        }
+
+        // 2. Evaluate voidinput-core.js using cached QuickJS precompiled bytecode when available
         val coreBundle = context.assets.open("voidinput-core.js").bufferedReader().use { it.readText() }
+        evaluateCoreBundleWithBytecodeCache(qjs, coreBundle)
+
+        // 3. Initialize lexicon (Android's lexicon.json has bigramPack stripped -> ~5.6 MB smaller!)
         val lexiconJson = context.assets.open("lexicon.json").bufferedReader().use { it.readText() }
-
-        qjs.evaluate<Any?>(coreBundle, "voidinput-core.js")
-
         val settingsJson = buildEngineSettingsJson(settings, pageSummary = null)
 
         val initCall = buildString(lexiconJson.length + 256) {
@@ -100,6 +129,46 @@ class VoidInputEngineBridge(private val context: Context) {
 
         quickJs = qjs
         isInitialized = true
+    }
+
+    private suspend fun evaluateCoreBundleWithBytecodeCache(qjs: QuickJs, coreBundle: String) {
+        val cacheFile = File(
+            context.cacheDir,
+            "voidinput-core-v${BuildConfig.VERSION_CODE}-${coreBundle.length}.qjsbc"
+        )
+        if (cacheFile.isFile && cacheFile.length() > 0L) {
+            try {
+                val cached = cacheFile.readBytes()
+                qjs.evaluate<Any?>(cached)
+                return
+            } catch (t: Throwable) {
+                Log.w(TAG, "QuickJS bytecode cache invalid, recompiling", t)
+                runCatching { cacheFile.delete() }
+            }
+        }
+        try {
+            val compiled = qjs.compile(coreBundle, "voidinput-core.js", false)
+            runCatching {
+                // Clean stale bytecode cache files from older versions
+                context.cacheDir.listFiles { _, name ->
+                    name.startsWith("voidinput-core-v") && name.endsWith(".qjsbc") && name != cacheFile.name
+                }?.forEach { it.delete() }
+                val tmp = File(context.cacheDir, "${cacheFile.name}.tmp")
+                tmp.writeBytes(compiled)
+                if (!tmp.renameTo(cacheFile)) {
+                    cacheFile.writeBytes(compiled)
+                    tmp.delete()
+                }
+            }
+            qjs.evaluate<Any?>(compiled)
+        } catch (t: Throwable) {
+            Log.w(TAG, "QuickJS bytecode compile fallback to source eval", t)
+            qjs.evaluate<Any?>(coreBundle, "voidinput-core.js")
+        }
+    }
+
+    companion object {
+        private const val TAG = "VoidInputEngineBridge"
     }
 
     suspend fun updateSettings(

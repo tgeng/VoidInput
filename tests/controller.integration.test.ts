@@ -3861,32 +3861,32 @@ describe('VoidInputController end-to-end integration', () => {
     const area = document.getElementById('multi-area') as HTMLTextAreaElement;
     const bar = controller.getReselectBar();
 
-    // 1. Exception — just typed at end of activeClause mid-sentence ("这时|旧的文字") -> targets '时' (LEFT!)
+    // 1. Exception — just typed at end of activeClause mid-sentence ("这是|旧的文字") -> targets '是' (LEFT!)
     area.focus();
     area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
     area.value = '旧的文字';
     area.setSelectionRange(0, 0);
-    typeString(area, 'veui'); // "这时"
-    expect(area.value).toBe('这时旧的文字');
+    typeString(area, 'veui'); // "这是"
+    expect(area.value).toBe('这是旧的文字');
     expect(area.selectionStart).toBe(2);
-    expect(controller.getActiveClause()?.renderedText).toBe('这时');
+    expect(controller.getActiveClause()?.renderedText).toBe('这是');
 
     fireKey(area, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
-    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('时');
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('是');
     expect(bar.getState().raw).toBe('ui');
-    // Verify ArrowDown fixes '时' -> '是' without touching '旧的文字'
-    let fixedShi = false;
+    // Verify ArrowDown switches '是' -> '时' without touching '旧的文字'
+    let switchedShi = false;
     for (let i = 0; i < 6; i++) {
       fireKey(area, 'ArrowDown');
-      if (area.value === '这是旧的文字') {
-        fixedShi = true;
+      if (area.value === '这时旧的文字') {
+        switchedShi = true;
         break;
       }
     }
-    expect(fixedShi).toBe(true);
+    expect(switchedShi).toBe(true);
     fireKey(area, 'Escape');
-    expect(area.value).toBe('这时旧的文字');
+    expect(area.value).toBe('这是旧的文字');
 
     // Also test active typing at end of text ("我们打错|") -> targets '错' (LEFT!)
     fireKey(area, 'Enter');
@@ -4099,18 +4099,18 @@ describe('VoidInputController end-to-end integration', () => {
       el.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true, cancelable: true }));
     };
 
-    // 1. Mid-sentence typing ('这时|旧的文字') -> immediate Shift targets '时' (look-left)
+    // 1. Mid-sentence typing ('这是|旧的文字') -> immediate Shift targets '是' (look-left)
     input.focus();
     input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
     input.value = '旧的文字';
     input.setSelectionRange(0, 0);
     typeString(input, 'veui');
-    expect(input.value).toBe('这时旧的文字');
+    expect(input.value).toBe('这是旧的文字');
     expect(input.selectionStart).toBe(2);
 
     fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
-    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('时');
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('是');
     fireKey(input, 'Escape');
 
     // Ghost-key typing + Backspace keeps look-left active until caret moves
@@ -4120,10 +4120,10 @@ describe('VoidInputController end-to-end integration', () => {
     expect(controller.getActiveClause()?.ghostKey).toBe('');
     fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
-    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('时');
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('是');
     fireKey(input, 'Escape');
 
-    // 2. ArrowRight then ArrowLeft returning to offset 2 ('这时|旧的文字') ->
+    // 2. ArrowRight then ArrowLeft returning to offset 2 ('这是|旧的文字') ->
     //    force: false never auto-pops on arrow movement, and Alt+Space targets '旧' (look-right!)
     moveArrow(input, 'ArrowRight', 3);
     moveArrow(input, 'ArrowLeft', 2);
@@ -4149,13 +4149,13 @@ describe('VoidInputController end-to-end integration', () => {
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('旧');
     fireKey(input, 'Escape');
 
-    // 4. Re-type mid-sentence ('ui' -> '这时|旧的文字'), then click inside editor at offset 2 -> targets '旧'
+    // 4. Re-type mid-sentence ('ui' -> '这是|旧的文字'), then click inside editor at offset 2 -> targets '旧'
     typeString(input, 'ui');
-    expect(input.value).toBe('这时旧的文字');
+    expect(input.value).toBe('这是旧的文字');
     expect(input.selectionStart).toBe(2);
     fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
-    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('时');
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('是');
     fireKey(input, 'Escape');
 
     for (const evName of ['mousedown', 'pointerdown', 'touchstart'] as const) {
@@ -4173,24 +4173,24 @@ describe('VoidInputController end-to-end integration', () => {
     }
 
     // 5. Mid-sentence preview cancel after moving caret must NOT re-stick activeClauseJustTyped
-    moveArrow(input, 'ArrowLeft', 1); // 这|时旧的文字 (keyboard arrow does not auto-open)
+    moveArrow(input, 'ArrowLeft', 1); // 这|是旧的文字 (keyboard arrow does not auto-open)
     expect(bar.isVisible()).toBe(false);
     fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
-    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('时');
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('是');
     fireKey(input, 'ArrowDown');
     expect(input.selectionStart).toBe(1);
     fireKey(input, 'Escape');
-    expect(input.value).toBe('这时旧的文字');
+    expect(input.value).toBe('这是旧的文字');
     expect(input.selectionStart).toBe(1);
-    moveArrow(input, 'ArrowRight', 2); // 这时|旧的文字
+    moveArrow(input, 'ArrowRight', 2); // 这是|旧的文字
     fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('旧');
     fireKey(input, 'ArrowDown');
     expect(input.selectionStart).toBe(2);
     fireKey(input, 'Escape');
-    expect(input.value).toBe('这时旧的文字');
+    expect(input.value).toBe('这是旧的文字');
     expect(input.selectionStart).toBe(2);
     fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
@@ -4220,7 +4220,7 @@ describe('VoidInputController end-to-end integration', () => {
     input.value = '旧的文字';
     input.setSelectionRange(0, 0);
     typeString(input, 'veui');
-    expect(input.value).toBe('这时旧的文字');
+    expect(input.value).toBe('这是旧的文字');
     fireKey(input, 'PageDown');
     fireKey(input, 'PageUp');
     input.setSelectionRange(2, 2);
@@ -4246,12 +4246,12 @@ describe('VoidInputController end-to-end integration', () => {
     setCeCaret(0);
     richEd.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
     typeString(richEd, 'veui');
-    expect(pEl.textContent).toBe('这时旧的文字');
+    expect(pEl.textContent).toBe('这是旧的文字');
     expect(EditorAdapter.getTextAndCaret(richEd)?.caretOffset).toBe(2);
 
     fireKey(richEd, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
-    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('时');
+    expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('是');
     fireKey(richEd, 'Escape');
 
     pEl.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));

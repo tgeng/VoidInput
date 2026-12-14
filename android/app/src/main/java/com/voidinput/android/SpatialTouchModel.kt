@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.exp
 import kotlin.math.ln
+import kotlin.math.sqrt
 
 data class TouchKeyProb(
     val key: String,
@@ -18,22 +19,40 @@ data class KeyGeometry(
     val height: Float,
 )
 
-data class KeyOffset(
+/**
+ * Per-key 2D Gaussian statistics in normalized key-dimension coordinates:
+ *  - `(dx, dy)`: learned mean center offset relative to visual key center
+ *  - `(varX, varY, covXY)`: learned 2x2 covariance matrix (captures both thumb spread & arc tilt)
+ *  - `count`: number of online calibration observations for Bayesian NIW shrinkage
+ */
+data class KeyGaussianStats(
     val dx: Float = 0f,
     val dy: Float = 0f,
-)
+    val varX: Float = DEFAULT_VAR_X,
+    val varY: Float = DEFAULT_VAR_Y,
+    val covXY: Float = 0f,
+    val count: Int = 0,
+) {
+    companion object {
+        const val DEFAULT_VAR_X = 0.44f * 0.44f // 0.1936
+        const val DEFAULT_VAR_Y = 0.48f * 0.48f // 0.2304
+    }
+}
 
 /**
- * 2D Gaussian Spatial Touch Model with dual-mode (Compact / Split) online EMA personalization.
+ * Per-Posture Full 2×2 Mahalanobis Gaussian Spatial Touch Model with dual-mode
+ * (Folded Compact / Unfolded Split) online Bayesian Normal-Inverse-Wishart (NIW) personalization.
  *
  * Instead of hard-quantizing a touch `(x, y)` to a single nearest key, computes a ranked Top-4
- * probability distribution over nearby keys so `SpatialTouchDecoder` can jointly optimize
- * `log P_LM(W | Context) + lambda * sum log P_spatial(x_t, y_t | k_t)`.
+ * probability distribution over nearby keys using each key's full 2×2 inverse covariance ellipse
+ * (including ergonomic left/right thumb-arc diagonal tilt and bigram undershoot), so
+ * `SpatialTouchDecoder` can jointly optimize:
+ *   `log P_LM(W | Context) + lambda * sum log P_spatial(x_t, y_t | k_t)`.
  */
 class SpatialTouchModel {
     private val keyGeometries = HashMap<String, KeyGeometry>(32)
-    private val compactOffsets = HashMap<String, KeyOffset>(32)
-    private val splitOffsets = HashMap<String, KeyOffset>(32)
+    private val compactStats = HashMap<String, KeyGaussianStats>(32)
+    private val splitStats = HashMap<String, KeyGaussianStats>(32)
 
     fun updateKeyGeometry(geometry: KeyGeometry) {
         keyGeometries[geometry.key.lowercase()] = geometry
@@ -44,17 +63,31 @@ class SpatialTouchModel {
     }
 
     fun loadPersonalOffsets(compactJson: String?, splitJson: String?) {
-        parseOffsetsInto(compactJson, compactOffsets)
-        parseOffsetsInto(splitJson, splitOffsets)
+        parseStatsInto(compactJson, compactStats)
+        parseStatsInto(splitJson, splitStats)
     }
 
     fun exportPersonalOffsets(isSplit: Boolean): String {
-        val map = if (isSplit) splitOffsets else compactOffsets
+        val map = if (isSplit) splitStats else compactStats
         val obj = JSONObject()
         for ((k, v) in map) {
-            obj.put(k, JSONArray().put(v.dx.toDouble()).put(v.dy.toDouble()))
+            obj.put(
+                k,
+                JSONArray()
+                    .put(v.dx.toDouble())
+                    .put(v.dy.toDouble())
+                    .put(v.varX.toDouble())
+                    .put(v.varY.toDouble())
+                    .put(v.covXY.toDouble())
+                    .put(v.count)
+            )
         }
         return obj.toString()
+    }
+
+    fun getKeyStats(isSplit: Boolean, key: String): KeyGaussianStats? {
+        val map = if (isSplit) splitStats else compactStats
+        return map[key.lowercase()]
     }
 
     @Volatile
@@ -77,10 +110,11 @@ class SpatialTouchModel {
      * Top-4 key distribution (sorted descending by normalized log-probability).
      *
      * Incorporates:
-     * 1. Per-key online EMA personal offset calibration (`compactOffsets` / `splitOffsets`).
-     * 2. Bigram-conditioned thumb-travel undershoot (Gboard-style: rapid same-hand transitions
-     *    consistently undershoot slightly toward `prevKey`).
-     * 3. Ergonomic per-row vertical thumb prior & wider reach tolerance on inner-split keys.
+     * 1. Per-posture (compact vs split) full 2×2 Mahalanobis Gaussian ellipse with Bayesian
+     *    Normal-Inverse-Wishart shrinkage blending ergonomic thumb-arc prior with personal stats.
+     * 2. Bigram-conditioned thumb-travel undershoot (rapid same-hand transitions slightly
+     *    undershoot toward `prevKey`).
+     * 3. Ergonomic per-row vertical thumb prior & wider reach variance on inner-split keys.
      */
     fun classifyTouch(
         x: Float,
@@ -92,7 +126,7 @@ class SpatialTouchModel {
         nowMs: Long = System.currentTimeMillis(),
     ): List<TouchKeyProb> {
         if (keyGeometries.isEmpty()) return emptyList()
-        val offsets = if (isSplit) splitOffsets else compactOffsets
+        val statsMap = if (isSplit) splitStats else compactStats
 
         // Resolve recent previous key for bigram-conditioned thumb-travel undershoot (<= 650ms)
         val effectivePrevKey = prevKey?.lowercase()
@@ -102,9 +136,14 @@ class SpatialTouchModel {
         val scored = ArrayList<TouchKeyProb>(keyGeometries.size)
         for ((keyLower, geom) in keyGeometries) {
             if (geom.width <= 1f || geom.height <= 1f) continue
-            val personal = offsets[keyLower] ?: KeyOffset()
-            var muX = geom.centerX + personal.dx * geom.width
-            var muY = geom.centerY + personal.dy * geom.height
+            val isInnerReach = isSplit && keyLower.length == 1 && keyLower[0] in SPLIT_INNER_KEYS
+            val priorVarX = if (isInnerReach) INNER_PRIOR_VAR_X else KeyGaussianStats.DEFAULT_VAR_X
+            val priorVarY = KeyGaussianStats.DEFAULT_VAR_Y
+            val priorCovXY = priorThumbArcCovariance(keyLower)
+
+            val personal = statsMap[keyLower]
+            var muX = geom.centerX + (personal?.dx ?: 0f) * geom.width
+            var muY = geom.centerY + (personal?.dy ?: 0f) * geom.height
 
             // Subtle ergonomic row prior (top row tends to land slightly low; bottom row slightly high)
             if (keyLower.length == 1) {
@@ -132,16 +171,34 @@ class SpatialTouchModel {
                 }
             }
 
-            // Anisotropic Gaussian matching real thumb tap variance (slightly wider reach on inner split keys)
-            val isInnerReach = isSplit && keyLower.length == 1 && keyLower[0] in SPLIT_INNER_KEYS
-            val sigmaX = (geom.width * if (isInnerReach) 0.48f else 0.44f).coerceAtLeast(10f)
-            val sigmaY = (geom.height * 0.48f).coerceAtLeast(10f)
-            val nx = (x - muX) / sigmaX
-            val ny = (y - muY) / sigmaY
-            val logLikelihood = -0.5 * (nx * nx + ny * ny)
+            // Bayesian NIW posterior covariance blending ergonomic thumb-arc prior with personal observations
+            val effVarX: Float
+            val effVarY: Float
+            val effCovXY: Float
+            if (personal != null && personal.count > 0) {
+                val obsW = personal.count.coerceAtMost(MAX_EFFECTIVE_OBS).toFloat()
+                val totalW = PRIOR_WEIGHT + obsW
+                effVarX = ((PRIOR_WEIGHT * priorVarX + obsW * personal.varX) / totalW)
+                    .coerceIn(MIN_VAR, MAX_VAR)
+                effVarY = ((PRIOR_WEIGHT * priorVarY + obsW * personal.varY) / totalW)
+                    .coerceIn(MIN_VAR, MAX_VAR)
+                val maxCov = MAX_CORRELATION * sqrt(effVarX * effVarY)
+                effCovXY = ((PRIOR_WEIGHT * priorCovXY + obsW * personal.covXY) / totalW)
+                    .coerceIn(-maxCov, maxCov)
+            } else {
+                effVarX = priorVarX
+                effVarY = priorVarY
+                effCovXY = priorCovXY
+            }
 
-            // Skip keys too far away (> ~3.3 sigma)
-            if (logLikelihood < -5.5) continue
+            val det = (effVarX * effVarY - effCovXY * effCovXY).coerceAtLeast(MIN_DET)
+            val u = (x - muX) / geom.width
+            val v = (y - muY) / geom.height
+            val mahalSq = (effVarY * u * u - 2f * effCovXY * u * v + effVarX * v * v) / det
+
+            // Skip keys too far away (> ~3.4 Mahalanobis sigma)
+            if (mahalSq > 11.5f) continue
+            val logLikelihood = -0.5 * mahalSq.toDouble() - 0.5 * ln(det.toDouble())
             val outKey = if (uppercase) keyLower.uppercase() else keyLower
             scored.add(TouchKeyProb(outKey, logLikelihood))
         }
@@ -183,8 +240,8 @@ class SpatialTouchModel {
     }
 
     /**
-     * Gentle online EMA calibration: nudges `intendedKey`'s personal center slightly toward
-     * the user's actual tap `(x, y)` (clamped to +/-25% of key width/height so it never drifts wildly).
+     * Online Bayesian Gaussian calibration: updates `intendedKey`'s mean offset `(dx, dy)` AND
+     * full 2×2 covariance `(varX, varY, covXY)` separately for folded compact vs unfolded split posture.
      */
     fun recordCalibration(isSplit: Boolean, x: Float, y: Float, intendedKey: String): Boolean {
         val keyLower = intendedKey.lowercase()
@@ -196,16 +253,41 @@ class SpatialTouchModel {
         // Only adapt when touch is plausibly near this key (avoid calibrating on gross slips)
         if (relDx * relDx + relDy * relDy > 0.36f) return false
 
-        val map = if (isSplit) splitOffsets else compactOffsets
-        val prev = map[keyLower] ?: KeyOffset()
-        val alpha = 0.03f
-        val nextDx = (prev.dx * (1f - alpha) + relDx * alpha).coerceIn(-0.25f, 0.25f)
-        val nextDy = (prev.dy * (1f - alpha) + relDy * alpha).coerceIn(-0.25f, 0.25f)
-        map[keyLower] = KeyOffset(nextDx, nextDy)
+        val map = if (isSplit) splitStats else compactStats
+        val isInnerReach = isSplit && keyLower.length == 1 && keyLower[0] in SPLIT_INNER_KEYS
+        val priorVarX = if (isInnerReach) INNER_PRIOR_VAR_X else KeyGaussianStats.DEFAULT_VAR_X
+        val priorCovXY = priorThumbArcCovariance(keyLower)
+        val prev = map[keyLower] ?: KeyGaussianStats(
+            varX = priorVarX,
+            varY = KeyGaussianStats.DEFAULT_VAR_Y,
+            covXY = priorCovXY,
+            count = 0,
+        )
+
+        val alphaMean = 0.03f
+        val alphaCov = 0.045f
+        val nextDx = (prev.dx * (1f - alphaMean) + relDx * alphaMean).coerceIn(-0.25f, 0.25f)
+        val nextDy = (prev.dy * (1f - alphaMean) + relDy * alphaMean).coerceIn(-0.25f, 0.25f)
+
+        val ex = relDx - prev.dx
+        val ey = relDy - prev.dy
+        val nextVarX = (prev.varX * (1f - alphaCov) + ex * ex * alphaCov).coerceIn(MIN_VAR, MAX_VAR)
+        val nextVarY = (prev.varY * (1f - alphaCov) + ey * ey * alphaCov).coerceIn(MIN_VAR, MAX_VAR)
+        val maxCov = MAX_CORRELATION * sqrt(nextVarX * nextVarY)
+        val nextCovXY = (prev.covXY * (1f - alphaCov) + ex * ey * alphaCov).coerceIn(-maxCov, maxCov)
+
+        map[keyLower] = KeyGaussianStats(
+            dx = nextDx,
+            dy = nextDy,
+            varX = nextVarX,
+            varY = nextVarY,
+            covXY = nextCovXY,
+            count = (prev.count + 1).coerceAtMost(10000),
+        )
         return true
     }
 
-    private fun parseOffsetsInto(json: String?, target: MutableMap<String, KeyOffset>) {
+    private fun parseStatsInto(json: String?, target: MutableMap<String, KeyGaussianStats>) {
         if (json.isNullOrBlank()) return
         try {
             val obj = JSONObject(json)
@@ -213,10 +295,30 @@ class SpatialTouchModel {
             while (keys.hasNext()) {
                 val k = keys.next()
                 val arr = obj.optJSONArray(k) ?: continue
-                if (arr.length() >= 2) {
-                    target[k] = KeyOffset(
+                if (arr.length() >= 6) {
+                    val varX = arr.optDouble(2, KeyGaussianStats.DEFAULT_VAR_X.toDouble())
+                        .toFloat().coerceIn(MIN_VAR, MAX_VAR)
+                    val varY = arr.optDouble(3, KeyGaussianStats.DEFAULT_VAR_Y.toDouble())
+                        .toFloat().coerceIn(MIN_VAR, MAX_VAR)
+                    val maxCov = MAX_CORRELATION * sqrt(varX * varY)
+                    val covXY = arr.optDouble(4, 0.0).toFloat().coerceIn(-maxCov, maxCov)
+                    target[k] = KeyGaussianStats(
                         dx = arr.optDouble(0, 0.0).toFloat().coerceIn(-0.25f, 0.25f),
                         dy = arr.optDouble(1, 0.0).toFloat().coerceIn(-0.25f, 0.25f),
+                        varX = varX,
+                        varY = varY,
+                        covXY = covXY,
+                        count = arr.optInt(5, 0).coerceIn(0, 10000),
+                    )
+                } else if (arr.length() >= 2) {
+                    // Backwards-compatible migration from legacy [dx, dy] prefs
+                    target[k] = KeyGaussianStats(
+                        dx = arr.optDouble(0, 0.0).toFloat().coerceIn(-0.25f, 0.25f),
+                        dy = arr.optDouble(1, 0.0).toFloat().coerceIn(-0.25f, 0.25f),
+                        varX = KeyGaussianStats.DEFAULT_VAR_X,
+                        varY = KeyGaussianStats.DEFAULT_VAR_Y,
+                        covXY = priorThumbArcCovariance(k),
+                        count = 0,
                     )
                 }
             }
@@ -230,6 +332,27 @@ class SpatialTouchModel {
         private val BOTTOM_ROW_KEYS = setOf('z', 'x', 'c', 'v', 'b', 'n', 'm')
         private val LEFT_HAND_KEYS = setOf('q', 'w', 'e', 'r', 't', 'a', 's', 'd', 'f', 'g', 'z', 'x', 'c', 'v', 'b')
         private val SPLIT_INNER_KEYS = setOf('t', 'g', 'b', 'y', 'h', 'n')
+
+        private const val INNER_PRIOR_VAR_X = 0.48f * 0.48f
+        private const val MIN_VAR = 0.08f
+        private const val MAX_VAR = 0.42f
+        private const val MAX_CORRELATION = 0.55f
+        private const val MIN_DET = 1e-4f
+        private const val PRIOR_WEIGHT = 12f
+        private const val MAX_EFFECTIVE_OBS = 60
+        /**
+         * Ergonomic thumb-arc prior cross-covariance in Android screen coordinates (+x right, +y down):
+         *  - Left thumb pivots from bottom-left (`/` diagonal: +x correlates with -y) -> covXY < 0
+         *  - Right thumb pivots from bottom-right (`\` diagonal: +x correlates with +y) -> covXY > 0
+         */
+        private const val THUMB_ARC_PRIOR_COV = 0.028f
+
+        internal fun priorThumbArcCovariance(keyLower: String): Float {
+            if (keyLower.isEmpty()) return 0f
+            val ch = keyLower[0].lowercaseChar()
+            if (ch !in 'a'..'z') return 0f
+            return if (ch in LEFT_HAND_KEYS) -THUMB_ARC_PRIOR_COV else THUMB_ARC_PRIOR_COV
+        }
 
         internal fun isSameHand(a: String?, b: String?): Boolean {
             if (a.isNullOrEmpty() || b.isNullOrEmpty()) return false
@@ -251,3 +374,4 @@ class SpatialTouchModel {
         }
     }
 }
+

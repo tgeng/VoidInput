@@ -326,9 +326,16 @@ private data class PlacedInGroup(
  *   cohesion and Kangxi radical (偏旁部首) adjacency clustering!
  */
 object HoneycombLayoutEngine {
+    const val PAGE_NEXT_INDEX = -2
+    const val PAGE_PREV_INDEX = -3
+
     private val SQRT3 = sqrt(3.0).toFloat()
-    private const val MAX_LATTICE_RING = 7
-    private const val MAX_SURROUNDING_CELLS = 64
+    private const val MAX_LATTICE_RING = 8
+    private const val MAX_TOTAL_SURROUNDING = 110
+    /** Page 0 guarantees everyday common characters (e.g. 移, 竖) stay crisp & uncluttered */
+    private const val PAGE_0_PRIMARY_LIMIT = 28
+    private const val PAGE_0_SECONDARY_LIMIT = 8
+    private const val PAGE_N_EXTENDED_LIMIT = 36
 
     private fun axialToPixel(q: Int, r: Int, stepRadius: Float): Pair<Float, Float> {
         val x = stepRadius * SQRT3 * (q + r * 0.5f)
@@ -385,6 +392,7 @@ object HoneycombLayoutEngine {
         viewportWidth: Float,
         viewportHeight: Float,
         baseRadiusPx: Float,
+        page: Int = 0,
     ): List<HoneycombCell> {
         // Belt-and-suspenders deduplication by display label so no duplicate char ever appears
         val centerLabel = centerText.trim()
@@ -392,13 +400,64 @@ object HoneycombLayoutEngine {
         if (centerLabel.isNotEmpty()) {
             seenLabels.add(centerLabel)
         }
-        val surrounding = ArrayList<ReselectCandidateUi>(candidates.size)
+        val allSurrounding = ArrayList<ReselectCandidateUi>(candidates.size)
         for (cand in candidates) {
             if (cand.isCurrent) continue
             val lbl = cand.text.trim()
             if (lbl.isEmpty() || !seenLabels.add(lbl)) continue
-            surrounding.add(cand)
-            if (surrounding.size >= MAX_SURROUNDING_CELLS) break
+            allSurrounding.add(cand)
+            if (allSurrounding.size >= MAX_TOTAL_SURROUNDING) break
+        }
+
+        // Group candidates by semantic groupId (e.g. "zh:yi", "zh:fa", "en"), highest-weight group first
+        val allGroupedMap = LinkedHashMap<String, MutableList<ReselectCandidateUi>>()
+        for (cand in allSurrounding) {
+            allGroupedMap.getOrPut(cand.groupId) { ArrayList() }.add(cand)
+        }
+        val allOrderedGroups = allGroupedMap.entries
+            .map { (gid, list) ->
+                val sortedList = list.sortedByDescending { it.priority }
+                val weight = sortedList.first().groupWeight.coerceAtLeast(0.05f)
+                val label = sortedList.first().groupLabel.ifBlank { gid }
+                Triple(gid, label, Pair(weight, sortedList))
+            }
+            .sortedByDescending { it.third.first }
+
+        // Split into Page 0 (guaranteed top common characters + secondary EN/spatial options)
+        // vs Page 1+ (less-common / rare characters tucked cleanly in a secondary Honeycomb menu).
+        val page0Items = ArrayList<ReselectCandidateUi>()
+        val overflowItems = ArrayList<ReselectCandidateUi>()
+        allOrderedGroups.forEachIndexed { idx, (_, _, pair) ->
+            val list = pair.second
+            val cap = if (idx == 0) PAGE_0_PRIMARY_LIMIT else PAGE_0_SECONDARY_LIMIT
+            if (list.size <= cap) {
+                page0Items.addAll(list)
+            } else {
+                page0Items.addAll(list.subList(0, cap))
+                overflowItems.addAll(list.subList(cap, list.size))
+            }
+        }
+
+        val totalExtraPages = if (overflowItems.isEmpty()) {
+            0
+        } else {
+            (overflowItems.size + PAGE_N_EXTENDED_LIMIT - 1) / PAGE_N_EXTENDED_LIMIT
+        }
+        val effectivePage = page.coerceIn(0, totalExtraPages)
+
+        val surrounding: List<ReselectCandidateUi>
+        val showMoreTile: Boolean
+        val showBackTile: Boolean
+        if (effectivePage == 0) {
+            surrounding = page0Items
+            showMoreTile = overflowItems.isNotEmpty()
+            showBackTile = false
+        } else {
+            val start = ((effectivePage - 1) * PAGE_N_EXTENDED_LIMIT).coerceAtMost(overflowItems.size)
+            val end = (start + PAGE_N_EXTENDED_LIMIT).coerceAtMost(overflowItems.size)
+            surrounding = overflowItems.subList(start, end)
+            showBackTile = true
+            showMoreTile = end < overflowItems.size
         }
 
         // Exact flush tessellation: center-to-center distance == flat-to-flat diameter (baseRadiusPx * sqrt(3))
@@ -406,7 +465,6 @@ object HoneycombLayoutEngine {
         val tileRadius = baseRadiusPx
         val edgePad = tileRadius + 6f
 
-        // Group candidates by semantic groupId (e.g. "zh:fa", "zh:da", "en"), highest-weight group first
         val groupedMap = LinkedHashMap<String, MutableList<ReselectCandidateUi>>()
         for (cand in surrounding) {
             groupedMap.getOrPut(cand.groupId) { ArrayList() }.add(cand)
@@ -467,11 +525,12 @@ object HoneycombLayoutEngine {
             }
         }
 
-        // Gently clamp anchor so center + inner rings sit cleanly inside viewport
+        // Keep center + inner rings comfortably inside screen edges so high-priority Ring 1/2
+        // common characters (like 移) never get tucked into a cramped sliver against the bezel!
         val desiredInnerMargin = if (surrounding.size <= 18) {
             minOf(stepRadius * 3.0f + tileRadius, viewportWidth * 0.42f)
         } else {
-            minOf(stepRadius * 2.1f + tileRadius, viewportWidth * 0.35f)
+            minOf(stepRadius * 2.9f + tileRadius, viewportWidth * 0.36f)
         }
         val minAnchorX = max(edgePad, desiredInnerMargin)
         val maxAnchorX = (viewportWidth - minAnchorX).coerceAtLeast(minAnchorX)
@@ -492,15 +551,15 @@ object HoneycombLayoutEngine {
                 cy + tileRadius <= viewportHeight
         }
 
-        val occupied = HashSet<Long>(surrounding.size + 4)
+        val occupied = HashSet<Long>(surrounding.size + 6)
         fun slotKey(q: Int, r: Int): Long = ((q.toLong() + 1000L) shl 16) or (r.toLong() + 1000L)
         occupied.add(slotKey(0, 0))
 
         // Track all occupied axial coords so new tiles always attach flush to existing tiles (zero floating holes!)
-        val allOccupiedCoords = ArrayList<Pair<Int, Int>>(surrounding.size + 1)
+        val allOccupiedCoords = ArrayList<Pair<Int, Int>>(surrounding.size + 4)
         allOccupiedCoords.add(Pair(0, 0))
 
-        val result = ArrayList<HoneycombCell>(surrounding.size + 1)
+        val result = ArrayList<HoneycombCell>(surrounding.size + 4)
         result.add(
             HoneycombCell(
                 candidateIndex = -1,
@@ -518,6 +577,34 @@ object HoneycombLayoutEngine {
                 radicalId = CjkRadicalTable.radicalIdForText(centerText),
             )
         )
+
+        // On Page 1+, place a crisp `↩ 常用` return tile right next to center in Ring 1
+        if (showBackTile) {
+            val backSlot = lattice
+                .filter { it.ring == 1 && slotKey(it.q, it.r) !in occupied }
+                .minByOrNull { abs(it.dy) + if (it.dx < 0f) 0f else 10f }
+                ?: lattice.firstOrNull { slotKey(it.q, it.r) !in occupied }
+            if (backSlot != null) {
+                occupied.add(slotKey(backSlot.q, backSlot.r))
+                allOccupiedCoords.add(Pair(backSlot.q, backSlot.r))
+                result.add(
+                    HoneycombCell(
+                        candidateIndex = PAGE_PREV_INDEX,
+                        label = "↩常用",
+                        ring = backSlot.ring,
+                        centerX = clampedX + backSlot.dx,
+                        centerY = clampedY + backSlot.dy,
+                        radius = tileRadius,
+                        isCenter = false,
+                        isCurrent = false,
+                        kind = "back",
+                        groupId = "nav",
+                        groupLabel = "返回",
+                        groupSlotIndex = -1,
+                    )
+                )
+            }
+        }
 
         // Place each sector's candidates in descending probability order with flush cohesion + radical clustering
         for (sector in sectors) {
@@ -546,8 +633,13 @@ object HoneycombLayoutEngine {
                     // Never leave a floating disconnected tile when adjacent slots exist
                     val disconnectedPenalty = if (touchingCount == 0) 12.0f else 0f
 
+                    val slotCx = clampedX + slot.dx
+                    val edgeClearance = minOf(slotCx - tileRadius, viewportWidth - (slotCx + tileRadius))
+                    val bezelPenalty = if (edgeClearance < tileRadius * 0.65f) 0.45f else 0f
+
                     var score = slot.ring * 2.4f +
-                        disconnectedPenalty -
+                        disconnectedPenalty +
+                        bezelPenalty -
                         (touchingCount.coerceAtMost(3) * 0.25f) +
                         angularDistance(slot.angle, sector.centerAngle).toFloat() * 0.16f
 
@@ -594,8 +686,6 @@ object HoneycombLayoutEngine {
                 }
 
                 // Organic spill into adjacent open viewport space whenever a screen edge clips a sector
-                // (e.g. char near left screen edge with Chinese + EN/nearby sectors -> flow remaining
-                // homophones like 鼠/疏/恕/竖 seamlessly across the open half instead of dropping them!).
                 if (bestSlot == null) {
                     for (slot in lattice) {
                         if (slotKey(slot.q, slot.r) in occupied) continue
@@ -646,6 +736,44 @@ object HoneycombLayoutEngine {
                         groupLabel = sector.groupLabel,
                         groupSlotIndex = sector.groupSlotIndex,
                         radicalId = radId,
+                    )
+                )
+            }
+        }
+
+        // Attach a clean flush `更多` secondary-menu hex tile whenever less-common chars overflow to Page 1+
+        if (showMoreTile) {
+            var moreSlot: HexLatticeSlot? = null
+            var bestScore = Float.MAX_VALUE
+            for (slot in lattice) {
+                if (slotKey(slot.q, slot.r) in occupied) continue
+                val touchesAny = allOccupiedCoords.any {
+                    hexDistance(slot.q, slot.r, it.first, it.second) == 1
+                }
+                if (!touchesAny) continue
+                val score = slot.ring * 2.0f + (if (slot.dy >= 0f) -0.35f else 0.15f)
+                if (score < bestScore) {
+                    bestScore = score
+                    moreSlot = slot
+                }
+            }
+            if (moreSlot != null) {
+                occupied.add(slotKey(moreSlot.q, moreSlot.r))
+                allOccupiedCoords.add(Pair(moreSlot.q, moreSlot.r))
+                result.add(
+                    HoneycombCell(
+                        candidateIndex = PAGE_NEXT_INDEX,
+                        label = if (effectivePage == 0) "更多" else "下页",
+                        ring = moreSlot.ring,
+                        centerX = clampedX + moreSlot.dx,
+                        centerY = clampedY + moreSlot.dy,
+                        radius = tileRadius,
+                        isCenter = false,
+                        isCurrent = false,
+                        kind = "more",
+                        groupId = "nav",
+                        groupLabel = "更多",
+                        groupSlotIndex = -1,
                     )
                 )
             }
@@ -764,23 +892,29 @@ internal object HoneycombJoystickMapper {
         screenHeightPx: Float,
         edgeZonePx: Float,
         maxStepPerTickPx: Float,
+        topEdgeY: Float = edgeZonePx,
+        bottomEdgeY: Float = screenHeightPx - edgeZonePx,
     ): Pair<Float, Float> {
         if (screenWidthPx <= 0f || screenHeightPx <= 0f || edgeZonePx <= 0f) return Pair(0f, 0f)
         var vx = 0f
         var vy = 0f
         if (fingerRootX < edgeZonePx) {
             val t = ((edgeZonePx - fingerRootX) / edgeZonePx).coerceIn(0f, 1f)
-            vx = -maxStepPerTickPx * (0.4f + 0.6f * t)
+            vx = -maxStepPerTickPx * (0.35f + 0.65f * t)
         } else if (fingerRootX > screenWidthPx - edgeZonePx) {
             val t = ((fingerRootX - (screenWidthPx - edgeZonePx)) / edgeZonePx).coerceIn(0f, 1f)
-            vx = maxStepPerTickPx * (0.4f + 0.6f * t)
+            vx = maxStepPerTickPx * (0.35f + 0.65f * t)
         }
-        if (fingerRootY < edgeZonePx) {
-            val t = ((edgeZonePx - fingerRootY) / edgeZonePx).coerceIn(0f, 1f)
-            vy = -maxStepPerTickPx * (0.4f + 0.6f * t)
-        } else if (fingerRootY > screenHeightPx - edgeZonePx) {
-            val t = ((fingerRootY - (screenHeightPx - edgeZonePx)) / edgeZonePx).coerceIn(0f, 1f)
-            vy = maxStepPerTickPx * (0.4f + 0.6f * t)
+        val safeTopY = topEdgeY.coerceIn(edgeZonePx, screenHeightPx * 0.72f)
+        val safeBottomY = bottomEdgeY.coerceIn(safeTopY + edgeZonePx, screenHeightPx)
+        val topSpan = safeTopY.coerceAtLeast(edgeZonePx)
+        val bottomSpan = (screenHeightPx - safeBottomY).coerceAtLeast(edgeZonePx)
+        if (fingerRootY < safeTopY) {
+            val t = ((safeTopY - fingerRootY) / topSpan.coerceAtMost(edgeZonePx * 1.6f)).coerceIn(0f, 1f)
+            vy = -maxStepPerTickPx * (0.35f + 0.65f * t)
+        } else if (fingerRootY > safeBottomY) {
+            val t = ((fingerRootY - safeBottomY) / bottomSpan.coerceAtMost(edgeZonePx * 1.6f)).coerceIn(0f, 1f)
+            vy = maxStepPerTickPx * (0.35f + 0.65f * t)
         }
         return Pair(vx, vy)
     }
@@ -954,9 +1088,11 @@ fun HoneycombRadialOverlay(
                 val hexPath = buildPointyHexPath(cell.centerX, cell.centerY, drawRadius)
 
                 val isEnCell = cell.kind == "en" || cell.kind == "raw"
+                val isNavCell = cell.kind == "more" || cell.kind == "back"
                 val fill = when {
                     isHovered -> hoverFill
                     cell.isCenter -> centerFill
+                    isNavCell -> centerFill
                     hasMultipleSectors && isEnCell -> enFill
                     hasMultipleSectors && cell.groupSlotIndex == 1 -> altZhFill
                     hasMultipleSectors && cell.groupSlotIndex >= 2 -> alt2Fill
@@ -968,6 +1104,7 @@ fun HoneycombRadialOverlay(
                 val strokeCol = when {
                     isHovered -> Color.White.copy(alpha = 0.9f)
                     cell.isCenter -> accentBorder
+                    isNavCell -> accentBorder.copy(alpha = 0.78f)
                     hasMultipleSectors && isEnCell -> enStroke
                     hasMultipleSectors && cell.groupSlotIndex == 1 -> altZhStroke
                     hasMultipleSectors && cell.groupSlotIndex >= 2 -> alt2Stroke
@@ -976,6 +1113,7 @@ fun HoneycombRadialOverlay(
                 val strokeW = when {
                     isHovered -> 2.4f
                     cell.isCenter -> 2.2f
+                    isNavCell -> 1.6f
                     hasMultipleSectors && (isEnCell || cell.groupSlotIndex >= 1) -> 1.35f
                     else -> 1.1f
                 }
@@ -1017,9 +1155,11 @@ fun HoneycombRadialOverlay(
         // Crisp centered labels for each hexagon
         for (cell in drawOrder) {
             val isHovered = !cell.isCenter && cell.candidateIndex == hoveredCandidateIndex
+            val isNavCell = cell.kind == "more" || cell.kind == "back"
             val boxSizePx = (cell.radius * 1.72f).roundToInt()
             val boxSizeDp = with(density) { boxSizePx.toDp() }
             val fontSize = when {
+                isNavCell -> 12.sp
                 cell.label.length >= 10 -> 8.5.sp
                 cell.label.length >= 7 -> 9.5.sp
                 cell.label.length >= 5 -> 11.sp
@@ -1028,7 +1168,7 @@ fun HoneycombRadialOverlay(
             }
             val labelColor = when {
                 isHovered -> Color.White
-                cell.isCenter -> accentBorder
+                cell.isCenter || isNavCell -> accentBorder
                 cell.ring <= 1 -> textPrimary
                 else -> textSecondary
             }
@@ -1049,7 +1189,7 @@ fun HoneycombRadialOverlay(
                     color = labelColor,
                     fontSize = fontSize,
                     lineHeight = if (cell.label.length >= 7) 10.sp else 18.sp,
-                    fontWeight = if (cell.isCenter || cell.ring == 1 || isHovered) FontWeight.SemiBold else FontWeight.Normal,
+                    fontWeight = if (cell.isCenter || isNavCell || cell.ring == 1 || isHovered) FontWeight.SemiBold else FontWeight.Normal,
                     textAlign = TextAlign.Center,
                     maxLines = if (cell.label.length >= 7) 2 else 1,
                     overflow = TextOverflow.Ellipsis,

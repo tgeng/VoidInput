@@ -3,7 +3,12 @@ import {
   type ClauseToken,
   type DecodeOptions,
 } from './decoder';
-import { scoreChineseBigram, scoreChineseBos } from './bigram';
+import {
+  scoreChineseBigram,
+  scoreChineseBos,
+  scoreChineseBos2,
+  scoreChineseTrigram,
+} from './bigram';
 import type { ShuangpinAdapter } from './shuangpin';
 import type { DecodedSegment, LexiconData } from '../shared/types';
 
@@ -16,11 +21,19 @@ export interface TouchKeyCandidate {
 /** Ranked spatial key candidates for a single touch tap (descending by logProb) */
 export type TouchKeyDistribution = TouchKeyCandidate[];
 
+export interface SpatialDecodeOptions extends DecodeOptions {
+  /** Committed text immediately preceding the active clause for cross-clause Bigram/Trigram scoring */
+  leftContext?: string;
+}
+
 interface SpatialHypothesis {
   raw: string;
+  /** Optional multi-token replacement (e.g. missing-Space English split "thankyou" -> ["thank", " ", "you"]) */
+  splitTokens?: ClauseToken[];
   spatialLogProb: number;
   priorBonus: number;
   lastText?: string;
+  prev2Text?: string;
 }
 
 const MAX_CANDIDATES_PER_TAP = 4;
@@ -28,6 +41,14 @@ const MAX_PAIR_SPATIAL_DROP = -4.5;
 const MAX_CHINESE_BEAM = 20;
 const MAX_EVAL_HYPOTHESES = 10;
 const SPATIAL_LAMBDA = 3.2;
+
+function extractTrailingChineseContext(leftContext?: string): string {
+  if (!leftContext) return '';
+  const trimmed = leftContext.trimEnd();
+  if (!trimmed) return '';
+  const match = trimmed.match(/[\u4e00-\u9fff]{1,4}$/);
+  return match ? match[0] : '';
+}
 
 function normalizeDist(dist: TouchKeyDistribution | undefined, fallbackChar: string): TouchKeyDistribution {
   if (!dist || dist.length === 0) {
@@ -44,12 +65,13 @@ function normalizeDist(dist: TouchKeyDistribution | undefined, fallbackChar: str
 /**
  * Generate plausible Shuangpin Chinese raw keystroke hypotheses from a sequence of
  * probabilistic touch distributions using syllable legality pruning + dictionary phrase
- * & statistical bigram/BOS bonuses.
+ * & statistical Bigram/Trigram/BOS bonuses.
  */
 function generateChineseSpatialHypotheses(
   dists: TouchKeyDistribution[],
   lexicon: LexiconData,
-  adapter: ShuangpinAdapter
+  adapter: ShuangpinAdapter,
+  initialLeftZh = ''
 ): SpatialHypothesis[] {
   const len = dists.length;
   if (len < 2 || len % 2 !== 0) {
@@ -78,7 +100,8 @@ function generateChineseSpatialHypotheses(
     const subHyps = generateChineseSpatialHypotheses(
       dists.slice(windowStart, windowEnd),
       lexicon,
-      adapter
+      adapter,
+      windowStart === 0 ? initialLeftZh : ''
     );
     return subHyps.map((h) => ({
       raw: prefixRaw + h.raw + suffixRaw,
@@ -87,7 +110,11 @@ function generateChineseSpatialHypotheses(
     }));
   }
 
-  let beam: SpatialHypothesis[] = [{ raw: '', spatialLogProb: 0, priorBonus: 0, lastText: '' }];
+  const initLast = initialLeftZh ? initialLeftZh.slice(-1) : '';
+  const initPrev2 = initialLeftZh.length >= 2 ? initialLeftZh.slice(-2, -1) : '';
+  let beam: SpatialHypothesis[] = [
+    { raw: '', spatialLogProb: 0, priorBonus: 0, lastText: initLast, prev2Text: initPrev2 },
+  ];
 
   for (let pos = 0; pos < len; pos += 2) {
     const d1 = dists[pos];
@@ -117,7 +144,9 @@ function generateChineseSpatialHypotheses(
     }
 
     // Keep top 7 syllable expansions per slot
-    validPairs.sort((a, b) => b.lp * SPATIAL_LAMBDA + b.charFreq * 0.45 - (a.lp * SPATIAL_LAMBDA + a.charFreq * 0.45));
+    validPairs.sort(
+      (a, b) => b.lp * SPATIAL_LAMBDA + b.charFreq * 0.45 - (a.lp * SPATIAL_LAMBDA + a.charFreq * 0.45)
+    );
     const prunedPairs = validPairs.slice(0, 7);
 
     const nextBeam: SpatialHypothesis[] = [];
@@ -127,11 +156,16 @@ function generateChineseSpatialHypotheses(
         const nextLp = state.spatialLogProb + pair.lp;
         let bonus = state.priorBonus + pair.charFreq * 0.35;
         let nextLastText = pair.topChar;
+        const nextPrev2Text = state.lastText ?? '';
 
-        if (pos === 0 && pair.topChar) {
+        if (pos === 0 && !initialLeftZh && pair.topChar) {
           bonus += scoreChineseBos(pair.topChar) * 0.6;
         } else if (state.lastText && pair.topChar) {
           bonus += scoreChineseBigram(state.lastText, pair.topChar) * 0.65;
+          bonus += scoreChineseTrigram(state.prev2Text ?? '', state.lastText, pair.topChar) * 0.6;
+          if (pos === 2 && !initialLeftZh) {
+            bonus += scoreChineseBos2(state.lastText, pair.topChar) * 0.55;
+          }
         }
 
         // Reward matching multi-syllable dictionary phrases ending at `nextRaw`
@@ -152,6 +186,7 @@ function generateChineseSpatialHypotheses(
           spatialLogProb: nextLp,
           priorBonus: bonus,
           lastText: nextLastText,
+          prev2Text: nextPrev2Text,
         });
       }
     }
@@ -264,27 +299,127 @@ function generateEnglishSpatialHypotheses(
 }
 
 /**
+ * Generate Gboard-style Missing-Space & Accidental `b`/`n`/`v`-for-Space English 2-word split
+ * hypotheses for touchscreen input (e.g. "thankyou" -> "thank you", "goodmorning" -> "good morning",
+ * "thisbis" -> "this is", "innthe" -> "in the").
+ *
+ * Strictly guarded so exact English words and valid high-frequency Chinese phrases are never disrupted.
+ */
+function generateEnglishSpaceSplitHypotheses(
+  raw: string,
+  lexicon: LexiconData,
+  preferEnglishContext: boolean
+): SpatialHypothesis[] {
+  const len = raw.length;
+  if (len < 4 || len > 18 || !/^[a-zA-Z]+$/.test(raw)) return [];
+  const lower = raw.toLowerCase();
+  const exactEntry = lexicon.english[lower];
+  if (exactEntry && exactEntry[1] >= 6.5) return [];
+  const overridingWeakExact = Boolean(exactEntry);
+
+  const isInitCap = raw[0] >= 'A' && raw[0] <= 'Z';
+  const applyInitCap = (w: string): string =>
+    isInitCap && w.length > 0 ? w[0].toUpperCase() + w.slice(1) : w;
+
+  const isStrongEnPart = (w: string): number | null => {
+    const entry = lexicon.english[w];
+    if (!entry) return null;
+    const freq = entry[1];
+    if (overridingWeakExact) {
+      return w.length >= 3 && freq >= 10.0 ? freq : null;
+    }
+    if (w.length === 1) return null;
+    if (w.length === 2) return freq >= 9.6 ? freq : null;
+    if (w.length === 3) return freq >= 8.6 ? freq : null;
+    return freq >= 7.6 ? freq : null;
+  };
+
+  const results: SpatialHypothesis[] = [];
+  const seen = new Set<string>();
+
+  const pushSplit = (w1: string, w2: string, f1: number, f2: number, spatialPenalty: number) => {
+    const key = `${w1} ${w2}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const c1 = applyInitCap(w1);
+    results.push({
+      raw: `${c1} ${w2}`,
+      splitTokens: [
+        { kind: 'word', raw: c1 },
+        { kind: 'space', raw: ' ' },
+        { kind: 'word', raw: w2 },
+      ],
+      spatialLogProb: spatialPenalty,
+      priorBonus: (f1 + f2) * 0.65,
+    });
+  };
+
+  // 1. Direct missing-Space split: w1 + w2 (e.g. thankyou -> thank you, ofthe -> of the)
+  const missingSpaceLp = preferEnglishContext ? -0.6 : -1.1;
+  for (let i = 2; i <= len - 2; i++) {
+    const w1 = lower.slice(0, i);
+    const w2 = lower.slice(i);
+    const f1 = isStrongEnPart(w1);
+    if (f1 === null) continue;
+    const f2 = isStrongEnPart(w2);
+    if (f2 === null) continue;
+    pushSplit(w1, w2, f1, f2, missingSpaceLp);
+  }
+
+  // 2. Accidental bottom-row `b`/`n`/`v` tapped instead of Spacebar: w1 + [bnv] + w2
+  //    (e.g. "thisbis" -> "this is", "innthe" -> "in the", "thankvyou" -> "thank you")
+  if (len >= 5) {
+    const bnvSpaceLp = preferEnglishContext ? -1.0 : -1.55;
+    for (let i = 2; i <= len - 3; i++) {
+      const mid = lower[i];
+      if (mid !== 'b' && mid !== 'n' && mid !== 'v') continue;
+      const w1 = lower.slice(0, i);
+      const w2 = lower.slice(i + 1);
+      const f1 = isStrongEnPart(w1);
+      if (f1 === null) continue;
+      const f2 = isStrongEnPart(w2);
+      if (f2 === null) continue;
+      pushSplit(w1, w2, f1, f2, bnvSpaceLp);
+    }
+  }
+
+  results.sort(
+    (a, b) =>
+      b.spatialLogProb * 2.4 + b.priorBonus - (a.spatialLogProb * 2.4 + a.priorBonus)
+  );
+  return results.slice(0, 3);
+}
+
+/**
  * Score a decoded segment array for Bayesian spatial-LM reranking.
  * Rewards valid dictionary phrases, fluent Chinese/English words, statistical Chinese
- * inter-segment bigrams & BOS priors, and penalizes raw/OOV splits.
+ * inter-segment Bigram/Trigram & BOS-1/BOS-2 priors, and penalizes raw/OOV splits.
  */
 function scoreDecodedSegments(
   segments: DecodedSegment[],
   lexicon: LexiconData,
-  adapter: ShuangpinAdapter
+  adapter: ShuangpinAdapter,
+  initialLeftZh = ''
 ): number {
   let score = 0;
-  let prevZhText = '';
-  let sawAnyContent = false;
+  let prevZhText = initialLeftZh ? initialLeftZh.slice(-2) : '';
+  let prev2ZhText = initialLeftZh.length >= 3 ? initialLeftZh.slice(-4, -2) : '';
+  let sawAnyContent = Boolean(initialLeftZh);
+  let zhSegIndex = initialLeftZh ? 2 : 0;
+
   for (const seg of segments) {
     if (seg.lang === 'punct') {
       prevZhText = '';
+      prev2ZhText = '';
+      zhSegIndex = 0;
       continue;
     }
     if (seg.lang === 'raw') {
       score -= 10.0 + seg.raw.length * 1.5;
       prevZhText = '';
+      prev2ZhText = '';
       sawAnyContent = true;
+      zhSegIndex = 2;
       continue;
     }
     if (seg.lang === 'en') {
@@ -298,7 +433,9 @@ function scoreDecodedSegments(
         score += seg.raw.length <= 4 ? 1.0 : -4.0 - (seg.raw.length - 4) * 1.2;
       }
       prevZhText = '';
+      prev2ZhText = '';
       sawAnyContent = true;
+      zhSegIndex = 2;
       continue;
     }
     // Chinese segment
@@ -323,16 +460,20 @@ function scoreDecodedSegments(
     }
     if (prevZhText) {
       const bg = scoreChineseBigram(prevZhText, seg.text);
-      score += bg * 1.4;
+      const tg = scoreChineseTrigram(prev2ZhText, prevZhText, seg.text);
+      const bos2 = zhSegIndex === 1 ? scoreChineseBos2(prevZhText, seg.text) : 0;
+      score += bg * 1.4 + tg * 1.2 + bos2 * 1.1;
       // Penalize unrelated 1-char Chinese salad (e.g. "地+萨+颂+恶") that lacks any phrase or bigram cohesion
-      if (charLen === 1 && [...prevZhText].length === 1 && bg <= 0.1) {
+      if (charLen === 1 && [...prevZhText].length === 1 && bg <= 0.1 && tg <= 0.1) {
         score -= 3.2;
       }
     } else if (!sawAnyContent) {
       score += scoreChineseBos(seg.text);
     }
+    prev2ZhText = prevZhText;
     prevZhText = seg.text;
     sawAnyContent = true;
+    zhSegIndex++;
   }
   // Reward cohesive whole-word decodings over fragmented multi-segment splits
   const contentSegCount = segments.filter((s) => s.lang !== 'punct').length;
@@ -352,16 +493,17 @@ export interface SpatialDecodeResult {
  * Bayesian Spatial × Language Model joint decoder for touchscreen input.
  *
  * When the active trailing word token carries per-tap 2D Gaussian key distributions (`touchStream`),
- * generates plausible cross-key Xiaohe & English hypotheses, evaluates them with `JointDecoder`,
- * selects the joint MAP winner, and merges close spatial competitors into `segment.alternatives`
- * so BOTH the Honeycomb Radial Picker and Layer 2 OpenJev can leverage spatial uncertainty!
+ * generates plausible cross-key Xiaohe & English hypotheses (plus missing-Space English split recovery),
+ * evaluates them with `JointDecoder` + cross-clause Bigram/Trigram context, selects the joint MAP winner,
+ * and merges close spatial competitors into `segment.alternatives` so BOTH the Honeycomb Radial Picker
+ * and Layer 2 OpenJev can leverage spatial uncertainty!
  */
 export function decodeClauseWithSpatialModel(
   decoder: JointDecoder,
   lexicon: LexiconData,
   tokens: ClauseToken[],
   lastWordTouchStream: TouchKeyDistribution[] | null | undefined,
-  options: DecodeOptions = {}
+  options: SpatialDecodeOptions = {}
 ): SpatialDecodeResult {
   const effectiveOptions: DecodeOptions = {
     ...options,
@@ -369,7 +511,7 @@ export function decodeClauseWithSpatialModel(
   };
   const adapter = decoder.getShuangpinAdapter();
   const baseSegments = decoder.decodeClause(tokens, effectiveOptions);
-  if (!lastWordTouchStream || lastWordTouchStream.length === 0 || tokens.length === 0) {
+  if (tokens.length === 0) {
     return { segments: baseSegments };
   }
 
@@ -386,18 +528,29 @@ export function decodeClauseWithSpatialModel(
   }
 
   const targetTok = tokens[lastWordIdx];
-  if (targetTok.raw.length !== lastWordTouchStream.length) {
-    return { segments: baseSegments };
-  }
+  const hasValidTouchStream = Boolean(
+    lastWordTouchStream && lastWordTouchStream.length === targetTok.raw.length
+  );
+  const normDists = hasValidTouchStream
+    ? lastWordTouchStream!.map((d, idx) => normalizeDist(d, targetTok.raw[idx] ?? ''))
+    : [];
+  const hasAnyAmbiguity = normDists.some((d) => d.length > 1 && d[1].logProb >= -3.4);
 
-  // Skip spatial expansion if every tap is unambiguously centered (no 2nd candidate >= -3.4)
-  const normDists = lastWordTouchStream.map((d, idx) =>
-    normalizeDist(d, targetTok.raw[idx] ?? '')
+  const initialLeftZh = extractTrailingChineseContext(options.leftContext);
+  const prevNonSpaceSeg =
+    baseSegments.length >= 2 ? baseSegments[baseSegments.length - 2] : undefined;
+  const preferEnSplit = Boolean(
+    options.preferEnglishAfterSpace || prevNonSpaceSeg?.lang === 'en'
   );
-  const hasAnyAmbiguity = normDists.some(
-    (d) => d.length > 1 && d[1].logProb >= -3.4
-  );
-  if (!hasAnyAmbiguity) {
+
+  // Check if missing-Space / accidental b,n,v-for-Space English split recovery applies
+  const exactEnEntry = lexicon.english[targetTok.raw.toLowerCase()];
+  const enSplitHyps =
+    effectiveOptions.touchMode && (!exactEnEntry || exactEnEntry[1] < 6.5)
+      ? generateEnglishSpaceSplitHypotheses(targetTok.raw, lexicon, preferEnSplit)
+      : [];
+
+  if (!hasAnyAmbiguity && enSplitHyps.length === 0) {
     return { segments: baseSegments };
   }
 
@@ -408,41 +561,63 @@ export function decodeClauseWithSpatialModel(
     priorBonus: 0,
   });
 
-  // 1. Whole-token Chinese Shuangpin spatial beam
-  for (const h of generateChineseSpatialHypotheses(normDists, lexicon, adapter).slice(0, 5)) {
-    if (!candidateMap.has(h.raw) || h.spatialLogProb > candidateMap.get(h.raw)!.spatialLogProb) {
-      candidateMap.set(h.raw, h);
-    }
-  }
-
-  // 2. Whole-token English spatial search
-  for (const h of generateEnglishSpatialHypotheses(normDists, lexicon).slice(0, 5)) {
-    if (!candidateMap.has(h.raw) || h.spatialLogProb > candidateMap.get(h.raw)!.spatialLogProb) {
-      candidateMap.set(h.raw, h);
-    }
-  }
-
-  // 3. Mixed Chinese-prefix + English-suffix spatial split (e.g. "womdysreavt" -> "我们用 React")
-  // Skip when the exact nearest-key token itself is already an in-lexicon English word (>= 5 chars)
-  const isExactLongEnWord =
-    targetTok.raw.length >= 5 && lexicon.english[targetTok.raw.toLowerCase()] !== undefined;
-  if (normDists.length >= 6 && !isExactLongEnWord) {
-    for (let split = 2; split <= normDists.length - 2; split += 2) {
-      const zhPrefix = generateChineseSpatialHypotheses(normDists.slice(0, split), lexicon, adapter);
-      if (zhPrefix.length === 0) continue;
-      const enSuffix = generateEnglishSpatialHypotheses(normDists.slice(split), lexicon);
-      if (enSuffix.length === 0) continue;
-      const bestZh = zhPrefix[0];
-      const bestEn = enSuffix[0];
-      const combinedRaw = bestZh.raw + bestEn.raw;
-      const combinedLp = bestZh.spatialLogProb + bestEn.spatialLogProb;
-      if (!candidateMap.has(combinedRaw) || combinedLp > candidateMap.get(combinedRaw)!.spatialLogProb) {
-        candidateMap.set(combinedRaw, {
-          raw: combinedRaw,
-          spatialLogProb: combinedLp,
-          priorBonus: bestZh.priorBonus + bestEn.priorBonus,
-        });
+  if (hasAnyAmbiguity) {
+    // 1. Whole-token Chinese Shuangpin spatial beam (with preceding Chinese context!)
+    for (const h of generateChineseSpatialHypotheses(
+      normDists,
+      lexicon,
+      adapter,
+      lastWordIdx === 0 ? initialLeftZh : ''
+    ).slice(0, 5)) {
+      if (!candidateMap.has(h.raw) || h.spatialLogProb > candidateMap.get(h.raw)!.spatialLogProb) {
+        candidateMap.set(h.raw, h);
       }
+    }
+
+    // 2. Whole-token English spatial search
+    for (const h of generateEnglishSpatialHypotheses(normDists, lexicon).slice(0, 5)) {
+      if (!candidateMap.has(h.raw) || h.spatialLogProb > candidateMap.get(h.raw)!.spatialLogProb) {
+        candidateMap.set(h.raw, h);
+      }
+    }
+
+    // 3. Mixed Chinese-prefix + English-suffix spatial split (e.g. "womdysreavt" -> "我们用 React")
+    // Skip when the exact nearest-key token itself is already an in-lexicon English word (>= 5 chars)
+    const isExactLongEnWord =
+      targetTok.raw.length >= 5 && lexicon.english[targetTok.raw.toLowerCase()] !== undefined;
+    if (normDists.length >= 6 && !isExactLongEnWord) {
+      for (let split = 2; split <= normDists.length - 2; split += 2) {
+        const zhPrefix = generateChineseSpatialHypotheses(
+          normDists.slice(0, split),
+          lexicon,
+          adapter,
+          lastWordIdx === 0 ? initialLeftZh : ''
+        );
+        if (zhPrefix.length === 0) continue;
+        const enSuffix = generateEnglishSpatialHypotheses(normDists.slice(split), lexicon);
+        if (enSuffix.length === 0) continue;
+        const bestZh = zhPrefix[0];
+        const bestEn = enSuffix[0];
+        const combinedRaw = bestZh.raw + bestEn.raw;
+        const combinedLp = bestZh.spatialLogProb + bestEn.spatialLogProb;
+        if (
+          !candidateMap.has(combinedRaw) ||
+          combinedLp > candidateMap.get(combinedRaw)!.spatialLogProb
+        ) {
+          candidateMap.set(combinedRaw, {
+            raw: combinedRaw,
+            spatialLogProb: combinedLp,
+            priorBonus: bestZh.priorBonus + bestEn.priorBonus,
+          });
+        }
+      }
+    }
+  }
+
+  // 4. Missing-Space & accidental b/n/v-for-Space English 2-word split recovery
+  for (const h of enSplitHyps) {
+    if (!candidateMap.has(h.raw)) {
+      candidateMap.set(h.raw, h);
     }
   }
 
@@ -459,7 +634,7 @@ export function decodeClauseWithSpatialModel(
     .slice(0, MAX_EVAL_HYPOTHESES);
 
   // Ensure literal nearest-key baseline is always evaluated
-  if (!hypotheses.some((h) => h.raw === targetTok.raw)) {
+  if (!hypotheses.some((h) => h.raw === targetTok.raw && !h.splitTokens)) {
     hypotheses.push({ raw: targetTok.raw, spatialLogProb: 0, priorBonus: 0 });
   }
 
@@ -471,14 +646,23 @@ export function decodeClauseWithSpatialModel(
 
   const evaluated: EvaluatedHyp[] = [];
   for (const hyp of hypotheses) {
-    const segs =
-      hyp.raw === targetTok.raw
-        ? baseSegments
-        : decoder.decodeClause(
-            tokens.map((t, i) => (i === lastWordIdx ? { ...t, raw: hyp.raw } : t)),
-            effectiveOptions
-          );
-    const lmScore = scoreDecodedSegments(segs, lexicon, adapter);
+    let segs: DecodedSegment[];
+    if (hyp.splitTokens) {
+      const nextTokens: ClauseToken[] = [
+        ...tokens.slice(0, lastWordIdx),
+        ...hyp.splitTokens,
+        ...tokens.slice(lastWordIdx + 1),
+      ];
+      segs = decoder.decodeClause(nextTokens, effectiveOptions);
+    } else if (hyp.raw === targetTok.raw) {
+      segs = baseSegments;
+    } else {
+      segs = decoder.decodeClause(
+        tokens.map((t, i) => (i === lastWordIdx ? { ...t, raw: hyp.raw } : t)),
+        effectiveOptions
+      );
+    }
+    const lmScore = scoreDecodedSegments(segs, lexicon, adapter, initialLeftZh);
     const trailingSeg = segs[segs.length - 1];
     const spatialLambda = trailingSeg?.lang === 'en' ? 2.4 : SPATIAL_LAMBDA;
     const jointScore = lmScore + spatialLambda * hyp.spatialLogProb;
@@ -521,6 +705,7 @@ export function decodeClauseWithSpatialModel(
 
   return {
     segments: winnerSegments,
-    resolvedLastRaw: best.hyp.raw,
+    resolvedLastRaw: best.hyp.splitTokens ? undefined : best.hyp.raw,
   };
 }
+

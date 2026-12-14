@@ -1,19 +1,32 @@
 import { describe, expect, it } from 'vitest';
+// @ts-expect-error Node built-in used in Vitest runtime (tsconfig targets browser DOM)
+import fs from 'node:fs';
 import lexiconJson from '../src/data/lexicon.generated.json';
 import { AndroidVoidInputEngine } from '../src/android/engine-entry';
 import {
   getStatisticalBigramStats,
+  LM_TABLE_BOS1,
+  LM_TABLE_BOS2,
+  LM_TABLE_CHAR_PMI,
+  LM_TABLE_CHAR_TRIGRAM,
+  LM_TABLE_WORD_BIGRAM,
+  LM_TABLE_WORD_TRIGRAM,
   scoreChineseBigram,
   scoreChineseBos,
+  scoreChineseBos2,
+  scoreChineseTrigram,
+  setNativeLmBackend,
 } from '../src/core/bigram';
 import { JointDecoder, renderSegmentsWithSpans } from '../src/core/decoder';
 import { decodeClauseWithSpatialModel, type TouchKeyDistribution } from '../src/core/spatial-decoder';
 import type { LexiconData } from '../src/shared/types';
+// @ts-expect-error ESM helper script without .d.ts
+import { buildAndroidLmBin, lookupBinaryLm } from '../scripts/build-android-lm-bin.mjs';
 
 const lexicon = lexiconJson as unknown as LexiconData;
 
-describe('Statistical Chinese Bigram LM, BOS Priors & QWERTY Shuangpin Self-Healing', () => {
-  it('initializes JointDecoder rapidly with lazy bigram + lazy SymSpell indexing', () => {
+describe('Statistical Chinese Bigram/Trigram LM, BOS-2, Native mmap Parity & Spatial Decoder', () => {
+  it('initializes JointDecoder rapidly with lazy 6-section N-gram + lazy SymSpell indexing', () => {
     const t0 = performance.now();
     const decoder = new JointDecoder(lexicon);
     const elapsedMs = performance.now() - t0;
@@ -23,31 +36,43 @@ describe('Statistical Chinese Bigram LM, BOS Priors & QWERTY Shuangpin Self-Heal
     expect(stats.wordGroups).toBeGreaterThan(10_000);
     expect(stats.charGroups).toBeGreaterThan(2_000);
     expect(stats.bosCount).toBeGreaterThanOrEqual(100);
-    // Cold construction should stay well under 450ms even under parallel test contention
-    expect(elapsedMs).toBeLessThan(450);
+    expect(stats.wordTrigramGroups).toBeGreaterThan(5_000);
+    expect(stats.charTrigramGroups).toBeGreaterThan(20_000);
+    expect(stats.bos2Groups).toBeGreaterThan(2_000);
+    // Cold construction should stay well under 500ms even under parallel test contention
+    expect(elapsedMs).toBeLessThan(500);
   });
 
-  it('scores real-world Chinese word bigrams, BOS priors, and avoids negative multi-char boundary penalties', () => {
+  it('scores real-world Chinese bigrams, trigrams, BOS-1/BOS-2 priors, and avoids negative multi-char boundary penalties', () => {
     // Initialize statistical tables
     new JointDecoder(lexicon);
 
-    // Non-positive BOS priors: strong sentence starters (0.0) outrank non-starters (< 0) without inflating ZH over EN
+    // Non-positive BOS-1 priors: strong sentence starters (0.0) outrank non-starters (< 0) without inflating ZH over EN
     expect(scoreChineseBos('请')).toBeLessThanOrEqual(0);
     expect(scoreChineseBos('请')).toBeGreaterThan(scoreChineseBos('情'));
     expect(scoreChineseBos('这')).toBeGreaterThan(scoreChineseBos('着'));
     expect(scoreChineseBos('高')).toBeGreaterThan(scoreChineseBos('告'));
 
-    // Statistical word-pair bigrams from modern Chinese corpus
+    // BOS-2 sentence-start 2-char collocations (e.g. 这是, 请先, 我想)
+    expect(scoreChineseBos2('这', '是')).toBeGreaterThan(0.1);
+    expect(scoreChineseBos2('请', '先')).toBeGreaterThanOrEqual(0.1);
+
+    // Statistical word-pair bigrams & function-word PMI (新的, 做的)
     expect(scoreChineseBigram('登录', '账号')).toBeGreaterThan(0.5);
     expect(scoreChineseBigram('如实', '反映')).toBeGreaterThan(0.5);
     expect(scoreChineseBigram('收到', '消息')).toBeGreaterThan(0.5);
     expect(scoreChineseBigram('请', '确保')).toBeGreaterThan(0.5);
+    expect(scoreChineseBigram('新', '的')).toBeGreaterThan(0.2);
+
+    // Statistical Trigram residual gain (e.g. 完全 + 一 + 致)
+    expect(scoreChineseTrigram('完全', '一', '致')).toBeGreaterThan(0.5);
+    expect(scoreChineseTrigram('', '完全', '一')).toBeGreaterThanOrEqual(0);
 
     // Multi-char boundaries without an exact entry must never get penalized by char-level negative PMI
     expect(scoreChineseBigram('反馈', '这个')).toBeGreaterThanOrEqual(0);
   });
 
-  it('disambiguates modern Chinese sentences accurately in Layer 1 without LLM', () => {
+  it('disambiguates modern Chinese sentences accurately in Layer 1 without LLM (including Trigram & BOS-2)', () => {
     const decoder = new JointDecoder(lexicon);
 
     const check = (tokens: Array<{ kind: 'word' | 'space'; raw: string }>, expected: string) => {
@@ -74,6 +99,71 @@ describe('Statistical Chinese Bigram LM, BOS Priors & QWERTY Shuangpin Self-Heal
       [{ kind: 'word', raw: 'gcbkfaihjkxxhrcyrsyijiir' }],
       '高并发场景下缓存容易击穿'
     );
+    // BOS-2 sentence starter: "veui" -> "这是" instead of rare "这时"
+    check([{ kind: 'word', raw: 'veui' }], '这是');
+    // Char-trigram residual gain: "wjqryivi" -> "完全一致"
+    check([{ kind: 'word', raw: 'wjqryivi' }], '完全一致');
+  });
+
+  it('verifies bit-identical parity between JS lazy tables and Android zero-copy binary LM (voidinput-lm.bin)', () => {
+    new JointDecoder(lexicon);
+    const binUrl = new URL('../android/app/src/main/assets/voidinput-lm.bin', import.meta.url);
+    if (!fs.existsSync(binUrl)) {
+      buildAndroidLmBin();
+    }
+    const buf = fs.readFileSync(binUrl);
+
+    // Collect JS reference scores first
+    const jsScores = {
+      bi1: scoreChineseBigram('登录', '账号'),
+      bi2: scoreChineseBigram('新', '的'),
+      bi3: scoreChineseBigram('的', '子'),
+      bos1a: scoreChineseBos('请'),
+      bos1b: scoreChineseBos('情'),
+      bos2: scoreChineseBos2('这', '是'),
+      tri1: scoreChineseTrigram('完全', '一', '致'),
+      miss: scoreChineseBigram('量子', '烧烤'),
+    };
+
+    try {
+      setNativeLmBackend({
+        lookup(tableId, left, right) {
+          return lookupBinaryLm(buf, tableId, left, right);
+        },
+        getTableSizes() {
+          const sizes: number[] = [];
+          for (let ti = 0; ti < 6; ti++) {
+            sizes.push(buf.readUInt32LE(32 + ti * 24 + 4));
+          }
+          return sizes;
+        },
+      });
+
+      const nativeStats = getStatisticalBigramStats();
+      expect(nativeStats.nativeBacked).toBe(true);
+      expect(nativeStats.wordGroups).toBeGreaterThan(10_000);
+      expect(nativeStats.charTrigramGroups).toBeGreaterThan(20_000);
+
+      // Direct table hits
+      expect(lookupBinaryLm(buf, LM_TABLE_WORD_BIGRAM, '登录', '账号')).toBeGreaterThan(0);
+      expect(lookupBinaryLm(buf, LM_TABLE_CHAR_PMI, '新', '的')).toBeGreaterThan(0);
+      expect(lookupBinaryLm(buf, LM_TABLE_BOS1, '情', '')).toBeLessThan(0);
+      expect(lookupBinaryLm(buf, LM_TABLE_CHAR_TRIGRAM, '全一', '致')).toBeGreaterThan(0);
+      expect(lookupBinaryLm(buf, LM_TABLE_BOS2, '这', '是')).toBeGreaterThan(0);
+      expect(lookupBinaryLm(buf, LM_TABLE_WORD_TRIGRAM, '__missing__', '__x__')).toBeUndefined();
+
+      // Bit-identical score parity between JS lazy maps and binary mmap reader
+      expect(scoreChineseBigram('登录', '账号')).toBeCloseTo(jsScores.bi1, 10);
+      expect(scoreChineseBigram('新', '的')).toBeCloseTo(jsScores.bi2, 10);
+      expect(scoreChineseBigram('的', '子')).toBeCloseTo(jsScores.bi3, 10);
+      expect(scoreChineseBos('请')).toBeCloseTo(jsScores.bos1a, 10);
+      expect(scoreChineseBos('情')).toBeCloseTo(jsScores.bos1b, 10);
+      expect(scoreChineseBos2('这', '是')).toBeCloseTo(jsScores.bos2, 10);
+      expect(scoreChineseTrigram('完全', '一', '致')).toBeCloseTo(jsScores.tri1, 10);
+      expect(scoreChineseBigram('量子', '烧烤')).toBeCloseTo(jsScores.miss, 10);
+    } finally {
+      setNativeLmBackend(null);
+    }
   });
 
   it('heals single QWERTY-adjacent illegal Xiaohe slips on physical keyboards without hurting English', () => {
@@ -140,7 +230,7 @@ describe('Statistical Chinese Bigram LM, BOS Priors & QWERTY Shuangpin Self-Heal
     }
   });
 
-  it('uses statistical bigrams in SpatialTouchDecoder to recover touchscreen mis-taps', () => {
+  it('uses statistical bigrams/trigrams & leftContext in SpatialTouchDecoder to recover touchscreen mis-taps', () => {
     const decoder = new JointDecoder(lexicon, undefined, { touchMode: true });
     // Simulate typing "输入法" (uurufa) where tap 3 landed near the boundary between 't' and 'r' ("uutufa" = 输突发)
     const touchStream: TouchKeyDistribution[] = [
@@ -156,10 +246,37 @@ describe('Statistical Chinese Bigram LM, BOS Priors & QWERTY Shuangpin Self-Heal
       lexicon,
       [{ kind: 'word', raw: 'uutufa' }],
       touchStream,
-      { touchMode: true }
+      { touchMode: true, leftContext: '这个' }
     );
     const rendered = renderSegmentsWithSpans(res.segments).text;
     expect(rendered).toBe('输入法');
+  });
+
+  it('recovers touchscreen missing-Space and accidental b/n/v-for-Space English splits without harming exact words or Chinese', () => {
+    const decoder = new JointDecoder(lexicon, undefined, { touchMode: true });
+
+    const decodeTouch = (raw: string, preferEnglishAfterSpace = true) => {
+      const res = decodeClauseWithSpatialModel(
+        decoder,
+        lexicon,
+        [{ kind: 'word', raw }],
+        null,
+        { touchMode: true, preferEnglishAfterSpace }
+      );
+      return renderSegmentsWithSpans(res.segments, true).text;
+    };
+
+    expect(decodeTouch('thankyou')).toBe('thank you');
+    expect(decodeTouch('goodmorning')).toBe('good morning');
+    expect(decodeTouch('thisis')).toBe('this is');
+    expect(decodeTouch('ofthe')).toBe('of the');
+    expect(decodeTouch('thisbis')).toBe('this is');
+    expect(decodeTouch('innthe')).toBe('in the');
+
+    // Exact English words and Chinese phrases MUST NOT be split
+    expect(decodeTouch('worktree')).toBe('worktree');
+    expect(decodeTouch('disassembly')).toBe('disassembly');
+    expect(decodeTouch('womf', false)).toBe('我们');
   });
 
   it('decodes disassembly directly on touch AND always offers semantic-free pure nearest-key OOV candidates in Honeycomb', () => {
@@ -193,4 +310,58 @@ describe('Statistical Chinese Bigram LM, BOS Priors & QWERTY Shuangpin Self-Heal
     const chosen = engine.selectCandidate(opened.wholeSpanEnIndex!);
     expect(chosen.composingText).toBe('xbyzqw');
   });
+
+  it('permanently locks manually selected chars across subsequent edits on both active and committed text, and promotes 移 into Ring 1 for 自动一动光标', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, null, { openjevEnabled: false });
+
+    // 1. Committed text ("自动一动光标") with OpenJev disabled:
+    //    Opening Honeycomb on "一" MUST promote "移" into Ring 1 (top 3 options)
+    const openYi = engine.openReselectForCommittedText('自动', '一动光标');
+    expect(openYi.reselectActive).toBe(true);
+    const yiIdx = openYi.reselectOptions.findIndex((o) => o.text === '移');
+    expect(yiIdx).toBeGreaterThan(0);
+    expect(yiIdx).toBeLessThanOrEqual(3);
+
+    // Pick "移" -> becomes "自动移动光标" and is promoted into committedHistory with userLocked pin
+    const pickedYi = engine.selectCandidate(openYi.reselectOptions[yiIdx].index);
+    expect(pickedYi.committedEdit?.insertText || pickedYi.committedEdit?.insertAfterText).toContain('移');
+
+    // Now edit an adjacent char ("动" -> "冻" or another homophone) in the SAME committed sentence:
+    // the manually selected "移" MUST NEVER revert back to "一"!
+    const openDong = engine.openReselectForCommittedText('自动移', '动光标');
+    expect(openDong.reselectActive).toBe(true);
+    const altDong = openDong.reselectOptions.find((o) => !o.isCurrent && o.kind === 'zh' && o.text !== '动');
+    expect(altDong).toBeTruthy();
+    // Every single replacement option for "动" MUST preserve our manually pinned "移"!
+    for (const opt of openDong.reselectOptions) {
+      if (opt.kind === 'zh' && opt.replacementText.length >= 2) {
+        expect(opt.replacementText).not.toContain('一');
+      }
+    }
+    engine.selectCandidate(altDong!.index);
+
+    // 2. Active composing clause: select char #1 manually, then continue typing more Chinese syllables ->
+    //    the manually selected char MUST remain permanently locked across redecodeClause!
+    engine.reset();
+    for (const ch of 'veui') {
+      engine.onLetter(ch, '');
+    }
+    const openActive = engine.openReselect(1, true, true);
+    expect(openActive.reselectActive).toBe(true);
+    const shiTimeOpt = openActive.reselectOptions.find((o) => o.text === '时');
+    expect(shiTimeOpt).toBeTruthy();
+    const afterLock = engine.selectCandidate(shiTimeOpt!.index);
+    expect(afterLock.composingText).toBe('这时');
+
+    // Continue typing "womf" ("我们") -> locked "时" MUST NOT revert to "是"!
+    let snap = afterLock;
+    for (const ch of 'womf') {
+      snap = engine.onLetter(ch, '');
+    }
+    expect(snap.composingText).toContain('时');
+    expect(snap.composingText.startsWith('这时')).toBe(true);
+  });
 });
+
+

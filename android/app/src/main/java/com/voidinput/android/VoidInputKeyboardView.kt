@@ -43,6 +43,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -252,6 +253,15 @@ fun VoidInputImeRootView(
     val floatingPosY = (topSafePx + freeY * activeFloatingLayout.offsetYFraction)
         .coerceIn(topSafePx, (bottomSafePx - floatingCardHeightPx).coerceAtLeast(topSafePx))
 
+    var honeycombPage by remember { mutableIntStateOf(0) }
+    LaunchedEffect(state.reselectActive, state.reselectCenterText, state.reselectOptions.size) {
+        if (!state.reselectActive) {
+            honeycombPage = 0
+        } else {
+            honeycombPage = 0
+        }
+    }
+
     val honeycombCells = remember(
         state.reselectActive,
         state.reselectCenterText,
@@ -263,6 +273,7 @@ fun VoidInputImeRootView(
         rootWidthPx,
         rootHeightPx,
         keyboardHeightPx,
+        honeycombPage,
     ) {
         if (!state.reselectActive || state.reselectOptions.isEmpty() || rootWidthPx <= 0f || rootHeightPx <= 0f) {
             emptyList()
@@ -293,6 +304,7 @@ fun VoidInputImeRootView(
                 viewportWidth = rootWidthPx,
                 viewportHeight = overlayHeightPx,
                 baseRadiusPx = hexRadiusPx,
+                page = honeycombPage,
             )
         }
     }
@@ -300,6 +312,48 @@ fun VoidInputImeRootView(
     fun hoverTickHaptic() {
         if (hapticEnabled) {
             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+    }
+
+    fun handleHoneycombCandidateSelect(idx: Int) {
+        when (idx) {
+            HoneycombLayoutEngine.PAGE_NEXT_INDEX -> {
+                hoverTickHaptic()
+                callbacks.onPreviewCandidate(null)
+                honeycombPage += 1
+            }
+            HoneycombLayoutEngine.PAGE_PREV_INDEX -> {
+                hoverTickHaptic()
+                callbacks.onPreviewCandidate(null)
+                honeycombPage = (honeycombPage - 1).coerceAtLeast(0)
+            }
+            else -> {
+                if (hapticEnabled) {
+                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                }
+                callbacks.onSelectCandidate(idx)
+            }
+        }
+    }
+
+    fun handleHoneycombCandidateHover(idx: Int?) {
+        if (idx == HoneycombLayoutEngine.PAGE_NEXT_INDEX || idx == HoneycombLayoutEngine.PAGE_PREV_INDEX) {
+            // Do not send negative nav sentinels to engine previewCandidate
+            callbacks.onPreviewCandidate(null)
+        } else {
+            callbacks.onPreviewCandidate(idx)
+        }
+    }
+
+    val routedCallbacks = remember(callbacks) {
+        object : KeyboardCallbacks by callbacks {
+            override fun onSelectCandidate(index: Int) {
+                handleHoneycombCandidateSelect(index)
+            }
+
+            override fun onPreviewCandidate(index: Int?) {
+                handleHoneycombCandidateHover(index)
+            }
         }
     }
 
@@ -459,18 +513,15 @@ fun VoidInputImeRootView(
                 onHoverCandidate = { idx ->
                     if (idx != state.hoveredCandidateIndex) {
                         hoverTickHaptic()
-                        callbacks.onPreviewCandidate(idx)
+                        handleHoneycombCandidateHover(idx)
                     }
                 },
                 onTapCandidate = { idx ->
-                    if (hapticEnabled) {
-                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                    }
-                    callbacks.onSelectCandidate(idx)
+                    handleHoneycombCandidateSelect(idx)
                 },
                 onDragReleaseCandidate = { idx ->
                     if (idx != null) {
-                        callbacks.onSelectCandidate(idx)
+                        handleHoneycombCandidateSelect(idx)
                     } else {
                         callbacks.onCancelPreview()
                     }
@@ -510,7 +561,7 @@ fun VoidInputImeRootView(
                     trackpadActive = isTrackpadActive,
                     onTrackpadPointerChanged = onTrackpadPointerChanged,
                     onSteerPointerChanged = { steerPointerPos = it },
-                    callbacks = callbacks,
+                    callbacks = routedCallbacks,
                     onTopChanged = { topPx ->
                         if (topPx > 0f) floatingCardTopPx = topPx
                     },
@@ -573,7 +624,7 @@ fun VoidInputImeRootView(
                             state = state,
                             spatialModel = spatialModel,
                             hapticEnabled = hapticEnabled,
-                            callbacks = callbacks,
+                            callbacks = routedCallbacks,
                             isFloating = true,
                             floatingHeightScale = activeFloatingLayout.heightScale,
                             floatingWidthFraction = activeFloatingLayout.widthFraction,
@@ -852,7 +903,7 @@ fun VoidInputImeRootView(
                         state = state,
                         spatialModel = spatialModel,
                         hapticEnabled = hapticEnabled,
-                        callbacks = callbacks,
+                        callbacks = routedCallbacks,
                         isFloating = false,
                         floatingHeightScale = 1f,
                         floatingWidthFraction = 1f,
@@ -957,7 +1008,7 @@ fun VoidInputImeRootView(
                                             if (dragged || currentHover != null) {
                                                 val chosen = currentHover
                                                 if (chosen != null) {
-                                                    callbacks.onSelectCandidate(chosen)
+                                                    handleHoneycombCandidateSelect(chosen)
                                                 } else {
                                                     callbacks.onCancelPreview()
                                                 }
@@ -976,7 +1027,7 @@ fun VoidInputImeRootView(
                                             if (hit != currentHover) {
                                                 currentHover = hit
                                                 hoverTickHaptic()
-                                                callbacks.onPreviewCandidate(hit)
+                                                handleHoneycombCandidateHover(hit)
                                             }
                                         }
                                         change.consume()
@@ -999,13 +1050,15 @@ fun VoidInputImeRootView(
                     (state.trackpadCursorX ?: (rootWidthPx * 0.5f)).coerceIn(b.left, b.right),
                     (state.trackpadCursorY ?: (b.bottom - with(density) { 24.dp.toPx() })).coerceIn(b.top, b.bottom),
                 )
-                val edgeZonePx = with(density) { 22.dp.toPx() }
+                val horizEdgePx = with(density) { 44.dp.toPx() }
+                val topEdgePx = with(density) { 48.dp.toPx() }
+                val bottomEdgePx = with(density) { 56.dp.toPx() }
                 val thumbPos = trackpadThumbPos
                 val thumbNearEdge = thumbPos != null && (
-                    thumbPos.x < edgeZonePx ||
-                        thumbPos.x > rootWidthPx - edgeZonePx ||
-                        thumbPos.y < edgeZonePx ||
-                        thumbPos.y > rootHeightPx - edgeZonePx
+                    thumbPos.x < horizEdgePx ||
+                        thumbPos.x > rootWidthPx - horizEdgePx ||
+                        thumbPos.y < topEdgePx ||
+                        thumbPos.y > rootHeightPx - bottomEdgePx
                     )
                 TrackpadPointerOverlay(
                     caretPos = ptr,
@@ -2036,9 +2089,13 @@ private fun SpaceCursorSliderKey(
     val density = LocalDensity.current
     val accelRefPx = with(density) { 14.dp.toPx() }
     val dragActivatePx = with(density) { 10.dp.toPx() }
-    val edgeZonePx = with(density) { 22.dp.toPx() }
-    val edgeGlidePxPerTick = with(density) { 5.2.dp.toPx() }
-    val honeycombEdgeGlidePxPerTick = with(density) { 6.5.dp.toPx() }
+    val horizEdgeZonePx = with(density) { 44.dp.toPx() }
+    val topEdgeMinPx = with(density) { 48.dp.toPx() }
+    val bottomEdgeMinPx = with(density) { 56.dp.toPx() }
+    val upReachAboveSpacePx = with(density) { 210.dp.toPx() }
+    val belowSpaceTriggerPx = with(density) { 8.dp.toPx() }
+    val edgeGlidePxPerTick = with(density) { 7.5.dp.toPx() }
+    val honeycombEdgeGlidePxPerTick = with(density) { 8.2.dp.toPx() }
 
     val latestOnTap by rememberUpdatedState(onTap)
     val latestOnActivateHaptic by rememberUpdatedState(onTrackpadActivateHaptic)
@@ -2125,13 +2182,28 @@ private fun SpaceCursorSliderKey(
                         val honeycombEdgeJob = scope.launch {
                             while (true) {
                                 delay(16)
+                                val rw = latestRootW
+                                val rh = latestRootH
+                                val sb = spaceBoundsRoot
+                                val topEdgeY = if (sb.top > 0f) {
+                                    maxOf(topEdgeMinPx, sb.top - upReachAboveSpacePx)
+                                } else {
+                                    topEdgeMinPx
+                                }
+                                val bottomEdgeY = if (sb.bottom > 0f) {
+                                    minOf(rh - bottomEdgeMinPx, sb.bottom + belowSpaceTriggerPx)
+                                } else {
+                                    rh - bottomEdgeMinPx
+                                }
                                 val (vx, vy) = HoneycombJoystickMapper.computeEdgeGlideDelta(
                                     fingerRootX = curFingerRoot.x,
                                     fingerRootY = curFingerRoot.y,
-                                    screenWidthPx = latestRootW,
-                                    screenHeightPx = latestRootH,
-                                    edgeZonePx = edgeZonePx,
+                                    screenWidthPx = rw,
+                                    screenHeightPx = rh,
+                                    edgeZonePx = horizEdgeZonePx,
                                     maxStepPerTickPx = honeycombEdgeGlidePxPerTick,
+                                    topEdgeY = topEdgeY,
+                                    bottomEdgeY = bottomEdgeY,
                                 )
                                 if (vx != 0f || vy != 0f) {
                                     steerMoved = true
@@ -2225,8 +2297,9 @@ private fun SpaceCursorSliderKey(
                         }
                     }
 
-                    // Smooth 60fps screen-edge auto-glide so sliding against the screen bezel
-                    // keeps gliding the free-moving mouse cursor seamlessly across the whole editor!
+                    // Smooth 60fps 4-way screen & keyboard bezel auto-glide: sliding near left/right
+                    // screen edges (44dp), below the Spacebar, or above the keyboard smoothly glides
+                    // the free-moving mouse cursor across the entire editor!
                     val trackpadEdgeGlideJob = scope.launch {
                         while (true) {
                             delay(16)
@@ -2234,12 +2307,27 @@ private fun SpaceCursorSliderKey(
                             val rw = latestRootW
                             val rh = latestRootH
                             if (rw <= 0f || rh <= 0f) continue
-                            var edgeDx = 0f
-                            var edgeDy = 0f
-                            if (curFingerRoot.x < edgeZonePx) edgeDx = -edgeGlidePxPerTick
-                            else if (curFingerRoot.x > rw - edgeZonePx) edgeDx = edgeGlidePxPerTick
-                            if (curFingerRoot.y < edgeZonePx) edgeDy = -edgeGlidePxPerTick
-                            else if (curFingerRoot.y > rh - edgeZonePx) edgeDy = edgeGlidePxPerTick
+                            val sb = spaceBoundsRoot
+                            val topEdgeY = if (sb.top > 0f) {
+                                maxOf(topEdgeMinPx, sb.top - upReachAboveSpacePx)
+                            } else {
+                                topEdgeMinPx
+                            }
+                            val bottomEdgeY = if (sb.bottom > 0f) {
+                                minOf(rh - bottomEdgeMinPx, sb.bottom + belowSpaceTriggerPx)
+                            } else {
+                                rh - bottomEdgeMinPx
+                            }
+                            val (edgeDx, edgeDy) = HoneycombJoystickMapper.computeEdgeGlideDelta(
+                                fingerRootX = curFingerRoot.x,
+                                fingerRootY = curFingerRoot.y,
+                                screenWidthPx = rw,
+                                screenHeightPx = rh,
+                                edgeZonePx = horizEdgeZonePx,
+                                maxStepPerTickPx = edgeGlidePxPerTick,
+                                topEdgeY = topEdgeY,
+                                bottomEdgeY = bottomEdgeY,
+                            )
                             if (edgeDx != 0f || edgeDy != 0f) {
                                 latestOnTrackpadPointer(true, curFingerRoot, Offset(edgeDx, edgeDy))
                             }

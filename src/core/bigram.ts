@@ -262,21 +262,58 @@ for (const [key, val] of Object.entries(EXACT_BIGRAM_BONUS)) {
   inner.set(next, val);
 }
 
+export const LM_TABLE_WORD_BIGRAM = 0;
+export const LM_TABLE_CHAR_PMI = 1;
+export const LM_TABLE_BOS1 = 2;
+export const LM_TABLE_WORD_TRIGRAM = 3;
+export const LM_TABLE_CHAR_TRIGRAM = 4;
+export const LM_TABLE_BOS2 = 5;
+
 /**
- * Statistical Simplified Chinese Word-Pair, Char-PMI, and Sentence-Start (BOS) LM
- * distilled from 120M+ chars of modern Chinese corpora (see `src/data/ATTRIBUTION.md`).
+ * Optional zero-copy native LM backend (e.g. Android C++17 `mmap` binary reader via QuickJS binding).
+ * Returns exact natural-log tenths-scaled float matching the JS lazy tables, or `undefined` on miss.
+ */
+export interface NativeLmBackend {
+  lookup(tableId: number, left: string, right: string): number | undefined;
+  getTableSizes?: () => number[];
+}
+
+/**
+ * Statistical Simplified Chinese Word-Bigram, Char-PMI, BOS-1, Word-Trigram, Char-Trigram,
+ * and BOS-2 LM distilled from 120M+ chars of modern Chinese corpora (see `src/data/ATTRIBUTION.md`).
  *
- * Performance optimization: stores each `prev` group as a raw unparsed string at init
- * (`< 12ms` startup on Chrome V8 and `< 30ms` on Android QuickJS) and lazily parses each
- * queried row into a cached inner `Map<string, number>` on first lookup for O(1),
- * zero-allocation Viterbi DP scoring.
+ * Performance optimization:
+ * - On Chrome V8 / Web / Node: stores each `left` group as a raw unparsed string at init
+ *   (`< 14ms` startup) and lazily parses queried rows into cached inner `Map<string, number>`.
+ * - On Android QuickJS: attaches a C++17 `mmap` `NativeLmBackend` (`0 MB` JS heap, `< 0.5ms`
+ *   startup) fronted by a bounded L1 JS memo cache so repeated Viterbi lookups avoid JNI overhead.
  */
 const STAT_WORD_RAW = new Map<string, string>();
 const STAT_WORD_CACHE = new Map<string, Map<string, number>>();
 const STAT_CHAR_RAW = new Map<string, string>();
 const STAT_CHAR_CACHE = new Map<string, Map<string, number>>();
 const STAT_BOS_MAP = new Map<string, number>();
+const STAT_WORD_TRI_RAW = new Map<string, string>();
+const STAT_WORD_TRI_CACHE = new Map<string, Map<string, number>>();
+const STAT_CHAR_TRI_RAW = new Map<string, string>();
+const STAT_CHAR_TRI_CACHE = new Map<string, Map<string, number>>();
+const STAT_BOS2_RAW = new Map<string, string>();
+const STAT_BOS2_CACHE = new Map<string, Map<string, number>>();
+
 let loadedBigramPackRef: string | null = null;
+let nativeLmBackend: NativeLmBackend | null = null;
+const MAX_NATIVE_L1_CACHE = 16384;
+// Sentinel `NaN` caches negative lookups so repeated misses never re-cross JNI.
+const nativeL1Cache = new Map<string, number>();
+
+export function setNativeLmBackend(backend: NativeLmBackend | null): void {
+  nativeLmBackend = backend;
+  nativeL1Cache.clear();
+}
+
+export function hasNativeLmBackend(): boolean {
+  return nativeLmBackend !== null;
+}
 
 // Calibrated natural-log transition weights (shared by Chrome, Web Demo, and Android)
 let WORD_EXACT_SCALE = 0.65;
@@ -286,6 +323,9 @@ let CHAR_PMI_1X1_SCALE = 0.32;
 let CHAR_PMI_BOUNDARY_SCALE = 0.2;
 let CHAR_NEG_PMI_1X1_SCALE = 0.35;
 let BOS_SCALE = 0.45;
+let WORD_TRIGRAM_SCALE = 0.38;
+let CHAR_TRIGRAM_SCALE = 0.28;
+let BOS2_SCALE = 0.25;
 
 /** Optional runtime tuning hook for offline evaluation sweeps (default values are pre-calibrated). */
 export function setStatisticalBigramScales(opts: {
@@ -296,14 +336,35 @@ export function setStatisticalBigramScales(opts: {
   charPmiBoundary?: number;
   charNegPmi?: number;
   bos?: number;
+  wordTrigram?: number;
+  charTrigram?: number;
+  bos2?: number;
 }): void {
-  if (opts.wordExact !== undefined) WORD_EXACT_SCALE = opts.wordExact;
+  if (opts.wordExact !== undefined) {
+    WORD_EXACT_SCALE = opts.wordExact;
+    if (opts.wordExact === 0 && opts.wordTrigram === undefined) {
+      WORD_TRIGRAM_SCALE = 0;
+    }
+  }
   if (opts.wordTail !== undefined) WORD_TAIL_SCALE = opts.wordTail;
   if (opts.wordHead !== undefined) WORD_HEAD_SCALE = opts.wordHead;
-  if (opts.charPmi1x1 !== undefined) CHAR_PMI_1X1_SCALE = opts.charPmi1x1;
+  if (opts.charPmi1x1 !== undefined) {
+    CHAR_PMI_1X1_SCALE = opts.charPmi1x1;
+    if (opts.charPmi1x1 === 0 && opts.charTrigram === undefined) {
+      CHAR_TRIGRAM_SCALE = 0;
+    }
+  }
   if (opts.charPmiBoundary !== undefined) CHAR_PMI_BOUNDARY_SCALE = opts.charPmiBoundary;
   if (opts.charNegPmi !== undefined) CHAR_NEG_PMI_1X1_SCALE = opts.charNegPmi;
-  if (opts.bos !== undefined) BOS_SCALE = opts.bos;
+  if (opts.bos !== undefined) {
+    BOS_SCALE = opts.bos;
+    if (opts.bos === 0 && opts.bos2 === undefined) {
+      BOS2_SCALE = 0;
+    }
+  }
+  if (opts.wordTrigram !== undefined) WORD_TRIGRAM_SCALE = opts.wordTrigram;
+  if (opts.charTrigram !== undefined) CHAR_TRIGRAM_SCALE = opts.charTrigram;
+  if (opts.bos2 !== undefined) BOS2_SCALE = opts.bos2;
 }
 
 export function resetStatisticalBigramScales(): void {
@@ -314,6 +375,9 @@ export function resetStatisticalBigramScales(): void {
   CHAR_PMI_BOUNDARY_SCALE = 0.2;
   CHAR_NEG_PMI_1X1_SCALE = 0.35;
   BOS_SCALE = 0.45;
+  WORD_TRIGRAM_SCALE = 0.38;
+  CHAR_TRIGRAM_SCALE = 0.28;
+  BOS2_SCALE = 0.25;
 }
 
 function parsePackedRow(raw: string): Map<string, number> {
@@ -352,14 +416,48 @@ function lookupLazyMap(
   return inner.get(right);
 }
 
+function lookupTable(tableId: number, left: string, right: string): number | undefined {
+  if (nativeLmBackend !== null) {
+    const cacheKey = `${tableId}\x00${left}\x00${right}`;
+    const cached = nativeL1Cache.get(cacheKey);
+    if (cached !== undefined) {
+      return Number.isNaN(cached) ? undefined : cached;
+    }
+    const val = nativeLmBackend.lookup(tableId, left, right);
+    if (nativeL1Cache.size >= MAX_NATIVE_L1_CACHE) {
+      nativeL1Cache.clear();
+    }
+    nativeL1Cache.set(cacheKey, val === undefined || Number.isNaN(val) ? Number.NaN : val);
+    return val === undefined || Number.isNaN(val) ? undefined : val;
+  }
+
+  switch (tableId) {
+    case LM_TABLE_WORD_BIGRAM:
+      return lookupLazyMap(STAT_WORD_RAW, STAT_WORD_CACHE, left, right);
+    case LM_TABLE_CHAR_PMI:
+      return lookupLazyMap(STAT_CHAR_RAW, STAT_CHAR_CACHE, left, right);
+    case LM_TABLE_BOS1:
+      return STAT_BOS_MAP.get(left);
+    case LM_TABLE_WORD_TRIGRAM:
+      return lookupLazyMap(STAT_WORD_TRI_RAW, STAT_WORD_TRI_CACHE, left, right);
+    case LM_TABLE_CHAR_TRIGRAM:
+      return lookupLazyMap(STAT_CHAR_TRI_RAW, STAT_CHAR_TRI_CACHE, left, right);
+    case LM_TABLE_BOS2:
+      return lookupLazyMap(STAT_BOS2_RAW, STAT_BOS2_CACHE, left, right);
+    default:
+      return undefined;
+  }
+}
+
 /**
- * Index grouped statistical bigram + BOS table from `LexiconData.bigramPack` once per process.
- * Format:
- *   Section 1 (word transitions): `<w1>\t<w2>:<tenths>,<w3>:<tenths>`
- *   Separator line:               `\x01`
- *   Section 2 (char PMI):         `<c1>\t<c2>:<tenths>,<c3>:<tenths>`
- *   Separator line:               `\x01`
- *   Section 3 (BOS priors):       `<ch>:<tenths>,<ch>:<tenths>`
+ * Index grouped statistical N-gram tables from `LexiconData.bigramPack` once per process.
+ * Format (6 sections separated by `\x01` lines):
+ *   Section 0 (word bigrams):      `<w1>\t<w2>:<tenths>,<w3>:<tenths>`
+ *   Section 1 (char PMI):          `<c1>\t<c2>:<tenths>,<c3>:<tenths>`
+ *   Section 2 (BOS-1 penalties):   `<ch>:<tenths>,<ch>:<tenths>`
+ *   Section 3 (word trigrams):     `<w1>|<w2>\t<w3>:<tenths>,...`
+ *   Section 4 (char trigrams):     `<c1><c2>\t<c3>:<tenths>,...`
+ *   Section 5 (BOS-2 starters):    `<c1>\t<c2>:<tenths>,...`
  */
 export function initStatisticalBigrams(pack?: string): void {
   if (!pack || pack === loadedBigramPackRef) return;
@@ -369,8 +467,14 @@ export function initStatisticalBigrams(pack?: string): void {
   STAT_CHAR_RAW.clear();
   STAT_CHAR_CACHE.clear();
   STAT_BOS_MAP.clear();
+  STAT_WORD_TRI_RAW.clear();
+  STAT_WORD_TRI_CACHE.clear();
+  STAT_CHAR_TRI_RAW.clear();
+  STAT_CHAR_TRI_CACHE.clear();
+  STAT_BOS2_RAW.clear();
+  STAT_BOS2_CACHE.clear();
 
-  let section = 0; // 0 = word transitions, 1 = char PMI, 2 = BOS priors
+  let section = 0;
   let pos = 0;
   const len = pack.length;
   while (pos < len) {
@@ -381,21 +485,29 @@ export function initStatisticalBigrams(pack?: string): void {
       pos = nl + 1;
       continue;
     }
-    if (section === 0 || section === 1) {
+    if (section === 2) {
+      if (nl > pos) {
+        const parsed = parsePackedRow(pack.slice(pos, nl));
+        for (const [ch, val] of parsed) {
+          STAT_BOS_MAP.set(ch, val);
+        }
+      }
+    } else if (section >= 0 && section <= 5) {
       const tab = pack.indexOf('\t', pos);
       if (tab > pos && tab < nl) {
         const left = pack.slice(pos, tab);
         const rightRaw = pack.slice(tab + 1, nl);
         if (section === 0) {
           STAT_WORD_RAW.set(left, rightRaw);
-        } else {
+        } else if (section === 1) {
           STAT_CHAR_RAW.set(left, rightRaw);
+        } else if (section === 3) {
+          STAT_WORD_TRI_RAW.set(left, rightRaw);
+        } else if (section === 4) {
+          STAT_CHAR_TRI_RAW.set(left, rightRaw);
+        } else if (section === 5) {
+          STAT_BOS2_RAW.set(left, rightRaw);
         }
-      }
-    } else if (section === 2 && nl > pos) {
-      const parsed = parsePackedRow(pack.slice(pos, nl));
-      for (const [ch, val] of parsed) {
-        STAT_BOS_MAP.set(ch, val);
       }
     }
     pos = nl + 1;
@@ -406,27 +518,122 @@ export function getStatisticalBigramStats(): {
   wordGroups: number;
   charGroups: number;
   bosCount: number;
+  wordTrigramGroups: number;
+  charTrigramGroups: number;
+  bos2Groups: number;
+  nativeBacked: boolean;
 } {
+  if (nativeLmBackend?.getTableSizes) {
+    const sizes = nativeLmBackend.getTableSizes();
+    return {
+      wordGroups: sizes[LM_TABLE_WORD_BIGRAM] ?? 0,
+      charGroups: sizes[LM_TABLE_CHAR_PMI] ?? 0,
+      bosCount: sizes[LM_TABLE_BOS1] ?? 0,
+      wordTrigramGroups: sizes[LM_TABLE_WORD_TRIGRAM] ?? 0,
+      charTrigramGroups: sizes[LM_TABLE_CHAR_TRIGRAM] ?? 0,
+      bos2Groups: sizes[LM_TABLE_BOS2] ?? 0,
+      nativeBacked: true,
+    };
+  }
   return {
     wordGroups: STAT_WORD_RAW.size,
     charGroups: STAT_CHAR_RAW.size,
     bosCount: STAT_BOS_MAP.size,
+    wordTrigramGroups: STAT_WORD_TRI_RAW.size,
+    charTrigramGroups: STAT_CHAR_TRI_RAW.size,
+    bos2Groups: STAT_BOS2_RAW.size,
+    nativeBacked: nativeLmBackend !== null,
   };
 }
 
 /**
- * Sentence-start (BOS) character prior: disambiguates sentence-initial homophones
+ * Sentence-start (BOS-1) character prior: disambiguates sentence-initial homophones
  * (e.g. 请 > 情, 写 > 些, 把 > 吧, 这 > 着, 高 > 告, 收 > 受) in O(1).
  */
 export function scoreChineseBos(text: string): number {
-  if (!text || STAT_BOS_MAP.size === 0 || text[0] === '的') return 0;
-  const val = STAT_BOS_MAP.get(text[0]);
-  return val !== undefined ? val * BOS_SCALE : 0;
+  if (!text || BOS_SCALE === 0 || text[0] === '的') return 0;
+  if (nativeLmBackend === null && STAT_BOS_MAP.size === 0) return 0;
+  const val = lookupTable(LM_TABLE_BOS1, text[0], '');
+  if (val === undefined) return 0;
+  // Negative BOS-1 penalties are calibrated for standalone single characters (e.g. 着/情/吧);
+  // never penalize valid multi-char phrases or constructions (e.g. 行不行/行业/时候) by their first char.
+  if (val < 0 && text.length > 1) return 0;
+  return val * BOS_SCALE;
+}
+
+/**
+ * Sentence-start 2-char (BOS-2) starter bonus: strengthens natural sentence-initial openings
+ * (e.g. 请先, 我想, 我们, 这边, 把这, 怎么) when transitioning from the 1st to 2nd segment at BOS.
+ */
+export function scoreChineseBos2(
+  firstText: string,
+  secondText: string,
+  curatedOnly = false
+): number {
+  if (curatedOnly || BOS2_SCALE === 0 || !firstText || !secondText) return 0;
+  if (firstText.length !== 1) return 0;
+  if (nativeLmBackend === null && STAT_BOS2_RAW.size === 0) return 0;
+  const val = lookupTable(LM_TABLE_BOS2, firstText, secondText[0]);
+  if (val === undefined || val <= 0) return 0;
+  return val * (secondText.length === 1 ? BOS2_SCALE : BOS2_SCALE * 0.65);
+}
+
+/**
+ * Statistical 3-gram transition score combining:
+ *  1) Exact 3-word trigrams `(prev2, prev1 -> cur)` (12k+ high-signal phrases), and
+ *  2) Character-boundary trigram residual gain `log P(c3 | c1, c2) - log P(c3 | c2)` (43k+ triples).
+ *
+ * Orthogonal to `scoreChineseBigram(prev1, cur)` because char trigrams store ONLY residual gain
+ * above the 2-gram conditional probability.
+ */
+export function scoreChineseTrigram(
+  prev2Text: string,
+  prev1Text: string,
+  curText: string,
+  curatedOnly = false
+): number {
+  if (curatedOnly || !prev1Text || !curText) return 0;
+  let bonus = 0;
+
+  // 1. Exact 3-word trigram `(prev2|prev1 -> cur)`
+  let wordTri: number | undefined;
+  if (
+    prev2Text &&
+    WORD_TRIGRAM_SCALE !== 0 &&
+    (nativeLmBackend !== null || STAT_WORD_TRI_RAW.size > 0)
+  ) {
+    wordTri = lookupTable(LM_TABLE_WORD_TRIGRAM, `${prev2Text}|${prev1Text}`, curText);
+    if (wordTri !== undefined && wordTri > 0) {
+      bonus += wordTri * WORD_TRIGRAM_SCALE;
+    }
+  }
+
+  // 2. Character-boundary trigram residual gain `(c1c2 -> cur[0])`
+  if (
+    CHAR_TRIGRAM_SCALE !== 0 &&
+    (nativeLmBackend !== null || STAT_CHAR_TRI_RAW.size > 0)
+  ) {
+    const p1Len = prev1Text.length;
+    const c1 = p1Len >= 2 ? prev1Text[p1Len - 2] : prev2Text ? prev2Text[prev2Text.length - 1] : '';
+    if (c1) {
+      const c2 = prev1Text[p1Len - 1];
+      const charTri = lookupTable(LM_TABLE_CHAR_TRIGRAM, c1 + c2, curText[0]);
+      if (charTri !== undefined && charTri > 0) {
+        if (wordTri !== undefined && wordTri > 0) {
+          bonus += Math.min(0.35, charTri * 0.1);
+        } else {
+          bonus += charTri * (curText.length === 1 ? CHAR_TRIGRAM_SCALE : CHAR_TRIGRAM_SCALE * 0.65);
+        }
+      }
+    }
+  }
+
+  return bonus;
 }
 
 /**
  * Compute an O(1), zero-allocation Chinese bigram transition score between adjacent segments.
- * Combines curated high-precision overrides, 445k+ statistical word-pair transitions,
+ * Combines curated high-precision overrides, 426k+ statistical word-pair transitions,
  * 79k+ character-level natural-log PMI transitions, and productive grammatical patterns.
  */
 export function scoreChineseBigram(
@@ -444,7 +651,7 @@ export function scoreChineseBigram(
   const curatedExact = CURATED_BIGRAM_MAP.get(prevText)?.get(nextText);
   const statWordExact = curatedOnly
     ? undefined
-    : lookupLazyMap(STAT_WORD_RAW, STAT_WORD_CACHE, prevText, nextText);
+    : lookupTable(LM_TABLE_WORD_BIGRAM, prevText, nextText);
   let hasExactWordMatch = false;
   if (curatedExact !== undefined || statWordExact !== undefined) {
     hasExactWordMatch = true;
@@ -459,7 +666,7 @@ export function scoreChineseBigram(
       const cTail = CURATED_BIGRAM_MAP.get(prevLast)?.get(nextText);
       const sTail = curatedOnly
         ? undefined
-        : lookupLazyMap(STAT_WORD_RAW, STAT_WORD_CACHE, prevLast, nextText);
+        : lookupTable(LM_TABLE_WORD_BIGRAM, prevLast, nextText);
       if (cTail !== undefined || sTail !== undefined) {
         const cVal = cTail !== undefined ? cTail * 0.75 : 0;
         const sVal = sTail !== undefined ? sTail * WORD_TAIL_SCALE : 0;
@@ -470,7 +677,7 @@ export function scoreChineseBigram(
       const cHead = CURATED_BIGRAM_MAP.get(prevText)?.get(nextFirst);
       const sHead = curatedOnly
         ? undefined
-        : lookupLazyMap(STAT_WORD_RAW, STAT_WORD_CACHE, prevText, nextFirst);
+        : lookupTable(LM_TABLE_WORD_BIGRAM, prevText, nextFirst);
       if (cHead !== undefined || sHead !== undefined) {
         const cVal = cHead !== undefined ? cHead * 0.55 : 0;
         const sVal = sHead !== undefined ? sHead * WORD_HEAD_SCALE : 0;
@@ -482,7 +689,7 @@ export function scoreChineseBigram(
   // 3. Statistical character-boundary PMI: log(P(nextFirst | prevLast) / P(nextFirst))
   const charPmi = curatedOnly
     ? undefined
-    : lookupLazyMap(STAT_CHAR_RAW, STAT_CHAR_CACHE, prevLast, nextFirst);
+    : lookupTable(LM_TABLE_CHAR_PMI, prevLast, nextFirst);
   if (charPmi !== undefined) {
     const is1x1 = prevText.length === 1 && nextText.length === 1;
     if (charPmi > 0) {
@@ -528,5 +735,6 @@ export function scoreChineseBigram(
 
   return bonus;
 }
+
 
 
