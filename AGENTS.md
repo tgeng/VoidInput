@@ -43,9 +43,9 @@
   - 拖动空格触控板悬停到字符时节流（55ms）发 `ic.setSelection(absOffset, absOffset)`，宿主通过 `onUpdateCursorAnchorInfo` 返回真实 `(windowX, windowY)`，原地重锚 `TrackpadTextLayout`（单点消整行漂移，两点及以上逐段线性锁定全行字宽）。
   - **关键保护**：进入触控板且已初始化后，**绝不能用探测回来的光标坐标覆写 `uiState.trackpadCursorX/Y`**（防止拉扯用户指针）；绝不重复探测已记录的偏移量（零振荡）；`onUpdateSelection` 在 `uiState.trackpadActive == true` 时直接早退（防止异步回调误弹蜂巢）。
   - `readLiveTextWindow(ic)` 优先顺序：`getExtractedText` → API 31+ `getSurroundingText(4000, 4000, 0)`（配合 `TrackpadTextLayout.baseOffset` 让 Chrome/WebView/Gemini/Compose 也拥有绝对偏移）→ `before + after`。
-- **句尾防焦点逃逸（`CursorMoveGuard`）**：
-  - 跳转句尾优先走 `ic.setSelection` 并在验证 `getTextAfterCursor` 前等待异步 IPC 生效（避免 0ms 竞态误落回 `DPAD_RIGHT`）；其次用不会触发焦点搜索的 `KEYCODE_MOVE_END`；最后仅在存在可见非零宽字符且剩余长度严格缩短时才 1 步 1 步发 `DPAD_RIGHT`。
-  - 严禁仅凭 `after.length` 在大屏/折叠屏最后一行发送 `KEYCODE_DPAD_DOWN`（必须通过 `canSafelyStepVerticalDpad` 校验存在 `'\n'` 或 `visibleLineBounds` 下行）。
+- **句尾防焦点逃逸（`CursorMoveGuard` + 零 KeyEvent 触控板）**：
+  - 空格触控板（`onTrackpadCommitPointer` / `tryLandAtSentenceEnd` / `tryLandViaVisualServoing`）**严禁发送任何 `KEYCODE_DPAD_*` 或 `KEYCODE_MOVE_END`**（`KEYCODE_MOVE_END` 在部分编辑器中会触发 `ViewRootImpl` 退出 touch mode 导致焦点切出输入框）；全部定位一律走 `ic.setSelection`，并通过 `CursorMoveGuard.resolveLiveWindowBaseOffset` 结合 `CursorAnchorInfo.selectionStart` 或 `< 500` 前缀证明补全 `baseOffset`。
+  - `CursorMoveGuard.canSafelyStepVerticalDpad` 校验 `'\n'` 前必须剥离末尾 `\n`/零宽字符，且当 `visibleLineBounds` 确认光标已在首行/末行时无条件拦截垂直 DPAD。
 - **蜂巢（Honeycomb）交互**：
   - 六边形贴合无间隙，按置信度与读音分区聚类（含相近偏旁/字形聚类、整段转英文 `wholeSpanEn` 胶囊、纯最近键 OOV 兜底与常用字保底）。
   - 蜂巢打开时，**整个键盘区域**（停靠、悬浮单卡、iPad 分体左右两半）均覆层 `HoneycombFullKeyboardTrackpadOverlay` 变身为 2D 触控板（按下任意位置滑动操控虚拟指针 + 边缘自动滑移 + 45ms 防松手漂移 + 松手确认 / 轻点取消）。

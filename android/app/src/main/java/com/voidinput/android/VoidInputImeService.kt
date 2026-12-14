@@ -138,6 +138,7 @@ class VoidInputImeService :
     private var cursorCharWidthScale: Float = 0f
     private var cursorEditorBoundsScreen: LineBoundsF? = null
     private var cursorVisibleLineBounds: List<LineBoundsF> = emptyList()
+    private var lastCursorAnchorSelStart: Int = -1
     private var cursorAnchorWaiter: CompletableDeferred<Unit>? = null
     private val trackpadMeasurePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     /** Plan A: real-time host text geometry recorder learned directly from CursorAnchorInfo */
@@ -535,6 +536,10 @@ class VoidInputImeService :
                 }
             }
         }
+        val anchorSelStart = cursorAnchorInfo.selectionStart
+        if (anchorSelStart >= 0 && anchorSelStart == cursorAnchorInfo.selectionEnd) {
+            lastCursorAnchorSelStart = anchorSelStart
+        }
         val x = cursorAnchorInfo.insertionMarkerHorizontal
         val top = cursorAnchorInfo.insertionMarkerTop
         val bottom = cursorAnchorInfo.insertionMarkerBottom
@@ -897,6 +902,7 @@ class VoidInputImeService :
         cursorScreenX = null
         cursorScreenY = null
         cursorLineHeightPx = 0f
+        lastCursorAnchorSelStart = -1
         trackpadLockedLineY = null
         lastTrackpadMoveWasHorizontal = false
         lastHorizontalDir = 0
@@ -1149,6 +1155,7 @@ class VoidInputImeService :
         cursorEditorTextSizePx = 0f
         cursorMeasuredLinePitchPx = 0f
         cursorCharWidthScale = 0f
+        lastCursorAnchorSelStart = -1
         hostTextMetrics.reset()
         kvPrefixTracker.reset()
         lastInputFieldKey = null
@@ -2435,7 +2442,8 @@ class VoidInputImeService :
             if (!uiState.trackpadActive || uiState.hasActiveClause || !hasAbsoluteOffsets) return
             val ic = currentInputConnection ?: return
             val layout = uiState.trackpadTextLayout ?: return
-            val clampedLocal = targetOffset.coerceIn(0, layout.totalTextLength)
+            if (layout.totalTextLength <= 0 || targetOffset >= layout.totalTextLength) return
+            val clampedLocal = targetOffset.coerceIn(0, layout.totalTextLength - 1)
             val now = SystemClock.uptimeMillis()
             if (!trackpadServo.shouldProbe(clampedLocal, now)) return
             trackpadServo.markProbeSent(clampedLocal, now)
@@ -2508,9 +2516,8 @@ class VoidInputImeService :
                 var landedOffset = -1
                 var landed = false
 
-                // Tier 0 (0ms Exact Direct Offset, 100% Focus-Safe): whenever ExtractedText OR
-                // API 31+ SurroundingText gave us absolute offsets, jump directly via ic.setSelection()
-                // (NEVER sends DPAD keys -> impossible to escape focus onto Send/Mic buttons!).
+                // Tier 0 (0ms Exact Direct Offset, 100% Focus-Safe): jump directly via ic.setSelection()
+                // (NEVER sends DPAD/MOVE_END keys -> mathematically impossible to escape focus & hide keyboard!).
                 if (hoverTarget != null &&
                     hoverTarget.mode != TrackpadHoverMode.FREE_RETICLE &&
                     snapshotLayout?.hasAbsoluteOffsets == true
@@ -2531,85 +2538,34 @@ class VoidInputImeService :
                     lastInternalEditAtMs = SystemClock.uptimeMillis()
                     try {
                         ic.setSelection(desiredOffset, desiredOffset)
+                    } catch (_: Throwable) {
+                        // Ignore transient host rejection
                     } finally {
                         lastInternalEditAtMs = SystemClock.uptimeMillis()
                         isApplyingEngineEdit = false
                     }
-                    if (liveWin != null && liveWin.hasAbsoluteOffsets) {
-                        landedOffset = desiredOffset
-                        lastTextTapSelStart = desiredOffset
-                        landed = true
-                    } else {
-                        val verifyExt = try {
-                            ic.getExtractedText(ExtractedTextRequest(), 0)
-                        } catch (_: Throwable) {
-                            null
-                        }
-                        if (verifyExt != null && verifyExt.selectionStart == desiredOffset) {
-                            landedOffset = desiredOffset
-                            lastTextTapSelStart = desiredOffset
-                            landed = true
-                        }
-                    }
+                    landedOffset = desiredOffset
+                    lastTextTapSelStart = desiredOffset
+                    landed = true
                 }
 
                 if (!landed) {
                     if (hoverTarget?.isAtSentenceEnd == true) {
                         landed = tryLandAtSentenceEnd(ic)
-                    } else if (openHoneycomb) {
-                        landed = tryLandViaVisualServoing(
-                            ic = ic,
-                            targetScreenX = targetScreenX,
-                            targetScreenY = targetScreenY,
-                            landOnCharLeft = true,
-                        )
-                        if (!landed) {
-                            landed = tryLandViaSelectGesture(ic, targetScreenX, targetScreenY)
-                        }
                     } else {
                         landed = tryLandViaVisualServoing(
                             ic = ic,
                             targetScreenX = targetScreenX,
                             targetScreenY = targetScreenY,
-                            landOnCharLeft = false,
+                            landOnCharLeft = openHoneycomb,
                         )
-                    }
-                    if (!landed) {
-                        // Focus-safe relative fallback when host app provides zero CursorAnchorInfo:
-                        // horizontal steps are strictly clamped; vertical steps ONLY fire when
-                        // an actual newline or visible line bound confirms another line exists!
-                        val density = resources.displayMetrics.density
-                        val dx = ((targetWindowX - startWindowX) / (14f * density)).toInt().coerceIn(-8, 8)
-                        val rawDy = ((targetWindowY - startWindowY) / (24f * density)).toInt().coerceIn(-6, 6)
-                        val safeDy = when {
-                            rawDy < 0 -> {
-                                val b = ic.getTextBeforeCursor(200, 0)?.toString().orEmpty()
-                                if (CursorMoveGuard.canSafelyStepVerticalDpad(
-                                        movingUp = true,
-                                        textBefore = b,
-                                        textAfter = "",
-                                        curY = cursorScreenY,
-                                        visibleLineBounds = cursorVisibleLineBounds,
-                                    )
-                                ) rawDy else 0
-                            }
-                            rawDy > 0 -> {
-                                val a = ic.getTextAfterCursor(200, 0)?.toString().orEmpty()
-                                if (CursorMoveGuard.canSafelyStepVerticalDpad(
-                                        movingUp = false,
-                                        textBefore = "",
-                                        textAfter = a,
-                                        curY = cursorScreenY,
-                                        visibleLineBounds = cursorVisibleLineBounds,
-                                    )
-                                ) rawDy else 0
-                            }
-                            else -> 0
-                        }
-                        if (dx != 0 || safeDy != 0) {
-                            onMoveCursor2D(dx, safeDy)
+                        if (!landed) {
+                            landed = tryLandViaSelectGesture(ic, targetScreenX, targetScreenY)
                         }
                     }
+                    // NEVER fall back to blind KEYCODE_DPAD_* / KEYCODE_MOVE_END from trackpad commit:
+                    // sending directional KeyEvents past the editor boundary triggers ViewRootImpl.focusSearch(),
+                    // steals focus onto buttons below/beside the input box, and hides the keyboard!
                     landedOffset = lastTextTapSelStart
                 }
 
@@ -2734,12 +2690,14 @@ class VoidInputImeService :
             return LiveTextWindow(
                 fullText = text,
                 caretOffset = extracted.selectionStart.coerceIn(0, text.length),
-                baseOffset = 0,
+                baseOffset = extracted.startOffset.coerceAtLeast(0),
                 hasAbsoluteOffsets = true,
             )
         }
         // Tier 0B (Android 12+ / API 31+): Chrome, WebView, Gemini, Gmail, and Compose BasicTextField
-        // often return null for getExtractedText() while returning exact absolute offsets via getSurroundingText()!
+        // often return null for getExtractedText() while providing surrounding text. Even when
+        // surrounding.offset == -1, recover exact baseOffset from CursorAnchorInfo.selectionStart
+        // or <500 prefix proof so Tier 0 direct ic.setSelection() works with ZERO DPAD keys!
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val surrounding = try {
                 ic.getSurroundingText(4000, 4000, 0)
@@ -2750,33 +2708,45 @@ class VoidInputImeService :
                 val text = surrounding.text.toString()
                 val sel = surrounding.selectionStart
                 if (sel >= 0) {
-                    val off = surrounding.offset
+                    val safeSel = sel.coerceIn(0, text.length)
+                    val resolvedBase = CursorMoveGuard.resolveLiveWindowBaseOffset(
+                        reportedOffset = surrounding.offset,
+                        caretInWindow = safeSel,
+                        lastAnchorSelStart = lastCursorAnchorSelStart,
+                        requestedBeforeLen = 4000,
+                    )
                     return LiveTextWindow(
                         fullText = text,
-                        caretOffset = sel.coerceIn(0, text.length),
-                        baseOffset = if (off >= 0) off else 0,
-                        hasAbsoluteOffsets = off >= 0,
+                        caretOffset = safeSel,
+                        baseOffset = resolvedBase ?: 0,
+                        hasAbsoluteOffsets = resolvedBase != null,
                     )
                 }
             }
         }
         val before = try {
-            ic.getTextBeforeCursor(400, 0)?.toString().orEmpty()
+            ic.getTextBeforeCursor(1000, 0)?.toString().orEmpty()
         } catch (_: Throwable) {
             ""
         }
         val after = try {
-            ic.getTextAfterCursor(400, 0)?.toString().orEmpty()
+            ic.getTextAfterCursor(1000, 0)?.toString().orEmpty()
         } catch (_: Throwable) {
             ""
         }
         val combined = before + after
         if (combined.isEmpty()) return null
+        val resolvedBase = CursorMoveGuard.resolveLiveWindowBaseOffset(
+            reportedOffset = -1,
+            caretInWindow = before.length,
+            lastAnchorSelStart = lastCursorAnchorSelStart,
+            requestedBeforeLen = 1000,
+        )
         return LiveTextWindow(
             fullText = combined,
             caretOffset = before.length,
-            baseOffset = 0,
-            hasAbsoluteOffsets = false,
+            baseOffset = resolvedBase ?: 0,
+            hasAbsoluteOffsets = resolvedBase != null,
         )
     }
 
@@ -2887,75 +2857,51 @@ class VoidInputImeService :
         return got
     }
 
-    private suspend fun tryLandAtSentenceEnd(ic: InputConnection): Boolean {
-        // Tier 0 (0ms Focus-Safe Direct Selection): ExtractedText or API 31+ SurroundingText
-        val win = readLiveTextWindow(ic)
-        if (win != null && win.hasAbsoluteOffsets) {
-            val endPos = win.baseOffset + win.fullText.length
-            isApplyingEngineEdit = true
-            lastInternalEditAtMs = SystemClock.uptimeMillis()
-            try {
-                ic.setSelection(endPos, endPos)
-            } finally {
-                lastInternalEditAtMs = SystemClock.uptimeMillis()
-                isApplyingEngineEdit = false
-            }
-            lastTextTapSelStart = endPos
-            return true
-        }
-        // Tier 1 (Focus-Safe Direct Selection): compute end from before+after and try ic.setSelection
-        // FIRST! Wait for async IPC (Chrome/WebView/Compose) to flush BEFORE verifying getTextAfterCursor
-        // so we NEVER fire KEYCODE_DPAD_RIGHT after setSelection has already reached the end!
-        val beforeAll = ic.getTextBeforeCursor(4000, 0)?.toString().orEmpty()
-        val afterAll = ic.getTextAfterCursor(4000, 0)?.toString().orEmpty()
-        if (!CursorMoveGuard.hasVisibleRemainingText(afterAll)) return true
-        val estEnd = beforeAll.length + afterAll.length
+    private fun applyFocusSafeSelection(ic: InputConnection, absPos: Int): Boolean {
+        val safePos = absPos.coerceAtLeast(0)
         isApplyingEngineEdit = true
         lastInternalEditAtMs = SystemClock.uptimeMillis()
-        try {
-            ic.setSelection(estEnd, estEnd)
+        return try {
+            ic.setSelection(safePos, safePos)
+        } catch (_: Throwable) {
+            false
         } finally {
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             isApplyingEngineEdit = false
         }
-        ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
-        if (!awaitNextCursorAnchor(55L)) {
-            delay(36L)
-        }
-        val remainingAfter = ic.getTextAfterCursor(200, 0)?.toString().orEmpty()
-        if (!CursorMoveGuard.hasVisibleRemainingText(remainingAfter) || remainingAfter.length < afterAll.length) {
-            lastTextTapSelStart = estEnd
+    }
+
+    private fun tryLandAtSentenceEnd(ic: InputConnection): Boolean {
+        // 100% Focus-Safe Direct Selection ONLY — NEVER sends KEYCODE_MOVE_END or KEYCODE_DPAD_RIGHT
+        // (both can leave touch mode / trigger ViewRootImpl.focusSearch and hide the keyboard!).
+        val win = readLiveTextWindow(ic)
+        if (win != null && win.hasAbsoluteOffsets) {
+            val endPos = win.baseOffset + win.fullText.length
+            applyFocusSafeSelection(ic, endPos)
+            lastTextTapSelStart = endPos
             return true
         }
-        // Tier 2 (Focus-Safe KeyEvent): KEYCODE_MOVE_END moves to line end inside EditText/WebView
-        // and NEVER triggers ViewRootImpl.focusSearch() (unlike DPAD_RIGHT / DPAD_DOWN)!
-        if ('\n' !in remainingAfter) {
-            lastInternalEditAtMs = SystemClock.uptimeMillis()
-            sendDownUpKeyEvents(KeyEvent.KEYCODE_MOVE_END)
-            ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
-            if (!awaitNextCursorAnchor(48L)) {
-                delay(32L)
-            }
-            val afterMoveEnd = ic.getTextAfterCursor(200, 0)?.toString().orEmpty()
-            if (!CursorMoveGuard.hasVisibleRemainingText(afterMoveEnd) || afterMoveEnd.length < remainingAfter.length) {
-                return true
-            }
+        val beforeAll = try {
+            ic.getTextBeforeCursor(4000, 0)?.toString().orEmpty()
+        } catch (_: Throwable) {
+            ""
         }
-        // Tier 3 (Ultra-guarded 1-by-1 fallback ONLY if both setSelection & MOVE_END had zero effect):
-        // Never burst; stop the instant remaining text stops shrinking so DPAD_RIGHT NEVER escapes focus!
-        var steps = 0
-        var prevAfterLen = Int.MAX_VALUE
-        while (steps < 40) {
-            val after = ic.getTextAfterCursor(200, 0)?.toString().orEmpty()
-            if (CursorMoveGuard.shouldAbortDpadEndAdvance(prevAfterLen, after)) break
-            prevAfterLen = after.length
-            lastInternalEditAtMs = SystemClock.uptimeMillis()
-            sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_RIGHT)
-            ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
-            if (!awaitNextCursorAnchor(48L)) {
-                delay(32L)
-            }
-            steps++
+        val afterAll = try {
+            ic.getTextAfterCursor(4000, 0)?.toString().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        if (!CursorMoveGuard.hasVisibleRemainingText(afterAll)) return true
+        val baseOffset = CursorMoveGuard.resolveLiveWindowBaseOffset(
+            reportedOffset = -1,
+            caretInWindow = beforeAll.length,
+            lastAnchorSelStart = lastCursorAnchorSelStart,
+            requestedBeforeLen = 4000,
+        )
+        if (baseOffset != null) {
+            val estEnd = baseOffset + beforeAll.length + afterAll.length
+            applyFocusSafeSelection(ic, estEnd)
+            lastTextTapSelStart = estEnd
         }
         return true
     }
@@ -2986,16 +2932,12 @@ class VoidInputImeService :
             val code = withTimeoutOrNull(140L) { resultDeferred.await() } ?: return false
             if (code != InputConnection.HANDWRITING_GESTURE_RESULT_SUCCESS) return false
 
-            val ext = ic.getExtractedText(ExtractedTextRequest(), 0) ?: return false
-            val selStart = ext.selectionStart
-            val selEnd = ext.selectionEnd
+            val win = readLiveTextWindow(ic) ?: return false
+            if (!win.hasAbsoluteOffsets) return false
+            val selStart = win.baseOffset + win.caretOffset
             if (selStart < 0) return false
-            val landAtEnd = selEnd > selStart &&
-                CursorMoveGuard.isPastLineRightEdge(targetScreenX, targetScreenY, cursorVisibleLineBounds)
-            val targetOffset = if (landAtEnd) selEnd else selStart
-            lastInternalEditAtMs = SystemClock.uptimeMillis()
-            ic.setSelection(targetOffset, targetOffset)
-            lastTextTapSelStart = targetOffset
+            applyFocusSafeSelection(ic, selStart)
+            lastTextTapSelStart = selStart
             true
         } catch (_: Throwable) {
             false
@@ -3010,85 +2952,59 @@ class VoidInputImeService :
     ): Boolean {
         var curX = cursorScreenX ?: return false
         var curY = cursorScreenY ?: return false
+        val initialWin = readLiveTextWindow(ic) ?: return false
+        if (!initialWin.hasAbsoluteOffsets) return false
+
+        val minAbs = initialWin.baseOffset
+        val maxAbs = initialWin.baseOffset + initialWin.fullText.length
+        var curAbs = (initialWin.baseOffset + initialWin.caretOffset).coerceIn(minAbs, maxAbs)
         val density = resources.displayMetrics.density
         val lineH = if (cursorLineHeightPx > 4f) cursorLineHeightPx else 22f * density
+        val avgCharW = (lineH * 0.78f).coerceIn(10f * density, 28f * density)
 
-        // Phase A: Vertical line alignment (multi-line editors only; strict boundary guards so
-        // DPAD_UP/DPAD_DOWN NEVER escape focus out of the EditText and hide the keyboard!)
-        val beforeAll = ic.getTextBeforeCursor(800, 0)?.toString().orEmpty()
-        val afterAll = ic.getTextAfterCursor(800, 0)?.toString().orEmpty()
-        val inputType = currentEditorInfo?.inputType ?: 0
-        val isMultiLine = (inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0 ||
-            (inputType and InputType.TYPE_TEXT_FLAG_IME_MULTI_LINE) != 0 ||
-            ('\n' in beforeAll) || ('\n' in afterAll)
+        // Phase A: 100% Focus-Safe Vertical Targeting via ic.setSelection() (ZERO DPAD_UP/DPAD_DOWN keys!)
+        val estLineWidthPx = cursorVisibleLineBounds.maxOfOrNull { it.width }
+            ?: cursorEditorBoundsScreen?.width
+            ?: (resources.displayMetrics.widthPixels * 0.8f)
+        val estLineChars = (estLineWidthPx / avgCharW).toInt().coerceIn(8, 36)
+        var vSteps = 0
+        while (kotlin.math.abs(targetScreenY - curY) > lineH * 0.45f && vSteps < 14) {
+            val dir = if (targetScreenY < curY) -1 else 1
+            val linesAway = (kotlin.math.abs(targetScreenY - curY) / lineH).toInt().coerceIn(1, 3)
+            val step = (estLineChars * linesAway).coerceAtLeast(4)
+            val nextAbs = (curAbs + dir * step).coerceIn(minAbs, maxAbs)
+            if (nextAbs == curAbs) break
 
-        if (isMultiLine) {
-            var vSteps = 0
-            while (kotlin.math.abs(targetScreenY - curY) > lineH * 0.45f && vSteps < 14) {
-                val movingUp = targetScreenY < curY
-                val prevY = curY
-                val curBefore = if (movingUp) ic.getTextBeforeCursor(800, 0)?.toString().orEmpty() else ""
-                val curAfter = if (!movingUp) ic.getTextAfterCursor(800, 0)?.toString().orEmpty() else ""
-                if (!CursorMoveGuard.canSafelyStepVerticalDpad(
-                        movingUp = movingUp,
-                        textBefore = curBefore,
-                        textAfter = curAfter,
-                        curY = curY,
-                        visibleLineBounds = cursorVisibleLineBounds,
-                    )
-                ) break
+            val prevY = curY
+            applyFocusSafeSelection(ic, nextAbs)
+            ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
+            awaitNextCursorAnchor(42L)
 
-                val extBefore = ic.getExtractedText(ExtractedTextRequest(), 0)
-                val prevSelStart = extBefore?.selectionStart ?: -1
-                val prevSelEnd = extBefore?.selectionEnd ?: -1
-                val totalLen = extBefore?.text?.length ?: -1
-
-                lastInternalEditAtMs = SystemClock.uptimeMillis()
-                sendDownUpKeyEvents(if (movingUp) KeyEvent.KEYCODE_DPAD_UP else KeyEvent.KEYCODE_DPAD_DOWN)
-                ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
-                awaitNextCursorAnchor(30L)
-
-                if (movingUp && prevSelStart > 0 && curBefore.lastOrNull() != '\n') {
-                    val afterSel = ic.getExtractedText(ExtractedTextRequest(), 0)?.selectionStart ?: -1
-                    if (afterSel == 0 && kotlin.math.abs((cursorScreenY ?: prevY) - prevY) < lineH * 0.25f) {
-                        lastInternalEditAtMs = SystemClock.uptimeMillis()
-                        ic.setSelection(prevSelStart, prevSelStart)
-                        ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
-                        awaitNextCursorAnchor(24L)
-                        break
-                    }
-                } else if (!movingUp && prevSelEnd in 0 until totalLen && curAfter.firstOrNull() != '\n') {
-                    val afterSel = ic.getExtractedText(ExtractedTextRequest(), 0)?.selectionEnd ?: -1
-                    if (afterSel == totalLen && kotlin.math.abs((cursorScreenY ?: prevY) - prevY) < lineH * 0.25f) {
-                        lastInternalEditAtMs = SystemClock.uptimeMillis()
-                        ic.setSelection(prevSelEnd, prevSelEnd)
-                        ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
-                        awaitNextCursorAnchor(24L)
-                        break
-                    }
-                }
-
-                curX = cursorScreenX ?: curX
-                curY = cursorScreenY ?: curY
-                if (kotlin.math.abs(curY - prevY) < lineH * 0.25f) break
-                vSteps++
+            val newX = cursorScreenX ?: curX
+            val newY = cursorScreenY ?: curY
+            curAbs = nextAbs
+            curX = newX
+            curY = newY
+            if ((dir > 0 && curY >= targetScreenY - lineH * 0.45f) ||
+                (dir < 0 && curY <= targetScreenY + lineH * 0.45f)
+            ) {
+                break
             }
+            if (kotlin.math.abs(curY - prevY) < lineH * 0.2f && (curAbs == minAbs || curAbs == maxAbs)) {
+                break
+            }
+            vSteps++
         }
 
-        // Phase B: Horizontal targeting on the locked visual line (prefers 100% focus-safe ic.setSelection!)
+        // Phase B: 100% Focus-Safe Horizontal Targeting via ic.setSelection() (ZERO DPAD_LEFT/DPAD_RIGHT keys!)
         val lockedLineY = curY
-        val avgCharW = (lineH * 0.78f).coerceIn(10f * density, 28f * density)
         val snapTolPx = 2.5f * density
         var hIters = 0
         while (hIters < 50) {
             val diffX = targetScreenX - curX
             if (kotlin.math.abs(diffX) <= snapTolPx) break
             val dir = if (diffX < 0f) -1 else 1
-            val availChars = if (dir < 0) {
-                CursorMoveGuard.charsBeforeOnCurrentLine(ic.getTextBeforeCursor(800, 0) ?: "")
-            } else {
-                CursorMoveGuard.charsAfterOnCurrentLine(ic.getTextAfterCursor(800, 0) ?: "")
-            }
+            val availChars = if (dir < 0) curAbs - minAbs else maxAbs - curAbs
             if (availChars <= 0) break
 
             val absDiff = kotlin.math.abs(diffX)
@@ -3100,25 +3016,11 @@ class VoidInputImeService :
             }
 
             val prevX = curX
-            val win = readLiveTextWindow(ic)
-            val prevAbs = if (win != null && win.hasAbsoluteOffsets) win.baseOffset + win.caretOffset else -1
-            if (win != null && win.hasAbsoluteOffsets) {
-                val targetAbs = (prevAbs + dir * burst)
-                    .coerceIn(win.baseOffset, win.baseOffset + win.fullText.length)
-                if (targetAbs == prevAbs) break
-                isApplyingEngineEdit = true
-                lastInternalEditAtMs = SystemClock.uptimeMillis()
-                try {
-                    ic.setSelection(targetAbs, targetAbs)
-                } finally {
-                    lastInternalEditAtMs = SystemClock.uptimeMillis()
-                    isApplyingEngineEdit = false
-                }
-            } else {
-                val keyCode = if (dir < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
-                lastInternalEditAtMs = SystemClock.uptimeMillis()
-                repeat(burst) { sendDownUpKeyEvents(keyCode) }
-            }
+            val prevAbs = curAbs
+            val targetAbs = (prevAbs + dir * burst).coerceIn(minAbs, maxAbs)
+            if (targetAbs == prevAbs) break
+
+            applyFocusSafeSelection(ic, targetAbs)
             ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
             awaitNextCursorAnchor(36L)
 
@@ -3127,32 +3029,20 @@ class VoidInputImeService :
 
             // Prevent soft-wrap spillover onto adjacent visual line
             if (CursorMoveGuard.isVisualLineWrap(lockedLineY, newY, lineH)) {
-                if (prevAbs >= 0) {
-                    isApplyingEngineEdit = true
-                    lastInternalEditAtMs = SystemClock.uptimeMillis()
-                    try {
-                        ic.setSelection(prevAbs, prevAbs)
-                    } finally {
-                        lastInternalEditAtMs = SystemClock.uptimeMillis()
-                        isApplyingEngineEdit = false
-                    }
-                } else {
-                    val undoKey = if (dir < 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
-                    lastInternalEditAtMs = SystemClock.uptimeMillis()
-                    repeat(burst) { sendDownUpKeyEvents(undoKey) }
-                }
+                applyFocusSafeSelection(ic, prevAbs)
                 ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
                 awaitNextCursorAnchor(24L)
+                curAbs = prevAbs
                 break
             }
 
+            curAbs = targetAbs
             if (kotlin.math.abs(newX - prevX) < 1f) break
 
             if (burst == 1 && ((dir > 0 && newX >= targetScreenX) || (dir < 0 && newX <= targetScreenX))) {
                 val undoDelta = if (landOnCharLeft) {
                     CursorMoveGuard.resolveCharLandingUndo(prevX, newX, targetScreenX, dir)
                 } else {
-                    // BETWEEN_CHARS mode: snap to whichever boundary (prevX or newX) is closer!
                     if (kotlin.math.abs(prevX - targetScreenX) < kotlin.math.abs(newX - targetScreenX)) {
                         if (dir > 0) -1 else 1
                     } else {
@@ -3160,22 +3050,10 @@ class VoidInputImeService :
                     }
                 }
                 if (undoDelta != 0) {
-                    if (prevAbs >= 0) {
-                        isApplyingEngineEdit = true
-                        lastInternalEditAtMs = SystemClock.uptimeMillis()
-                        try {
-                            ic.setSelection(prevAbs, prevAbs)
-                        } finally {
-                            lastInternalEditAtMs = SystemClock.uptimeMillis()
-                            isApplyingEngineEdit = false
-                        }
-                    } else {
-                        val fixKey = if (undoDelta < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
-                        lastInternalEditAtMs = SystemClock.uptimeMillis()
-                        sendDownUpKeyEvents(fixKey)
-                    }
+                    applyFocusSafeSelection(ic, prevAbs)
                     ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
                     awaitNextCursorAnchor(24L)
+                    curAbs = prevAbs
                 }
                 break
             }
@@ -3184,10 +3062,7 @@ class VoidInputImeService :
             hIters++
         }
 
-        val finalExt = ic.getExtractedText(ExtractedTextRequest(), 0)
-        if (finalExt != null && finalExt.selectionStart >= 0) {
-            lastTextTapSelStart = finalExt.selectionStart
-        }
+        lastTextTapSelStart = curAbs
         return true
     }
 }
@@ -3509,12 +3384,57 @@ internal object CursorMoveGuard {
     }
 
     /**
+     * Resolve exact document-start `baseOffset` for a `getSurroundingText` / `getTextBeforeCursor`
+     * text window so `ic.setSelection(baseOffset + localOffset, ...)` works 100% focus-safely
+     * even when host editors return `null` for `getExtractedText()` and `-1` for `SurroundingText.offset`:
+     * 1. Trust explicit `reportedOffset >= 0`.
+     * 2. Recover `lastAnchorSelStart - caretInWindow` when `CursorAnchorInfo.selectionStart` is known.
+     * 3. When we requested `requestedBeforeLen` (>= 1000) chars and got `< 500` chars before the caret,
+     *    the window starts at document offset `0`.
+     */
+    fun resolveLiveWindowBaseOffset(
+        reportedOffset: Int,
+        caretInWindow: Int,
+        lastAnchorSelStart: Int,
+        requestedBeforeLen: Int,
+    ): Int? {
+        if (reportedOffset >= 0) return reportedOffset
+        if (caretInWindow < 0) return null
+        if (lastAnchorSelStart >= caretInWindow) {
+            return lastAnchorSelStart - caretInWindow
+        }
+        val safePrefixCutoff = kotlin.math.min(500, requestedBeforeLen / 2)
+        if (requestedBeforeLen >= 800 && caretInWindow < safePrefixCutoff) {
+            return 0
+        }
+        return null
+    }
+
+    private fun hasInteriorNewlineBeforeVisibleText(after: CharSequence): Boolean {
+        // Trim trailing '\n' / '\r' / zero-width chars: WebView/contenteditable editors often keep
+        // a trailing '\n' or <br> on the final line which does NOT represent a focus-safe line below!
+        var end = after.length
+        while (end > 0) {
+            val ch = after[end - 1]
+            if (ch == '\n' || ch == '\r' || ch == '\u200B' || ch == '\uFEFF' ||
+                ch == '\u200C' || ch == '\u200D' || ch == '\u2060'
+            ) {
+                end--
+            } else {
+                break
+            }
+        }
+        for (i in 0 until end) {
+            if (after[i] == '\n') return true
+        }
+        return false
+    }
+
+    /**
      * Strict guard before sending `KEYCODE_DPAD_UP` / `KEYCODE_DPAD_DOWN`:
-     * Only permits a vertical DPAD key when an actual hard newline (`'\n'`) OR host-verified
-     * `visibleLineBounds` proves another line exists in that direction.
-     * Never guesses based on raw character length (on wide screens like Pixel Fold, 15-30 chars
-     * still sit on the very last line — sending `DPAD_DOWN` there escapes focus out of the
-     * EditText onto the Send/Mic button and hides the keyboard!).
+     * Only permits a vertical DPAD key when an interior hard newline (`'\n'` followed by visible text)
+     * OR host-verified `visibleLineBounds` proves another line exists in that direction.
+     * Never permits `DPAD_DOWN` when `visibleLineBounds` confirms the caret is already on the bottom line!
      */
     fun canSafelyStepVerticalDpad(
         movingUp: Boolean,
@@ -3525,18 +3445,16 @@ internal object CursorMoveGuard {
     ): Boolean {
         if (movingUp) {
             if (!hasVisibleRemainingText(textBefore)) return false
-            if ('\n' in textBefore) return true
-            if (visibleLineBounds.size >= 2 && curY != null) {
+            if (visibleLineBounds.isNotEmpty() && curY != null) {
                 return curY > visibleLineBounds.first().bottom + 2f
             }
-            return false
+            return '\n' in textBefore
         } else {
             if (!hasVisibleRemainingText(textAfter)) return false
-            if ('\n' in textAfter) return true
-            if (visibleLineBounds.size >= 2 && curY != null) {
+            if (visibleLineBounds.isNotEmpty() && curY != null) {
                 return curY < visibleLineBounds.last().top - 2f
             }
-            return false
+            return hasInteriorNewlineBeforeVisibleText(textAfter)
         }
     }
 

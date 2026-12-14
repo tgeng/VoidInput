@@ -1021,8 +1021,10 @@ internal object TrackpadTextLayoutBuilder {
             }
             val visPrefixSum = prefixTargets.sum()
             val rawPrefixSum = sumWidths(fullText, 0, safeCaret, ::charWidth)
-            val nlCountBefore = fullText.substring(0, safeCaret).count { it == '\n' }
-            val minRatio = if (verifiedWrapBreaks.isNotEmpty()) 0.58f else 0.78f
+            val prefixText = fullText.substring(0, safeCaret)
+            val nlCountBefore = prefixText.count { it == '\n' }
+            val hasAsciiWord = prefixText.any { isAsciiWordCh(it) }
+            val minRatio = if (verifiedWrapBreaks.isNotEmpty() || hasAsciiWord) 0.58f else 0.78f
             val topLooksVisible = nlCountBefore <= caretLineIdx &&
                 visPrefixSum > 4f &&
                 rawPrefixSum > 0f &&
@@ -1488,6 +1490,29 @@ internal object TrackpadTextLayoutBuilder {
             acc += w
             idx -= 1
         }
+        // Respect whole-word English wrapping: if the soft-wrap break landed mid-ASCII-word,
+        // snap to the word boundary (prefer including the whole word if it fits within ~18% slack,
+        // otherwise push the whole word onto the previous line so this line starts cleanly at a word).
+        if (idx > minIdx && idx < fromExclusive &&
+            text[idx - 1] != '\n' &&
+            isAsciiWordCh(text[idx - 1]) &&
+            isAsciiWordCh(text[idx])
+        ) {
+            var wordStart = idx
+            while (wordStart > minIdx && text[wordStart - 1] != '\n' && isAsciiWordCh(text[wordStart - 1])) {
+                wordStart--
+            }
+            var wordEnd = idx
+            while (wordEnd < fromExclusive && text[wordEnd] != '\n' && isAsciiWordCh(text[wordEnd])) {
+                wordEnd++
+            }
+            val withWholeWordW = sumWidths(text, wordStart, fromExclusive, charWidth)
+            idx = when {
+                withWholeWordW <= targetWidth * 1.18f -> wordStart
+                wordEnd < fromExclusive -> wordEnd
+                else -> wordStart
+            }
+        }
         return idx
     }
 
@@ -1513,6 +1538,21 @@ internal object TrackpadTextLayoutBuilder {
             }
             acc += w
             idx += 1
+        }
+        // Respect whole-word English wrapping (matching Android StaticLayout & Blink):
+        // if a soft-wrap break splits an ASCII word, wrap the whole word onto the start of the next line!
+        if (idx > fromInclusive && idx < maxIdx &&
+            text[idx] != '\n' &&
+            isAsciiWordCh(text[idx - 1]) &&
+            isAsciiWordCh(text[idx])
+        ) {
+            var wordStart = idx
+            while (wordStart > fromInclusive && isAsciiWordCh(text[wordStart - 1])) {
+                wordStart--
+            }
+            if (wordStart > fromInclusive) {
+                idx = wordStart
+            }
         }
         return idx
     }

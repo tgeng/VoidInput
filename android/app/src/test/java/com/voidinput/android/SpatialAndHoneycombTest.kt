@@ -1893,11 +1893,116 @@ class SpatialAndHoneycombTest {
             ),
         )
 
-        // 3. End-of-sentence DPAD_RIGHT fallback must abort immediately on empty, invisible, or non-shrinking after
+        // 3. Trailing '\n' (common in contenteditable/WebView) or bottom visible line must NEVER allow DPAD_DOWN!
+        assertFalse(
+            "Trailing newline alone must NOT authorize DPAD_DOWN",
+            CursorMoveGuard.canSafelyStepVerticalDpad(
+                movingUp = false,
+                textBefore = "",
+                textAfter = "。\n",
+                curY = 258f,
+                visibleLineBounds = emptyList(),
+            ),
+        )
+        assertFalse(
+            "Already on last visible line must block DPAD_DOWN even if textAfter contains newline",
+            CursorMoveGuard.canSafelyStepVerticalDpad(
+                movingUp = false,
+                textBefore = "",
+                textAfter = "第二行\n",
+                curY = 258f,
+                visibleLineBounds = twoLines,
+            ),
+        )
+
+        // 4. resolveLiveWindowBaseOffset recovers exact absolute offset even when SurroundingText.offset == -1
+        assertEquals(
+            120,
+            CursorMoveGuard.resolveLiveWindowBaseOffset(
+                reportedOffset = 120,
+                caretInWindow = 40,
+                lastAnchorSelStart = -1,
+                requestedBeforeLen = 4000,
+            ),
+        )
+        assertEquals(
+            100,
+            CursorMoveGuard.resolveLiveWindowBaseOffset(
+                reportedOffset = -1,
+                caretInWindow = 40,
+                lastAnchorSelStart = 140,
+                requestedBeforeLen = 4000,
+            ),
+        )
+        assertEquals(
+            0,
+            CursorMoveGuard.resolveLiveWindowBaseOffset(
+                reportedOffset = -1,
+                caretInWindow = 85,
+                lastAnchorSelStart = -1,
+                requestedBeforeLen = 4000,
+            ),
+        )
+        assertNull(
+            CursorMoveGuard.resolveLiveWindowBaseOffset(
+                reportedOffset = -1,
+                caretInWindow = 900,
+                lastAnchorSelStart = -1,
+                requestedBeforeLen = 1000,
+            ),
+        )
+
+        // 5. End-of-sentence DPAD_RIGHT fallback must abort immediately on empty, invisible, or non-shrinking after
         assertTrue(CursorMoveGuard.shouldAbortDpadEndAdvance(prevAfterLen = 5, curAfter = ""))
         assertTrue(CursorMoveGuard.shouldAbortDpadEndAdvance(prevAfterLen = 5, curAfter = "\u200B"))
         assertTrue(CursorMoveGuard.shouldAbortDpadEndAdvance(prevAfterLen = 3, curAfter = "abc"))
         assertFalse(CursorMoveGuard.shouldAbortDpadEndAdvance(prevAfterLen = 4, curAfter = "abc"))
+    }
+
+    @Test
+    fun trackpadLayoutPreservesWholeEnglishWordsAtLineStartWithoutUnderCountingLines() {
+        // Repro: mixed CJK + "some English" where "English" wraps whole onto Line 1, creating 3 real lines
+        // instead of 2. Without whole-word wrapping in walkForwardToWidth, "English" was split mid-word
+        // ("Eng" / "lish"), collapsing the 3rd line so hovering the real last line prematurely triggered
+        // ptrY > lastLine.bottom + 0.45*lineH -> isAtSentenceEnd!
+        val text = "好的现在看起来好像没有问题了some English输出的结果好像也都没问题最后一行"
+        val cjkW = 20f
+        val asciiW = 10f
+        // Line width = 340f:
+        // Line 0: 14 CJK (280) + "some" (40) + ' ' (10) = 330f ("English" = 70f wraps WHOLE onto Line 1!)
+        // Line 1: "English" (70) + "输出的结果好像也都没问题" (12*20 = 240) = 310f (next char = 330 -> fits "最" = 330, wraps "后一行" onto Line 2!)
+        val layout = TrackpadTextLayoutBuilder.build(
+            fullText = text,
+            caretOffset = 0,
+            hasAbsoluteOffsets = true,
+            caretWindowX = 40f,
+            caretWindowY = 120f,
+            lineHeightPx = 44f,
+            visibleLineBoundsWindow = emptyList(),
+            viewportLeft = 40f,
+            viewportRight = 380f, // 340f line width
+            measureCharWidth = { s ->
+                val ch = s[0]
+                if (ch.code <= 0x7F) asciiW else cjkW
+            },
+        )!!
+
+        assertTrue("Mixed CJK + English paragraph must preserve >= 3 lines, got ${layout.lines.size}", layout.lines.size >= 3)
+        val line1Text = text.substring(layout.lines[1].startOffset, layout.lines[1].endOffset)
+        assertTrue(
+            "Whole word 'English' must start Line 1 cleanly without splitting mid-word, got '$line1Text'",
+            line1Text.startsWith("English"),
+        )
+        // Hovering on the last line must target characters ON that line (not treat it as below-last-line!)
+        val lastLine = layout.lines.last()
+        val hoverOnLastLine = TrackpadHoverResolver.resolve(
+            ptrX = lastLine.chars.first().centerX,
+            ptrY = lastLine.centerY,
+            layout = layout,
+            density = 1f,
+        )
+        assertEquals(TrackpadHoverMode.ON_CHAR, hoverOnLastLine.mode)
+        assertFalse(hoverOnLastLine.isAtSentenceEnd)
     }
 }
 

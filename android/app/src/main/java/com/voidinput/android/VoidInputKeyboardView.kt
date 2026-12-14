@@ -409,6 +409,7 @@ fun VoidInputImeRootView(
             layout != null &&
             layout.hasAbsoluteOffsets &&
             next.mode != TrackpadHoverMode.FREE_RETICLE &&
+            !next.isAtSentenceEnd &&
             (prev == null || prev.targetOffset != next.targetOffset || prev.mode != next.mode)
         ) {
             callbacks.onTrackpadHoverTargetChanged(next.targetOffset, true)
@@ -1998,10 +1999,12 @@ private fun TrackpadPointerOverlay(
                 // STATE A: Hovering ON TOP of a character -> crisp glowing highlight box framing it!
                 // Releasing immediately opens Honeycomb to modify this exact highlighted character!
                 val box = target.charBox
-                val left = (box.left - boxPadXPx).coerceIn(2f, (size.width - 6f).coerceAtLeast(2f))
-                val top = (box.top - boxPadYPx).coerceIn(2f, (size.height - 6f).coerceAtLeast(2f))
-                val right = (box.right + boxPadXPx).coerceIn(left + 4f, size.width - 2f)
-                val bottom = (box.bottom + boxPadYPx).coerceIn(top + 4f, size.height - 2f)
+                val maxLeft = (size.width - 6f).coerceAtLeast(2f)
+                val maxTop = (size.height - 6f).coerceAtLeast(2f)
+                val left = (box.left - boxPadXPx).coerceIn(2f, maxLeft)
+                val top = (box.top - boxPadYPx).coerceIn(2f, maxTop)
+                val right = (box.right + boxPadXPx).coerceIn(left + 4f, (size.width - 2f).coerceAtLeast(left + 4f))
+                val bottom = (box.bottom + boxPadYPx).coerceIn(top + 4f, (size.height - 2f).coerceAtLeast(top + 4f))
                 val rectW = (right - left).coerceAtLeast(4f)
                 val rectH = (bottom - top).coerceAtLeast(4f)
                 val corner = CornerRadius(boxCornerPx, boxCornerPx)
@@ -2038,8 +2041,12 @@ private fun TrackpadPointerOverlay(
                     beamCapRadiusPx + 2f,
                     (size.width - beamCapRadiusPx - 2f).coerceAtLeast(beamCapRadiusPx + 2f),
                 )
-                val topY = (target.beamTop - beamExtraYPx).coerceIn(beamCapRadiusPx + 1f, size.height - beamCapRadiusPx - 4f)
-                val botY = (target.beamBottom + beamExtraYPx).coerceIn(topY + 10f, size.height - beamCapRadiusPx - 1f)
+                val minTopY = beamCapRadiusPx + 1f
+                val maxTopY = (size.height - beamCapRadiusPx - 12f).coerceAtLeast(minTopY)
+                val topY = (target.beamTop - beamExtraYPx).coerceIn(minTopY, maxTopY)
+                val minBotY = topY + 6f
+                val maxBotY = (size.height - beamCapRadiusPx - 1f).coerceAtLeast(minBotY)
+                val botY = (target.beamBottom + beamExtraYPx).coerceIn(minBotY, maxBotY)
 
                 drawLine(
                     color = accentColor.copy(alpha = if (nearEdge) 0.30f else 0.22f),
