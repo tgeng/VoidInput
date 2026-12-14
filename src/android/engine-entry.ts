@@ -37,6 +37,7 @@ import {
   countRightNonPunctChars,
   isCasingOnlyEnSegment,
   isTrailingAsciiCodeClauseBoundary,
+  preserveUserCasing,
 } from '../shared/constants';
 import type {
   AiSpanOverride,
@@ -1032,6 +1033,7 @@ export class AndroidVoidInputEngine {
         lastTok.kind === 'space' ||
         lastTok.kind === 'punct' ||
         (lastTok.kind === 'word' &&
+          !/[A-Z]/.test(lastTok.raw) &&
           lastSeg?.lang === 'zh' &&
           adapter.isCompleteSequence(lastTok.raw)));
 
@@ -1120,6 +1122,7 @@ export class AndroidVoidInputEngine {
           lastTok.kind === 'space' ||
           lastTok.kind === 'punct' ||
           (lastTok.kind === 'word' &&
+            !/[A-Z]/.test(lastTok.raw) &&
             (!lastSeg || lastSeg.lang === 'zh') &&
             adapter.isCompleteSequence(lastTok.raw)));
 
@@ -1977,8 +1980,11 @@ export class AndroidVoidInputEngine {
     };
 
     // 2a. Nearby-key Chinese syllable expansion (e.g. tap between 'f' & 'd' + 'a' -> both 'fa' and 'da'!)
-    const sylDists =
-      segDists && isShuangpinZhSeg && targetCharIdx * 2 + 2 <= segDists.length
+    // Never inject Chinese syllable neighbors into an explicit-uppercase English segment.
+    const segHasUpper = /[A-Z]/.test(seg.raw);
+    const sylDists = segHasUpper
+      ? null
+      : segDists && isShuangpinZhSeg && targetCharIdx * 2 + 2 <= segDists.length
         ? [normalizeTap(segDists[targetCharIdx * 2]), normalizeTap(segDists[targetCharIdx * 2 + 1])]
         : segDists && segDists.length === 2
           ? [normalizeTap(segDists[0]), normalizeTap(segDists[1])]
@@ -2076,7 +2082,6 @@ export class AndroidVoidInputEngine {
       const nearestLower = normWordDists.map((d) => d[0]?.key ?? '').join('');
       const hasAmbig = normWordDists.some((d) => d.length > 1 && d[1].logProb >= -3.0);
       if (hasAmbig && /^[a-z]+$/.test(nearestLower)) {
-        const isInitCap = seg.text.length > 0 && seg.text[0] >= 'A' && seg.text[0] <= 'Z';
         const enNeighbors: Array<{ word: string; score: number }> = [];
         for (let pos = 0; pos < normWordDists.length; pos++) {
           for (const alt of normWordDists[pos].slice(1)) {
@@ -2085,9 +2090,7 @@ export class AndroidVoidInputEngine {
               nearestLower.slice(0, pos) + alt.key + nearestLower.slice(pos + 1);
             const entry = this.lexicon.english[probe];
             if (entry) {
-              const display = isInitCap
-                ? entry[0][0].toUpperCase() + entry[0].slice(1)
-                : entry[0];
+              const display = preserveUserCasing(seg.raw, entry[0]);
               enNeighbors.push({ word: display, score: alt.logProb * 2.0 + entry[1] });
             }
           }

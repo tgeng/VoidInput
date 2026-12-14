@@ -1418,6 +1418,79 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(req2).not.toBeNull();
     expect(JSON.stringify(req2!.body)).toContain('或者');
   });
+
+  it('forces English mode and preserves exact user capitalization across spatial taps, batches, Honeycomb, and OpenJev on Android (v0.10.9)', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, null, { openjevEnabled: true, openjevModel: 'qwen3-0.6b-q4' });
+
+    // 1. Uppercase 1st key NEVER enters ghostKey and "Wo" / "Go" NEVER decode to Chinese ("我" / "过") even with ambiguous touch probs!
+    const sW = engine.onLetter('W', '', [
+      { key: 'W', logProb: -0.25 },
+      { key: 'E', logProb: -1.4 },
+    ]);
+    expect(sW.ghostKey).toBe('');
+    expect(sW.composingText).toBe('W');
+    const sWo = engine.onLetter('o', '', [
+      { key: 'o', logProb: -0.2 },
+      { key: 'i', logProb: -1.6 },
+    ]);
+    expect(sWo.ghostKey).toBe('');
+    expect(sWo.composingText).toBe('Wo');
+    expect(sWo.needsRescore).toBe(false);
+
+    // Honeycomb on explicit uppercase "Wo" keeps "Wo" centered and MUST NOT inject nearby-key Chinese syllable groups!
+    const hcWo = engine.openReselect(0, true, false);
+    expect(hcWo.reselectCenterText).toBe('Wo');
+    expect(hcWo.reselectOptions.some((o) => o.groupId.startsWith('zh:') && o.groupId !== 'zh:wo')).toBe(false);
+
+    // 2. Exact dictionary/brand casing collision: "Github" stays "Github", "REACT" stays "REACT", "VoidInput" stays "VoidInput"
+    for (const word of ['Github', 'REACT', 'VoidInput', 'Ios', 'Ui']) {
+      engine.reset();
+      let snap = engine.onLetter(word[0], '', [
+        { key: word[0], logProb: -0.2 },
+        { key: 'X', logProb: -1.8 },
+      ]);
+      for (let i = 1; i < word.length; i++) {
+        snap = engine.onLetter(word[i], '', [
+          { key: word[i], logProb: -0.2 },
+          { key: word[i] === 'a' ? 's' : 'a', logProb: -1.8 },
+        ]);
+      }
+      expect(snap.ghostKey).toBe('');
+      expect(snap.composingText, `Android spatial casing for ${word}`).toBe(word);
+      expect(engine.buildOpenJevScoreRequest('', 'WeChat', 'qwen3-0.6b-q4')).toBeNull();
+    }
+
+    // 3. Batch input with uppercase ("World") never leaks ghostKey and keeps exact casing
+    engine.reset();
+    const batchSnap = engine.onLettersBatch(
+      [...'World'].map((ch) => ({ ch, touchDist: [{ key: ch, logProb: 0 }] })),
+      ''
+    );
+    expect(batchSnap.ghostKey).toBe('');
+    expect(batchSnap.composingText).toBe('World');
+
+    // 4. Spatial/typo correction on uppercase preserves user's casing pattern ("Helli" -> "Hello", "SYSTWM" -> "SYSTEM")
+    engine.reset();
+    let typoSnap = engine.onLetter('H');
+    for (const ch of 'elli') {
+      typoSnap = engine.onLetter(ch, '', [
+        { key: ch, logProb: -0.25 },
+        { key: ch === 'i' ? 'o' : 'a', logProb: -0.9 },
+      ]);
+    }
+    expect(typoSnap.composingText).toBe('Hello');
+
+    engine.reset();
+    let capsTypoSnap = engine.onLetter('S');
+    for (const ch of 'YSTWM') {
+      capsTypoSnap = engine.onLetter(ch, '', [
+        { key: ch, logProb: -0.25 },
+        { key: ch === 'W' ? 'E' : 'A', logProb: -0.9 },
+      ]);
+    }
+    expect(capsTypoSnap.composingText).toBe('SYSTEM');
+  });
 });
 
 

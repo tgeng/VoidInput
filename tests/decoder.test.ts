@@ -3206,5 +3206,92 @@ describe('OOV English Decoding, Whole-Word ReselectBar Recovery, and aj->an Alia
         ).toBe(true);
       }
     });
+
+    it('v0.10.9: forces English mode and strictly preserves user capitalization whenever uppercase is used (Shuangpin, Quanpin, hotwords, typos, OpenJev)', () => {
+      const d = new JointDecoder(fullLexicon);
+      d.setHotwords({
+        zhMap: {},
+        enMap: { github: 'GitHub', react: 'REACT', openai: 'OpenAI', ios: 'iOS', ui: 'UI' },
+        customEnMap: { github: 'GitHub', voidinput: 'VoidInput' },
+        pageSummary: 'GitHub REACT OpenAI iOS UI VoidInput',
+        domainKind: 'code',
+        extractedAt: Date.now(),
+      });
+
+      // 1. Single uppercase letters force English without uncertainty
+      for (const ch of ['A', 'I', 'X', 'W', 'B', 'Q']) {
+        const segs = d.decodeClause(tokenize(ch));
+        expect(segs[0], `single upper ${ch}`).toMatchObject({
+          lang: 'en',
+          text: ch,
+          uncertain: false,
+        });
+      }
+
+      // 2. High-frequency Xiaohe Chinese collisions & bilingual homographs force English with exact casing
+      for (const word of [
+        'Wo', 'Ni', 'De', 'Bu', 'Ma', 'Go', 'WO', 'NI', 'GO',
+        'Womf', 'Nihc', 'Some', 'More', 'Code', 'Name', 'Like', 'Data',
+        'UI', 'Ui', 'AI', 'Ai', 'PR', 'Pr', 'Gboard', 'MyApp', 'VoidInput',
+      ]) {
+        const segs = d.decodeClause(tokenize(word));
+        expect(segs.length, `single segment for ${word}`).toBe(1);
+        expect(segs[0], `forced EN for ${word}`).toMatchObject({
+          lang: 'en',
+          text: word,
+          uncertain: false,
+        });
+        expect(segs[0].alternatives.some((a) => /[\u4e00-\u9fff]/.test(a)), `no CJK alt for ${word}`).toBe(false);
+        // OpenJev slot cleaning MUST lock explicit uppercase English to its single current text
+        expect(cleanOptionsForSlot(segs[0])).toEqual([word]);
+        expect(isCasingOnlyEnSegment(segs[0])).toBe(false);
+      }
+
+      // 3. Dictionary / curated / custom hotword / learned casing NEVER alters user capitalization
+      for (const word of ['Github', 'GITHUB', 'GitHub', 'React', 'REACT', 'Ios', 'IOS', 'iOS', 'Openai', 'OPENAI', 'Voidinput', 'VOIDINPUT', 'Next.js', 'NEXT.JS']) {
+        const segs = d.decodeClause(tokenize(word));
+        expect(renderSegmentsWithSpans(segs).text, `exact casing for ${word}`).toBe(word);
+        expect(segs[0].lang).toBe('en');
+      }
+
+      // 4. Typo corrections on uppercase words preserve user's capitalization pattern
+      //    (while <=5-char ALL-CAPS acronyms like HTTPS / MYSQL / REACT stay protected verbatim)
+      const touchD = new JointDecoder(fullLexicon);
+      for (const [typed, expected] of [
+        ['Teh ', 'The'],
+        ['TEH ', 'THE'],
+        ['Helli ', 'Hello'],
+        ['HELLOO ', 'HELLO'],
+        ['Reavt ', 'React'],
+        ['GITHBU ', 'GITHUB'],
+        ['Githbu ', 'Github'],
+        ['HTTPS ', 'HTTPS'],
+      ]) {
+        expect(
+          renderSegmentsWithSpans(touchD.decodeClause(tokenize(typed), { touchMode: true })).text,
+          typed
+        ).toBe(expected);
+      }
+
+      // 5. Space-separated uppercase-started English clauses stay English while mixed zh stays intact
+      expect(renderSegmentsWithSpans(d.decodeClause(tokenize('I do'))).text).toBe('I do');
+      expect(renderSegmentsWithSpans(d.decodeClause(tokenize('We go'))).text).toBe('We go');
+      expect(renderSegmentsWithSpans(d.decodeClause(tokenize('Some code'))).text).toBe('Some code');
+      expect(renderSegmentsWithSpans(d.decodeClause(tokenize('woysGboard'))).text).toBe('我用 Gboard');
+      expect(renderSegmentsWithSpans(d.decodeClause(tokenize('vegeReactzfmexq'))).text).toBe('这个 React 怎么修');
+      expect(renderSegmentsWithSpans(d.decodeClause(tokenize('GitHub debranch'))).text).toBe('GitHub 的 branch');
+
+      // 6. Quanpin mode also forces English and preserves exact user capitalization
+      const qp = new JointDecoder(fullLexicon);
+      qp.setPinyinScheme('quanpin');
+      for (const word of ['Ni', 'Hao', 'Wo', 'Name', 'Like', 'Github', 'REACT', 'X']) {
+        const segs = qp.decodeClause(tokenize(word));
+        expect(segs[0], `quanpin ${word}`).toMatchObject({
+          lang: 'en',
+          text: word,
+          uncertain: false,
+        });
+      }
+    });
   });
 });

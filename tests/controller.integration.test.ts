@@ -8724,5 +8724,31 @@ describe('VoidInputController end-to-end integration', () => {
         expect(editor.value).toBe(expected);
       }
     });
+
+    it('forces English mode and preserves exact user capitalization on Chrome whenever uppercase is typed (v0.10.9)', () => {
+      const editor = document.getElementById('single-input') as HTMLInputElement;
+      const cases = [
+        { typed: 'Wo', expected: 'Wo' },
+        { typed: 'Ni', expected: 'Ni' },
+        { typed: 'Womf', expected: 'Womf' },
+        { typed: 'Github', expected: 'Github' },
+        { typed: 'REACT', expected: 'REACT' },
+        { typed: 'Ios', expected: 'Ios' },
+        { typed: 'Code', expected: 'Code' },
+        { typed: 'X', expected: 'X' },
+        { typed: 'Teh ', expected: 'The ' },
+        { typed: 'TEH ', expected: 'THE ' },
+        { typed: 'I do', expected: 'I do' },
+      ];
+      for (const { typed, expected } of cases) {
+        editor.value = '';
+        editor.setSelectionRange(0, 0);
+        editor.focus();
+        editor.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+        typeString(editor, typed);
+        expect(controller.getActiveClause()?.ghostKey ?? '').toBe('');
+        expect(editor.value, `typed=${typed}`).toBe(expected);
+      }
+    });
   });
 });

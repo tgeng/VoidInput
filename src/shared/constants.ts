@@ -323,7 +323,7 @@ export function getBilingualHomographForScheme(
   raw: string,
   scheme: InputSchemeId = 'xiaohe'
 ): { en: string; zh: string[] } | undefined {
-  if (!raw || (raw.length >= 2 && /[A-Z]/.test(raw))) return undefined;
+  if (!raw || /[A-Z]/.test(raw)) return undefined;
   const lower = raw.toLowerCase();
   if (scheme === 'quanpin') {
     return QUANPIN_BILINGUAL_HOMOGRAPHS[lower];
@@ -373,6 +373,7 @@ export function isBilingualHomographRaw(
  * (and not a known bilingual homograph). Casing-only ambiguity stays silent to
  * dotted underlines, auto-popups, and generative SLMs, while remaining open to
  * OpenJev Pass 2 and explicit Shift reselection.
+ * Explicit uppercase typed by the user is NEVER treated as casing-ambiguous.
  */
 export function isCasingOnlyEnSegment(
   seg: CasingCheckableSegment,
@@ -380,8 +381,54 @@ export function isCasingOnlyEnSegment(
 ): boolean {
   return (
     seg.lang === 'en' &&
+    !/[A-Z]/.test(seg.raw) &&
     !isBilingualHomographRaw(seg.raw, scheme) &&
     seg.alternatives.length >= 2 &&
     seg.alternatives.every((a) => a.toLowerCase() === seg.raw.toLowerCase())
   );
+}
+
+/**
+ * Preserve the user's explicit capitalization whenever `raw` contains any uppercase letter:
+ * - All-lowercase `raw` returns `candidate` unchanged (keeps auto-recasing like `react` -> `React`).
+ * - Exact case-insensitive match returns `raw` verbatim (never alters `Github`, `REACT`, `Ios`, `Ui`, etc.).
+ * - Typo/spatial corrections preserve ALL-CAPS (`TEH` -> `THE`), TitleCase (`Teh` -> `The`, `Helli` -> `Hello`),
+ *   or mixed internal uppercase patterns.
+ */
+export function preserveUserCasing(raw: string, candidate: string): string {
+  if (!raw || !candidate) return candidate;
+  const rawLower = raw.toLowerCase();
+  if (raw === rawLower) return candidate;
+  const candLower = candidate.toLowerCase();
+  if (rawLower === candLower) return raw;
+  if (raw.length >= 2 && raw === raw.toUpperCase() && /^[A-Z]+$/.test(raw)) {
+    return candLower.toUpperCase();
+  }
+  if (/^[A-Z][a-z]*$/.test(raw)) {
+    return candLower[0].toUpperCase() + candLower.slice(1);
+  }
+  if (raw.length === candLower.length) {
+    let out = '';
+    for (let i = 0; i < candLower.length; i++) {
+      out += raw[i] >= 'A' && raw[i] <= 'Z' ? candLower[i].toUpperCase() : candLower[i];
+    }
+    return out;
+  }
+  const chars = [...candLower];
+  if (raw[0] >= 'A' && raw[0] <= 'Z' && chars.length > 0) {
+    chars[0] = chars[0].toUpperCase();
+  }
+  for (let i = 1; i < raw.length; i++) {
+    if (raw[i] >= 'A' && raw[i] <= 'Z') {
+      const targetLower = raw[i].toLowerCase();
+      for (const offset of [0, -1, 1, -2, 2]) {
+        const idx = i + offset;
+        if (idx > 0 && idx < chars.length && chars[idx] === targetLower) {
+          chars[idx] = chars[idx].toUpperCase();
+          break;
+        }
+      }
+    }
+  }
+  return chars.join('');
 }

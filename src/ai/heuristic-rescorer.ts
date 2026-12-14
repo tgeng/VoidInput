@@ -1045,6 +1045,7 @@ export function rescoreHeuristically(req: RescoreRequest): RescorePatch[] {
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i];
       if (seg.userLocked) continue;
+      if (seg.lang === 'en' && /[A-Z]/.test(seg.raw)) continue;
       if (isWhitespaceOnly(seg.text)) continue;
 
       const uniqueAlts = Array.from(new Set(seg.alternatives)).filter((a) => a.length > 0);

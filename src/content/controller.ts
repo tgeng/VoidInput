@@ -4847,6 +4847,7 @@ export class VoidInputController {
     if (
       !isUpperChar &&
       lastTok.kind === 'word' &&
+      !/[A-Z]/.test(lastTok.raw) &&
       lastSeg?.lang === 'zh' &&
       lastTok.raw.length % 2 === 0
     ) {

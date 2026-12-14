@@ -1984,14 +1984,6 @@ class VoidInputImeService :
                 uiState = uiState.copy(shiftOnce = true)
                 return
             }
-            if (uiState.mode == ActivationMode.ACTIVE &&
-                uiState.hasActiveClause &&
-                !uiState.shiftOnce &&
-                engine.isInitialized
-            ) {
-                onOpenReselect(caretOffset = null, anchorX = null, anchorY = null)
-                return
-            }
             uiState = uiState.copy(shiftOnce = !uiState.shiftOnce)
         }
 

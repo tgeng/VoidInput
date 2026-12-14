@@ -10,6 +10,7 @@ import {
   scoreChineseTrigram,
 } from './bigram';
 import type { ShuangpinAdapter } from './shuangpin';
+import { preserveUserCasing } from '../shared/constants';
 import type { DecodedSegment, LexiconData } from '../shared/types';
 
 export interface TouchKeyCandidate {
@@ -216,19 +217,16 @@ function generateEnglishSpatialHypotheses(
   const nearestChars = dists.map((d) => d[0].key);
   const nearestRaw = nearestChars.join('');
   const nearestLower = nearestRaw.toLowerCase();
-  const isInitCap = nearestRaw[0] >= 'A' && nearestRaw[0] <= 'Z';
-
-  const applyCase = (word: string): string => {
-    if (!isInitCap || word.length === 0) return word;
-    return word[0].toUpperCase() + word.slice(1);
-  };
+  const isShortAllCapsAcronym =
+    len <= 5 && nearestRaw === nearestRaw.toUpperCase() && /^[A-Z]+$/.test(nearestRaw);
+  const hasInternalUpper = /[a-z][A-Z]/.test(nearestRaw);
 
   const results = new Map<string, SpatialHypothesis>();
 
   const considerWord = (candidateLower: string, spatialLp: number) => {
     const entry = lexicon.english[candidateLower];
     if (!entry) return;
-    const rawWithCase = applyCase(candidateLower);
+    const rawWithCase = preserveUserCasing(nearestRaw, candidateLower);
     const existing = results.get(candidateLower);
     const priorBonus = entry[1] * 1.15;
     if (!existing || spatialLp > existing.spatialLogProb) {
@@ -242,6 +240,11 @@ function generateEnglishSpatialHypotheses(
 
   // Exact match
   considerWord(nearestLower, 0);
+
+  // Never spatially rewrite intentional ALL-CAPS acronyms (PR, UI, AI, API) or camelCase/PascalCase (VoidInput, MyApp, iOS)
+  if (isShortAllCapsAcronym || hasInternalUpper) {
+    return Array.from(results.values());
+  }
 
   // Collect positions with plausible alternate keys (wider radius -3.4 for touchscreen English slips)
   const altPositions: Array<{ idx: number; alts: TouchKeyCandidate[] }> = [];
@@ -312,6 +315,8 @@ function generateEnglishSpaceSplitHypotheses(
 ): SpatialHypothesis[] {
   const len = raw.length;
   if (len < 4 || len > 18 || !/^[a-zA-Z]+$/.test(raw)) return [];
+  // Never split camelCase/PascalCase identifiers (VoidInput, MyApp, useState) or ALL-CAPS acronyms/words (REACT, GITHUB)
+  if (/[a-z][A-Z]/.test(raw) || (raw === raw.toUpperCase() && /[A-Z]/.test(raw))) return [];
   const lower = raw.toLowerCase();
   const exactEntry = lexicon.english[lower];
   if (exactEntry && exactEntry[1] >= 6.5) return [];
@@ -610,15 +615,21 @@ export function decodeClauseWithSpatialModel(
   });
 
   if (hasAnyAmbiguity) {
-    // 1. Whole-token Chinese Shuangpin spatial beam (with preceding Chinese context!)
-    for (const h of generateChineseSpatialHypotheses(
-      normDists,
-      lexicon,
-      adapter,
-      lastWordIdx === 0 ? initialLeftZh : ''
-    ).slice(0, 5)) {
-      if (!candidateMap.has(h.raw) || h.spatialLogProb > candidateMap.get(h.raw)!.spatialLogProb) {
-        candidateMap.set(h.raw, h);
+    const targetHasUpper = /[A-Z]/.test(targetTok.raw);
+    const targetStartsUpper = targetTok.raw.length > 0 && targetTok.raw[0] >= 'A' && targetTok.raw[0] <= 'Z';
+    const firstUpperIdx = targetTok.raw.search(/[A-Z]/);
+
+    // 1. Whole-token Chinese Shuangpin spatial beam (NEVER run when token contains explicit uppercase!)
+    if (!targetHasUpper) {
+      for (const h of generateChineseSpatialHypotheses(
+        normDists,
+        lexicon,
+        adapter,
+        lastWordIdx === 0 ? initialLeftZh : ''
+      ).slice(0, 5)) {
+        if (!candidateMap.has(h.raw) || h.spatialLogProb > candidateMap.get(h.raw)!.spatialLogProb) {
+          candidateMap.set(h.raw, h);
+        }
       }
     }
 
@@ -630,15 +641,16 @@ export function decodeClauseWithSpatialModel(
     }
 
     // 3. Mixed Chinese-prefix + English-suffix spatial split (e.g. "womdysreavt" -> "我们用 React")
-    // Skip when the exact nearest-key token itself is already an in-lexicon English word (>= 5 chars).
-    // Check the <=16-char English suffix FIRST before running the Chinese beam so long Chinese runs
-    // never execute O(N) wasted Chinese beams on non-English suffixes!
+    // Never run when token starts with uppercase; when uppercase appears mid-token, Chinese prefix
+    // must end strictly at or before the first uppercase character.
     const isExactLongEnWord =
       targetTok.raw.length >= 5 && lexicon.english[targetTok.raw.toLowerCase()] !== undefined;
-    if (normDists.length >= 6 && !isExactLongEnWord) {
+    if (!targetStartsUpper && normDists.length >= 6 && !isExactLongEnWord) {
       const minSplit = Math.max(2, normDists.length - 16);
       const startSplit = minSplit % 2 === 0 ? minSplit : minSplit + 1;
-      for (let split = startSplit; split <= normDists.length - 2; split += 2) {
+      const maxSplit =
+        firstUpperIdx > 0 ? Math.min(normDists.length - 2, firstUpperIdx) : normDists.length - 2;
+      for (let split = startSplit; split <= maxSplit; split += 2) {
         const enSuffix = generateEnglishSpatialHypotheses(normDists.slice(split), lexicon);
         if (enSuffix.length === 0) continue;
         const zhPrefix = generateChineseSpatialHypotheses(
@@ -742,6 +754,9 @@ export function decodeClauseWithSpatialModel(
   }));
   const lastWinSeg = winnerSegments[winnerSegments.length - 1];
   const prevWinSeg = winnerSegments.length >= 2 ? winnerSegments[winnerSegments.length - 2] : undefined;
+  const lastWinIsUpperEn = Boolean(
+    lastWinSeg && lastWinSeg.lang === 'en' && /[A-Z]/.test(lastWinSeg.raw)
+  );
   const gluedShortNonZh = Boolean(
     lastWinSeg &&
       (lastWinSeg.lang === 'en' || lastWinSeg.lang === 'raw') &&
@@ -761,6 +776,14 @@ export function decodeClauseWithSpatialModel(
       if (best.jointScore - altEval.jointScore > altMergeMaxGap) break;
       const altLastSeg = altEval.segments[altEval.segments.length - 1];
       if (!altLastSeg || altLastSeg.lang === 'raw' || altLastSeg.lang === 'punct') continue;
+      // Never pollute an explicit-uppercase English word with Chinese or case-only alternatives
+      if (
+        lastWinIsUpperEn &&
+        (altLastSeg.lang === 'zh' ||
+          altLastSeg.text.toLowerCase() === lastWinSeg.text.toLowerCase())
+      ) {
+        continue;
+      }
       // Only merge when segment count matches so replacement aligns cleanly
       if (
         altEval.segments.length === winnerSegments.length &&
@@ -769,7 +792,10 @@ export function decodeClauseWithSpatialModel(
       ) {
         // Insert right after top-1 so Honeycomb Ring 1 displays it nearest to center!
         lastWinSeg.alternatives.splice(1, 0, altLastSeg.text);
-        if (best.jointScore - altEval.jointScore <= 3.2 || (gluedShortNonZh && altLastSeg.lang === 'zh')) {
+        if (
+          !lastWinIsUpperEn &&
+          (best.jointScore - altEval.jointScore <= 3.2 || (gluedShortNonZh && altLastSeg.lang === 'zh'))
+        ) {
           lastWinSeg.uncertain = true;
         }
       }

@@ -9,6 +9,7 @@ import {
   getBilingualHomographForScheme,
   isBilingualHomographRaw,
   isSettledAiSegment,
+  preserveUserCasing,
 } from '../shared/constants';
 import type {
   AiSpanPrior,
@@ -1564,6 +1565,7 @@ export class JointDecoder {
     priors: AiSpanPrior[] = []
   ): TokenHypothesis | null {
     const { raw, lower, spaceBefore, isTrailing } = word;
+    if (/[A-Z]/.test(raw)) return null;
     const len = lower.length;
     if (len < 1 || len > 160) return null;
 
@@ -1972,6 +1974,9 @@ export class JointDecoder {
       return this.solveQuanpinChineseHypothesis(word, priors);
     }
     const { raw, lower, spaceBefore, isTrailing } = word;
+    if (/[A-Z]/.test(raw)) {
+      return null;
+    }
     const len = lower.length;
     if (len < 2) {
       return null;
@@ -3516,10 +3521,19 @@ export class JointDecoder {
     isTrailing: boolean,
     suppressScrapedRecase = false
   ): { displayText: string; extraAlts: string[]; secondScore: number; needsCasingGate: boolean } {
+    // Whenever the user explicitly typed ANY uppercase letter, ALWAYS preserve their exact casing!
+    if (raw !== lower) {
+      const altForm = exact && exact.word !== raw ? exact.word : learnedEn && learnedEn.text !== raw ? learnedEn.text : '';
+      return {
+        displayText: raw,
+        extraAlts: altForm ? [altForm] : [],
+        secondScore: score - 6.0,
+        needsCasingGate: false,
+      };
+    }
+
     if (learnedEn) {
-      const displayText =
-        learnedEn.text === lower && raw !== lower ? raw : learnedEn.text;
-      return { displayText, extraAlts: [], secondScore: score - 6.0, needsCasingGate: false };
+      return { displayText: learnedEn.text, extraAlts: [], secondScore: score - 6.0, needsCasingGate: false };
     }
 
     if (!exact) {
@@ -3543,41 +3557,6 @@ export class JointDecoder {
     const isStandardLowerBase = baseWord === lower;
     const isTitleCaseBase =
       baseWord !== undefined && /^[A-Z][a-z]+$/.test(baseWord);
-
-    if (raw !== lower) {
-      if (exact.isCustomHotword) {
-        return {
-          displayText: exact.word,
-          extraAlts: [],
-          secondScore: score - 6.0,
-          needsCasingGate: false,
-        };
-      }
-      if (exact.isHotword) {
-        // Non-custom scraped hotwords never override explicit Shift capitalization.
-        return {
-          displayText: raw,
-          extraAlts: exact.word !== raw ? [exact.word] : [],
-          secondScore: score - 6.0,
-          needsCasingGate: false,
-        };
-      }
-      // Preserve intentional capitalization on standard lowercase words or matching/ALL-CAPS forms on curated words.
-      if (
-        exact.word === exact.lower ||
-        raw === baseWord ||
-        raw === exact.word ||
-        raw === raw.toUpperCase()
-      ) {
-        return {
-          displayText: raw,
-          extraAlts: exact.word !== raw ? [exact.word] : [],
-          secondScore: score - 6.0,
-          needsCasingGate: false,
-        };
-      }
-      return { displayText: exact.word, extraAlts: [], secondScore: score - 6.0, needsCasingGate: false };
-    }
 
     if (
       isTrailing &&
@@ -3650,6 +3629,7 @@ export class JointDecoder {
     let text = best.word;
     let extraAlts: string[] = [];
     let needsCasingGate = false;
+    let mappedOtherAlts = otherAlts;
 
     if (raw === lower) {
       const resolved = this.resolveEnglishCandidatePresentation(
@@ -3663,29 +3643,14 @@ export class JointDecoder {
       text = resolved.displayText;
       extraAlts = resolved.extraAlts;
       needsCasingGate = resolved.needsCasingGate;
-    } else if (
-      best.isHotword &&
-      !best.isCustomHotword &&
-      best.word === best.word.toUpperCase() &&
-      /[A-Z]/.test(best.word) &&
-      raw !== raw.toUpperCase()
-    ) {
-      if (
-        best.baseWord &&
-        best.baseWord !== best.lower &&
-        best.baseWord !== best.baseWord.toUpperCase()
-      ) {
-        text = best.baseWord;
-        extraAlts = [best.word];
-      } else if (/^[A-Z][a-z]+$/.test(raw)) {
-        text = best.lower[0].toUpperCase() + best.lower.slice(1);
-        extraAlts = [best.word];
-      }
+    } else {
+      text = preserveUserCasing(raw, best.word);
+      mappedOtherAlts = otherAlts.map((a) => preserveUserCasing(raw, a));
     }
 
     return {
       text,
-      alternatives: dedupeStrings([text, ...extraAlts, ...otherAlts]),
+      alternatives: dedupeStrings([text, ...extraAlts, ...mappedOtherAlts]),
       secondScore: needsCasingGate ? score - 0.5 : fallbackSecondScore,
     };
   }
@@ -3698,6 +3663,8 @@ export class JointDecoder {
   ): (TokenHypothesis & { strongEn?: boolean }) | null {
     const { raw, lower, spaceBefore, spaceAfter, isTrailing, suppressScrapedRecase } = word;
     if (raw.includes(';')) return null;
+
+    const startsUpper = raw.length > 0 && raw[0] >= 'A' && raw[0] <= 'Z';
 
     const CONTRACTION_SUFFIXES = new Set(['re', 'll', 've', 'm', 's', 't', 'd']);
     if (preferEnglish && CONTRACTION_SUFFIXES.has(lower)) {
@@ -3721,10 +3688,10 @@ export class JointDecoder {
       };
     }
 
-    // Support common 1-letter English words ("i" / "I" / "a" / "A") so English sentences stay continuous
+    // Support common 1-letter English words ("i" / "I" / "a" / "A") and ANY explicit uppercase letter ("X", "W", "B")
     if (lower.length === 1) {
-      if (lower === 'i' || lower === 'a' || preferEnglish || preferEnglishAfterSpace) {
-        const score = spaceAfter || spaceBefore ? 0.8 : -2.2;
+      if (startsUpper || lower === 'i' || lower === 'a' || preferEnglish || preferEnglishAfterSpace) {
+        const score = startsUpper ? (spaceAfter || spaceBefore ? 4.5 : 3.5) : spaceAfter || spaceBefore ? 0.8 : -2.2;
         return {
           lang: 'en',
           totalScore: score,
@@ -3734,7 +3701,7 @@ export class JointDecoder {
               raw,
               text: raw,
               lang: 'en',
-              alternatives: lower === 'i' ? [raw, raw === 'i' ? 'I' : 'i'] : [raw],
+              alternatives: !startsUpper && lower === 'i' ? [raw, 'I'] : [raw],
               score,
               secondScore: score - 5.0,
               spaceBefore,
@@ -3829,7 +3796,7 @@ export class JointDecoder {
           : 0;
       const rawScore =
         effectiveFreq - EN_BASELINE + illegalBonus + oddExactBonus + noZhPhraseBonus + capBonus + spaceHintBonus;
-      const score = preferDotSuffix && ASCII_DOT_SUFFIXES.has(lower)
+      const baseResolvedScore = preferDotSuffix && ASCII_DOT_SUFFIXES.has(lower)
         ? 8.0 + capBonus
         : preferEnglishAfterSpace
           ? Math.max(
@@ -3839,6 +3806,7 @@ export class JointDecoder {
           : preferEnglish
             ? Math.max(rawScore, 1.5)
             : rawScore;
+      const score = startsUpper ? Math.max(baseResolvedScore, 4.5) : baseResolvedScore;
 
       const { displayText, extraAlts, secondScore } = this.resolveEnglishCandidatePresentation(
         raw,
@@ -3856,17 +3824,17 @@ export class JointDecoder {
           alts.push(ea);
         }
       }
-      if (!suppressScrapedRecase && exact && exact.word !== displayText && !alts.includes(exact.word)) {
+      if (!hasExplicitUpper && !suppressScrapedRecase && exact && exact.word !== displayText && !alts.includes(exact.word)) {
         alts.push(exact.word);
       }
-      if (homo && homo.en !== displayText && !alts.includes(homo.en)) {
+      if (!hasExplicitUpper && homo && homo.en !== displayText && !alts.includes(homo.en)) {
         alts.push(homo.en);
       }
 
       return {
         lang: 'en',
         totalScore: score,
-        strongEn: Boolean(exact || canApplyStrongLearned || (hasExplicitUpper && lower.length >= 2)),
+        strongEn: Boolean(exact || canApplyStrongLearned || hasExplicitUpper),
         segments: [
           {
             raw,
@@ -3891,7 +3859,7 @@ export class JointDecoder {
         parts.length >= 2 &&
         parts.every((p) => this.spellChecker.lookupExact(p.toLowerCase()) !== null);
       if (isTrueCamelCase) {
-        const score = 2.0 + illegalBonus;
+        const score = Math.max(4.5, 2.0 + illegalBonus);
         return {
           lang: 'en',
           totalScore: score,
@@ -3927,7 +3895,8 @@ export class JointDecoder {
     };
     const shortFix = COMMON_SHORT_TYPOS[lower];
     if (shortFix && (!isTrailing || preferEnglish || preferEnglishAfterSpace)) {
-      const score = -3.8 + illegalBonus;
+      const fixedText = preserveUserCasing(raw, shortFix);
+      const score = startsUpper ? Math.max(4.5, -3.8 + illegalBonus + capBonus) : -3.8 + illegalBonus;
       return {
         lang: 'en',
         totalScore: score,
@@ -3935,26 +3904,30 @@ export class JointDecoder {
         segments: [
           {
             raw,
-            text: shortFix,
+            text: fixedText,
             lang: 'en',
-            alternatives: [shortFix, raw],
+            alternatives: dedupeStrings([fixedText, raw]),
             score,
             secondScore: score - 4.0,
             spaceBefore,
           },
         ],
-        topTexts: [shortFix, raw],
+        topTexts: dedupeStrings([fixedText, raw]),
       };
     }
 
     // 1c. Conservative derivational English prefix+stem morphology (e.g. "misallocation", "reprovision", "revalue")
     if (this.isMorphologicalEnglishWord(lower)) {
-      const score = -1.5 + illegalBonus + capBonus;
-      const isStrongMorph = illegalXiaohe || (!isTrailing && lower.length % 2 === 1);
+      const baseScore = -1.5 + illegalBonus + capBonus;
+      const score = startsUpper ? Math.max(4.5, baseScore) : baseScore;
+      const isStrongMorph = startsUpper || illegalXiaohe || (!isTrailing && lower.length % 2 === 1);
       const secondScore = isStrongMorph ? score - 6.0 : score - 0.5;
       const alts = dedupeStrings([
         raw,
-        ...this.spellChecker.suggest(lower, 1).slice(0, 4).map((s) => s.word),
+        ...this.spellChecker
+          .suggest(lower, 1)
+          .slice(0, 4)
+          .map((s) => preserveUserCasing(raw, s.word)),
       ]);
       return {
         lang: 'en',
@@ -3987,17 +3960,18 @@ export class JointDecoder {
     if (isTrailing && (isPrefix || isKnownDotSuffix)) {
       // When the user explicitly pressed Space right after Chinese (English-switch signal),
       // keep live English prefixes like "de" (on the way to "dev"/"default") in English instead of flickering to "的".
-      const score = isKnownDotSuffix
+      const baseScore = isKnownDotSuffix
         ? 8.0 + capBonus
         : preferEnglishAfterSpace
           ? 1.2 + (illegalXiaohe ? 1.5 : 0) + capBonus
           : !illegalXiaohe && lower.length === 2 && !hasExplicitUpper
             ? -8.6
             : LIVE_PREFIX_SCORE + (illegalXiaohe ? 2.0 : 0.8) + capBonus;
+      const score = startsUpper ? Math.max(4.5, baseScore) : baseScore;
       return {
         lang: 'en',
         totalScore: score,
-        ...(isKnownDotSuffix ? { strongEn: true } : { isLivePrefix: true }),
+        ...(isKnownDotSuffix || startsUpper ? { strongEn: true } : { isLivePrefix: true }),
         segments: [
           {
             raw,
@@ -4019,12 +3993,13 @@ export class JointDecoder {
     //   thumb slips ("tge"->"the", "thst"->"that", "wirh"->"with", "frok"->"from"), 5-letter
     //   neighbor/edit-1 slips ("helli"->"hello", "wirld"->"world", "reavt"->"React", "abour"->"about"),
     //   and >=6-letter edit-2 slips ("definatly"->"definitely", "probaly"->"probably", "becasue"->"because"),
-    //   while still protecting valid live prefixes, ALL-CAPS acronyms, and exact Chinese phrases.
+    //   while still protecting valid live prefixes, ALL-CAPS acronyms, mixed-case identifiers, and exact Chinese phrases.
     const isTouchMode = this.activeTouchMode;
     const isShortAllCapsAcronym =
       raw.length <= 5 && raw === raw.toUpperCase() && /[A-Z]/.test(raw);
+    const hasInternalCamelUpper = /[a-z][A-Z]/.test(raw);
     const minTypoLen = isTouchMode ? 3 : 5;
-    if (lower.length >= minTypoLen && !isShortAllCapsAcronym) {
+    if (lower.length >= minTypoLen && !isShortAllCapsAcronym && !hasInternalCamelUpper) {
       const maxDist = lower.length <= 4 ? 1 : 2;
       const suggestions = this.spellChecker.suggest(lower, maxDist, { touchMode: isTouchMode });
       if (suggestions.length > 0) {
@@ -4048,6 +4023,7 @@ export class JointDecoder {
           const isValidZhPhrase =
             !preferEnglish &&
             !preferEnglishAfterSpace &&
+            !startsUpper &&
             (this.isQuanpin
               ? this.quanpin.isValidSyllable(lower) || this.hasExactQuanpinPhrase(lower)
               : lower.length % 2 === 0 && this.hasExactChinesePhrase(lower));
@@ -4106,6 +4082,7 @@ export class JointDecoder {
           !blocksDeSplitForLowFreqTypo &&
           (!isTrailing ||
             illegalXiaohe ||
+            startsUpper ||
             preferEnglish ||
             preferEnglishAfterSpace ||
             hasTripleRepeat ||
@@ -4115,8 +4092,9 @@ export class JointDecoder {
           const effDist = isTransposition ? 1 : best.distance;
           const editPenalty = isTouchMode ? (isQwertySub ? 2.6 : 3.4) : 4.5;
           const typoSpaceBonus = spaceBefore || spaceAfter ? 1.8 : 0;
-          const score =
+          const rawScore =
             best.freq - EN_BASELINE - effDist * editPenalty + illegalBonus + capBonus + typoSpaceBonus;
+          const score = startsUpper ? Math.max(4.5, rawScore) : rawScore;
           const fallbackSecondScore =
             suggestions.length > 1
               ? suggestions[1].freq -
@@ -4169,7 +4147,7 @@ export class JointDecoder {
         if (
           !isLongPureShuangpinAfterSpace &&
           lower.length >= 5 &&
-          (illegalXiaohe || preferEnglish || preferEnglishAfterSpace)
+          (illegalXiaohe || startsUpper || preferEnglish || preferEnglishAfterSpace)
         ) {
           const remAfterDe =
             lower.startsWith('de') && lower.length >= 5
@@ -4181,11 +4159,16 @@ export class JointDecoder {
             isUnspacedDeExactEn && !preferEnglish && !preferEnglishAfterSpace && !hasExplicitUpper
               ? (lower.length - 5) * -4.0
               : 0;
-          const score = LIVE_PREFIX_SCORE - 1.0 + illegalBonus + capBonus + longRawPenalty;
-          const alts = [raw, ...suggestions.slice(0, 5).map((s) => s.word)];
+          const rawScore = LIVE_PREFIX_SCORE - 1.0 + illegalBonus + capBonus + longRawPenalty;
+          const score = startsUpper ? Math.max(4.5, rawScore) : rawScore;
+          const alts = dedupeStrings([
+            raw,
+            ...suggestions.slice(0, 5).map((s) => preserveUserCasing(raw, s.word)),
+          ]);
           return {
             lang: 'en',
             totalScore: score,
+            ...(startsUpper ? { strongEn: true } : {}),
             segments: [
               {
                 raw,
@@ -4193,7 +4176,7 @@ export class JointDecoder {
                 lang: 'en',
                 alternatives: alts,
                 score,
-                secondScore: score - 0.8,
+                secondScore: startsUpper ? score - 6.0 : score - 0.8,
                 spaceBefore,
               },
             ],
@@ -4203,10 +4186,10 @@ export class JointDecoder {
       }
     }
 
-    // 3b. Shift-typed explicit uppercase acronyms & capitalized identifiers (e.g. DP, PR, CL, ML, Vite):
-    //     Nobody holds Shift to type Xiaohe pinyin; keep them definite English without Chinese fallbacks.
-    if (/^[A-Z][A-Za-z]+$/.test(raw) && lower.length >= 2) {
-      const score = 3.5 + illegalBonus;
+    // 3b. Shift-typed explicit uppercase acronyms & capitalized identifiers (e.g. DP, PR, Wo, Ni, Gboard, VoidInput):
+    //     Nobody holds Shift to type Chinese; force definite English and preserve exact user capitalization.
+    if (/^[A-Z][A-Za-z]*$/.test(raw)) {
+      const score = Math.max(4.5, 3.5 + illegalBonus);
       return {
         lang: 'en',
         totalScore: score,
@@ -4626,23 +4609,30 @@ export class JointDecoder {
         const exact = this.spellChecker.lookupExact(sub);
         const learnedEn = !exact ? this.getLearnedEnglishCandidate(sub) : null;
 
-        if (!exact && !learnedEn && edgeLen >= 2 && edgeLen <= 8 && /^[A-Z]{2,8}$/.test(sliceRaw)) {
-          const edgeScore = 3.5 + (!this.quanpin.canSegmentFull(sub) ? ILLEGAL_XIAOHE_EN_BONUS : 0);
-          tryRelax(
-            pos,
-            pos + edgeLen,
-            {
-              raw: sliceRaw,
-              text: sliceRaw,
-              lang: 'en',
-              alternatives: [sliceRaw],
-              score: edgeScore,
-              secondScore: edgeScore - 6.0,
-              spaceBefore: pos === 0 ? spaceBefore : false,
-            },
-            edgeScore
-          );
-          continue;
+        if (!exact && !learnedEn) {
+          const isAllCapsOov = edgeLen >= 2 && edgeLen <= 8 && /^[A-Z]{2,8}$/.test(sliceRaw);
+          const isTrailingTitleOov =
+            pos > 0 && pos + edgeLen === len && edgeLen >= 2 && edgeLen <= 12 && /^[A-Z][A-Za-z]+$/.test(sliceRaw);
+          if (isAllCapsOov || isTrailingTitleOov) {
+            const edgeScore = isAllCapsOov
+              ? 3.5 + (!this.quanpin.canSegmentFull(sub) ? ILLEGAL_XIAOHE_EN_BONUS : 0)
+              : -20.0;
+            tryRelax(
+              pos,
+              pos + edgeLen,
+              {
+                raw: sliceRaw,
+                text: sliceRaw,
+                lang: 'en',
+                alternatives: [sliceRaw],
+                score: edgeScore,
+                secondScore: edgeScore - 6.0,
+                spaceBefore: pos === 0 ? spaceBefore : false,
+              },
+              edgeScore
+            );
+            continue;
+          }
         }
 
         if (exact || learnedEn) {
@@ -4669,7 +4659,9 @@ export class JointDecoder {
               baseFreq - EN_BASELINE + illegalBonus + capBonus + (edgeLen >= 4 ? 1.5 : 0.4);
             const canonicalWord = learnedEn ? learnedEn.text : exact!.word;
             const displayText = hasUpper ? sliceRaw : canonicalWord;
-            const alts = dedupeStrings([displayText, canonicalWord, sliceRaw]);
+            const alts = hasUpper
+              ? dedupeStrings([displayText, ...(canonicalWord !== displayText ? [canonicalWord] : [])])
+              : dedupeStrings([displayText, canonicalWord, sliceRaw]);
             tryRelax(
               pos,
               pos + edgeLen,
@@ -4685,19 +4677,25 @@ export class JointDecoder {
               edgeScore
             );
           }
-        } else if (this.activeTouchMode && edgeLen >= 4 && !this.quanpin.canSegmentFull(sub)) {
+        } else if (
+          this.activeTouchMode &&
+          edgeLen >= 4 &&
+          !/[a-z][A-Z]/.test(sliceRaw) &&
+          !this.quanpin.canSegmentFull(sub)
+        ) {
           const suggestions = this.spellChecker.suggest(sub, edgeLen <= 4 ? 1 : 2, { touchMode: true });
           const best = suggestions[0];
           if (best && best.word.length >= 4 && best.distance === 1 && best.freq >= 7.5) {
+            const fixedWord = preserveUserCasing(sliceRaw, best.word);
             const edgeScore = best.freq - EN_BASELINE - 3.2 + ILLEGAL_XIAOHE_EN_BONUS + 1.0;
             tryRelax(
               pos,
               pos + edgeLen,
               {
                 raw: sliceRaw,
-                text: best.word,
+                text: fixedWord,
                 lang: 'en',
-                alternatives: dedupeStrings([best.word, sliceRaw]),
+                alternatives: dedupeStrings([fixedWord, sliceRaw]),
                 score: edgeScore,
                 secondScore: edgeScore - 4.0,
                 spaceBefore: pos === 0 ? spaceBefore : false,
@@ -4983,36 +4981,48 @@ export class JointDecoder {
         }
       }
 
-      // 2. Embedded English word (len 3..16, or known 2-letter tech acronyms)
+      // 2. Embedded English word (len 3..16, known 2-letter tech acronyms, or explicit uppercase suffix)
       const maxEnEdge = Math.min(16, len - pos);
       for (let edgeLen = 2; edgeLen <= maxEnEdge; edgeLen++) {
         // Avoid consuming the entire string (already covered by buildEnglishHypothesis)
         if (pos === 0 && edgeLen === len) continue;
         if (crossesAnyPrior(pos, pos + edgeLen)) continue;
+        const sliceRawPre = raw.slice(pos, pos + edgeLen);
         const sub = lower.slice(pos, pos + edgeLen);
         if (sub.includes(';')) continue;
-        if (edgeLen === 2 && !SHORT_EN_ACRONYMS.has(sub)) continue;
+        const startsUpperEdge = sliceRawPre.length > 0 && sliceRawPre[0] >= 'A' && sliceRawPre[0] <= 'Z';
+        if (edgeLen === 2 && !startsUpperEdge && !SHORT_EN_ACRONYMS.has(sub)) continue;
 
         const exact = this.spellChecker.lookupExact(sub);
         const learnedEn = !exact ? this.getLearnedEnglishCandidate(sub) : null;
-        const sliceRawPre = raw.slice(pos, pos + edgeLen);
-        if (!exact && !learnedEn && edgeLen >= 2 && edgeLen <= 8 && /^[A-Z]{2,8}$/.test(sliceRawPre)) {
-          const score = 3.5 + (this.adapter.hasIllegalPair(sub) ? ILLEGAL_XIAOHE_EN_BONUS : 0);
-          tryRelax(
-            pos,
-            pos + edgeLen,
-            {
-              raw: sliceRawPre,
-              text: sliceRawPre,
-              lang: 'en',
-              alternatives: [sliceRawPre],
-              score,
-              secondScore: score - 6.0,
-              spaceBefore: pos === 0 ? spaceBefore : false,
-            },
-            score
-          );
-          continue;
+        if (!exact && !learnedEn) {
+          const isAllCapsOov = edgeLen >= 2 && edgeLen <= 8 && /^[A-Z]{2,8}$/.test(sliceRawPre);
+          const isTrailingTitleOov =
+            pos > 0 &&
+            pos + edgeLen === len &&
+            edgeLen >= 2 &&
+            edgeLen <= 12 &&
+            /^[A-Z][A-Za-z]+$/.test(sliceRawPre);
+          if (isAllCapsOov || isTrailingTitleOov) {
+            const score = isAllCapsOov
+              ? 3.5 + (this.adapter.hasIllegalPair(sub) ? ILLEGAL_XIAOHE_EN_BONUS : 0)
+              : -20.0;
+            tryRelax(
+              pos,
+              pos + edgeLen,
+              {
+                raw: sliceRawPre,
+                text: sliceRawPre,
+                lang: 'en',
+                alternatives: [sliceRawPre],
+                score,
+                secondScore: score - 6.0,
+                spaceBefore: pos === 0 ? spaceBefore : false,
+              },
+              score
+            );
+            continue;
+          }
         }
         if (exact || learnedEn) {
           // Guard against slicing ordinary Chinese syllables into noisy short/obscure English words
@@ -5405,7 +5415,8 @@ export class JointDecoder {
         const canonicalWord = learnedNonAlpha ? learnedNonAlpha.text : exactNonAlpha!.word;
         const baseFreq = exactNonAlpha ? exactNonAlpha.freq : 16.0;
         const wholePrior = wordPriors.find((p) => p.start === 0 && p.end === raw.length);
-        const chosenText = wholePrior?.lang === 'en' ? wholePrior.text : canonicalWord;
+        const preferredForm = /[A-Z]/.test(raw) ? raw : canonicalWord;
+        const chosenText = wholePrior?.lang === 'en' ? wholePrior.text : preferredForm;
         return [
           {
             lang: 'en',
@@ -5634,9 +5645,10 @@ export class JointDecoder {
       enHyp?.isMorphologicalEn && !this.isExactEnglishWord(lower) && lower.startsWith('de')
     );
     const skipMixed =
-      Boolean(enHyp?.prePriorStrongEn ?? enHyp?.strongEn) &&
-      !isDeMorphGuess &&
-      !hasSubwordPriors;
+      /^[A-Z]/.test(raw) ||
+      (Boolean(enHyp?.prePriorStrongEn ?? enHyp?.strongEn) &&
+        !isDeMorphGuess &&
+        !hasSubwordPriors);
     if (!skipMixed) {
       const mixedHyp = this.solveMixedTokenHypothesis(
         word,
@@ -5941,6 +5953,9 @@ export class JointDecoder {
     // or immediately after intra-clause code glue punctuation `.`, `-`, `_`, `/` following an ASCII token,
     // except when the clause itself follows Chinese+Space like "这个 function 返回 null")
     const wordHypotheses: TokenHypothesis[][] = [];
+    const clauseStartedUpperEn =
+      wordItems.length > 0 && /^[A-Z]/.test(wordItems[0].raw);
+    let allPrevWordsEn = true;
     for (let idx = 0; idx < wordItems.length; idx++) {
       const w = wordItems[idx];
       const afterCodeDecl =
@@ -5948,6 +5963,13 @@ export class JointDecoder {
         idx === 1 &&
         w.spaceBefore &&
         CODE_DECL_KEYWORDS.has(wordItems[0].lower);
+      const afterUpperStartedEn =
+        clauseStartedUpperEn &&
+        idx > 0 &&
+        w.spaceBefore &&
+        allPrevWordsEn &&
+        w.lower !== 'he' &&
+        this.isExactEnglishWord(w.lower);
       let afterIntraPunctGlue = false;
       let afterDotGlue = Boolean(idx === 0 && options.preferAsciiDotSuffix);
       if (idx > 0 && !w.spaceBefore && w.tokenIndex >= 2) {
@@ -5979,15 +6001,18 @@ export class JointDecoder {
         }
       }
       const wordPriors = this.resolveWordPriors(w, options.spanPriors);
-      wordHypotheses.push(
-        this.buildTokenHypotheses(
-          w,
-          (preferEnglish && idx === 0) || afterCodeDecl || afterIntraPunctGlue,
-          preferEnglishAfterSpace && idx === 0,
-          wordPriors,
-          afterDotGlue
-        )
+      const hyps = this.buildTokenHypotheses(
+        w,
+        (preferEnglish && idx === 0) || afterCodeDecl || afterIntraPunctGlue,
+        (preferEnglishAfterSpace && idx === 0) || afterUpperStartedEn,
+        wordPriors,
+        afterDotGlue
       );
+      wordHypotheses.push(hyps);
+      const bestHyp = hyps.reduce((best, cur) => (cur.totalScore > best.totalScore ? cur : best));
+      if (bestHyp.lang !== 'en') {
+        allPrevWordsEn = false;
+      }
     }
 
     // Space-rhythm English signal: Chinese typing in VoidInput does not use Space between words.
@@ -6162,8 +6187,7 @@ export class JointDecoder {
           const seg = chosen.segments[sIdx];
           const segLower = seg.raw.toLowerCase();
           const homo = getBilingualHomographForScheme(seg.raw, this.pinyinScheme);
-          const isExplicitUpperEn =
-            seg.lang === 'en' && seg.raw.length >= 2 && /[A-Z]/.test(seg.raw);
+          const isExplicitUpperEn = seg.lang === 'en' && /[A-Z]/.test(seg.raw);
 
           let margin = seg.score - seg.secondScore;
           const crossMargin =

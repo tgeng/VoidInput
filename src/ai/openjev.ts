@@ -105,6 +105,10 @@ export function cleanOptionsForSlot(
   seg: RescoreSegmentInput,
   scheme: InputSchemeId = 'xiaohe'
 ): string[] {
+  // Explicit user uppercase locks the segment to English and preserves exact user capitalization.
+  if (seg.lang === 'en' && /[A-Z]/.test(seg.raw)) {
+    return seg.text ? [seg.text] : [];
+  }
   const seen = new Set<string>();
   const rawLower = seg.raw.toLowerCase();
   const isHomograph = isBilingualHomographRaw(seg.raw, scheme);
