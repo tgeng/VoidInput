@@ -278,8 +278,21 @@ bool decode_prefix_slice(
         if (rc != 0) {
             if (rc != 2) {
                 LOGE("Prefix llama_process failed rc=%d seq=%d", rc, static_cast<int>(seq_id));
+                clear_prefix_slot(handle, seq_id);
+            } else if (seq_id >= 0 && seq_id < kNumPrefixSlots) {
+                // Aborted mid-prefill by a newer keystroke (`rc == 2`): ONLY discard partial KV
+                // cells at `pos >= keep_len`, preserving all previously-completed warm prefix
+                // tokens `[0 .. keep_len)` so the next pause gets a warm KV cache hit!
+                llama_memory_t mem = llama_get_memory(handle->ctx);
+                const size_t keep_len = handle->slots[seq_id].tokens.size();
+                handle->slots[seq_id].base_logprobs.clear();
+                if (!mem || keep_len == 0) {
+                    clear_prefix_slot(handle, seq_id);
+                } else if (!llama_memory_seq_rm(mem, seq_id, static_cast<llama_pos>(keep_len), -1) ||
+                           llama_memory_seq_pos_max(mem, seq_id) < static_cast<llama_pos>(keep_len - 1)) {
+                    clear_prefix_slot(handle, seq_id);
+                }
             }
-            clear_prefix_slot(handle, seq_id);
             return false;
         }
         // Keep partial prefix recorded cleanly so interrupted prefills can still be reused.

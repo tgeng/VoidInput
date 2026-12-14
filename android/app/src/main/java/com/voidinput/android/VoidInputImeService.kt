@@ -99,6 +99,8 @@ class VoidInputImeService :
     private val pendingLetters = ArrayDeque<PendingSpatialLetter>()
     /** Cached leftContext for the active composing clause (avoids synchronous Binder IPC on every keystroke) */
     private var cachedClauseLeftContext: String? = null
+    /** Anchor-stabilized KV prefix window tracker (keeps 100% KV hits even past 1,600+ char documents) */
+    private val kvPrefixTracker = KvPrefixWindowTracker()
 
     /** Guard timestamps & flags so onUpdateSelection only fires on deliberate double-taps */
     private var inputStartedAtMs: Long = 0L
@@ -850,6 +852,7 @@ class VoidInputImeService :
         val fieldKey = "${attribute?.packageName}:${attribute?.fieldId}:${attribute?.inputType}"
         if (!restarting || fieldKey != lastInputFieldKey) {
             hostTextMetrics.reset()
+            kvPrefixTracker.reset()
             lastInputFieldKey = fieldKey
         }
         cursorScreenX = null
@@ -1107,6 +1110,7 @@ class VoidInputImeService :
         cursorMeasuredLinePitchPx = 0f
         cursorCharWidthScale = 0f
         hostTextMetrics.reset()
+        kvPrefixTracker.reset()
         lastInputFieldKey = null
         trackpadLockedLineY = null
         lastTrackpadMoveWasHorizontal = false
@@ -1225,8 +1229,8 @@ class VoidInputImeService :
     private fun getLeftContext(): String {
         val ic = currentInputConnection ?: return ""
         val displayed = uiState.composingText + uiState.ghostKey
-        val raw = ic.getTextBeforeCursor(1600 + displayed.length, 0)?.toString().orEmpty()
-        return stripTrailingComposingFromLeftContext(raw, displayed, maxChars = 240, strideChars = 120)
+        val raw = ic.getTextBeforeCursor(720 + displayed.length, 0)?.toString().orEmpty()
+        return kvPrefixTracker.stabilize(raw, displayed, maxChars = 240, strideChars = 120)
     }
 
     private fun getCachedOrLiveLeftContext(): String {
@@ -1613,6 +1617,7 @@ class VoidInputImeService :
                     )
                     if (snap?.committedEdit != null) {
                         applySnapshotToInputConnection(snap, allowRescore = false)
+                        cachedClauseLeftContext = null
                     }
                     snap
                 } else if (textBefore.endsWith(curDisplayed)) {
@@ -1644,6 +1649,9 @@ class VoidInputImeService :
                             lastInternalEditAtMs = SystemClock.uptimeMillis()
                             isApplyingEngineEdit = false
                         }
+                        // Invalidate cached leftContext so the active clause immediately sees the healed
+                        // prior clause and stays aligned with the warm KV prefix!
+                        cachedClauseLeftContext = null
                     }
                     snap
                 } else {
@@ -3058,6 +3066,71 @@ internal fun stripTrailingComposingFromLeftContext(
     val blocks = (stripped.length - maxChars + safeStride - 1) / safeStride
     val drop = (blocks * safeStride).coerceAtMost(stripped.length - 1)
     return stripped.substring(drop)
+}
+
+/**
+ * Anchor-stabilized KV prefix window tracker:
+ * Unlike pure length-based modulo snapping (which degrades back to a 1-char sliding window once a
+ * document exceeds `InputConnection.getTextBeforeCursor(N)`'s fetch cap!), remembers a 24-char
+ * start anchor of the last snapped window. As long as that anchor still appears in `raw` and the
+ * tail since the anchor is `<= maxChars`, the exact same start offset is reused (100% KV prefix
+ * cache hit on arbitrary-length documents — 300 chars or 50,000 chars!). Once the tail exceeds
+ * `maxChars`, the anchor advances forward in whole `strideChars` jumps.
+ */
+internal class KvPrefixWindowTracker {
+    private var anchorTag: String = ""
+
+    companion object {
+        private const val ANCHOR_LEN = 24
+        private const val MIN_ANCHOR_LEN = 12
+    }
+
+    fun reset() {
+        anchorTag = ""
+    }
+
+    fun stabilize(
+        raw: String,
+        composing: String,
+        maxChars: Int = 240,
+        strideChars: Int = 120,
+    ): String {
+        val stripped = if (composing.isNotEmpty() && raw.endsWith(composing)) {
+            raw.dropLast(composing.length)
+        } else {
+            raw
+        }
+        if (maxChars <= 0 || stripped.isEmpty()) {
+            anchorTag = ""
+            return ""
+        }
+        val safeStride = strideChars.coerceIn(1, maxChars)
+        if (stripped.length <= maxChars) {
+            anchorTag = if (stripped.length >= MIN_ANCHOR_LEN) stripped.take(ANCHOR_LEN) else ""
+            return stripped
+        }
+
+        if (anchorTag.length >= MIN_ANCHOR_LEN) {
+            val idx = stripped.lastIndexOf(anchorTag)
+            if (idx >= 0) {
+                val tailLen = stripped.length - idx
+                if (tailLen <= maxChars) {
+                    return stripped.substring(idx)
+                }
+                val blocks = (tailLen - maxChars + safeStride - 1) / safeStride
+                val nextStart = (idx + blocks * safeStride).coerceAtMost(stripped.length - 1)
+                val window = stripped.substring(nextStart)
+                anchorTag = if (window.length >= MIN_ANCHOR_LEN) window.take(ANCHOR_LEN) else ""
+                return window
+            }
+        }
+
+        val blocks = (stripped.length - maxChars + safeStride - 1) / safeStride
+        val drop = (blocks * safeStride).coerceAtMost(stripped.length - 1)
+        val window = stripped.substring(drop)
+        anchorTag = if (window.length >= MIN_ANCHOR_LEN) window.take(ANCHOR_LEN) else ""
+        return window
+    }
 }
 
 internal object CursorMoveGuard {

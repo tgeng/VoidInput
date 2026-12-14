@@ -1690,6 +1690,61 @@ class SpatialAndHoneycombTest {
             }
         }
     }
+
+    @Test
+    fun kvPrefixWindowTrackerMaintains100PercentPrefixStabilityBeyondFetchCap() {
+        // Simulate a 2,500-char document where InputConnection.getTextBeforeCursor(720) ALWAYS returns
+        // a fixed 720-char sliding tail (where pure length-based modulo snapping previously got 0% KV hits!).
+        val doc = StringBuilder(2600)
+        for (i in 0 until 2600) {
+            doc.append((0x4E00 + ((i * 37 + 13) % 3000)).toChar())
+        }
+        val fullDoc = doc.toString()
+        val tracker = KvPrefixWindowTracker()
+
+        fun fetch(pos: Int, composing: String = ""): String {
+            val rawStart = (pos - 720).coerceAtLeast(0)
+            val raw = fullDoc.substring(rawStart, pos) + composing
+            return tracker.stabilize(raw, composing, maxChars = 240, strideChars = 120)
+        }
+
+        // First call at pos = 2000 -> initializes window of length 120..240
+        val w2000 = fetch(2000, composing = "测试")
+        assertTrue(w2000.length in 120..240)
+        val initialLen = w2000.length
+
+        // Type forward until window reaches exactly 240 chars -> EVERY SINGLE CALL MUST share the exact same prefix!
+        val stepsUntilJump = 240 - initialLen
+        var prev = w2000
+        for (step in 1..stepsUntilJump) {
+            val next = fetch(2000 + step, composing = "中")
+            assertTrue(
+                "Step $step past 2000 chars MUST preserve exact KV prefix start (prevLen=${prev.length}, nextLen=${next.length})",
+                next.startsWith(prev),
+            )
+            assertEquals(prev.length + 1, next.length)
+            prev = next
+        }
+        assertEquals(240, prev.length)
+
+        // One more char -> advances cleanly by stride=120 to length 121 (exact suffix of previous window + 1 char!)
+        val jumped = fetch(2000 + stepsUntilJump + 1, composing = "")
+        assertEquals(121, jumped.length)
+        assertTrue(
+            "Stride jump must advance cleanly by 120 chars from prior anchor",
+            jumped.startsWith(prev.substring(120)),
+        )
+
+        // Next 119 chars after jump MUST again stay 100% prefix-locked!
+        val afterJump50 = fetch(2000 + stepsUntilJump + 51, composing = "")
+        assertTrue("Next 50 chars after stride jump must stay 100% prefix-locked", afterJump50.startsWith(jumped))
+        assertEquals(171, afterJump50.length)
+
+        // Cursor jump back to pos = 500 (anchor no longer present) -> cleanly re-anchors!
+        val jumpedBack = fetch(500)
+        assertTrue(jumpedBack.length in 120..240)
+        assertTrue(fullDoc.substring(0, 500).endsWith(jumpedBack))
+    }
 }
 
 
