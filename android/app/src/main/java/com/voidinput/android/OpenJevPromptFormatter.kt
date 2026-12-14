@@ -11,6 +11,8 @@ import kotlin.math.round
  */
 object OpenJevPromptFormatter {
     private val HALFWIDTH_SPACED_RIGHT_PUNCT = setOf(',', '.', '?', '!', ':', ';', ')')
+    internal const val MAX_LOCAL_OPTIONS = 8
+    internal const val LOCAL_SUFFIX_MAX_UNITS = 16
 
     data class ParsedChoiceQuestion(
         val id: String,
@@ -235,18 +237,33 @@ object OpenJevPromptFormatter {
                 origIdx++
                 continue
             }
-            val options = ArrayList<String>(optsArr.length())
+            val currentText = optNullableString(qObj, "current")
+            val rawOptions = ArrayList<String>(optsArr.length())
             for (i in 0 until optsArr.length()) {
                 if (!optsArr.isNull(i)) {
                     val opt = optsArr.optString(i, "")
-                    if (opt.isNotEmpty()) {
-                        options.add(opt)
+                    if (opt.isNotEmpty() && !rawOptions.contains(opt)) {
+                        rawOptions.add(opt)
                     }
                 }
             }
-            if (options.isEmpty()) {
+            if (rawOptions.isEmpty()) {
                 origIdx++
                 continue
+            }
+            // On-device mobile CPU fast profile: cap per-slot options to Top-8 (always retaining
+            // `current` so Layer 1's choice can always win) -> ~2x fewer candidate tail tokens per slot!
+            val options = if (rawOptions.size <= MAX_LOCAL_OPTIONS) {
+                rawOptions
+            } else {
+                val pruned = ArrayList<String>(MAX_LOCAL_OPTIONS)
+                for (i in 0 until MAX_LOCAL_OPTIONS) {
+                    pruned.add(rawOptions[i])
+                }
+                if (currentText.isNotEmpty() && !pruned.contains(currentText) && rawOptions.contains(currentText)) {
+                    pruned[MAX_LOCAL_OPTIONS - 1] = currentText
+                }
+                pruned
             }
 
             val rawPrefix = optNullableString(qObj, "prefix")
@@ -259,7 +276,7 @@ object OpenJevPromptFormatter {
                     id = qid,
                     origIndex = origIdx,
                     prefix = rawPrefix.trimEnd(),
-                    suffix = trimSuffixForScoring(rawSuffix.trimStart()),
+                    suffix = trimSuffixForScoring(rawSuffix.trimStart(), maxUnits = LOCAL_SUFFIX_MAX_UNITS),
                     options = options,
                     prefixHadSpace = prefixHadSpace,
                     suffixHadSpace = suffixHadSpace,
@@ -290,7 +307,7 @@ object OpenJevPromptFormatter {
         question: ParsedChoiceQuestion,
     ): Pair<String, Array<String>> {
         val sharedPrefix = sharedHeader + question.prefix
-        val trimmedSuffix = trimSuffixForScoring(question.suffix)
+        val trimmedSuffix = trimSuffixForScoring(question.suffix, maxUnits = LOCAL_SUFFIX_MAX_UNITS)
         val tails = Array(question.options.size) { idx ->
             val sentence = joinWithNaturalSpace(
                 prefix = question.prefix,

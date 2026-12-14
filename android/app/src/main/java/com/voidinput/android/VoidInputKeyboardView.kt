@@ -130,6 +130,7 @@ interface KeyboardCallbacks {
     fun onFloatingLayoutChanged(isSplit: Boolean, layout: FloatingKeyboardLayout, commitToPrefs: Boolean)
     fun onFloatingManipulationChanged(active: Boolean)
     fun onTrackpadStateChanged(active: Boolean, releaseRootX: Float? = null, releaseRootY: Float? = null)
+    fun onTrackpadHoverTargetChanged(targetOffset: Int, hasAbsoluteOffsets: Boolean) {}
     fun onTrackpadCommitPointer(
         targetWindowX: Float,
         targetWindowY: Float,
@@ -402,6 +403,15 @@ fun VoidInputImeRootView(
         trackpadHoverTarget = next
         if (emitHaptic && targetChanged) {
             hoverTickHaptic()
+        }
+        val layout = state.trackpadTextLayout
+        if (trackpadHasMoved &&
+            layout != null &&
+            layout.hasAbsoluteOffsets &&
+            next.mode != TrackpadHoverMode.FREE_RETICLE &&
+            (prev == null || prev.targetOffset != next.targetOffset || prev.mode != next.mode)
+        ) {
+            callbacks.onTrackpadHoverTargetChanged(next.targetOffset, true)
         }
     }
 

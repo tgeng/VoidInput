@@ -142,6 +142,8 @@ class VoidInputImeService :
     private val trackpadMeasurePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     /** Plan A: real-time host text geometry recorder learned directly from CursorAnchorInfo */
     private val hostTextMetrics = HostTextMetricsRecorder()
+    /** Closed-loop live caret servo for 0.0px multi-line alignment during Spacebar trackpad drag */
+    private val trackpadServo = TrackpadLiveServoController()
     private var lastInputFieldKey: String? = null
 
     /** Active trackpad visual-line lock so horizontal sliding never wraps to adjacent lines */
@@ -640,13 +642,36 @@ class VoidInputImeService :
 
             val (liveCx, liveCy) = resolveCursorAnchorInImeWindow()
             if (uiState.trackpadActive) {
+                val selStart = cursorAnchorInfo.selectionStart
+                val selEnd = cursorAnchorInfo.selectionEnd
+                if (liveCx != null && liveCy != null && selStart >= 0 && selStart == selEnd) {
+                    val adjacentAdvance = trackpadServo.recordHostAnchor(selStart, liveCx, liveCy)
+                    if (adjacentAdvance != null) {
+                        val (charOffset, advancePx) = adjacentAdvance
+                        val hitChar = uiState.trackpadTextLayout?.lines
+                            ?.asSequence()
+                            ?.flatMap { it.chars.asSequence() }
+                            ?.firstOrNull { it.offset == charOffset }
+                            ?.char
+                        if (hitChar != null) {
+                            hostTextMetrics.recordCharacterBounds(
+                                ch = hitChar,
+                                actualWidthPx = advancePx,
+                                paintWidthPx = trackpadMeasurePaint.measureText(hitChar.toString()),
+                                lineHeightPx = effectiveLineH,
+                            )
+                        }
+                    }
+                }
                 val refreshedLayout = buildLiveTrackpadTextLayout()
                 if (liveCx != null && liveCy != null) {
+                    // CRITICAL: preserve initial trackpadCursorX/Y once anchored so live caret servo
+                    // probes re-anchor the layout to 0.0px WITHOUT ever moving the user's pointer!
                     uiState = uiState.copy(
                         liveCursorX = liveCx,
                         liveCursorY = liveCy,
-                        trackpadCursorX = liveCx,
-                        trackpadCursorY = liveCy,
+                        trackpadCursorX = uiState.trackpadCursorX ?: liveCx,
+                        trackpadCursorY = uiState.trackpadCursorY ?: liveCy,
                         trackpadTextLayout = refreshedLayout ?: uiState.trackpadTextLayout,
                     )
                 } else if (refreshedLayout != null) {
@@ -742,6 +767,15 @@ class VoidInputImeService :
         )
 
         val now = SystemClock.uptimeMillis()
+
+        // While Spacebar trackpad is active, live caret servo probing intentionally moves the host
+        // caret via ic.setSelection(); never let async selection callbacks arm tap catchers or open Honeycomb!
+        if (uiState.trackpadActive) {
+            if (newSelStart >= 0 && newSelStart == newSelEnd) {
+                lastTextTapSelStart = newSelStart
+            }
+            return
+        }
 
         // If user moved cursor or selected text away from the end of active composing (e.g. tapped
         // earlier in text while an uncertain word still had an underline), finish composing in place
@@ -2289,6 +2323,7 @@ class VoidInputImeService :
             if (active) {
                 trackpadLandJob?.cancel()
                 trackpadLayoutJob?.cancel()
+                trackpadServo.reset()
                 disarmTapCatchers(clearLastTap = false)
                 softWrapBlockedDir = 0
                 lastTrackpadMoveWasHorizontal = false
@@ -2297,6 +2332,9 @@ class VoidInputImeService :
                 requestRichCursorUpdates()
                 val (cx, cy) = resolveCursorAnchorInImeWindow()
                 val initialLayout = if (!uiState.hasActiveClause) buildLiveTrackpadTextLayout() else null
+                if (initialLayout != null && initialLayout.hasAbsoluteOffsets && cx != null && cy != null) {
+                    trackpadServo.recordHostAnchor(initialLayout.caretOffset, cx, cy)
+                }
                 uiState = uiState.copy(
                     trackpadActive = true,
                     trackpadCursorX = cx,
@@ -2314,31 +2352,42 @@ class VoidInputImeService :
                         applySnapshotToInputConnection(committed, allowRescore = false)
                     }
                     requestRichCursorUpdates()
-                    val freshLayout = buildLiveTrackpadTextLayout()
                     val (cx1, cy1) = resolveCursorAnchorInImeWindow()
+                    val freshLayout = buildLiveTrackpadTextLayout()
+                    if (freshLayout != null && freshLayout.hasAbsoluteOffsets &&
+                        cx1 != null && cy1 != null && trackpadServo.anchorCount() == 0
+                    ) {
+                        trackpadServo.recordHostAnchor(freshLayout.caretOffset, cx1, cy1)
+                    }
                     if (uiState.trackpadActive) {
                         uiState = uiState.copy(
                             liveCursorX = cx1 ?: uiState.liveCursorX,
                             liveCursorY = cy1 ?: uiState.liveCursorY,
-                            trackpadCursorX = cx1 ?: uiState.trackpadCursorX,
-                            trackpadCursorY = cy1 ?: uiState.trackpadCursorY,
+                            trackpadCursorX = uiState.trackpadCursorX ?: cx1,
+                            trackpadCursorY = uiState.trackpadCursorY ?: cy1,
                             trackpadTextLayout = freshLayout ?: uiState.trackpadTextLayout,
                         )
                     }
                     if (awaitNextCursorAnchor(48L) && uiState.trackpadActive) {
                         val (cx2, cy2) = resolveCursorAnchorInImeWindow()
                         val updated = buildLiveTrackpadTextLayout()
+                        if (updated != null && updated.hasAbsoluteOffsets &&
+                            cx2 != null && cy2 != null && trackpadServo.anchorCount() == 0
+                        ) {
+                            trackpadServo.recordHostAnchor(updated.caretOffset, cx2, cy2)
+                        }
                         uiState = uiState.copy(
                             liveCursorX = cx2 ?: uiState.liveCursorX,
                             liveCursorY = cy2 ?: uiState.liveCursorY,
-                            trackpadCursorX = cx2 ?: uiState.trackpadCursorX,
-                            trackpadCursorY = cy2 ?: uiState.trackpadCursorY,
+                            trackpadCursorX = uiState.trackpadCursorX ?: cx2,
+                            trackpadCursorY = uiState.trackpadCursorY ?: cy2,
                             trackpadTextLayout = updated ?: uiState.trackpadTextLayout,
                         )
                     }
                 }
             } else {
                 trackpadLayoutJob?.cancel()
+                trackpadServo.reset()
                 trackpadLockedLineY = null
                 lastTrackpadMoveWasHorizontal = false
                 lastHorizontalDir = 0
@@ -2355,6 +2404,26 @@ class VoidInputImeService :
             }
         }
 
+        override fun onTrackpadHoverTargetChanged(targetOffset: Int, hasAbsoluteOffsets: Boolean) {
+            if (!uiState.trackpadActive || uiState.hasActiveClause || !hasAbsoluteOffsets) return
+            val ic = currentInputConnection ?: return
+            val layout = uiState.trackpadTextLayout ?: return
+            val clampedOffset = targetOffset.coerceIn(0, layout.totalTextLength)
+            val now = SystemClock.uptimeMillis()
+            if (!trackpadServo.shouldProbe(clampedOffset, now)) return
+            trackpadServo.markProbeSent(clampedOffset, now)
+            isApplyingEngineEdit = true
+            lastInternalEditAtMs = now
+            try {
+                ic.setSelection(clampedOffset, clampedOffset)
+            } catch (_: Throwable) {
+                // Host may reject transient selection probes; ignore safely
+            } finally {
+                lastInternalEditAtMs = SystemClock.uptimeMillis()
+                isApplyingEngineEdit = false
+            }
+        }
+
         override fun onTrackpadCommitPointer(
             targetWindowX: Float,
             targetWindowY: Float,
@@ -2364,6 +2433,7 @@ class VoidInputImeService :
         ) {
             trackpadLayoutJob?.cancel()
             val snapshotLayout = uiState.trackpadTextLayout
+            trackpadServo.reset()
             trackpadLockedLineY = null
             lastTrackpadMoveWasHorizontal = false
             lastHorizontalDir = 0
@@ -2648,7 +2718,7 @@ class VoidInputImeService :
         val vpLeft = if (editorWin != null) (editorWin.left - winX).coerceAtLeast(8f * density) else 16f * density
         val vpRight = if (editorWin != null) (editorWin.right - winX).coerceAtMost(decorW - 8f * density) else (decorW - 16f * density)
 
-        return TrackpadTextLayoutBuilder.build(
+        val built = TrackpadTextLayoutBuilder.build(
             fullText = fullText,
             caretOffset = caretOffset,
             hasAbsoluteOffsets = hasAbsoluteOffsets,
@@ -2664,6 +2734,11 @@ class VoidInputImeService :
             hostMetrics = hostTextMetrics,
             winX = winX,
         )
+        return if (uiState.trackpadActive && built != null && built.hasAbsoluteOffsets) {
+            trackpadServo.applyAnchorsToLayout(built)
+        } else {
+            built
+        }
     }
 
     private fun visualWidthUnits(s: String): Int {

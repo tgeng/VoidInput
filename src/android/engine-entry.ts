@@ -979,7 +979,7 @@ export class AndroidVoidInputEngine {
 
   onLetter(
     ch: string,
-    leftContext = '',
+    leftContext: string | null = '',
     touchDist?: TouchKeyDistribution | null
   ): AndroidEngineSnapshot {
     if (!this.decoder) {
@@ -993,8 +993,9 @@ export class AndroidVoidInputEngine {
 
     // Typing a new letter confirms/dismisses open reselect picker
     this.reselect = null;
-    this.lastLeftContext = leftContext;
-    const c = this.ensureClause(leftContext);
+    const effLeft = leftContext === null ? this.lastLeftContext : leftContext;
+    this.lastLeftContext = effLeft;
+    const c = this.ensureClause(effLeft);
     c.shrunkFromEnglish = false;
     const effectiveDist: TouchKeyDistribution =
       touchDist && touchDist.length > 0 ? touchDist : [{ key: ch, logProb: 0 }];
@@ -1019,7 +1020,7 @@ export class AndroidVoidInputEngine {
         c.tokenTouchStreams.push(stream);
         c.lastWordTouchStream = stream;
       }
-      this.redecodeClause(leftContext);
+      this.redecodeClause(effLeft);
       this.markZhSyllableLandedIfApplicable(c);
       return this.buildSnapshot(true);
     }
@@ -1051,7 +1052,7 @@ export class AndroidVoidInputEngine {
       c.tokenTouchStreams.push(stream);
       c.lastWordTouchStream = stream;
     }
-    this.redecodeClause(leftContext);
+    this.redecodeClause(effLeft);
     this.markZhSyllableLandedIfApplicable(c);
     return this.buildSnapshot(true);
   }
@@ -1062,19 +1063,20 @@ export class AndroidVoidInputEngine {
    */
   onLettersBatch(
     items: Array<{ ch: string; touchDist?: TouchKeyDistribution | null }>,
-    leftContext = ''
+    leftContext: string | null = ''
   ): AndroidEngineSnapshot {
     if (!this.decoder || items.length === 0) {
       return this.buildSnapshot(false);
     }
+    const effLeft = leftContext === null ? this.lastLeftContext : leftContext;
     if (items.length === 1) {
-      return this.onLetter(items[0].ch, leftContext, items[0].touchDist);
+      return this.onLetter(items[0].ch, effLeft, items[0].touchDist);
     }
 
     const adapter = this.decoder.getShuangpinAdapter();
     this.reselect = null;
-    this.lastLeftContext = leftContext;
-    const c = this.ensureClause(leftContext);
+    this.lastLeftContext = effLeft;
+    const c = this.ensureClause(effLeft);
     c.shrunkFromEnglish = false;
 
     let anyHandled = false;
@@ -1144,7 +1146,7 @@ export class AndroidVoidInputEngine {
       return this.buildSnapshot(false);
     }
     if (needsDecode) {
-      this.redecodeClause(leftContext);
+      this.redecodeClause(effLeft);
       if (!c.ghostKey) {
         this.markZhSyllableLandedIfApplicable(c);
       } else {
@@ -4414,11 +4416,11 @@ const rpc = {
   exportUserLexicon(): string {
     return JSON.stringify(engine.exportUserLexicon());
   },
-  onLetter(ch: string, leftContext = '', touchDistJson?: string): string {
+  onLetter(ch: string, leftContext: string | null = '', touchDistJson?: string): string {
     const dist = touchDistJson ? (JSON.parse(touchDistJson) as TouchKeyDistribution) : null;
     return JSON.stringify(engine.onLetter(ch, leftContext, dist));
   },
-  onLettersBatch(batchJson: string, leftContext = ''): string {
+  onLettersBatch(batchJson: string, leftContext: string | null = ''): string {
     const rawItems = JSON.parse(batchJson) as Array<{
       ch: string;
       touchDist?: TouchKeyDistribution | null;

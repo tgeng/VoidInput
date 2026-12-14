@@ -1934,3 +1934,212 @@ internal object DirectTapCharResolver {
     }
 }
 
+/**
+ * Closed-Loop Live Caret Servo for Spacebar Trackpad Drag (100% Official Android API).
+ *
+ * While the user drags the floating trackpad cursor across lines, we periodically issue throttled
+ * `ic.setSelection(targetOffset, targetOffset)` probes. The host editor responds immediately via
+ * `onUpdateCursorAnchorInfo` with the exact ground-truth `(windowX, windowY)` of `targetOffset`.
+ *
+ * Recording these per-session anchors and re-anchoring every line in [TrackpadTextLayout]:
+ * - With 1 anchor on a line: eliminates 100% of cross-line horizontal/vertical offset drift (0.0px at anchor).
+ * - With >= 2 anchors on a line: piecewise-linearly maps the line strictly through every host anchor,
+ *   eliminating mixed CJK/ASCII font-width mismatch across the entire line.
+ * - Never re-probes an already-recorded offset -> mathematically guaranteed zero oscillation!
+ *
+ * Pure Kotlin (zero `android.*` imports) so every probe guard and re-anchoring formula is JVM unit-testable.
+ */
+internal class TrackpadLiveServoController(
+    private val probeIntervalMs: Long = 55L,
+    private val inFlightTimeoutMs: Long = 115L,
+) {
+    private data class LineAnchor(
+        val offset: Int,
+        val predX: Float,
+        val actualX: Float,
+        val actualY: Float,
+    )
+
+    private val probedAnchors = HashMap<Int, Pair<Float, Float>>(32)
+    private var lastProbedOffset: Int = -1
+    private var lastProbeMs: Long = 0L
+    private var inFlight: Boolean = false
+    private var lastRecordedOffset: Int = -1
+    private var lastRecordedX: Float = Float.NaN
+    private var lastRecordedY: Float = Float.NaN
+
+    fun reset() {
+        probedAnchors.clear()
+        lastProbedOffset = -1
+        lastProbeMs = 0L
+        inFlight = false
+        lastRecordedOffset = -1
+        lastRecordedX = Float.NaN
+        lastRecordedY = Float.NaN
+    }
+
+    fun anchorCount(): Int = probedAnchors.size
+
+    fun hasAnchor(offset: Int): Boolean = probedAnchors.containsKey(offset)
+
+    /**
+     * Decide whether we should send a live `ic.setSelection(targetOffset, targetOffset)` probe now.
+     * Strictly skips already-known offsets to guarantee zero oscillation.
+     */
+    fun shouldProbe(targetOffset: Int, nowMs: Long): Boolean {
+        if (targetOffset < 0) return false
+        if (probedAnchors.containsKey(targetOffset)) return false
+        if (targetOffset == lastProbedOffset && (nowMs - lastProbeMs) < 400L) return false
+        if (lastProbeMs > 0L && (nowMs - lastProbeMs) < probeIntervalMs) return false
+        if (inFlight && (nowMs - lastProbeMs) < inFlightTimeoutMs) return false
+        return true
+    }
+
+    fun markProbeSent(targetOffset: Int, nowMs: Long) {
+        lastProbedOffset = targetOffset
+        lastProbeMs = nowMs
+        inFlight = true
+    }
+
+    /**
+     * Record a ground-truth `(windowX, windowY)` returned by host `CursorAnchorInfo` for [offset].
+     *
+     * When two consecutive anchors are adjacent offsets (`|offset - prev| == 1`) on the same visual
+     * line, returns `Pair(charOffset, exactAdvancePx)` so [HostTextMetricsRecorder] can immediately
+     * learn that exact glyph width too!
+     */
+    fun recordHostAnchor(offset: Int, windowX: Float, windowY: Float): Pair<Int, Float>? {
+        if (offset < 0 || windowX.isNaN() || windowY.isNaN()) return null
+        probedAnchors[offset] = Pair(windowX, windowY)
+        if (offset == lastProbedOffset) {
+            inFlight = false
+        }
+        var adjacentAdvance: Pair<Int, Float>? = null
+        if (lastRecordedOffset >= 0 &&
+            abs(offset - lastRecordedOffset) == 1 &&
+            !lastRecordedX.isNaN() &&
+            !lastRecordedY.isNaN() &&
+            abs(windowY - lastRecordedY) <= 12f
+        ) {
+            val advance = abs(windowX - lastRecordedX)
+            if (advance > 1.5f) {
+                adjacentAdvance = Pair(minOf(offset, lastRecordedOffset), advance)
+            }
+        }
+        lastRecordedOffset = offset
+        lastRecordedX = windowX
+        lastRecordedY = windowY
+        return adjacentAdvance
+    }
+
+    private fun predictedXForOffset(line: TrackedLine, offset: Int): Float? {
+        if (line.chars.isEmpty()) {
+            return when (offset) {
+                line.startOffset -> line.left
+                line.endOffset -> line.right
+                else -> null
+            }
+        }
+        for (c in line.chars) {
+            if (c.offset == offset) return c.left
+        }
+        if (offset == line.endOffset) return line.chars.last().right
+        if (offset == line.startOffset) return line.chars.first().left
+        for (c in line.chars) {
+            if (c.offset + 1 == offset) return c.right
+        }
+        return null
+    }
+
+    /**
+     * Re-anchor every line in [layout] against all host-verified anchors collected during this
+     * trackpad session. Preserves contiguous char edges and never distorts non-probed lines.
+     */
+    fun applyAnchorsToLayout(layout: TrackpadTextLayout): TrackpadTextLayout {
+        if (probedAnchors.isEmpty() || layout.lines.isEmpty()) return layout
+        val yTol = (layout.lineHeightPx * 0.68f).coerceAtLeast(18f)
+        var anyModified = false
+
+        val updatedLines = layout.lines.map { line ->
+            val matched = ArrayList<LineAnchor>(4)
+            for ((off, xy) in probedAnchors) {
+                if (off !in line.startOffset..line.endOffset) continue
+                val (ax, ay) = xy
+                if (abs(ay - line.centerY) > yTol) continue
+                // At a shared soft-wrap boundary (prev.endOffset == next.startOffset), assign strictly to the closer line in Y
+                var closerOtherLine = false
+                for (other in layout.lines) {
+                    if (other.lineIndex == line.lineIndex) continue
+                    if (off in other.startOffset..other.endOffset && abs(ay - other.centerY) + 0.5f < abs(ay - line.centerY)) {
+                        closerOtherLine = true
+                        break
+                    }
+                }
+                if (closerOtherLine) continue
+                val predX = predictedXForOffset(line, off) ?: continue
+                matched.add(LineAnchor(offset = off, predX = predX, actualX = ax, actualY = ay))
+            }
+            if (matched.isEmpty()) {
+                line
+            } else {
+                anyModified = true
+                matched.sortBy { it.offset }
+                // Keep strictly monotonic predX & non-decreasing actualX for piecewise linear mapping
+                val anchors = ArrayList<LineAnchor>(matched.size)
+                for (a in matched) {
+                    val last = anchors.lastOrNull()
+                    if (last == null) {
+                        anchors.add(a)
+                    } else if (a.predX > last.predX + 0.5f && a.actualX >= last.actualX - 0.5f) {
+                        anchors.add(a)
+                    }
+                }
+                val dy = anchors.sumOf { (it.actualY - line.centerY).toDouble() }.toFloat() / anchors.size.toFloat()
+
+                fun mapX(x: Float): Float {
+                    if (anchors.size == 1) {
+                        return x + (anchors[0].actualX - anchors[0].predX)
+                    }
+                    val first = anchors.first()
+                    if (x <= first.predX) return first.actualX + (x - first.predX)
+                    val last = anchors.last()
+                    if (x >= last.predX) return last.actualX + (x - last.predX)
+                    for (i in 0 until anchors.size - 1) {
+                        val a0 = anchors[i]
+                        val a1 = anchors[i + 1]
+                        if (x <= a1.predX) {
+                            val span = (a1.predX - a0.predX).coerceAtLeast(0.001f)
+                            val t = ((x - a0.predX) / span).coerceIn(0f, 1f)
+                            return a0.actualX + t * (a1.actualX - a0.actualX)
+                        }
+                    }
+                    return last.actualX + (x - last.predX)
+                }
+
+                val newChars = line.chars.map { c ->
+                    val nl = mapX(c.left)
+                    val nr = mapX(c.right).coerceAtLeast(nl + 1f)
+                    c.copy(
+                        left = nl,
+                        right = nr,
+                        top = c.top + dy,
+                        bottom = c.bottom + dy,
+                    )
+                }
+                val newLeft = newChars.firstOrNull()?.left ?: mapX(line.left)
+                val newRight = newChars.lastOrNull()?.right ?: mapX(line.right).coerceAtLeast(newLeft)
+                line.copy(
+                    left = newLeft,
+                    right = newRight,
+                    top = line.top + dy,
+                    bottom = line.bottom + dy,
+                    chars = newChars,
+                )
+            }
+        }
+
+        return if (anyModified) layout.copy(lines = updatedLines) else layout
+    }
+}
+
+

@@ -534,7 +534,33 @@ export function decodeClauseWithSpatialModel(
   const normDists = hasValidTouchStream
     ? lastWordTouchStream!.map((d, idx) => normalizeDist(d, targetTok.raw[idx] ?? ''))
     : [];
-  const hasAnyAmbiguity = normDists.some((d) => d.length > 1 && d[1].logProb >= -3.4);
+  // On long continuous Chinese streams (>16 keys), only scan the active spatial window (trailing
+  // 12 keys or around the first illegal Xiaohe pair) so an old border tap 25 keys ago never forces
+  // 5x redundant full-sentence re-decodes on every subsequent clean keystroke!
+  let hasAnyAmbiguity = false;
+  if (normDists.length > 16) {
+    const rawLower = targetTok.raw.toLowerCase();
+    let firstIllegal = -1;
+    for (let i = 0; i + 1 < rawLower.length; i += 2) {
+      if (!adapter.isValidPair(rawLower.slice(i, i + 2))) {
+        firstIllegal = i;
+        break;
+      }
+    }
+    const winStart =
+      firstIllegal >= 0
+        ? Math.max(0, Math.min(normDists.length - 16, firstIllegal - 4))
+        : normDists.length - 12;
+    const winEnd = Math.min(normDists.length, winStart + 16);
+    for (let i = winStart; i < winEnd; i++) {
+      if (normDists[i].length > 1 && normDists[i][1].logProb >= -3.4) {
+        hasAnyAmbiguity = true;
+        break;
+      }
+    }
+  } else {
+    hasAnyAmbiguity = normDists.some((d) => d.length > 1 && d[1].logProb >= -3.4);
+  }
 
   const initialLeftZh = extractTrailingChineseContext(options.leftContext);
   const prevNonSpaceSeg =
@@ -630,7 +656,7 @@ export function decodeClauseWithSpatialModel(
   }
 
   const maxEvalForLen =
-    targetTok.raw.length > 24 ? 3 : targetTok.raw.length > 16 ? 5 : MAX_EVAL_HYPOTHESES;
+    targetTok.raw.length > 20 ? 3 : targetTok.raw.length > 12 ? 4 : 7;
   const hypotheses = Array.from(candidateMap.values())
     .sort(
       (a, b) =>

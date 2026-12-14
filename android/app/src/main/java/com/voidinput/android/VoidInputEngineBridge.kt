@@ -72,6 +72,7 @@ class VoidInputEngineBridge(private val context: Context) {
         }.asCoroutineDispatcher()
 
     private var quickJs: QuickJs? = null
+    private var lastSentLeftContext: String? = null
     @Volatile
     var isInitialized: Boolean = false
         private set
@@ -81,6 +82,7 @@ class VoidInputEngineBridge(private val context: Context) {
         settings: VoidInputAndroidSettings,
     ) = withContext(jsDispatcher) {
         if (isInitialized && quickJs != null) return@withContext
+        lastSentLeftContext = null
 
         val qjs = QuickJs.create(jobDispatcher = jsDispatcher)
 
@@ -238,15 +240,23 @@ class VoidInputEngineBridge(private val context: Context) {
         ch: String,
         leftContext: String,
         touchDist: List<TouchKeyProb>? = null,
-    ): EngineSnapshot {
+    ): EngineSnapshot = withContext(jsDispatcher) {
+        val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
         val distArg = if (!touchDist.isNullOrEmpty()) {
             JSONObject.quote(SpatialTouchModel.toJson(touchDist))
         } else {
             "undefined"
         }
-        return callSnapshot(
-            "VoidInputEngine.onLetter(${JSONObject.quote(ch)}, ${JSONObject.quote(leftContext)}, $distArg)"
+        val leftArg = if (leftContext == lastSentLeftContext) {
+            "null"
+        } else {
+            lastSentLeftContext = leftContext
+            JSONObject.quote(leftContext)
+        }
+        val raw = qjs.evaluate<String>(
+            "VoidInputEngine.onLetter(${JSONObject.quote(ch)}, $leftArg, $distArg)"
         )
+        parseSnapshot(raw)
     }
 
     suspend fun onLettersBatch(
@@ -273,28 +283,61 @@ class VoidInputEngineBridge(private val context: Context) {
             }
             arr.put(obj)
         }
-        return callSnapshot(
-            "VoidInputEngine.onLettersBatch(${JSONObject.quote(arr.toString())}, ${JSONObject.quote(leftContext)})"
+        val arrJson = JSONObject.quote(arr.toString())
+        return withContext(jsDispatcher) {
+            val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
+            val leftArg = if (leftContext == lastSentLeftContext) {
+                "null"
+            } else {
+                lastSentLeftContext = leftContext
+                JSONObject.quote(leftContext)
+            }
+            val raw = qjs.evaluate<String>(
+                "VoidInputEngine.onLettersBatch($arrJson, $leftArg)"
+            )
+            parseSnapshot(raw)
+        }
+    }
+
+    suspend fun onSpace(leftContext: String): EngineSnapshot = withContext(jsDispatcher) {
+        lastSentLeftContext = null
+        val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
+        parseSnapshot(qjs.evaluate<String>("VoidInputEngine.onSpace(${JSONObject.quote(leftContext)})"))
+    }
+
+    suspend fun onPunctuation(ch: String, leftContext: String): EngineSnapshot = withContext(jsDispatcher) {
+        lastSentLeftContext = null
+        val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
+        parseSnapshot(
+            qjs.evaluate<String>(
+                "VoidInputEngine.onPunctuation(${JSONObject.quote(ch)}, ${JSONObject.quote(leftContext)})"
+            )
         )
     }
 
-    suspend fun onSpace(leftContext: String): EngineSnapshot =
-        callSnapshot("VoidInputEngine.onSpace(${JSONObject.quote(leftContext)})")
+    suspend fun onBackspace(isRepeat: Boolean = false): EngineSnapshot = withContext(jsDispatcher) {
+        lastSentLeftContext = null
+        val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
+        parseSnapshot(qjs.evaluate<String>("VoidInputEngine.onBackspace($isRepeat)"))
+    }
 
-    suspend fun onPunctuation(ch: String, leftContext: String): EngineSnapshot =
-        callSnapshot("VoidInputEngine.onPunctuation(${JSONObject.quote(ch)}, ${JSONObject.quote(leftContext)})")
+    suspend fun commit(preserveSpace: Boolean = false): EngineSnapshot = withContext(jsDispatcher) {
+        lastSentLeftContext = null
+        val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
+        parseSnapshot(qjs.evaluate<String>("VoidInputEngine.commit($preserveSpace)"))
+    }
 
-    suspend fun onBackspace(isRepeat: Boolean = false): EngineSnapshot =
-        callSnapshot("VoidInputEngine.onBackspace($isRepeat)")
+    suspend fun clearComposingKeepHistory(): EngineSnapshot = withContext(jsDispatcher) {
+        lastSentLeftContext = null
+        val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
+        parseSnapshot(qjs.evaluate<String>("VoidInputEngine.clearComposingKeepHistory()"))
+    }
 
-    suspend fun commit(preserveSpace: Boolean = false): EngineSnapshot =
-        callSnapshot("VoidInputEngine.commit($preserveSpace)")
-
-    suspend fun clearComposingKeepHistory(): EngineSnapshot =
-        callSnapshot("VoidInputEngine.clearComposingKeepHistory()")
-
-    suspend fun reset(): EngineSnapshot =
-        callSnapshot("VoidInputEngine.reset()")
+    suspend fun reset(): EngineSnapshot = withContext(jsDispatcher) {
+        lastSentLeftContext = null
+        val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
+        parseSnapshot(qjs.evaluate<String>("VoidInputEngine.reset()"))
+    }
 
     suspend fun openReselect(
         caretOffset: Int?,

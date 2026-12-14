@@ -421,4 +421,42 @@ class OpenJevLocalTest {
         val trimmedEn = OpenJevPromptFormatter.trimSuffixForScoring(longEn)
         assertEquals("performance optimization", trimmedEn)
     }
+
+    @Test
+    fun parseSystemOneRequestCapsLocalOptionsToEightWhileRetainingCurrentAndCapsSuffix() {
+        val body = """
+            {
+              "model": "qwen3-0.6b-q4",
+              "state": "",
+              "questions": {
+                "s0": {
+                  "type": "choice",
+                  "prefix": "今天",
+                  "suffix": "这个输入法的推理速度在手机上应该会快很多吧",
+                  "current": "选项十",
+                  "options": ["选项一", "选项二", "选项三", "选项四", "选项五", "选项六", "选项七", "选项八", "选项九", "选项十", "选项十一", "选项十二"]
+                }
+              }
+            }
+        """.trimIndent()
+        val parsed = OpenJevPromptFormatter.parseSystemOneRequest(body)
+        assertNotNull(parsed)
+        parsed!!
+        assertEquals(1, parsed.questions.size)
+        val q = parsed.questions[0]
+
+        // Local fast profile caps options to 8 while guaranteeing `current` is preserved
+        assertEquals(OpenJevPromptFormatter.MAX_LOCAL_OPTIONS, q.options.size)
+        assertTrue("current must always be preserved inside capped local options", "选项十" in q.options)
+        assertEquals("这个输入法的推理", q.suffix)
+
+        // Prompt candidates cap suffix at LOCAL_SUFFIX_MAX_UNITS (16 units = 8 CJK chars)
+        val (_, tails) = OpenJevPromptFormatter.buildPromptCandidates(parsed.sharedHeader, q)
+        assertEquals(OpenJevPromptFormatter.MAX_LOCAL_OPTIONS, tails.size)
+        assertTrue(
+            "Suffix in prompt candidates should be capped at 8 CJK chars",
+            tails.all { it.endsWith("这个输入法的推理") },
+        )
+    }
 }
+

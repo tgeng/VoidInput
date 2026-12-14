@@ -1745,7 +1745,99 @@ class SpatialAndHoneycombTest {
         assertTrue(jumpedBack.length in 120..240)
         assertTrue(fullDoc.substring(0, 500).endsWith(jumpedBack))
     }
+
+    @Test
+    fun liveCaretServoEliminatesMixedEnglishHorizontalShiftFromScreenshot() {
+        // Exact reproduction of Screenshot_20261213-194345.png:
+        // Line 0: "好的现在看起来好像没有问题了。" (15 CJK chars, offsets 0..14, '\n' at 15)
+        // Line 1: "jev 输出的结果好像也都没问题。" (4 ASCII + 13 CJK, offsets 16..32, caret at 33)
+        // Host real left margin = 36px, CJK = 40px, "jev " = 55px (total Line 1 = 55 + 13*40 = 575px).
+        // Paint overestimates "jev " as 73px (+18px error) -> without live servo, Line 0 is shifted 18px left!
+        val fullText = "好的现在看起来好像没有问题了。\njev 输出的结果好像也都没问题。"
+        val trueLeft = 36f
+        val trueCjkW = 40f
+        val trueLine0Y = 200f
+        val trueLine1Y = 256f
+        val lineH = 44f
+        val caretAtEndX = trueLeft + 55f + 13f * trueCjkW // 611f
+
+        val layout = TrackpadTextLayoutBuilder.build(
+            fullText = fullText,
+            caretOffset = fullText.length,
+            hasAbsoluteOffsets = true,
+            caretWindowX = caretAtEndX,
+            caretWindowY = trueLine1Y,
+            lineHeightPx = lineH,
+            visibleLineBoundsWindow = emptyList(),
+            viewportLeft = 16f,
+            viewportRight = 1040f,
+            measureCharWidth = { s ->
+                when (s) {
+                    "j" -> 20f
+                    "e" -> 22f
+                    "v" -> 21f
+                    " " -> 10f
+                    else -> 40f
+                }
+            },
+            measuredLinePitchPx = 56f,
+        )
+        assertNotNull(layout)
+        layout!!
+
+        val line0Before = layout.lines[0]
+        val xiangBefore = line0Before.chars.first { it.offset == 8 }
+        assertEquals('像', xiangBefore.char)
+        val trueXiangLeft = trueLeft + 8f * trueCjkW // 356f
+        // Confirm the screenshot bug is reproduced (~18px shift left before servo probe!)
+        assertTrue(
+            "Expected ~18px initial shift before servo probe, got ${xiangBefore.left - trueXiangLeft}",
+            kotlin.math.abs((xiangBefore.left - trueXiangLeft) + 18f) < 1.5f,
+        )
+
+        val servo = TrackpadLiveServoController(probeIntervalMs = 55L, inFlightTimeoutMs = 115L)
+        // Seed initial caret anchor at Line 1 end
+        servo.recordHostAnchor(fullText.length, caretAtEndX, trueLine1Y)
+        assertFalse("Already-anchored offset must never be re-probed", servo.shouldProbe(fullText.length, 100L))
+
+        // Drag onto Line 0, offset 8 ('像') -> probe approved
+        assertTrue(servo.shouldProbe(8, 100L))
+        servo.markProbeSent(8, 100L)
+        // Throttled while in-flight & within 55ms
+        assertFalse(servo.shouldProbe(9, 120L))
+
+        // Host responds with exact CursorAnchorInfo for offset 8 (trueXiangLeft = 356f, trueLine0Y = 200f)
+        servo.recordHostAnchor(8, trueXiangLeft, trueLine0Y)
+        assertFalse("Probed offset 8 must never be re-probed (zero oscillation)", servo.shouldProbe(8, 500L))
+
+        val calibrated1 = servo.applyAnchorsToLayout(layout)
+        val xiangAfter1 = calibrated1.lines[0].chars.first { it.offset == 8 }
+        assertEquals("Single live probe must snap '像' to 0.0px error", trueXiangLeft, xiangAfter1.left, 0.01f)
+        assertEquals("Single live probe must snap Line 0 centerY to 0.0px error", trueLine0Y, calibrated1.lines[0].centerY, 0.01f)
+
+        // Second probe on offset 12 ('题') with slightly wider actual host CJK width (42px instead of 40px)
+        assertTrue(servo.shouldProbe(12, 200L))
+        servo.markProbeSent(12, 200L)
+        val trueTiLeft = trueXiangLeft + 4f * 42f // 524f
+        servo.recordHostAnchor(12, trueTiLeft, trueLine0Y)
+
+        val calibrated2 = servo.applyAnchorsToLayout(layout)
+        val xiangAfter2 = calibrated2.lines[0].chars.first { it.offset == 8 }
+        val tiAfter2 = calibrated2.lines[0].chars.first { it.offset == 12 }
+        val youAfter2 = calibrated2.lines[0].chars.first { it.offset == 10 } // 2 chars after 8 -> 356 + 84 = 440f
+        assertEquals('有', youAfter2.char)
+        assertEquals(trueXiangLeft, xiangAfter2.left, 0.01f)
+        assertEquals(trueTiLeft, tiAfter2.left, 0.01f)
+        assertEquals(trueXiangLeft + 2f * 42f, youAfter2.left, 0.05f)
+
+        // Adjacent probe on offset 13 returns exact single-char advance (42f) for HostTextMetricsRecorder
+        val adj = servo.recordHostAnchor(13, trueTiLeft + 42f, trueLine0Y)
+        assertNotNull(adj)
+        assertEquals(12, adj!!.first)
+        assertEquals(42f, adj.second, 0.01f)
+    }
 }
+
 
 
 

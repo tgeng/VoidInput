@@ -463,6 +463,10 @@ export class JointDecoder {
   private adapter: ShuangpinAdapter = getShuangpinAdapter('xiaohe');
   private touchMode = false;
   private activeTouchMode = false;
+  private compositionalPairPoolCache = new Map<
+    string,
+    Array<{ text: string; c1: string; c2: string; score: number }>
+  >();
 
   constructor(
     lexicon: LexiconData,
@@ -517,6 +521,7 @@ export class JointDecoder {
     if (nextScheme === this.pinyinScheme) return;
     this.pinyinScheme = nextScheme;
     this.adapter = getShuangpinAdapter(nextScheme);
+    this.compositionalPairPoolCache.clear();
     this.userLexicon.setScheme(this.pinyinScheme);
     if (this.hotwords) {
       this.setHotwords(this.hotwords);
@@ -525,6 +530,7 @@ export class JointDecoder {
 
   setUserLexicon(userLexicon: UserLexicon): void {
     this.userLexicon = userLexicon;
+    this.compositionalPairPoolCache.clear();
     this.userLexicon.setScheme(this.pinyinScheme);
     this.recomputeMaxPhraseKeyLen();
   }
@@ -1458,37 +1464,52 @@ export class JointDecoder {
     const remaining = limit - anchoredOut.length;
     if (remaining <= 0) return anchoredOut;
 
-    const compPairs: Array<{ text: string; c1: string; c2: string; score: number }> = [];
-    const seenPairs = new Set<string>(anchoredSeen);
-    const pushPair = (c1Text: string, c1Score: number, c2Text: string, c2Score: number): void => {
-      const pair = c1Text + c2Text;
-      if (exclude?.has(pair) || seenPairs.has(pair)) return;
-      seenPairs.add(pair);
-      compPairs.push({
-        text: pair,
-        c1: c1Text,
-        c2: c2Text,
-        score: c1Score + c2Score + scoreChineseBigram(c1Text, c2Text) * 4.0,
-      });
-    };
+    let cachedPool = this.compositionalPairPoolCache.get(lower4);
+    if (!cachedPool) {
+      const pool: Array<{ text: string; c1: string; c2: string; score: number }> = [];
+      const seenPairs = new Set<string>();
+      const pushPair = (c1Text: string, c1Score: number, c2Text: string, c2Score: number): void => {
+        const pair = c1Text + c2Text;
+        if (seenPairs.has(pair)) return;
+        seenPairs.add(pair);
+        pool.push({
+          text: pair,
+          c1: c1Text,
+          c2: c2Text,
+          score: c1Score + c2Score + scoreChineseBigram(c1Text, c2Text) * 4.0,
+        });
+      };
 
-    for (const a of c1List) {
-      for (const b of c2List) {
-        pushPair(a.text, a.score, b.text, b.score);
-      }
-    }
-    const tail1 = this.getLexiconChars(syl1)?.slice(0, 32) ?? [];
-    const tail2 = this.getLexiconChars(syl2)?.slice(0, 32) ?? [];
-    for (const [t1, s1] of tail1) {
-      for (const [t2, s2] of tail2) {
-        if (scoreChineseBigram(t1, t2) > 0) {
-          pushPair(t1, s1, t2, s2);
+      const top1 = c1List.slice(0, 12);
+      const top2 = c2List.slice(0, 12);
+      for (const a of top1) {
+        for (const b of top2) {
+          pushPair(a.text, a.score, b.text, b.score);
         }
       }
+      const tail1 = this.getLexiconChars(syl1)?.slice(0, 16) ?? [];
+      const tail2 = this.getLexiconChars(syl2)?.slice(0, 16) ?? [];
+      for (const [t1, s1] of tail1) {
+        for (const [t2, s2] of tail2) {
+          if (!seenPairs.has(t1 + t2) && scoreChineseBigram(t1, t2) > 0) {
+            pushPair(t1, s1, t2, s2);
+          }
+        }
+      }
+
+      pool.sort((x, y) => y.score - x.score);
+      cachedPool = pool.slice(0, 32);
+      if (this.compositionalPairPoolCache.size >= 512) {
+        this.compositionalPairPoolCache.clear();
+      }
+      this.compositionalPairPoolCache.set(lower4, cachedPool);
     }
 
-    compPairs.sort((x, y) => y.score - x.score);
-    const diverse = this.selectDiverseCompositionalPairs(compPairs, remaining).map((cp) => cp.text);
+    const filteredPool =
+      exclude || anchoredSeen.size > 0
+        ? cachedPool.filter((cp) => !exclude?.has(cp.text) && !anchoredSeen.has(cp.text))
+        : cachedPool;
+    const diverse = this.selectDiverseCompositionalPairs(filteredPool, remaining).map((cp) => cp.text);
     return [...anchoredOut, ...diverse];
   }
 
@@ -4920,9 +4941,6 @@ export class JointDecoder {
               : edgeScore - 8.0;
           const alts = phraseCands.slice(0, 12).map((c) => c.text);
           if (edgeLen === 4) {
-            for (const pair of this.getCompositional2CharCandidates(sub, new Set(alts), 8, phraseCands[0].text)) {
-              alts.push(pair);
-            }
             if (
               !phraseCands[0].fromScrapedHotword &&
               phraseCands[0].score < 10.0 &&
@@ -5207,6 +5225,17 @@ export class JointDecoder {
       cursor = node.prevPos;
     }
     segments.reverse();
+    for (const seg of segments) {
+      if (seg.lang === 'zh' && !seg.prior) {
+        const sub = seg.raw.toLowerCase();
+        if (sub.length === 4) {
+          const seen = new Set(seg.alternatives);
+          for (const pair of this.getCompositional2CharCandidates(sub, seen, 8, seg.text)) {
+            seg.alternatives.push(pair);
+          }
+        }
+      }
+    }
 
     return {
       lang: segments[segments.length - 1]?.lang ?? 'zh',
