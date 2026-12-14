@@ -395,15 +395,21 @@ function generateEnglishSpaceSplitHypotheses(
  * Rewards valid dictionary phrases, fluent Chinese/English words, statistical Chinese
  * inter-segment Bigram/Trigram & BOS-1/BOS-2 priors, and penalizes raw/OOV splits.
  */
+const SHORT_GLUED_EN_ACRONYMS = new Set([
+  'ui', 'ai', 'pr', 'go', 'js', 'ts', 'db', 'os', 'io', 'ip', 'id', 'ok', 'ci', 'cd',
+]);
+
 function scoreDecodedSegments(
   segments: DecodedSegment[],
   lexicon: LexiconData,
   adapter: ShuangpinAdapter,
-  initialLeftZh = ''
+  initialLeftZh = '',
+  gluedToInitialLeftZh = false
 ): number {
   let score = 0;
   let prevZhText = initialLeftZh ? initialLeftZh.slice(-2) : '';
   let prev2ZhText = initialLeftZh.length >= 3 ? initialLeftZh.slice(-4, -2) : '';
+  let prevZhIsGlued = gluedToInitialLeftZh && Boolean(prevZhText);
   let sawAnyContent = Boolean(initialLeftZh);
   let zhSegIndex = initialLeftZh ? 2 : 0;
 
@@ -411,6 +417,7 @@ function scoreDecodedSegments(
     if (seg.lang === 'punct') {
       prevZhText = '';
       prev2ZhText = '';
+      prevZhIsGlued = false;
       zhSegIndex = 0;
       continue;
     }
@@ -418,13 +425,26 @@ function scoreDecodedSegments(
       score -= 10.0 + seg.raw.length * 1.5;
       prevZhText = '';
       prev2ZhText = '';
+      prevZhIsGlued = false;
       sawAnyContent = true;
       zhSegIndex = 2;
       continue;
     }
     if (seg.lang === 'en') {
-      const entry = lexicon.english[seg.text.toLowerCase()] ?? lexicon.english[seg.raw.toLowerCase()];
-      if (entry) {
+      const lowerRaw = seg.raw.toLowerCase();
+      const entry = lexicon.english[seg.text.toLowerCase()] ?? lexicon.english[lowerRaw];
+      const isGluedShortNonAcronymEn =
+        prevZhIsGlued &&
+        !seg.spaceBefore &&
+        seg.raw.length === 2 &&
+        seg.raw === lowerRaw &&
+        !SHORT_GLUED_EN_ACRONYMS.has(lowerRaw);
+      if (isGluedShortNonAcronymEn) {
+        // A lowercase 2-letter non-acronym English token glued directly onto Chinese with NO space
+        // (e.g. "能看懂ms" / "是ms") is almost certainly a spatial slip or transient live prefix,
+        // NOT an intentional full English word — never award it a +19 full-word bonus!
+        score -= 3.5;
+      } else if (entry) {
         // Scale valid dictionary English words proportionally to keystroke coverage so long exact
         // words (e.g. "disassembly", 11 chars) never lose to fragmented 1-char Chinese + short EN!
         const lenBonus = Math.min(seg.raw.length, 14) * 2.75;
@@ -434,6 +454,7 @@ function scoreDecodedSegments(
       }
       prevZhText = '';
       prev2ZhText = '';
+      prevZhIsGlued = false;
       sawAnyContent = true;
       zhSegIndex = 2;
       continue;
@@ -472,6 +493,7 @@ function scoreDecodedSegments(
     }
     prev2ZhText = prevZhText;
     prevZhText = seg.text;
+    prevZhIsGlued = true;
     sawAnyContent = true;
     zhSegIndex++;
   }
@@ -694,7 +716,12 @@ export function decodeClauseWithSpatialModel(
         effectiveOptions
       );
     }
-    const lmScore = scoreDecodedSegments(segs, lexicon, adapter, initialLeftZh);
+    const gluedToLeftZh = Boolean(
+      options.leftContext &&
+        /[\u4e00-\u9fff]$/.test(options.leftContext) &&
+        !options.preferEnglishAfterSpace
+    );
+    const lmScore = scoreDecodedSegments(segs, lexicon, adapter, initialLeftZh, gluedToLeftZh);
     const trailingSeg = segs[segs.length - 1];
     const spatialLambda = trailingSeg?.lang === 'en' ? 2.4 : SPATIAL_LAMBDA;
     const jointScore = lmScore + spatialLambda * hyp.spatialLogProb;
@@ -714,10 +741,24 @@ export function decodeClauseWithSpatialModel(
     alternatives: [...s.alternatives],
   }));
   const lastWinSeg = winnerSegments[winnerSegments.length - 1];
+  const prevWinSeg = winnerSegments.length >= 2 ? winnerSegments[winnerSegments.length - 2] : undefined;
+  const gluedShortNonZh = Boolean(
+    lastWinSeg &&
+      (lastWinSeg.lang === 'en' || lastWinSeg.lang === 'raw') &&
+      lastWinSeg.raw.length === 2 &&
+      lastWinSeg.raw === lastWinSeg.raw.toLowerCase() &&
+      !lastWinSeg.spaceBefore &&
+      (prevWinSeg?.lang === 'zh' ||
+        (winnerSegments.length === 1 &&
+          options.leftContext &&
+          /[\u4e00-\u9fff]$/.test(options.leftContext) &&
+          !options.preferEnglishAfterSpace))
+  );
+  const altMergeMaxGap = gluedShortNonZh ? 9.0 : 5.5;
   if (lastWinSeg && !lastWinSeg.userLocked) {
     for (let i = 1; i < evaluated.length; i++) {
       const altEval = evaluated[i];
-      if (best.jointScore - altEval.jointScore > 5.5) break;
+      if (best.jointScore - altEval.jointScore > altMergeMaxGap) break;
       const altLastSeg = altEval.segments[altEval.segments.length - 1];
       if (!altLastSeg || altLastSeg.lang === 'raw' || altLastSeg.lang === 'punct') continue;
       // Only merge when segment count matches so replacement aligns cleanly
@@ -728,7 +769,7 @@ export function decodeClauseWithSpatialModel(
       ) {
         // Insert right after top-1 so Honeycomb Ring 1 displays it nearest to center!
         lastWinSeg.alternatives.splice(1, 0, altLastSeg.text);
-        if (best.jointScore - altEval.jointScore <= 3.2) {
+        if (best.jointScore - altEval.jointScore <= 3.2 || (gluedShortNonZh && altLastSeg.lang === 'zh')) {
           lastWinSeg.uncertain = true;
         }
       }

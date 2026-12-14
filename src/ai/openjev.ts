@@ -277,7 +277,8 @@ export function getOpenJevTargetSlots(
   for (let i = 0; i < req.segments.length; i++) {
     if (targetIndexSet && !targetIndexSet.has(i)) continue;
     const seg = req.segments[i];
-    if (seg.userLocked || seg.lang === 'raw') continue;
+    const hasCjkAlts = seg.alternatives.some((a) => CJK_RE.test(a));
+    if (seg.userLocked || (seg.lang === 'raw' && !hasCjkAlts)) continue;
 
     const scheme: InputSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
     const options = cleanOptionsForSlot(seg, scheme);

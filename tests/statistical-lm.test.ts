@@ -419,7 +419,112 @@ describe('Statistical Chinese Bigram/Trigram LM, BOS-2, Native mmap Parity & Spa
     expect(w280.startsWith(w245)).toBe(true);
     expect(w355.startsWith(w280)).toBe(true);
   });
+
+  it('feeds general 1-key QWERTY neighbor CJK candidates to OpenJev for glued illegal 2-key slips (ms->吗, je->呢, oe->了, bs->吧) while preserving 10ms and spaced ms (v0.10.7)', () => {
+    const decoder = new JointDecoder(lexicon);
+    const makeStreamWithBorderA = (raw: string, aLp: number) =>
+      [...raw].map((ch, idx) =>
+        idx === raw.length - 1
+          ? [
+              { key: 's', logProb: 0 },
+              { key: 'a', logProb: aLp },
+            ]
+          : [{ key: ch, logProb: 0 }]
+      );
+
+    // 1. General 1-key QWERTY neighbor CJK injection across ANY glued illegal 2-key slip (zero hardcoded particle list!)
+    const cases: Array<[string, string]> = [
+      ['keyims', '吗'],   // s <-> a: 可以 + ms -> OpenJev sees 吗
+      ['ngkjdsms', '吗'], // s <-> a: 能看懂 + ms -> OpenJev sees 吗
+      ['uims', '吗'],     // s <-> a: 是 + ms -> OpenJev sees 吗
+      ['woyeuije', '呢'], // j <-> n: 我也是 + je -> OpenJev sees 呢
+      ['keyioe', '了'],   // o <-> l: 可以 + oe -> OpenJev sees 了
+      ['ngkjdsbs', '吧'], // s <-> a: 能看懂 + bs -> OpenJev sees 吧
+    ];
+    for (const [raw, expectedChar] of cases) {
+      const segs = decoder.decodeClause([{ kind: 'word', raw }], { touchMode: true });
+      const tail = segs[segs.length - 1];
+      expect(tail.uncertain, `${raw} tail should be marked uncertain for OpenJev`).toBe(true);
+      expect(tail.alternatives, `${raw} tail should include ${expectedChar}`).toContain(expectedChar);
+    }
+
+    // 2. Full AndroidVoidInputEngine + OpenJev System One E2E:
+    //    Both `raw` ("可以ms") and `en` ("能看懂ms") AND standalone glued "你能看懂" + "ms"
+    //    produce an OpenJev question containing "吗", and OpenJev cleanly patches it to "吗" (lang='zh')!
+    for (const [typed, leftCtx, expectedResult] of [
+      ['keyims', '', '可以吗'],
+      ['ngkjdsms', '', '能看懂吗'],
+      ['ms', '你能看懂', '吗'],
+    ] as const) {
+      const eng = new AndroidVoidInputEngine();
+      eng.init(lexicon, null, { openjevEnabled: true });
+      let snap = eng.onLetter(typed[0], leftCtx);
+      for (let i = 1; i < typed.length; i++) {
+        snap = eng.onLetter(typed[i], leftCtx);
+      }
+      expect(snap.needsRescore).toBe(true);
+      const req = eng.buildOpenJevScoreRequest(leftCtx, 'Android');
+      expect(req).not.toBeNull();
+      const questions = req!.body.questions as Record<string, { options: string[]; prefix: string }>;
+      const targetEntry = Object.entries(questions).find(
+        ([, q]) => q.options.includes('ms') && q.options.includes('吗')
+      );
+      expect(targetEntry, `OpenJev request for ${typed} must include ms vs 吗`).toBeDefined();
+      const [qid] = targetEntry!;
+      const mockedResp = {
+        answers: {
+          [qid]: {
+            answer: '吗',
+            confidence: 0.96,
+            probabilities: { '吗': 0.96, ms: 0.01 },
+          },
+        },
+      };
+      const patched = eng.applyOpenJevScoreResponse(req!.revision, mockedResp);
+      expect(patched).not.toBeNull();
+      expect(patched!.composingText).toBe(expectedResult);
+    }
+
+    // 3. Spatial border tap between 's' and 'a' (even a=-2.5!) -> 吗 already wins in Layer 1!
+    for (const [raw, expected] of [
+      ['uims', '是吗'],
+      ['dvms', '对吗'],
+      ['ngkjdsms', '能看懂吗'],
+      ['keyims', '可以吗'],
+    ] as const) {
+      const sp = decodeClauseWithSpatialModel(
+        decoder,
+        lexicon,
+        [{ kind: 'word', raw }],
+        makeStreamWithBorderA(raw, -2.5),
+        { touchMode: true }
+      );
+      expect(sp.segments.map((s) => s.text).join('')).toBe(expected);
+      expect(sp.segments[sp.segments.length - 1].lang).toBe('zh');
+    }
+
+    // 4. Genuine English ms contexts MUST stay pure ms (NOT enriched with CJK or marked uncertain)!
+    for (const [leftContext, preferEnglishAfterSpace] of [
+      ['10', false],
+      ['延迟 ', true],
+      ['', false],
+    ] as const) {
+      const segs = decoder.decodeClause([{ kind: 'word', raw: 'ms' }], {
+        touchMode: true,
+        leftContext,
+        preferEnglishAfterSpace,
+      });
+      expect(segs[0].text).toBe('ms');
+      expect(segs[0].lang).toBe('en');
+      expect(segs[0].alternatives).not.toContain('吗');
+    }
+
+    // 5. Phrase healing like "kjdsvems" -> "看懂这么" remains intact
+    const phraseHealed = decoder.decodeClause([{ kind: 'word', raw: 'kjdsvems' }], { touchMode: true });
+    expect(phraseHealed.map((s) => s.text).join('')).toBe('看懂这么');
+  });
 });
+
 
 
 

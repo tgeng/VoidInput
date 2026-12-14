@@ -80,6 +80,8 @@ export interface DecodeOptions {
   finalizeTrailing?: boolean;
   /** When true (touchscreen / mobile), apply more aggressive QWERTY-aware English spell correction */
   touchMode?: boolean;
+  /** Optional committed text immediately preceding the active clause (without trailing trim) */
+  leftContext?: string;
 }
 
 export interface RenderedSpan {
@@ -6388,6 +6390,74 @@ export class JointDecoder {
         16
       );
       seg.alternatives = ensureRawFallback(promotedAlts, seg.raw);
+    }
+
+    // General 1-key QWERTY neighbor CJK candidate injection for OpenJev & Honeycomb:
+    // Whenever a 2-letter lowercase illegal Shuangpin pair (e.g. "ms", "je", "fe", "oe", "bs")
+    // is glued directly after Chinese with NO space/digit and is not a tech acronym, attach its
+    // 1-key QWERTY neighbor valid-Shuangpin Chinese characters ranked by corpus freq + bigram and
+    // mark uncertain so OpenJev (Qwen) decides semantically instead of dropping the slot!
+    if (!this.isQuanpin) {
+      const SKIP_SHORT_ACRONYMS = new Set([
+        'ui', 'ai', 'pr', 'go', 'js', 'ts', 'db', 'os', 'io', 'ip', 'id', 'ok', 'ci', 'cd',
+      ]);
+      const leftCtxZhMatch =
+        !preferEnglish && !preferEnglishAfterSpace && options.leftContext
+          ? options.leftContext.match(/[\u4e00-\u9fff]{1,2}$/)
+          : null;
+      for (let i = 0; i < decoded.length; i++) {
+        const seg = decoded[i];
+        if (seg.userLocked || (seg.lang !== 'en' && seg.lang !== 'raw')) continue;
+        if (seg.spaceBefore || seg.raw.length !== 2) continue;
+        const rawLower = seg.raw.toLowerCase();
+        if (seg.raw !== rawLower || SKIP_SHORT_ACRONYMS.has(rawLower)) continue;
+        if (this.adapter.isValidPair(rawLower)) continue;
+
+        let prevZhText = '';
+        if (i > 0 && decoded[i - 1].lang === 'zh') {
+          prevZhText = decoded[i - 1].text;
+        } else if (i === 0 && leftCtxZhMatch) {
+          prevZhText = leftCtxZhMatch[0];
+        }
+        if (!prevZhText) continue;
+
+        const prevZhTail = prevZhText.slice(-1);
+        const scoredNeighbors = new Map<string, number>();
+        for (const subIdx of [0, 1] as const) {
+          const origCh = rawLower[subIdx];
+          for (const nb of getQwertyAdjacentKeys(origCh)) {
+            if (!this.adapter.isValidCodeChar(nb)) continue;
+            const neighborPair = subIdx === 0 ? nb + rawLower[1] : rawLower[0] + nb;
+            if (!this.adapter.isValidPair(neighborPair)) continue;
+            const cands = this.getZhCharCandidates(neighborPair);
+            for (let ci = 0; ci < Math.min(2, cands.length); ci++) {
+              const c = cands[ci];
+              if (c.score < 9.5) continue;
+              const rank =
+                c.score +
+                (ci === 0 ? 0.6 : 0) +
+                scoreChineseBigram(prevZhText, c.text) * 2.2 +
+                (prevZhText.length > 1 ? scoreChineseBigram(prevZhTail, c.text) * 1.2 : 0);
+              const existing = scoredNeighbors.get(c.text);
+              if (existing === undefined || rank > existing) {
+                scoredNeighbors.set(c.text, rank);
+              }
+            }
+          }
+        }
+        if (scoredNeighbors.size > 0) {
+          // Fit up to 7 CJK candidates alongside seg.text (total 8 = mobile OpenJev fast-profile cap)
+          const topZhChars = Array.from(scoredNeighbors.entries())
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 7)
+            .map(([ch]) => ch);
+          const merged = dedupeStrings([seg.text, ...seg.alternatives, ...topZhChars], 12);
+          if (merged.length > seg.alternatives.length || topZhChars.some((ch) => !seg.alternatives.includes(ch))) {
+            seg.alternatives = merged;
+            seg.uncertain = true;
+          }
+        }
+      }
     }
 
     return decoded;

@@ -49,6 +49,7 @@ data class TrackpadTextLayout(
     val totalTextLength: Int,
     val hasAbsoluteOffsets: Boolean,
     val lineHeightPx: Float,
+    val baseOffset: Int = 0,
 )
 
 enum class TrackpadHoverMode {

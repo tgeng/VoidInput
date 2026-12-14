@@ -1836,7 +1836,71 @@ class SpatialAndHoneycombTest {
         assertEquals(12, adj!!.first)
         assertEquals(42f, adj.second, 0.01f)
     }
+
+    @Test
+    fun cursorMoveGuardPreventsFocusEscapeAtEndOfInputBox() {
+        // 1. Invisible WebView/contenteditable sentinels must NOT be treated as remaining text
+        assertFalse(CursorMoveGuard.hasVisibleRemainingText(""))
+        assertFalse(CursorMoveGuard.hasVisibleRemainingText("\u200B"))
+        assertFalse(CursorMoveGuard.hasVisibleRemainingText("\uFEFF\u200B\r"))
+        assertTrue(CursorMoveGuard.hasVisibleRemainingText("吗"))
+        assertTrue(CursorMoveGuard.hasVisibleRemainingText("\n"))
+
+        // 2. Wide-screen last line (e.g. Pixel Fold with 25 chars remaining, NO '\n', NO visibleLineBounds):
+        //    must NEVER send DPAD_DOWN (which escapes focus onto Send/Mic button and hides keyboard!)
+        assertFalse(
+            "Must block DPAD_DOWN when no newline or visible line below exists",
+            CursorMoveGuard.canSafelyStepVerticalDpad(
+                movingUp = false,
+                textBefore = "",
+                textAfter = "这里还有二十多个字符但其实还在最后一行末尾",
+                curY = 250f,
+                visibleLineBounds = emptyList(),
+            ),
+        )
+        // With an actual hard newline below -> safe!
+        assertTrue(
+            CursorMoveGuard.canSafelyStepVerticalDpad(
+                movingUp = false,
+                textBefore = "",
+                textAfter = "第一行\n第二行",
+                curY = 200f,
+                visibleLineBounds = emptyList(),
+            ),
+        )
+        // With visibleLineBounds proving a line exists below curY -> safe!
+        val twoLines = listOf(
+            LineBoundsF(36f, 180f, 800f, 224f),
+            LineBoundsF(36f, 236f, 600f, 280f),
+        )
+        assertTrue(
+            CursorMoveGuard.canSafelyStepVerticalDpad(
+                movingUp = false,
+                textBefore = "",
+                textAfter = "第二行",
+                curY = 202f,
+                visibleLineBounds = twoLines,
+            ),
+        )
+        // Already on the last visible line -> block DPAD_DOWN!
+        assertFalse(
+            CursorMoveGuard.canSafelyStepVerticalDpad(
+                movingUp = false,
+                textBefore = "",
+                textAfter = "第二行末尾",
+                curY = 258f,
+                visibleLineBounds = twoLines,
+            ),
+        )
+
+        // 3. End-of-sentence DPAD_RIGHT fallback must abort immediately on empty, invisible, or non-shrinking after
+        assertTrue(CursorMoveGuard.shouldAbortDpadEndAdvance(prevAfterLen = 5, curAfter = ""))
+        assertTrue(CursorMoveGuard.shouldAbortDpadEndAdvance(prevAfterLen = 5, curAfter = "\u200B"))
+        assertTrue(CursorMoveGuard.shouldAbortDpadEndAdvance(prevAfterLen = 3, curAfter = "abc"))
+        assertFalse(CursorMoveGuard.shouldAbortDpadEndAdvance(prevAfterLen = 4, curAfter = "abc"))
+    }
 }
+
 
 
 

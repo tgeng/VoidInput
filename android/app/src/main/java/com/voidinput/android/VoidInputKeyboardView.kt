@@ -1703,6 +1703,34 @@ fun VoidInputKeyboardView(
             palette = palette,
             modifier = Modifier.matchParentSize(),
         )
+
+        HoneycombFullKeyboardTrackpadOverlay(
+            reselectActive = state.reselectActive,
+            trackpadActive = trackpadActive,
+            honeycombCells = honeycombCells,
+            rootWidthPx = rootWidthPx,
+            rootHeightPx = rootHeightPx,
+            palette = palette,
+            compactLabel = isFloating,
+            onSteerPointerChanged = onSteerPointerChanged,
+            onHoneycombHoverCandidate = { idx -> callbacks.onPreviewCandidate(idx) },
+            onHoneycombSelectCandidate = { idx ->
+                tapHaptic()
+                callbacks.onSelectCandidate(idx)
+            },
+            onHoneycombCancel = { callbacks.onCancelPreview() },
+            onActivateHaptic = {
+                if (hapticEnabled) {
+                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                }
+            },
+            onHoverTickHaptic = {
+                if (hapticEnabled) {
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                }
+            },
+            modifier = Modifier.matchParentSize(),
+        )
         }
     }
 }
@@ -2088,6 +2116,232 @@ private fun KeyboardTrackpadVeilOverlay(
         ) {
             Text(
                 text = "⊹ 框住字松手改字 · 竖线松手移光标",
+                color = palette.accentBg,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+    }
+}
+
+/**
+ * Full-Keyboard Honeycomb Trackpad Overlay:
+ * Whenever the Honeycomb radial candidate menu is open (`reselectActive && honeycombCells.isNotEmpty()`),
+ * transforms the ENTIRE keyboard surface (docked, compact floating, or both split halves) into a
+ * single large 2D virtual trackpad!
+ * - Touch & drag anywhere on the keyboard to steer the Honeycomb cursor with live preview & haptics.
+ * - Release on a candidate tile to confirm immediately (with 45ms anti-lift-drift stabilization).
+ * - Quick tap / release on center cancels preview and closes Honeycomb cleanly.
+ */
+@Composable
+private fun HoneycombFullKeyboardTrackpadOverlay(
+    reselectActive: Boolean,
+    trackpadActive: Boolean,
+    honeycombCells: List<HoneycombCell>,
+    rootWidthPx: Float,
+    rootHeightPx: Float,
+    palette: KeyboardPalette,
+    compactLabel: Boolean = false,
+    onSteerPointerChanged: (Offset?) -> Unit,
+    onHoneycombHoverCandidate: (Int?) -> Unit,
+    onHoneycombSelectCandidate: (Int) -> Unit,
+    onHoneycombCancel: () -> Unit,
+    onActivateHaptic: () -> Unit,
+    onHoverTickHaptic: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (!reselectActive || trackpadActive || honeycombCells.isEmpty()) return
+
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val horizEdgeZonePx = with(density) { 44.dp.toPx() }
+    val topEdgeMinPx = with(density) { 48.dp.toPx() }
+    val bottomEdgeMinPx = with(density) { 40.dp.toPx() }
+    val honeycombEdgeGlidePxPerTick = with(density) { 8.2.dp.toPx() }
+
+    val latestRootW by rememberUpdatedState(rootWidthPx)
+    val latestRootH by rememberUpdatedState(rootHeightPx)
+    val latestHoneycombCells by rememberUpdatedState(honeycombCells)
+    val latestOnSteerPointer by rememberUpdatedState(onSteerPointerChanged)
+    val latestOnHoneycombHover by rememberUpdatedState(onHoneycombHoverCandidate)
+    val latestOnHoneycombSelect by rememberUpdatedState(onHoneycombSelectCandidate)
+    val latestOnHoneycombCancel by rememberUpdatedState(onHoneycombCancel)
+    val latestOnActivateHaptic by rememberUpdatedState(onActivateHaptic)
+    val latestOnHoverTickHaptic by rememberUpdatedState(onHoverTickHaptic)
+
+    var padBoundsRoot by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
+    var steeringActive by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = modifier
+            .onGloballyPositioned { coords ->
+                padBoundsRoot = coords.boundsInRoot()
+            }
+            .background(palette.bg.copy(alpha = if (steeringActive) 0.56f else 0.36f))
+            .border(
+                width = 1.dp,
+                color = palette.accentBg.copy(alpha = if (steeringActive) 0.55f else 0.30f),
+                shape = RoundedCornerShape(10.dp),
+            )
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitPointerEvent().changes.firstOrNull { it.changedToDownIgnoreConsumed() }
+                        ?: return@awaitEachGesture
+                    down.consume()
+
+                    val activeCells = latestHoneycombCells
+                    if (activeCells.isEmpty()) return@awaitEachGesture
+
+                    var lastPos = down.position
+                    var curFingerRoot = Offset(
+                        padBoundsRoot.left + down.position.x,
+                        padBoundsRoot.top + down.position.y,
+                    )
+                    val joystickBounds = HoneycombJoystickMapper.buildBounds(
+                        cells = activeCells,
+                        downRootX = curFingerRoot.x,
+                        downRootY = curFingerRoot.y,
+                        screenWidthPx = latestRootW.coerceAtLeast(320f),
+                        screenHeightPx = latestRootH.coerceAtLeast(480f),
+                        density = density.density,
+                    ) ?: return@awaitEachGesture
+
+                    steeringActive = true
+                    var steerX = joystickBounds.centerX
+                    var steerY = joystickBounds.centerY
+                    var hoveredIdx: Int? = null
+                    var steerMoved = false
+                    val steerStabilizer = TrackpadLiftStabilizer()
+                    steerStabilizer.record(SystemClock.uptimeMillis(), steerX, steerY)
+                    latestOnSteerPointer(Offset(steerX, steerY))
+                    latestOnActivateHaptic()
+
+                    fun updateSteerHit(px: Float, py: Float) {
+                        val hit = HoneycombLayoutEngine
+                            .hitTest(px, py, latestHoneycombCells)
+                            ?.takeUnless { it.isCenter }
+                            ?.candidateIndex
+                        if (hit != hoveredIdx) {
+                            hoveredIdx = hit
+                            latestOnHoverTickHaptic()
+                            latestOnHoneycombHover(hit)
+                        }
+                    }
+
+                    val edgeJob = scope.launch {
+                        while (true) {
+                            delay(16)
+                            val rw = latestRootW
+                            val rh = latestRootH
+                            val pb = padBoundsRoot
+                            val topEdgeY = if (pb.top > 0f) {
+                                maxOf(topEdgeMinPx, pb.top - with(density) { 18.dp.toPx() })
+                            } else {
+                                topEdgeMinPx
+                            }
+                            val bottomEdgeY = if (pb.bottom > 0f) {
+                                minOf(rh - bottomEdgeMinPx, pb.bottom - with(density) { 8.dp.toPx() })
+                            } else {
+                                rh - bottomEdgeMinPx
+                            }
+                            val (vx, vy) = HoneycombJoystickMapper.computeEdgeGlideDelta(
+                                fingerRootX = curFingerRoot.x,
+                                fingerRootY = curFingerRoot.y,
+                                screenWidthPx = rw,
+                                screenHeightPx = rh,
+                                edgeZonePx = horizEdgeZonePx,
+                                maxStepPerTickPx = honeycombEdgeGlidePxPerTick,
+                                topEdgeY = topEdgeY,
+                                bottomEdgeY = bottomEdgeY,
+                            )
+                            if (vx != 0f || vy != 0f) {
+                                steerMoved = true
+                                steerX = (steerX + vx).coerceIn(joystickBounds.minX, joystickBounds.maxX)
+                                steerY = (steerY + vy).coerceIn(joystickBounds.minY, joystickBounds.maxY)
+                                steerStabilizer.record(SystemClock.uptimeMillis(), steerX, steerY)
+                                latestOnSteerPointer(Offset(steerX, steerY))
+                                updateSteerHit(steerX, steerY)
+                            }
+                        }
+                    }
+
+                    var committedCleanly = false
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            val pos = change.position
+                            curFingerRoot = Offset(
+                                padBoundsRoot.left + pos.x,
+                                padBoundsRoot.top + pos.y,
+                            )
+
+                            if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                                change.consume()
+                                committedCleanly = true
+                                val (stableX, stableY) = steerStabilizer.resolveStableLiftPosition(
+                                    upTimeMs = SystemClock.uptimeMillis(),
+                                    currentX = steerX,
+                                    currentY = steerY,
+                                    density = density.density,
+                                )
+                                val finalHit = HoneycombLayoutEngine
+                                    .hitTest(stableX, stableY, latestHoneycombCells)
+                                    ?.takeUnless { it.isCenter }
+                                    ?.candidateIndex
+                                val chosen = finalHit ?: if (steerMoved) hoveredIdx else null
+                                latestOnSteerPointer(null)
+                                if (chosen != null) {
+                                    latestOnHoneycombSelect(chosen)
+                                } else {
+                                    latestOnHoneycombCancel()
+                                }
+                                break
+                            }
+
+                            val dxPx = pos.x - lastPos.x
+                            val dyPx = pos.y - lastPos.y
+                            lastPos = pos
+                            if (dxPx != 0f || dyPx != 0f) {
+                                if (!steerMoved && (pos - down.position).getDistance() >= 6f) {
+                                    steerMoved = true
+                                }
+                                val (nx, ny) = HoneycombJoystickMapper.stepAndClamp(
+                                    curX = steerX,
+                                    curY = steerY,
+                                    stepX = dxPx,
+                                    stepY = dyPx,
+                                    bounds = joystickBounds,
+                                )
+                                steerX = nx
+                                steerY = ny
+                                steerStabilizer.record(SystemClock.uptimeMillis(), steerX, steerY)
+                                latestOnSteerPointer(Offset(steerX, steerY))
+                                updateSteerHit(steerX, steerY)
+                            }
+                            change.consume()
+                        }
+                    } finally {
+                        edgeJob.cancel()
+                        latestOnSteerPointer(null)
+                        if (!committedCleanly && hoveredIdx != null) {
+                            latestOnHoneycombCancel()
+                        }
+                        steeringActive = false
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(14.dp))
+                .background(palette.barBg.copy(alpha = 0.88f))
+                .border(1.dp, palette.accentBg.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                .padding(horizontal = 12.dp, vertical = 5.dp),
+        ) {
+            Text(
+                text = if (compactLabel) "⊹ 滑动选词 · 松手确认" else "⊹ 全键盘触控板 · 滑动选词 · 松手确认",
                 color = palette.accentBg,
                 fontSize = 11.5.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -3418,6 +3672,34 @@ private fun SplitHalfKeyboardContent(
     KeyboardTrackpadVeilOverlay(
         trackpadActive = trackpadActive,
         palette = palette,
+        modifier = Modifier.matchParentSize(),
+    )
+
+    HoneycombFullKeyboardTrackpadOverlay(
+        reselectActive = state.reselectActive,
+        trackpadActive = trackpadActive,
+        honeycombCells = honeycombCells,
+        rootWidthPx = rootWidthPx,
+        rootHeightPx = rootHeightPx,
+        palette = palette,
+        compactLabel = true,
+        onSteerPointerChanged = onSteerPointerChanged,
+        onHoneycombHoverCandidate = { idx -> callbacks.onPreviewCandidate(idx) },
+        onHoneycombSelectCandidate = { idx ->
+            tapHaptic()
+            callbacks.onSelectCandidate(idx)
+        },
+        onHoneycombCancel = { callbacks.onCancelPreview() },
+        onActivateHaptic = {
+            if (hapticEnabled) {
+                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            }
+        },
+        onHoverTickHaptic = {
+            if (hapticEnabled) {
+                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            }
+        },
         modifier = Modifier.matchParentSize(),
     )
     }
