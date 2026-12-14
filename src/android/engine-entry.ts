@@ -4145,9 +4145,12 @@ export class AndroidVoidInputEngine {
     // Priority 1: Classic end-of-clause tail match (`oldRendered + trailingSuffix` right before cursor).
     // Priority 2: Mid-clause straddle match (cursor sits inside/around `oldRendered`, e.g. right after
     //             the user corrected a mid-sentence character via Honeycomb!).
+    // Priority 3: Recent back-patch match (clause sits up to 140 chars before cursor because the user
+    //             kept typing a new word/English/clause like "jev 重评估。" while OpenJev was scoring!).
     const expectedTail = `${oldRendered}${rec.trailingSuffix}`;
     let matchedSplitPos = -1;
     let includesSuffix = false;
+    let trailingAfterMatch = '';
 
     if (expectedTail && currentTextBeforeCursor.endsWith(expectedTail)) {
       matchedSplitPos = oldRendered.length;
@@ -4169,10 +4172,46 @@ export class AndroidVoidInputEngine {
       }
     }
 
+    if (matchedSplitPos < 0 && expectedTail.length >= 2) {
+      const foundIdx = currentTextBeforeCursor.lastIndexOf(expectedTail);
+      const maxTrailing = 140;
+      if (
+        foundIdx >= 0 &&
+        currentTextBeforeCursor.length - (foundIdx + expectedTail.length) <= maxTrailing
+      ) {
+        let anchorOk = true;
+        if (expectedTail.length <= 3 && rec.leftContext.length > 0) {
+          const ctxTail = rec.leftContext.slice(-Math.min(3, rec.leftContext.length));
+          anchorOk = currentTextBeforeCursor.slice(0, foundIdx).endsWith(ctxTail);
+        }
+        if (anchorOk) {
+          matchedSplitPos = oldRendered.length;
+          includesSuffix = true;
+          trailingAfterMatch = currentTextBeforeCursor.slice(foundIdx + expectedTail.length);
+        }
+      }
+    }
+
     if (matchedSplitPos < 0) {
       if (rec.fixpointSession) rec.fixpointSession.hasMorePasses = false;
       return null;
     }
+
+    const propagateHealedLeftContext = (nextText: string): void => {
+      if (nextText === oldRendered || oldRendered.length < 2) return;
+      const recIdx = this.committedHistory.indexOf(rec);
+      if (recIdx < 0) return;
+      for (let j = recIdx + 1; j < this.committedHistory.length; j++) {
+        const later = this.committedHistory[j];
+        const pos = later.leftContext.lastIndexOf(oldRendered);
+        if (pos >= 0) {
+          later.leftContext =
+            later.leftContext.slice(0, pos) +
+            nextText +
+            later.leftContext.slice(pos + oldRendered.length);
+        }
+      }
+    };
 
     const session =
       rec.fixpointSession ??
@@ -4205,6 +4244,7 @@ export class AndroidVoidInputEngine {
             rec.segments = heurSegs;
             rec.spans = heurRendered.spans;
             rec.renderedText = heurRendered.text;
+            propagateHealedLeftContext(heurRendered.text);
             const edit = this.buildCommittedDiffEdit(
               oldRendered,
               heurRendered.text,
@@ -4214,7 +4254,8 @@ export class AndroidVoidInputEngine {
               oldSegsSnapshot,
               oldSpansSnapshot,
               heurSegs,
-              heurRendered.spans
+              heurRendered.spans,
+              trailingAfterMatch
             );
             return edit ? this.buildSnapshot(true, undefined, edit, undefined, false) : null;
           }
@@ -4238,6 +4279,7 @@ export class AndroidVoidInputEngine {
     rec.segments = result.nextSegments;
     rec.spans = result.nextRendered.spans;
     rec.renderedText = result.nextRendered.text;
+    propagateHealedLeftContext(result.nextRendered.text);
 
     const edit = this.buildCommittedDiffEdit(
       oldRendered,
@@ -4248,7 +4290,8 @@ export class AndroidVoidInputEngine {
       oldSegsSnapshot,
       oldSpansSnapshot,
       result.nextSegments,
-      result.nextRendered.spans
+      result.nextRendered.spans,
+      trailingAfterMatch
     );
     if (!edit) {
       return result.hasMorePasses
@@ -4268,16 +4311,25 @@ export class AndroidVoidInputEngine {
     oldSegsSnapshot: DecodedSegment[],
     oldSpansSnapshot: RenderedSpan[],
     nextSegs: DecodedSegment[],
-    nextSpans: RenderedSpan[]
+    nextSpans: RenderedSpan[],
+    trailingAfterMatch = ''
   ): AndroidCommittedEdit | null {
     if (includesSuffix) {
       const expectedTail = `${oldRendered}${trailingSuffix}`;
       const nextTail = `${nextRenderedText}${trailingSuffix}`;
       if (nextTail === expectedTail) return null;
+      let commonLead = 0;
+      const maxLead = Math.min(expectedTail.length, nextTail.length);
+      while (commonLead < maxLead && expectedTail[commonLead] === nextTail[commonLead]) {
+        commonLead++;
+      }
+      const oldSpan = `${expectedTail.slice(commonLead)}${trailingAfterMatch}`;
+      const newSpan = `${nextTail.slice(commonLead)}${trailingAfterMatch}`;
+      if (oldSpan === newSpan) return null;
       return {
-        deleteBefore: expectedTail.length,
+        deleteBefore: oldSpan.length,
         deleteAfter: 0,
-        insertText: nextTail,
+        insertText: newSpan,
       };
     }
 

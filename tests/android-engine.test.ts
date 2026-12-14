@@ -1323,6 +1323,101 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(labels).toContain('竖');
     expect(opened.reselectOptions.filter((o) => o.groupId === 'zh:uu').length).toBeGreaterThanOrEqual(30);
   });
+
+  it('guarantees anchored 1-char homophone mutations (万字 -> 完字) and curated phrases (重排/选完) for OpenJev (v0.10.5)', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, null, { openjevEnabled: true, openjevModel: 'qwen3-0.6b-q4' });
+
+    // 1. "wjzi" standalone ("万字"): MUST always include 1-char anchored mutation "完字" in OpenJev options!
+    for (const ch of 'wjzi') {
+      engine.onLetter(ch);
+    }
+    const wjReq = engine.buildOpenJevScoreRequest('对选', 'WeChat', 'qwen3-0.6b-q4');
+    expect(wjReq).not.toBeNull();
+    const wjQuestions = (wjReq!.body as { questions: Record<string, { options: string[] }> }).questions;
+    const allWjOpts = Object.values(wjQuestions).flatMap((q) => q.options);
+    expect(allWjOpts).toContain('完字');
+
+    // 2. "对选完字的句子" (dvxrwjzidejuzi) and "概率重排或者" (gdlvispdhove) decode cleanly in Layer 1!
+    engine.reset();
+    let snap = engine.onLetter('d');
+    for (const ch of 'vxrwjzidejuzi') {
+      snap = engine.onLetter(ch);
+    }
+    expect(snap.composingText).toContain('选完');
+
+    engine.reset();
+    for (const ch of 'gdlvispdhove') {
+      snap = engine.onLetter(ch);
+    }
+    expect(snap.composingText).toBe('概率重排或者');
+  });
+
+  it('back-patches a committed clause behind newly typed trailing text (e.g. "jev 重评估。") and propagates healed leftContext (v0.10.5)', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, null, { openjevEnabled: true, openjevModel: 'qwen3-0.6b-q4' });
+
+    // User types Clause 1 ("概率冲盘活这" via typo pj) and presses Space -> commits Clause 1 with rescoreId!
+    let snap = engine.onLetter('g');
+    for (const ch of 'dlvispjhove') {
+      snap = engine.onLetter(ch);
+    }
+    const committed1 = engine.onSpace('');
+    expect(committed1.committedRescoreId).toBeDefined();
+    const clause1Id = committed1.committedRescoreId!;
+    const clause1Rendered = (committed1.commitText ?? '').trimEnd();
+    expect(clause1Rendered.length).toBeGreaterThanOrEqual(4);
+
+    // Build OpenJev request for Clause 1 while user immediately keeps typing "jev 重评估。"!
+    const req1 = engine.buildOpenJevScoreRequestForCommitted(clause1Id, 'WeChat', 'qwen3-0.6b-q4');
+    expect(req1).not.toBeNull();
+    const q1 = (req1!.body as { questions: Record<string, { options: string[]; current?: string }> }).questions;
+    const targetEntry = Object.entries(q1).find(
+      ([k, q]) => k.startsWith('span:') && q.options.some((o) => o.includes('或者'))
+    );
+    expect(targetEntry).toBeDefined();
+    const [spanKey, spanQ] = targetEntry!;
+    const pickedOpt = spanQ.options.find((o) => o.includes('或者'))!;
+
+    // Before Clause 1's OpenJev finishes, user commits Clause 2 ("重评估。") after "jev "!
+    const hostAfterTyping = `${clause1Rendered} jev 重评估。`;
+    for (const ch of 'ispkgu') {
+      engine.onLetter(ch, `${clause1Rendered} jev `);
+    }
+    const committed2 = engine.onPunctuation('.', `${clause1Rendered} jev `);
+    expect(committed2.committedRescoreId).toBeDefined();
+    const clause2Id = committed2.committedRescoreId!;
+
+    // Now Clause 1's delayed OpenJev returns `pickedOpt` -> MUST locate Clause 1 behind "jev 重评估。",
+    // emit an atomic back-patch preserving "jev 重评估。" verbatim, AND update Clause 2's leftContext!
+    const patched1 = engine.applyOpenJevResponseForCommitted(
+      clause1Id,
+      {
+        answers: {
+          [spanKey]: {
+            type: 'choice',
+            answer: pickedOpt,
+            confidence: 0.96,
+            probabilities: { [pickedOpt]: 0.96, [spanQ.options[0]]: 0.02 },
+          },
+        },
+      },
+      hostAfterTyping,
+      ''
+    );
+    expect(patched1).not.toBeNull();
+    expect(patched1!.committedEdit).toBeDefined();
+    const edit = patched1!.committedEdit!;
+    const patchedHostText =
+      hostAfterTyping.slice(0, hostAfterTyping.length - edit.deleteBefore) + edit.insertText;
+    expect(patchedHostText).toContain('或者 jev 重评估。');
+    expect(patchedHostText.endsWith(' jev 重评估。')).toBe(true);
+
+    // Verify Clause 2's OpenJev request now inherits the healed leftContext ("或者")!
+    const req2 = engine.buildOpenJevScoreRequestForCommitted(clause2Id, 'WeChat', 'qwen3-0.6b-q4');
+    expect(req2).not.toBeNull();
+    expect(JSON.stringify(req2!.body)).toContain('或者');
+  });
 });
 
 

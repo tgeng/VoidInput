@@ -88,6 +88,8 @@ class VoidInputImeService :
     private var currentEditorInfo: EditorInfo? = null
     private var rescoreJob: Job? = null
     private var committedRescoreJob: Job? = null
+    /** FIFO queue of committed clause IDs awaiting background OpenJev rescoring (never drops Clause 1 when typing Clause 2!) */
+    private val pendingCommittedRescoreIds = ArrayDeque<Int>()
     private var selectionReselectJob: Job? = null
     private var postTrackpadDisarmJob: Job? = null
     private var cursorCatcherDisarmJob: Job? = null
@@ -472,8 +474,8 @@ class VoidInputImeService :
                 )
             }
 
-            val before = ic.getTextBeforeCursor(40, 0)?.toString().orEmpty()
-            val after = ic.getTextAfterCursor(20, 0)?.toString().orEmpty()
+            val before = ic.getTextBeforeCursor(120, 0)?.toString().orEmpty()
+            val after = ic.getTextAfterCursor(120, 0)?.toString().orEmpty()
             val snap = engine.openReselectForCommittedText(
                 textBefore = before,
                 textAfter = if (allowEndFallback && after.isEmpty()) " " else after,
@@ -842,6 +844,7 @@ class VoidInputImeService :
         inputStartedAtMs = SystemClock.uptimeMillis()
         selectionReselectJob?.cancel()
         committedRescoreJob?.cancel()
+        pendingCommittedRescoreIds.clear()
         letterDrainJob?.cancel()
         pendingLetters.clear()
         cachedClauseLeftContext = null
@@ -1096,6 +1099,7 @@ class VoidInputImeService :
         super.onFinishInput()
         rescoreJob?.cancel()
         committedRescoreJob?.cancel()
+        pendingCommittedRescoreIds.clear()
         selectionReselectJob?.cancel()
         letterDrainJob?.cancel()
         pendingLetters.clear()
@@ -1396,6 +1400,7 @@ class VoidInputImeService :
         overrideAnchorY: Float? = null,
         preserveAnchor: Boolean = false,
         allowRescore: Boolean = true,
+        immediateRescore: Boolean = false,
     ) {
         val ic = currentInputConnection
         val prevDisplayed = uiState.composingText + uiState.ghostKey
@@ -1519,9 +1524,9 @@ class VoidInputImeService :
         val committedRescoreId = snap.committedRescoreId
         if (allowRescore && committedRescoreId != null && isOpenJevActive()) {
             rescoreJob?.cancel()
-            scheduleCommittedOpenJevRescore(committedRescoreId)
+            scheduleCommittedOpenJevRescore(committedRescoreId, prioritize = immediateRescore)
         } else if (allowRescore && snap.needsRescore && isOpenJevActive() && snap.composingText.isNotEmpty() && !snap.reselectActive) {
-            scheduleOpenJevRescore(snap.revision)
+            scheduleOpenJevRescore(snap.revision, immediate = immediateRescore)
         } else if (allowRescore) {
             rescoreJob?.cancel()
             if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
@@ -1530,16 +1535,16 @@ class VoidInputImeService :
         }
     }
 
-    private fun scheduleOpenJevRescore(targetRevision: Int) {
+    private fun scheduleOpenJevRescore(targetRevision: Int, immediate: Boolean = false) {
         rescoreJob?.cancel()
         if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
             OpenJevLocalEngine.cancelLiveInFlight()
         }
         rescoreJob = serviceScope.launch {
-            val debounceMs = if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL && OpenJevLocalEngine.isModelLoaded()) {
-                280L
-            } else {
-                320L
+            val debounceMs = when {
+                immediate -> 30L
+                settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL && OpenJevLocalEngine.isModelLoaded() -> 280L
+                else -> 320L
             }
             delay(debounceMs)
             if (!isActive || !engine.isInitialized || uiState.reselectActive || pendingLetters.isNotEmpty()) return@launch
@@ -1579,88 +1584,108 @@ class VoidInputImeService :
     }
 
     /**
-     * Post-commit & post-selection OpenJev fixpoint rescoring:
-     * Iterates across multi-batch long-sentence slots + fixpoint convergence, protected from
-     * keystroke cancellation while yielding gracefully if the user is actively typing a new burst.
+     * Post-commit & post-selection OpenJev fixpoint rescoring (FIFO queue):
+     * Never cancels Clause 1 when the user immediately types Space + English ("jev ") or Clause 2!
+     * Queues up to 4 recent committed clauses, runs multi-batch + neighbor + Pillar 3 joint convergence,
+     * and atomically back-patches each clause even behind newly committed trailing text.
      */
-    private fun scheduleCommittedOpenJevRescore(historyId: Int) {
-        committedRescoreJob?.cancel()
-        if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
-            OpenJevLocalEngine.cancelInFlight()
+    private fun scheduleCommittedOpenJevRescore(historyId: Int, prioritize: Boolean = false) {
+        pendingCommittedRescoreIds.removeAll { it == historyId }
+        if (prioritize) {
+            pendingCommittedRescoreIds.addFirst(historyId)
+            committedRescoreJob?.cancel()
+            if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
+                OpenJevLocalEngine.cancelInFlight()
+            }
+        } else {
+            pendingCommittedRescoreIds.addLast(historyId)
+            while (pendingCommittedRescoreIds.size > 4) {
+                pendingCommittedRescoreIds.removeFirst()
+            }
+            if (committedRescoreJob?.isActive == true) {
+                return
+            }
         }
+
         committedRescoreJob = serviceScope.launch {
-            if (!isActive || !engine.isInitialized) return@launch
-            val appLabel = currentPackageName ?: "Android"
-            val modelLabel = activeOpenJevModelName()
-            var pending = engine.buildOpenJevRequestForCommitted(historyId, appLabel, modelLabel)
-            var pass = 0
+            while (pendingCommittedRescoreIds.isNotEmpty() && isActive && engine.isInitialized) {
+                if (uiState.reselectActive) return@launch
+                val nextHistoryId = pendingCommittedRescoreIds.removeFirst()
+                val appLabel = currentPackageName ?: "Android"
+                val modelLabel = activeOpenJevModelName()
+                var pending = engine.buildOpenJevRequestForCommitted(nextHistoryId, appLabel, modelLabel)
+                var pass = 0
 
-            while (pending != null && pass < 8 && isActive && !uiState.reselectActive) {
-                // If user is actively typing a new clause, finish up to 2 passes without starving keystrokes
-                if (pass >= 2 && (pendingLetters.isNotEmpty() || uiState.hasActiveClause)) break
-                val rawResp = runOpenJevScore(pending.bodyJson, isCommitted = true)
-                if (!isActive || uiState.reselectActive) return@launch
-
-                val ic = currentInputConnection ?: return@launch
-                val curComposing = uiState.composingText
-                val curGhost = uiState.ghostKey
-                val curDisplayed = curComposing + curGhost
-                val textBefore = ic.getTextBeforeCursor(360 + curDisplayed.length, 0)?.toString().orEmpty()
-                val textAfter = ic.getTextAfterCursor(360, 0)?.toString().orEmpty()
-
-                val patched: EngineSnapshot? = if (curDisplayed.isEmpty()) {
-                    val snap = engine.applyOpenJevResponseForCommitted(
-                        historyId = pending.historyId,
-                        rawResponseJson = rawResp,
-                        currentTextBeforeCursor = textBefore,
-                        currentTextAfterCursor = textAfter,
-                    )
-                    if (snap?.committedEdit != null) {
-                        applySnapshotToInputConnection(snap, allowRescore = false)
-                        cachedClauseLeftContext = null
+                while (pending != null && pass < 8 && isActive && !uiState.reselectActive) {
+                    // Allow up to 4 passes even while user is typing the next clause (covers 2 batches +
+                    // neighbor convergence + Pillar 3 coupled 2-slot joint rescoring without dropping fixes!)
+                    if (pass >= 4 && (pendingLetters.isNotEmpty() || uiState.hasActiveClause || pendingCommittedRescoreIds.isNotEmpty())) {
+                        break
                     }
-                    snap
-                } else if (textBefore.endsWith(curDisplayed)) {
-                    val committedBefore = textBefore.dropLast(curDisplayed.length)
-                    val snap = engine.applyOpenJevResponseForCommitted(
-                        historyId = pending.historyId,
-                        rawResponseJson = rawResp,
-                        currentTextBeforeCursor = committedBefore,
-                        currentTextAfterCursor = "",
-                    )
-                    val edit = snap?.committedEdit
-                    if (edit != null && edit.deleteAfter == 0 && edit.insertAfterText.isEmpty()) {
-                        // Atomically patch the just-committed clause right behind the active composing text!
-                        isApplyingEngineEdit = true
-                        lastInternalEditAtMs = SystemClock.uptimeMillis()
-                        ic.beginBatchEdit()
-                        try {
-                            ic.finishComposingText()
-                            ic.deleteSurroundingText(edit.deleteBefore + curDisplayed.length, edit.deleteAfter)
-                            if (edit.insertText.isNotEmpty()) {
-                                ic.commitText(edit.insertText, 1)
-                            }
-                            ic.setComposingText(
-                                buildComposingSpannable(curComposing, curGhost, lastAppliedUncertainRanges),
-                                1,
-                            )
-                        } finally {
-                            ic.endBatchEdit()
-                            lastInternalEditAtMs = SystemClock.uptimeMillis()
-                            isApplyingEngineEdit = false
+                    val rawResp = runOpenJevScore(pending.bodyJson, isCommitted = true)
+                    if (!isActive || uiState.reselectActive) return@launch
+
+                    val ic = currentInputConnection ?: return@launch
+                    val curComposing = uiState.composingText
+                    val curGhost = uiState.ghostKey
+                    val curDisplayed = curComposing + curGhost
+                    val textBefore = ic.getTextBeforeCursor(520 + curDisplayed.length, 0)?.toString().orEmpty()
+                    val textAfter = ic.getTextAfterCursor(360, 0)?.toString().orEmpty()
+
+                    val patched: EngineSnapshot? = if (curDisplayed.isEmpty()) {
+                        val snap = engine.applyOpenJevResponseForCommitted(
+                            historyId = pending.historyId,
+                            rawResponseJson = rawResp,
+                            currentTextBeforeCursor = textBefore,
+                            currentTextAfterCursor = textAfter,
+                        )
+                        if (snap?.committedEdit != null) {
+                            applySnapshotToInputConnection(snap, allowRescore = false)
+                            cachedClauseLeftContext = null
                         }
-                        // Invalidate cached leftContext so the active clause immediately sees the healed
-                        // prior clause and stays aligned with the warm KV prefix!
-                        cachedClauseLeftContext = null
+                        snap
+                    } else if (textBefore.endsWith(curDisplayed)) {
+                        val committedBefore = textBefore.dropLast(curDisplayed.length)
+                        val snap = engine.applyOpenJevResponseForCommitted(
+                            historyId = pending.historyId,
+                            rawResponseJson = rawResp,
+                            currentTextBeforeCursor = committedBefore,
+                            currentTextAfterCursor = "",
+                        )
+                        val edit = snap?.committedEdit
+                        if (edit != null && edit.deleteAfter == 0 && edit.insertAfterText.isEmpty()) {
+                            // Atomically patch the committed clause right behind the active composing text!
+                            isApplyingEngineEdit = true
+                            lastInternalEditAtMs = SystemClock.uptimeMillis()
+                            ic.beginBatchEdit()
+                            try {
+                                ic.finishComposingText()
+                                ic.deleteSurroundingText(edit.deleteBefore + curDisplayed.length, edit.deleteAfter)
+                                if (edit.insertText.isNotEmpty()) {
+                                    ic.commitText(edit.insertText, 1)
+                                }
+                                ic.setComposingText(
+                                    buildComposingSpannable(curComposing, curGhost, lastAppliedUncertainRanges),
+                                    1,
+                                )
+                            } finally {
+                                ic.endBatchEdit()
+                                lastInternalEditAtMs = SystemClock.uptimeMillis()
+                                isApplyingEngineEdit = false
+                            }
+                            // Invalidate cached leftContext so the active clause immediately sees the healed
+                            // prior clause and stays aligned with the warm KV prefix!
+                            cachedClauseLeftContext = null
+                        }
+                        snap
+                    } else {
+                        null
                     }
-                    snap
-                } else {
-                    null
-                }
 
-                if (patched == null || !patched.hasMorePasses) break
-                pass++
-                pending = engine.buildNextOpenJevRequestForCommitted(pending.historyId, appLabel, modelLabel)
+                    if (patched == null || !patched.hasMorePasses) break
+                    pass++
+                    pending = engine.buildNextOpenJevRequestForCommitted(pending.historyId, appLabel, modelLabel)
+                }
             }
         }
     }
@@ -2020,7 +2045,7 @@ class VoidInputImeService :
             serviceScope.launch {
                 val snap = engine.confirmPreview()
                 uiState = uiState.copy(hoveredCandidateIndex = null)
-                applySnapshotToInputConnection(snap)
+                applySnapshotToInputConnection(snap, immediateRescore = true)
             }
         }
 
@@ -2038,7 +2063,7 @@ class VoidInputImeService :
             serviceScope.launch {
                 val snap = engine.selectCandidate(index)
                 uiState = uiState.copy(hoveredCandidateIndex = null)
-                applySnapshotToInputConnection(snap)
+                applySnapshotToInputConnection(snap, immediateRescore = true)
             }
         }
 

@@ -1405,15 +1405,61 @@ export class JointDecoder {
   private getCompositional2CharCandidates(
     lower4: string,
     exclude?: Set<string>,
-    limit = 10
+    limit = 10,
+    anchorText?: string
   ): string[] {
     if (lower4.length !== 4 || !this.adapter.isCodeString(lower4) || this.adapter.hasIllegalPair(lower4)) return [];
     const syl1 = lower4.slice(0, 2);
     const syl2 = lower4.slice(2, 4);
     const c1List = this.getZhCharCandidates(syl1).slice(0, 14);
     const c2List = this.getZhCharCandidates(syl2).slice(0, 14);
+
+    // Reserve top 1-char homophone mutations anchored on the current 2-char text (e.g. "万字" -> "完字"),
+    // so when one character sits below rank 2 of its syllable ("字" behind "子/自/资"), OpenJev ALWAYS sees
+    // the exact 1-char swap instead of having all compositional slots filled by Cartesian "子/自" pairs!
+    const anchoredOut: string[] = [];
+    const anchoredSeen = new Set<string>();
+    const anchorChars = anchorText ? [...anchorText] : [];
+    if (anchorChars.length === 2 && limit > 0) {
+      const [a0, a1] = anchorChars;
+      const mut1: string[] = [];
+      for (const a of c1List) {
+        if (a.text === a0) continue;
+        const pair = a.text + a1;
+        if (!exclude?.has(pair) && !anchoredSeen.has(pair)) {
+          anchoredSeen.add(pair);
+          mut1.push(pair);
+          if (mut1.length >= 3) break;
+        }
+      }
+      const mut2: string[] = [];
+      for (const b of c2List) {
+        if (b.text === a1) continue;
+        const pair = a0 + b.text;
+        if (!exclude?.has(pair) && !anchoredSeen.has(pair)) {
+          anchoredSeen.add(pair);
+          mut2.push(pair);
+          if (mut2.length >= 3) break;
+        }
+      }
+      const maxAnchored = Math.min(limit, 6);
+      let i1 = 0;
+      let i2 = 0;
+      while (anchoredOut.length < maxAnchored && (i1 < mut1.length || i2 < mut2.length)) {
+        if (i1 < mut1.length && anchoredOut.length < maxAnchored) {
+          anchoredOut.push(mut1[i1++]);
+        }
+        if (i2 < mut2.length && anchoredOut.length < maxAnchored) {
+          anchoredOut.push(mut2[i2++]);
+        }
+      }
+    }
+
+    const remaining = limit - anchoredOut.length;
+    if (remaining <= 0) return anchoredOut;
+
     const compPairs: Array<{ text: string; c1: string; c2: string; score: number }> = [];
-    const seenPairs = new Set<string>();
+    const seenPairs = new Set<string>(anchoredSeen);
     const pushPair = (c1Text: string, c1Score: number, c2Text: string, c2Score: number): void => {
       const pair = c1Text + c2Text;
       if (exclude?.has(pair) || seenPairs.has(pair)) return;
@@ -1442,7 +1488,8 @@ export class JointDecoder {
     }
 
     compPairs.sort((x, y) => y.score - x.score);
-    return this.selectDiverseCompositionalPairs(compPairs, limit).map((cp) => cp.text);
+    const diverse = this.selectDiverseCompositionalPairs(compPairs, remaining).map((cp) => cp.text);
+    return [...anchoredOut, ...diverse];
   }
 
   /**
@@ -2469,7 +2516,8 @@ export class JointDecoder {
           for (const pair of this.getCompositional2CharCandidates(
             codeForComp,
             new Set(baseAlts),
-            10
+            10,
+            step.chosenText
           )) {
             baseAlts.push(pair);
           }
@@ -4872,7 +4920,7 @@ export class JointDecoder {
               : edgeScore - 8.0;
           const alts = phraseCands.slice(0, 12).map((c) => c.text);
           if (edgeLen === 4) {
-            for (const pair of this.getCompositional2CharCandidates(sub, new Set(alts), 8)) {
+            for (const pair of this.getCompositional2CharCandidates(sub, new Set(alts), 8, phraseCands[0].text)) {
               alts.push(pair);
             }
             if (
@@ -5471,7 +5519,7 @@ export class JointDecoder {
         ];
         if (sliceForAlts.length === 4) {
           baseFallbackAlts.push(
-            ...this.getCompositional2CharCandidates(sliceForAlts, new Set(baseFallbackAlts), 10)
+            ...this.getCompositional2CharCandidates(sliceForAlts, new Set(baseFallbackAlts), 10, wholePrior.text)
           );
         }
         const fallbackAlts = dedupeStrings(baseFallbackAlts, 14);
@@ -7809,7 +7857,7 @@ export class JointDecoder {
             addAlt(p.text);
           }
           if (rl.length === 4) {
-            for (const pair of this.getCompositional2CharCandidates(rl, segSeen, 10)) {
+            for (const pair of this.getCompositional2CharCandidates(rl, segSeen, 10, s.text)) {
               addAlt(pair);
             }
           }
@@ -8792,7 +8840,7 @@ export class JointDecoder {
           pushAlt(p.text);
         }
         if (codeForZh.length === 4) {
-          for (const pair of this.getCompositional2CharCandidates(codeForZh, seen, 10)) {
+          for (const pair of this.getCompositional2CharCandidates(codeForZh, seen, 10, text)) {
             pushAlt(pair);
           }
         }
