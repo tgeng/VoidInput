@@ -1479,6 +1479,217 @@ class SpatialAndHoneycombTest {
         assertTrue("KV prefix must remain identical from 245 -> 290", c290.startsWith(c245))
         assertTrue("KV prefix must remain identical from 290 -> 355", c355.startsWith(c290))
     }
+
+    @Test
+    fun hostTextMetricsRecorderIsolatesCjkPunctAsciiAndRejectsComposingRewrites() {
+        val rec = HostTextMetricsRecorder()
+        val lineH = 62f
+
+        // 1. CharacterBounds: CJK = 42px, compressed fullwidth punct '，' = 34px, narrow ASCII 'j' = 14px (Paint = 10px -> +40% letterSpacing!)
+        rec.recordCharacterBounds('你', actualWidthPx = 42f, paintWidthPx = 50f, lineHeightPx = lineH)
+        rec.recordCharacterBounds('好', actualWidthPx = 42f, paintWidthPx = 50f, lineHeightPx = lineH)
+        rec.recordCharacterBounds('，', actualWidthPx = 34f, paintWidthPx = 50f, lineHeightPx = lineH)
+        rec.recordCharacterBounds(' ', actualWidthPx = 12f, paintWidthPx = 14f, lineHeightPx = lineH)
+        rec.recordCharacterBounds('j', actualWidthPx = 14f, paintWidthPx = 10f, lineHeightPx = lineH)
+        rec.recordCharacterBounds('e', actualWidthPx = 26f, paintWidthPx = 20f, lineHeightPx = lineH)
+        rec.recordCharacterBounds('v', actualWidthPx = 24f, paintWidthPx = 19f, lineHeightPx = lineH)
+
+        // Hanzi MUST remain exact 42px (completely immune to 'j'/'e'/'v' +40% letterSpacing and '，' 34px compression!)
+        assertEquals(42f, rec.measureChar('测', fallbackPaintWidth = 50f), 0.1f)
+        assertEquals(34f, rec.measureChar('，', fallbackPaintWidth = 50f), 0.1f)
+        assertEquals(12f, rec.measureChar(' ', fallbackPaintWidth = 14f), 0.1f)
+        assertEquals(14f, rec.measureChar('j', fallbackPaintWidth = 10f), 0.1f)
+        // Unseen ASCII char 'a' uses ASCII-only scale (~1.32x), NOT CJK scale!
+        val measuredA = rec.measureChar('a', fallbackPaintWidth = 20f)
+        assertTrue("Unseen ASCII 'a' should scale via asciiScaleRatio (~26px), got $measuredA", measuredA in 24f..29f)
+
+        // 2. Live caret samples: composing rewrite ('w' -> '我们') MUST be rejected by prefix-continuity guard!
+        val rec2 = HostTextMetricsRecorder()
+        rec2.recordCaretSample(screenX = 96f, screenY = 200f, lineHeightPx = lineH, selStart = 0, textBeforeCaret = "", paintMeasure = { 50f })
+        assertEquals(96f, rec2.observedTextLeftScreen!!, 0.1f)
+
+        // Ghost 'w' appears at offset 1 (width 28px -> X = 124f)
+        rec2.recordCaretSample(screenX = 124f, screenY = 200f, lineHeightPx = lineH, selStart = 1, textBeforeCaret = "w", paintMeasure = { 28f })
+        // Xiaohe rewrites ghost 'w' into "我们" (selStart 1 -> 2, dx = 180 - 124 = 56px, prefix "我" != "w"!)
+        rec2.recordCaretSample(screenX = 180f, screenY = 200f, lineHeightPx = lineH, selStart = 2, textBeforeCaret = "我们", paintMeasure = { 50f })
+        assertEquals("Composing rewrite MUST NOT corrupt cjkCharWidthPx", 0f, rec2.cjkCharWidthPx, 0.01f)
+
+        // Genuine continuous 2-char Hanzi commit ("我们" -> "我们测试", dx = 84px -> exact 42px/char!)
+        rec2.recordCaretSample(screenX = 264f, screenY = 200f, lineHeightPx = lineH, selStart = 4, textBeforeCaret = "我们测试", paintMeasure = { 50f })
+        assertEquals("Genuine 2-char Hanzi commit must learn exact 42px", 42f, rec2.cjkCharWidthPx, 0.2f)
+    }
+
+    @Test
+    fun hostTextMetricsRecorderLearnsWordWrapAndInvalidatesStaleBreaksOnEdit() {
+        val rec = HostTextMetricsRecorder()
+        val leftX = 80f
+        val lineH = 60f
+        val pitch = 74f
+
+        // Seed exact widths: CJK = 42f, space = 12f, ASCII chars = 22f
+        rec.recordCharacterBounds('测', 42f, 48f, lineH)
+        rec.recordCharacterBounds(' ', 12f, 14f, lineH)
+        for (ch in listOf('h', 'e', 'l', 'o')) {
+            rec.recordCharacterBounds(ch, 22f, 24f, lineH)
+        }
+
+        // Start at offset 0 -> learns exact leftX = 80f
+        rec.recordCaretSample(leftX, 200f, lineH, 0, "", paintMeasure = { 48f })
+        // Type up to "现在我们来测试 hell" (offset 12, X = 80 + 7*42 + 12 + 4*22 = 474f)
+        val beforeWrap = "现在我们来测试 hell"
+        rec.recordCaretSample(474f, 200f, lineH, beforeWrap.length, beforeWrap, paintMeasure = { 48f })
+        // Typing 'o' wraps the ENTIRE word "hello" (5 * 22 = 110px) onto Line 1 -> newX = 80 + 110 = 190f, newY = 274f!
+        val afterWrap = "现在我们来测试 hello"
+        rec.recordCaretSample(190f, 200f + pitch, lineH, afterWrap.length, afterWrap, paintMeasure = { 48f })
+
+        assertEquals("Line pitch must be learned from soft wrap", pitch, rec.observedLinePitchPx, 0.5f)
+        assertTrue("Right margin must be learned near 474f", rec.observedTextRightScreen!! in 470f..480f)
+
+        // Exact break offset MUST be 8 (start of "hello"), NOT 12 (before 'o')!
+        val verified = rec.getVerifiedWrapBreaks(afterWrap + "世界")
+        assertEquals(setOf(8), verified)
+
+        // Editing earlier text shifts "hello" from offset 8 -> 10 -> fingerprint at offset 8 MUST auto-invalidate!
+        val edited = "新增" + afterWrap + "世界"
+        assertTrue("Edited text must invalidate stale wrap offset 8", rec.getVerifiedWrapBreaks(edited).isEmpty())
+    }
+
+    @Test
+    fun planAHostMetricsGivesSubPixelFiveLineAlignmentInBothFallbackAndContainerWideVisibleLineModes() {
+        // Simulate typing a 5-line mixed Chinese + compressed-punctuation + English paragraph!
+        // Paint is deliberately WRONG by +22% on CJK and -15% on ASCII, AND outer editor border is 48px padded!
+        val lines = listOf(
+            "好的！现在还有个问题是，有时候按住", // 17 chars (2 compressed punct)
+            "空格滑动的初始位置是屏幕下面 hello", // 20 chars (14 CJK + space + "hello")
+            "而不是输入框里面当前光标所在的地方。", // 18 chars (17 CJK + '。')
+            "除此之外，现在快速输入以后会直接交给", // 18 chars (17 CJK + '，')
+            "模型处理 jev", // 8 chars (4 CJK + space + "jev")
+        )
+        val fullText = lines.joinToString("")
+        val leftScreenX = 112f // Real inner text left (editor outer border is 64f, 48px left!)
+        val topScreenY = 300f
+        val lineH = 58f
+        val pitch = 72f
+
+        fun trueWidth(ch: Char): Float = when {
+            HostTextMetricsRecorder.isCjkHanzi(ch) -> 44f
+            HostTextMetricsRecorder.isFullwidthPunct(ch) -> 36f // Font compresses fullwidth punct!
+            ch == ' ' -> 13f
+            ch == 'j' || ch == 'l' -> 12f
+            ch.code in 0x21..0x7E -> 23f
+            else -> 44f
+        }
+        fun wrongPaint(s: String): Float {
+            val ch = s[0]
+            return if (ch.code <= 0x7F) trueWidth(ch) * 0.85f else 54f // +22.7% error on CJK, +50% on punct!
+        }
+
+        // Compute true ground-truth X/Y for every character and simulate real-time typing into HostTextMetricsRecorder!
+        val recorder = HostTextMetricsRecorder()
+        val trueCharLefts = FloatArray(fullText.length)
+        val trueCharRights = FloatArray(fullText.length)
+        val trueLineStarts = IntArray(lines.size)
+        val trueLineEnds = IntArray(lines.size)
+        val trueLineRights = FloatArray(lines.size)
+
+        recorder.recordCaretSample(leftScreenX, topScreenY + lineH * 0.5f, lineH, 0, "", ::wrongPaint)
+        var offset = 0
+        for (li in lines.indices) {
+            trueLineStarts[li] = offset
+            var x = leftScreenX
+            val cy = topScreenY + li * pitch + lineH * 0.5f
+            for (ch in lines[li]) {
+                val w = trueWidth(ch)
+                trueCharLefts[offset] = x
+                trueCharRights[offset] = x + w
+                x += w
+                offset++
+                val beforeTail = fullText.substring((offset - 24).coerceAtLeast(0), offset)
+                recorder.recordCaretSample(x, cy, lineH, offset, beforeTail, ::wrongPaint)
+            }
+            trueLineEnds[li] = offset
+            trueLineRights[li] = x
+        }
+        val finalCaretX = trueLineRights.last()
+        val finalCaretY = topScreenY + (lines.size - 1) * pitch + lineH * 0.5f
+
+        // --- Mode 1: Fallback layout (EMPTY visibleLineBounds, e.g. Chrome/WebView/WeChat/API < 34) ---
+        val fallbackLayout = TrackpadTextLayoutBuilder.build(
+            fullText = fullText,
+            caretOffset = fullText.length,
+            hasAbsoluteOffsets = true,
+            caretWindowX = finalCaretX,
+            caretWindowY = finalCaretY,
+            lineHeightPx = lineH,
+            visibleLineBoundsWindow = emptyList(),
+            viewportLeft = 64f, // Outer border 48px left of real inner text!
+            viewportRight = 1020f,
+            measureCharWidth = ::wrongPaint,
+            hostMetrics = recorder,
+            winX = 0f,
+        )!!
+        assertEquals("Fallback mode must reconstruct all 5 lines", 5, fallbackLayout.lines.size)
+        for (li in lines.indices) {
+            val tl = fallbackLayout.lines[li]
+            assertEquals("Fallback line $li startOffset", trueLineStarts[li], tl.startOffset)
+            assertEquals("Fallback line $li endOffset", trueLineEnds[li], tl.endOffset)
+            for (box in tl.chars) {
+                assertEquals(
+                    "Fallback line $li char '${box.char}' (off=${box.offset}) left drift < 1.5px",
+                    trueCharLefts[box.offset],
+                    box.left,
+                    1.5f,
+                )
+                assertEquals(
+                    "Fallback line $li char '${box.char}' (off=${box.offset}) right drift < 1.5px",
+                    trueCharRights[box.offset],
+                    box.right,
+                    1.5f,
+                )
+            }
+        }
+
+        // --- Mode 2: Container-wide visibleLineBounds (EditText reporting full 820px width for every line!) ---
+        val containerRight = leftScreenX + 820f
+        val containerWideVisible = lines.indices.map { li ->
+            val top = topScreenY + li * pitch
+            LineBoundsF(leftScreenX, top, containerRight, top + lineH)
+        }
+        val visibleLayout = TrackpadTextLayoutBuilder.build(
+            fullText = fullText,
+            caretOffset = fullText.length,
+            hasAbsoluteOffsets = true,
+            caretWindowX = finalCaretX,
+            caretWindowY = finalCaretY,
+            lineHeightPx = lineH,
+            visibleLineBoundsWindow = containerWideVisible,
+            viewportLeft = 64f,
+            viewportRight = 1020f,
+            measureCharWidth = ::wrongPaint,
+            hostMetrics = recorder,
+            winX = 0f,
+        )!!
+        assertEquals("Container-wide visibleLineBounds mode must reconstruct all 5 lines", 5, visibleLayout.lines.size)
+        for (li in lines.indices) {
+            val tl = visibleLayout.lines[li]
+            assertEquals("Visible mode line $li startOffset", trueLineStarts[li], tl.startOffset)
+            assertEquals("Visible mode line $li endOffset", trueLineEnds[li], tl.endOffset)
+            for (box in tl.chars) {
+                assertEquals(
+                    "Visible mode line $li char '${box.char}' (off=${box.offset}) MUST NOT stretch across container rag!",
+                    trueCharLefts[box.offset],
+                    box.left,
+                    1.5f,
+                )
+                assertEquals(
+                    "Visible mode line $li char '${box.char}' (off=${box.offset}) right drift < 1.5px",
+                    trueCharRights[box.offset],
+                    box.right,
+                    1.5f,
+                )
+            }
+        }
+    }
 }
 
 

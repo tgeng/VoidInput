@@ -136,6 +136,9 @@ class VoidInputImeService :
     private var cursorVisibleLineBounds: List<LineBoundsF> = emptyList()
     private var cursorAnchorWaiter: CompletableDeferred<Unit>? = null
     private val trackpadMeasurePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    /** Plan A: real-time host text geometry recorder learned directly from CursorAnchorInfo */
+    private val hostTextMetrics = HostTextMetricsRecorder()
+    private var lastInputFieldKey: String? = null
 
     /** Active trackpad visual-line lock so horizontal sliding never wraps to adjacent lines */
     private var trackpadLockedLineY: Float? = null
@@ -229,6 +232,7 @@ class VoidInputImeService :
         // Clear stale touchable rects & key geometries immediately when folding/unfolding Pixel Fold
         floatingTouchableRects = emptyList()
         spatialModel.clearGeometries()
+        hostTextMetrics.reset()
         window?.window?.decorView?.requestLayout()
     }
 
@@ -550,30 +554,40 @@ class VoidInputImeService :
                     }
                 }
             }
-            // Calibrate CJK character width directly from host's exact CharacterBounds when available!
-            // Strictly filter to CJK glyphs (ch.code > 0x7F) so narrow ASCII words with letterSpacing
-            // (like "jev") NEVER inflate CJK width calibration across a multi-line Chinese paragraph!
+            // Plan A: Record exact ground-truth character widths & live caret geometry directly from
+            // official `CursorAnchorInfo` (100% isolated across CJK Hanzi, fullwidth punctuation,
+            // and ASCII/space so narrow Latin glyphs never skew CJK alignment!).
+            val baseTextSize = when {
+                cursorEditorTextSizePx > 6f -> cursorEditorTextSizePx
+                cursorLineHeightPx > 8f -> cursorLineHeightPx * 0.67f
+                else -> 16f * resources.displayMetrics.density
+            }
+            val effectiveLineH = if (cursorLineHeightPx > 4f) cursorLineHeightPx else baseTextSize * 1.45f
+            trackpadMeasurePaint.textSize = baseTextSize
+
             val compText = cursorAnchorInfo.composingText?.toString()
             val compStart = cursorAnchorInfo.composingTextStart
             if (!compText.isNullOrEmpty() && compStart >= 0) {
-                val baseTextSize = when {
-                    cursorEditorTextSizePx > 6f -> cursorEditorTextSizePx
-                    cursorLineHeightPx > 8f -> cursorLineHeightPx * 0.67f
-                    else -> 16f * resources.displayMetrics.density
-                }
-                trackpadMeasurePaint.textSize = baseTextSize
                 var actualSum = 0f
                 var paintSum = 0f
                 var count = 0
                 for (i in compText.indices) {
                     val ch = compText[i]
-                    if (ch.code <= 0x7F || ch == '\n' || ch == '\r') continue
+                    if (ch == '\n' || ch == '\r') continue
                     val rawBounds = cursorAnchorInfo.getCharacterBounds(compStart + i) ?: continue
                     val mappedRect = RectF(rawBounds)
                     mat?.mapRect(mappedRect)
                     val w = mappedRect.width()
                     val pw = trackpadMeasurePaint.measureText(ch.toString())
-                    if (w > 2f && pw > 2f) {
+                    if (w > 1.5f) {
+                        hostTextMetrics.recordCharacterBounds(
+                            ch = ch,
+                            actualWidthPx = w,
+                            paintWidthPx = pw,
+                            lineHeightPx = effectiveLineH,
+                        )
+                    }
+                    if (ch.code > 0x7F && w > 2f && pw > 2f) {
                         actualSum += w
                         paintSum += pw
                         count++
@@ -590,6 +604,33 @@ class VoidInputImeService :
                     }
                 }
             }
+
+            if (!uiState.trackpadActive) {
+                val selStart = cursorAnchorInfo.selectionStart
+                val selEnd = cursorAnchorInfo.selectionEnd
+                if (selStart >= 0 && selStart == selEnd) {
+                    val textBefore = when {
+                        selStart == 0 -> ""
+                        selStart != hostTextMetrics.lastObservedSelStart -> try {
+                            currentInputConnection?.getTextBeforeCursor(24, 0)?.toString()
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        else -> null
+                    }
+                    if (selStart == 0 || textBefore != null) {
+                        hostTextMetrics.recordCaretSample(
+                            screenX = pts[0],
+                            screenY = pts[1],
+                            lineHeightPx = effectiveLineH,
+                            selStart = selStart,
+                            textBeforeCaret = textBefore,
+                            paintMeasure = { s -> trackpadMeasurePaint.measureText(s) },
+                        )
+                    }
+                }
+            }
+
             cursorAnchorWaiter?.complete(Unit)
             cursorAnchorWaiter = null
 
@@ -806,6 +847,11 @@ class VoidInputImeService :
         honeycombFollowsCursor = false
         currentEditorInfo = attribute
         currentPackageName = attribute?.packageName
+        val fieldKey = "${attribute?.packageName}:${attribute?.fieldId}:${attribute?.inputType}"
+        if (!restarting || fieldKey != lastInputFieldKey) {
+            hostTextMetrics.reset()
+            lastInputFieldKey = fieldKey
+        }
         cursorScreenX = null
         cursorScreenY = null
         cursorLineHeightPx = 0f
@@ -1060,6 +1106,8 @@ class VoidInputImeService :
         cursorEditorTextSizePx = 0f
         cursorMeasuredLinePitchPx = 0f
         cursorCharWidthScale = 0f
+        hostTextMetrics.reset()
+        lastInputFieldKey = null
         trackpadLockedLineY = null
         lastTrackpadMoveWasHorizontal = false
         lastHorizontalDir = 0
@@ -2580,6 +2628,8 @@ class VoidInputImeService :
             measureCharWidth = { s -> trackpadMeasurePaint.measureText(s) },
             measuredLinePitchPx = cursorMeasuredLinePitchPx,
             charWidthCalibrationScale = cursorCharWidthScale,
+            hostMetrics = hostTextMetrics,
+            winX = winX,
         )
     }
 

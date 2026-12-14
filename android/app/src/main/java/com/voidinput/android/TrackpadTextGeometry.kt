@@ -70,6 +70,466 @@ data class TrackpadHoverTarget(
     val isAtSentenceEnd: Boolean = false,
 )
 
+/**
+ * Plan A — 100% Official-API Host Text Geometry Recorder (`CursorAnchorInfo` only, zero hacks).
+ *
+ * Continuously records ground-truth character pixel advances, inner text left/right margins,
+ * line pitch, and exact soft-wrap break offsets directly from the host editor's live
+ * `CursorAnchorInfo` stream while the user types (both `getCharacterBounds` and caret Δx/Δy).
+ *
+ * Pure Kotlin (zero `android.*` imports) so all measurement & wrap-verification logic is
+ * 100% JVM unit-testable.
+ */
+internal class HostTextMetricsRecorder {
+    private data class WrapBreakFingerprint(
+        val leftCtx: String,
+        val rightCtx: String,
+    )
+
+    private val exactCharWidths = LinkedHashMap<Char, Float>(64)
+    private val exactCharCounts = HashMap<Char, Int>(64)
+    private val observedWrapBreaks = LinkedHashMap<Int, WrapBreakFingerprint>(32)
+
+    var cjkCharWidthPx: Float = 0f
+        private set
+    private var cjkSampleCount: Int = 0
+
+    var fullwidthPunctWidthPx: Float = 0f
+        private set
+    private var fullwidthPunctSampleCount: Int = 0
+
+    var asciiScaleRatio: Float = 0f
+        private set
+    private var asciiScaleSampleCount: Int = 0
+
+    var observedTextLeftScreen: Float? = null
+        private set
+    var observedTextRightScreen: Float? = null
+        private set
+    var observedLinePitchPx: Float = 0f
+        private set
+
+    var lastObservedSelStart: Int = -1
+        private set
+    private var lastSampleX: Float = Float.NaN
+    private var lastSampleY: Float = Float.NaN
+    private var lastTailBeforeCaret: String = ""
+
+    companion object {
+        private const val MAX_EXACT_CHARS = 128
+        private const val MAX_WRAP_BREAKS = 64
+
+        fun isCjkHanzi(ch: Char): Boolean {
+            val c = ch.code
+            return c in 0x4E00..0x9FFF || c in 0x3400..0x4DBF || c in 0xF900..0xFAFF
+        }
+
+        fun isFullwidthPunct(ch: Char): Boolean =
+            ch == '，' || ch == '。' || ch == '！' || ch == '？' || ch == '；' || ch == '：' ||
+                ch == '、' || ch == '（' || ch == '）' || ch == '《' || ch == '》' || ch == '「' ||
+                ch == '」' || ch == '【' || ch == '】' || ch == '“' || ch == '”' || ch == '‘' ||
+                ch == '’' || ch == '—' || ch == '…' || ch == '·' || ch == '～'
+
+        private fun isAsciiWordCh(ch: Char): Boolean =
+            (ch in 'a'..'z') || (ch in 'A'..'Z') || (ch in '0'..'9') || ch == '_' || ch == '\'' || ch == '-'
+    }
+
+    fun reset() {
+        exactCharWidths.clear()
+        exactCharCounts.clear()
+        observedWrapBreaks.clear()
+        cjkCharWidthPx = 0f
+        cjkSampleCount = 0
+        fullwidthPunctWidthPx = 0f
+        fullwidthPunctSampleCount = 0
+        asciiScaleRatio = 0f
+        asciiScaleSampleCount = 0
+        observedTextLeftScreen = null
+        observedTextRightScreen = null
+        observedLinePitchPx = 0f
+        lastObservedSelStart = -1
+        lastSampleX = Float.NaN
+        lastSampleY = Float.NaN
+        lastTailBeforeCaret = ""
+    }
+
+    fun hasMeasuredWidths(): Boolean =
+        cjkCharWidthPx > 0f || fullwidthPunctWidthPx > 0f || exactCharWidths.isNotEmpty() || asciiScaleRatio > 0f
+
+    /**
+     * Returns true when the recorder has direct host-measured widths covering at least 80%
+     * of the non-newline characters in `fullText[start..end)` (meaning we can trust host widths
+     * directly without letting container-wide `visibleLineBounds` stretch/skew them).
+     */
+    fun coversText(fullText: String, start: Int, end: Int): Boolean {
+        if (!hasMeasuredWidths()) return false
+        var total = 0
+        var covered = 0
+        for (i in start until end) {
+            val ch = fullText[i]
+            if (ch == '\n' || ch == '\r') continue
+            total++
+            val isCovered = when {
+                exactCharWidths.containsKey(ch) -> true
+                isCjkHanzi(ch) -> cjkCharWidthPx > 0f
+                isFullwidthPunct(ch) -> fullwidthPunctWidthPx > 0f || cjkCharWidthPx > 0f
+                ch.code in 0x21..0x7E -> asciiScaleRatio > 0f && asciiScaleSampleCount >= 2
+                else -> false
+            }
+            if (isCovered) covered++
+        }
+        return total > 0 && covered * 5 >= total * 4
+    }
+
+    private fun recordExactChar(ch: Char, widthPx: Float) {
+        val prev = exactCharWidths[ch]
+        val cnt = exactCharCounts[ch] ?: 0
+        val alpha = if (cnt < 3) 0.5f else 0.25f
+        val updated = if (prev != null) prev * (1f - alpha) + widthPx * alpha else widthPx
+        if (prev == null && exactCharWidths.size >= MAX_EXACT_CHARS) {
+            val oldest = exactCharWidths.keys.firstOrNull()
+            if (oldest != null) {
+                exactCharWidths.remove(oldest)
+                exactCharCounts.remove(oldest)
+            }
+        }
+        exactCharWidths[ch] = updated
+        exactCharCounts[ch] = (cnt + 1).coerceAtMost(1000)
+    }
+
+    private fun recordCjkWidth(widthPx: Float, lineHeightPx: Float) {
+        val minW = (lineHeightPx * 0.35f).coerceAtLeast(8f)
+        val maxW = (lineHeightPx * 1.45f).coerceAtLeast(24f)
+        if (widthPx !in minW..maxW) return
+        val alpha = if (cjkSampleCount < 4) 0.5f else 0.25f
+        cjkCharWidthPx = if (cjkCharWidthPx > 0f) {
+            cjkCharWidthPx * (1f - alpha) + widthPx * alpha
+        } else {
+            widthPx
+        }
+        cjkSampleCount = (cjkSampleCount + 1).coerceAtMost(1000)
+    }
+
+    private fun recordFullwidthPunctWidth(ch: Char, widthPx: Float, lineHeightPx: Float) {
+        val minW = (lineHeightPx * 0.18f).coerceAtLeast(4f)
+        val maxW = (lineHeightPx * 1.45f).coerceAtLeast(24f)
+        if (widthPx !in minW..maxW) return
+        recordExactChar(ch, widthPx)
+        val alpha = if (fullwidthPunctSampleCount < 4) 0.5f else 0.25f
+        fullwidthPunctWidthPx = if (fullwidthPunctWidthPx > 0f) {
+            fullwidthPunctWidthPx * (1f - alpha) + widthPx * alpha
+        } else {
+            widthPx
+        }
+        fullwidthPunctSampleCount = (fullwidthPunctSampleCount + 1).coerceAtMost(1000)
+    }
+
+    private fun recordAsciiWidth(ch: Char, widthPx: Float, paintWidthPx: Float, lineHeightPx: Float) {
+        val maxW = (lineHeightPx * 1.6f).coerceAtLeast(20f)
+        if (widthPx !in 1.5f..maxW) return
+        recordExactChar(ch, widthPx)
+        if (ch != ' ' && paintWidthPx > 1.5f) {
+            val ratio = widthPx / paintWidthPx
+            if (ratio in 0.55f..1.65f) {
+                val alpha = if (asciiScaleSampleCount < 4) 0.5f else 0.25f
+                asciiScaleRatio = if (asciiScaleRatio > 0f) {
+                    asciiScaleRatio * (1f - alpha) + ratio * alpha
+                } else {
+                    ratio
+                }
+                asciiScaleSampleCount = (asciiScaleSampleCount + 1).coerceAtMost(1000)
+            }
+        }
+    }
+
+    /**
+     * Record a ground-truth character bounding width directly from
+     * `CursorAnchorInfo.getCharacterBounds(index)` (in screen coordinates).
+     * Separates CJK Hanzi, fullwidth punctuation, and ASCII/space so narrow Latin glyphs
+     * with `letterSpacing` can NEVER skew Hanzi width!
+     */
+    fun recordCharacterBounds(
+        ch: Char,
+        actualWidthPx: Float,
+        paintWidthPx: Float,
+        lineHeightPx: Float,
+    ) {
+        if (ch == '\n' || ch == '\r' || actualWidthPx <= 1.5f || lineHeightPx <= 4f) return
+        when {
+            isCjkHanzi(ch) -> recordCjkWidth(actualWidthPx, lineHeightPx)
+            isFullwidthPunct(ch) -> recordFullwidthPunctWidth(ch, actualWidthPx, lineHeightPx)
+            ch.code in 0x20..0x7E -> recordAsciiWidth(ch, actualWidthPx, paintWidthPx, lineHeightPx)
+            !ch.isWhitespace() -> {
+                if (actualWidthPx in 2f..(lineHeightPx * 1.8f)) {
+                    recordExactChar(ch, actualWidthPx)
+                }
+            }
+        }
+    }
+
+    /**
+     * Record a live caret observation `(screenX, screenY)` from `onUpdateCursorAnchorInfo`.
+     * Learns:
+     * 1. Exact inner text left margin at `selStart == 0` or right after `'\n'`.
+     * 2. Exact per-character / CJK em-square pixel advances from continuous same-line typing Δx.
+     * 3. Exact soft-wrap right margin, line pitch, and fingerprinted soft-wrap break offsets
+     *    whenever continuous typing wraps to the next visual line without a `'\n'`.
+     */
+    fun recordCaretSample(
+        screenX: Float,
+        screenY: Float,
+        lineHeightPx: Float,
+        selStart: Int,
+        textBeforeCaret: String?,
+        paintMeasure: (String) -> Float,
+    ) {
+        if (screenX.isNaN() || screenY.isNaN() || selStart < 0 || lineHeightPx <= 4f) return
+        val before = textBeforeCaret ?: if (selStart == 0) "" else null
+
+        // 1. Exact inner text left margin at offset 0 or right after a hard newline
+        if (selStart == 0 || (before != null && before.endsWith('\n'))) {
+            val prevLeft = observedTextLeftScreen
+            observedTextLeftScreen = if (prevLeft != null && abs(screenX - prevLeft) <= 12f) {
+                prevLeft * 0.5f + screenX * 0.5f
+            } else {
+                screenX
+            }
+        }
+
+        val prevSel = lastObservedSelStart
+        val prevX = lastSampleX
+        val prevY = lastSampleY
+        val prevTail = lastTailBeforeCaret
+
+        if (before != null && prevSel >= 0 && !prevX.isNaN() && !prevY.isNaN()) {
+            val delta = selStart - prevSel
+            if (delta in 1..6 && before.length >= delta) {
+                val added = before.substring(before.length - delta)
+                val prefixBeforeAdded = before.substring(0, before.length - delta)
+                // Prefix continuity guard: reject composing rewrites (e.g. ghost 'w' -> '我们') or cursor jumps!
+                val cmpLen = minOf(prevTail.length, prefixBeforeAdded.length)
+                val continuous = when {
+                    prevSel == 0 -> true
+                    cmpLen == 0 -> false
+                    else -> prefixBeforeAdded.endsWith(prevTail.substring(prevTail.length - cmpLen))
+                }
+                if (continuous) {
+                    val dy = screenY - prevY
+                    val sameLineTol = (lineHeightPx * 0.38f).coerceAtLeast(6f)
+                    if (abs(dy) <= sameLineTol && !added.contains('\n') && !added.contains('\r')) {
+                        // 2. Continuous same-line typing -> direct ground-truth pixel advance!
+                        val dx = screenX - prevX
+                        if (dx > 1.5f) {
+                            recordContinuousAdvance(added, dx, lineHeightPx, paintMeasure)
+                        }
+                    } else if (dy in (lineHeightPx * 0.65f)..(lineHeightPx * 2.2f)) {
+                        // Moved down 1 visual line -> learn exact line pitch!
+                        observedLinePitchPx = if (observedLinePitchPx > 0f) {
+                            observedLinePitchPx * 0.6f + dy * 0.4f
+                        } else {
+                            dy
+                        }
+                        if (!added.contains('\n') && !added.contains('\r') && prevX - screenX > lineHeightPx * 2.5f) {
+                            // 3. Genuine soft wrap without '\n' -> learn right margin & exact break offset!
+                            recordSoftWrapBreak(
+                                prevSel = prevSel,
+                                selStart = selStart,
+                                prevX = prevX,
+                                newX = screenX,
+                                lineHeightPx = lineHeightPx,
+                                textBeforeCaret = before,
+                                paintMeasure = paintMeasure,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        lastObservedSelStart = selStart
+        lastSampleX = screenX
+        lastSampleY = screenY
+        if (before != null) {
+            lastTailBeforeCaret = if (before.length <= 4) before else before.substring(before.length - 4)
+        } else {
+            lastTailBeforeCaret = ""
+        }
+    }
+
+    private fun recordContinuousAdvance(
+        added: String,
+        dx: Float,
+        lineHeightPx: Float,
+        paintMeasure: (String) -> Float,
+    ) {
+        if (added.length == 1) {
+            val ch = added[0]
+            recordCharacterBounds(ch, dx, paintMeasure(ch.toString()), lineHeightPx)
+            return
+        }
+        // Homogeneous CJK Hanzi phrase (e.g. 2-4 char Xiaohe commit) -> exact em-square width = dx / N!
+        if (added.all { isCjkHanzi(it) }) {
+            recordCjkWidth(dx / added.length.toFloat(), lineHeightPx)
+            return
+        }
+        // Homogeneous fullwidth punctuation
+        if (added.all { isFullwidthPunct(it) }) {
+            val avg = dx / added.length.toFloat()
+            for (ch in added) {
+                recordFullwidthPunctWidth(ch, avg, lineHeightPx)
+            }
+            return
+        }
+        // All characters except 1 already have known widths -> solve exact residual for the 1 unknown char!
+        var unknownIdx = -1
+        var knownSum = 0f
+        for (i in added.indices) {
+            val ch = added[i]
+            val knownW = lookupKnownWidthOrNull(ch)
+            if (knownW != null) {
+                knownSum += knownW
+            } else if (unknownIdx < 0) {
+                unknownIdx = i
+            } else {
+                unknownIdx = -2
+                break
+            }
+        }
+        if (unknownIdx >= 0) {
+            val residual = dx - knownSum
+            val ch = added[unknownIdx]
+            if (residual > 1.5f) {
+                recordCharacterBounds(ch, residual, paintMeasure(ch.toString()), lineHeightPx)
+            }
+        }
+    }
+
+    private fun recordSoftWrapBreak(
+        prevSel: Int,
+        selStart: Int,
+        prevX: Float,
+        newX: Float,
+        lineHeightPx: Float,
+        textBeforeCaret: String,
+        paintMeasure: (String) -> Float,
+    ) {
+        // Record observed right edge right before the soft-wrap jump
+        val prevRight = observedTextRightScreen
+        observedTextRightScreen = when {
+            prevRight == null -> prevX
+            prevX > prevRight -> prevRight * 0.4f + prevX * 0.6f
+            abs(prevX - prevRight) <= lineHeightPx * 1.5f -> prevRight * 0.7f + prevX * 0.3f
+            else -> prevRight
+        }
+
+        val delta = selStart - prevSel
+        // Default break offset is `prevSel` (CJK/character wrap). If the caret ends inside an ASCII word
+        // that wrapped as a whole onto the new line, compare wrapped width against (newX - observedTextLeftScreen)!
+        var breakOffset = prevSel
+        val deltaIdxInBefore = textBeforeCaret.length - delta
+        var wordStartIdxInBefore = textBeforeCaret.length
+        while (wordStartIdxInBefore > 0 && isAsciiWordCh(textBeforeCaret[wordStartIdxInBefore - 1])) {
+            wordStartIdxInBefore--
+        }
+        val leftMargin = observedTextLeftScreen
+        if (wordStartIdxInBefore < deltaIdxInBefore) {
+            val wDelta = measureSpan(textBeforeCaret, deltaIdxInBefore, textBeforeCaret.length, paintMeasure)
+            val wWord = measureSpan(textBeforeCaret, wordStartIdxInBefore, textBeforeCaret.length, paintMeasure)
+            if (leftMargin != null) {
+                val actualWrappedW = (newX - leftMargin).coerceAtLeast(0f)
+                if (abs(actualWrappedW - wWord) + 4f < abs(actualWrappedW - wDelta)) {
+                    breakOffset = selStart - (textBeforeCaret.length - wordStartIdxInBefore)
+                }
+            } else {
+                // Without left margin yet, whole ASCII word wrap is the standard Android StaticLayout rule
+                breakOffset = selStart - (textBeforeCaret.length - wordStartIdxInBefore)
+            }
+        }
+
+        val breakIdxInBefore = textBeforeCaret.length - (selStart - breakOffset)
+        if (breakIdxInBefore in 1 until textBeforeCaret.length) {
+            if (leftMargin == null) {
+                val wrappedW = measureSpan(textBeforeCaret, breakIdxInBefore, textBeforeCaret.length, paintMeasure)
+                val estLeft = newX - wrappedW
+                if (estLeft >= 0f && estLeft < prevX - lineHeightPx * 2f) {
+                    observedTextLeftScreen = estLeft
+                }
+            }
+            val leftStart = (breakIdxInBefore - 4).coerceAtLeast(0)
+            val rightEnd = (breakIdxInBefore + 3).coerceAtMost(textBeforeCaret.length)
+            val fp = WrapBreakFingerprint(
+                leftCtx = textBeforeCaret.substring(leftStart, breakIdxInBefore),
+                rightCtx = textBeforeCaret.substring(breakIdxInBefore, rightEnd),
+            )
+            if (!observedWrapBreaks.containsKey(breakOffset) && observedWrapBreaks.size >= MAX_WRAP_BREAKS) {
+                val oldest = observedWrapBreaks.keys.firstOrNull()
+                if (oldest != null) observedWrapBreaks.remove(oldest)
+            }
+            observedWrapBreaks[breakOffset] = fp
+        }
+    }
+
+    private fun measureSpan(s: String, from: Int, to: Int, paintMeasure: (String) -> Float): Float {
+        var sum = 0f
+        for (i in from until to) {
+            val ch = s[i]
+            if (ch != '\n' && ch != '\r') {
+                sum += measureChar(ch, paintMeasure(ch.toString()))
+            }
+        }
+        return sum
+    }
+
+    private fun lookupKnownWidthOrNull(ch: Char): Float? {
+        exactCharWidths[ch]?.let { return it }
+        if (isCjkHanzi(ch) && cjkCharWidthPx > 0f) return cjkCharWidthPx
+        if (isFullwidthPunct(ch) && fullwidthPunctWidthPx > 0f) return fullwidthPunctWidthPx
+        return null
+    }
+
+    /**
+     * Measure a single character using host-observed ground-truth pixel width, falling back
+     * gracefully to Paint measurement (with ASCII-only scaling when available).
+     */
+    fun measureChar(ch: Char, fallbackPaintWidth: Float): Float {
+        if (ch == '\n' || ch == '\r') return 0f
+        exactCharWidths[ch]?.let { return it.coerceAtLeast(2f) }
+        if (isCjkHanzi(ch) && cjkCharWidthPx > 0f) {
+            return cjkCharWidthPx.coerceAtLeast(2f)
+        }
+        if (isFullwidthPunct(ch)) {
+            if (fullwidthPunctWidthPx > 0f) return fullwidthPunctWidthPx.coerceAtLeast(2f)
+            if (cjkCharWidthPx > 0f) return cjkCharWidthPx.coerceAtLeast(2f)
+        }
+        if (ch.code in 0x21..0x7E && asciiScaleRatio > 0f) {
+            return (fallbackPaintWidth * asciiScaleRatio).coerceAtLeast(2f)
+        }
+        return fallbackPaintWidth.coerceAtLeast(2f)
+    }
+
+    /**
+     * Return ONLY soft-wrap break offsets whose surrounding context fingerprint still matches
+     * `fullText` verbatim — edits to earlier text automatically invalidate stale offsets!
+     */
+    fun getVerifiedWrapBreaks(fullText: String): Set<Int> {
+        if (observedWrapBreaks.isEmpty() || fullText.isEmpty()) return emptySet()
+        val out = HashSet<Int>(observedWrapBreaks.size)
+        for ((offset, fp) in observedWrapBreaks) {
+            if (offset !in 1 until fullText.length) continue
+            if (fp.leftCtx.isNotEmpty()) {
+                if (offset < fp.leftCtx.length) continue
+                if (!fullText.regionMatches(offset - fp.leftCtx.length, fp.leftCtx, 0, fp.leftCtx.length)) continue
+            }
+            if (fp.rightCtx.isNotEmpty()) {
+                if (offset + fp.rightCtx.length > fullText.length) continue
+                if (!fullText.regionMatches(offset, fp.rightCtx, 0, fp.rightCtx.length)) continue
+            }
+            out.add(offset)
+        }
+        return out
+    }
+}
+
 internal object TrackpadTextLayoutBuilder {
     private const val MAX_WINDOW_SIDE_CHARS = 480
 
@@ -89,6 +549,8 @@ internal object TrackpadTextLayoutBuilder {
      *   [caretWindowX] (zero cumulative width drift!).
      * - When [visibleLineBoundsWindow] is unavailable (e.g. Chrome/WebView/API < 34), builds an
      *   accurate caret-anchored layout using [measureCharWidth] and [viewportLeft]..[viewportRight].
+     * - When [hostMetrics] (Plan A `HostTextMetricsRecorder`) is supplied, uses host-measured
+     *   ground-truth char widths, inner margins, line pitch, and fingerprinted soft-wrap breaks!
      */
     fun build(
         fullText: String,
@@ -103,6 +565,8 @@ internal object TrackpadTextLayoutBuilder {
         measureCharWidth: (String) -> Float,
         measuredLinePitchPx: Float = 0f,
         charWidthCalibrationScale: Float = 0f,
+        hostMetrics: HostTextMetricsRecorder? = null,
+        winX: Float = 0f,
     ): TrackpadTextLayout? {
         if (fullText.isEmpty()) return null
         val safeCaret = caretOffset.coerceIn(0, fullText.length)
@@ -111,11 +575,16 @@ internal object TrackpadTextLayoutBuilder {
         val winStart = (safeCaret - MAX_WINDOW_SIDE_CHARS).coerceAtLeast(0)
         val winEnd = (safeCaret + MAX_WINDOW_SIDE_CHARS).coerceAtMost(fullText.length)
         val widths = FloatArray(winEnd - winStart)
-        val preScale = if (charWidthCalibrationScale in 0.45f..2.2f) charWidthCalibrationScale else 1f
+        val useHostWidths = hostMetrics != null && hostMetrics.hasMeasuredWidths()
+        val trustDirectWidths = hostMetrics != null && hostMetrics.coversText(fullText, winStart, winEnd)
+        val verifiedWrapBreaks = hostMetrics?.getVerifiedWrapBreaks(fullText) ?: emptySet()
+        val preScale = if (!useHostWidths && charWidthCalibrationScale in 0.45f..2.2f) charWidthCalibrationScale else 1f
         for (i in winStart until winEnd) {
             val ch = fullText[i]
             widths[i - winStart] = if (ch == '\n' || ch == '\r') {
                 0f
+            } else if (useHostWidths) {
+                hostMetrics.measureChar(ch, measureCharWidth(ch.toString())).coerceAtLeast(2f)
             } else {
                 (measureCharWidth(ch.toString()) * preScale).coerceAtLeast(2f)
             }
@@ -139,14 +608,24 @@ internal object TrackpadTextLayoutBuilder {
                 lineHeightPx = safeLineH,
                 visibleLines = sortedVisible,
                 widths = widths,
+                trustDirectWidths = trustDirectWidths,
+                verifiedWrapBreaks = verifiedWrapBreaks,
             )
         }
 
-        val effectivePitch = if (measuredLinePitchPx > safeLineH * 0.85f && measuredLinePitchPx < safeLineH * 2.2f) {
-            measuredLinePitchPx
-        } else {
-            safeLineH
+        val learnedPitch = hostMetrics?.observedLinePitchPx ?: 0f
+        val effectivePitch = when {
+            measuredLinePitchPx > safeLineH * 0.85f && measuredLinePitchPx < safeLineH * 2.2f -> measuredLinePitchPx
+            learnedPitch > safeLineH * 0.85f && learnedPitch < safeLineH * 2.2f -> learnedPitch
+            else -> safeLineH
         }
+        val learnedLeft = hostMetrics?.observedTextLeftScreen?.minus(winX)
+            ?.takeIf { it in (viewportLeft - 32f)..(viewportRight - 60f) }
+        val effectiveWrapLeft = learnedLeft ?: viewportLeft
+        val learnedRight = hostMetrics?.observedTextRightScreen?.minus(winX)
+            ?.takeIf { it > effectiveWrapLeft + 60f && it <= viewportRight + 48f }
+        val effectiveWrapRight = (learnedRight ?: viewportRight).coerceAtLeast(effectiveWrapLeft + 80f)
+
         return buildCaretAnchoredFallback(
             fullText = fullText,
             winStart = winStart,
@@ -157,8 +636,10 @@ internal object TrackpadTextLayoutBuilder {
             caretWindowY = caretWindowY,
             lineHeightPx = safeLineH,
             linePitchPx = effectivePitch,
-            wrapLeft = viewportLeft,
-            wrapRight = viewportRight.coerceAtLeast(viewportLeft + 80f),
+            wrapLeft = effectiveWrapLeft,
+            wrapRight = effectiveWrapRight,
+            hasLearnedLeftMargin = learnedLeft != null,
+            verifiedWrapBreaks = verifiedWrapBreaks,
             charWidth = ::charWidth,
         )
     }
@@ -214,6 +695,7 @@ internal object TrackpadTextLayoutBuilder {
         charWidth: (Int) -> Float,
         avgCharW: Float,
         allowShortLastLine: Boolean,
+        verifiedWrapBreaks: Set<Int> = emptySet(),
     ): List<Pair<Int, Int>>? {
         val k = targetWidths.size
         val n = rangeEnd - rangeStart
@@ -239,6 +721,7 @@ internal object TrackpadTextLayoutBuilder {
         val safeAvgW = avgCharW.coerceAtLeast(8f)
         val kinsokuPen = (safeAvgW * 0.95f) * (safeAvgW * 0.95f)
         val midWordPen = (safeAvgW * 1.65f) * (safeAvgW * 1.65f)
+        val verifiedBreakBonus = (safeAvgW * safeAvgW) * 0.95f
 
         for (li in 0 until k) {
             val targetW = targetWidths[li].coerceAtLeast(0f)
@@ -298,16 +781,27 @@ internal object TrackpadTextLayoutBuilder {
                 }
                 val winLo = (lo - 6).coerceAtLeast(start)
                 val winHi = (lo + 6).coerceAtMost(maxEnd)
-                for (end in winLo..winHi) {
-                    if (end == firstNl) continue // already evaluated as hard newline
+
+                fun evalSoftEnd(end: Int) {
+                    if (end == firstNl) return // already evaluated as hard newline
                     val w = prefixW[end] - prefixW[start]
                     val diff = w - targetW
-                    var cost = baseCost + diff * diff
+                    val isVerified = end in (start + 1) until maxEnd &&
+                        (rangeStart + end) in verifiedWrapBreaks &&
+                        w <= targetW * 1.15f + safeAvgW &&
+                        w >= targetW * 0.25f
+                    var cost = if (isVerified) {
+                        // Ground-truth observed host soft-wrap break: strongly reward even if container
+                        // bounds include right-edge rag (e.g. English whole-word wrap or container-wide EditText)!
+                        baseCost + (diff * diff) * 0.12f - verifiedBreakBonus
+                    } else {
+                        baseCost + diff * diff
+                    }
                     if (w > targetW * 1.14f + safeAvgW * 0.5f) {
                         val over = w - (targetW * 1.14f + safeAvgW * 0.5f)
                         cost += over * over * 2.5f
                     }
-                    if (end in (start + 1) until maxEnd) {
+                    if (!isVerified && end in (start + 1) until maxEnd) {
                         val prevCh = fullText[rangeStart + end - 1]
                         val nextCh = fullText[rangeStart + end]
                         if (isProhibitedLineStartPunct(nextCh)) {
@@ -324,6 +818,18 @@ internal object TrackpadTextLayoutBuilder {
                         dp[li + 1][end] = cost
                         prevPos[li + 1][end] = start
                         lineEndPos[li + 1][end] = end
+                    }
+                }
+
+                for (end in winLo..winHi) {
+                    evalSoftEnd(end)
+                }
+                if (verifiedWrapBreaks.isNotEmpty()) {
+                    for (vb in verifiedWrapBreaks) {
+                        val relEnd = vb - rangeStart
+                        if (relEnd in (start + 1) until maxEnd && (relEnd < winLo || relEnd > winHi)) {
+                            evalSoftEnd(relEnd)
+                        }
                     }
                 }
             }
@@ -462,6 +968,8 @@ internal object TrackpadTextLayoutBuilder {
         lineHeightPx: Float,
         visibleLines: List<LineBoundsF>,
         widths: FloatArray,
+        trustDirectWidths: Boolean = false,
+        verifiedWrapBreaks: Set<Int> = emptySet(),
     ): TrackpadTextLayout {
         // Locate the visible line containing the live caret
         var caretLineIdx = 0
@@ -478,17 +986,20 @@ internal object TrackpadTextLayoutBuilder {
             }
         }
 
-        // Calibrate Paint char widths against actual visibleLineBounds + caretWindowX BEFORE splitting lines!
-        calibrateWidthsToVisibleLines(
-            fullText = fullText,
-            winStart = winStart,
-            winEnd = winEnd,
-            safeCaret = safeCaret,
-            caretWindowX = caretWindowX,
-            caretLineIdx = caretLineIdx,
-            visibleLines = visibleLines,
-            widths = widths,
-        )
+        // Only run Paint-vs-LineBounds global rescaling when Plan A direct host metrics don't already
+        // cover this text (avoids container-wide line rag distorting ground-truth host pixel widths!).
+        if (!trustDirectWidths) {
+            calibrateWidthsToVisibleLines(
+                fullText = fullText,
+                winStart = winStart,
+                winEnd = winEnd,
+                safeCaret = safeCaret,
+                caretWindowX = caretWindowX,
+                caretLineIdx = caretLineIdx,
+                visibleLines = visibleLines,
+                widths = widths,
+            )
+        }
 
         fun charWidth(idx: Int): Float =
             if (idx in winStart until winEnd) widths[idx - winStart] else lineHeightPx * 0.6f
@@ -510,11 +1021,12 @@ internal object TrackpadTextLayoutBuilder {
             val visPrefixSum = prefixTargets.sum()
             val rawPrefixSum = sumWidths(fullText, 0, safeCaret, ::charWidth)
             val nlCountBefore = fullText.substring(0, safeCaret).count { it == '\n' }
+            val minRatio = if (verifiedWrapBreaks.isNotEmpty()) 0.58f else 0.78f
             val topLooksVisible = nlCountBefore <= caretLineIdx &&
                 visPrefixSum > 4f &&
                 rawPrefixSum > 0f &&
                 rawPrefixSum <= visPrefixSum * 1.22f &&
-                (nlCountBefore > 0 || rawPrefixSum >= visPrefixSum * 0.78f)
+                (nlCountBefore > 0 || rawPrefixSum >= visPrefixSum * minRatio)
             if (topLooksVisible) {
                 val solved = partitionLinesGlobally(
                     fullText = fullText,
@@ -524,6 +1036,7 @@ internal object TrackpadTextLayoutBuilder {
                     charWidth = ::charWidth,
                     avgCharW = lineHeightPx * 0.72f,
                     allowShortLastLine = false,
+                    verifiedWrapBreaks = verifiedWrapBreaks,
                 )
                 if (solved != null && solved.size == caretLineIdx + 1) {
                     for (li in 0 until caretLineIdx) {
@@ -599,6 +1112,7 @@ internal object TrackpadTextLayoutBuilder {
                     charWidth = ::charWidth,
                     avgCharW = lineHeightPx * 0.72f,
                     allowShortLastLine = true,
+                    verifiedWrapBreaks = verifiedWrapBreaks,
                 )
                 if (solved != null && solved.size == linesBelowCount + 1) {
                     caretLineEnd = solved[0].second
@@ -674,6 +1188,7 @@ internal object TrackpadTextLayoutBuilder {
                     bottom = lb.bottom,
                     lineIndex = li,
                     isHardLineEnd = false,
+                    noStretch = false, // caretWindowX is ALWAYS the tight right edge of [s..safeCaret)
                     charWidth = ::charWidth,
                     out = chars,
                 )
@@ -687,6 +1202,7 @@ internal object TrackpadTextLayoutBuilder {
                     bottom = lb.bottom,
                     lineIndex = li,
                     isHardLineEnd = isHardLineEnd,
+                    noStretch = trustDirectWidths,
                     charWidth = ::charWidth,
                     out = chars,
                 )
@@ -701,6 +1217,7 @@ internal object TrackpadTextLayoutBuilder {
                     bottom = lb.bottom,
                     lineIndex = li,
                     isHardLineEnd = isHardLineEnd,
+                    noStretch = trustDirectWidths,
                     charWidth = ::charWidth,
                     out = chars,
                 )
@@ -748,20 +1265,62 @@ internal object TrackpadTextLayoutBuilder {
         linePitchPx: Float,
         wrapLeft: Float,
         wrapRight: Float,
+        hasLearnedLeftMargin: Boolean = false,
+        verifiedWrapBreaks: Set<Int> = emptySet(),
         charWidth: (Int) -> Float,
     ): TrackpadTextLayout {
         val halfH = lineHeightPx * 0.5f
-        val lineW = (wrapRight - wrapLeft).coerceAtLeast(80f)
+
+        fun findVerifiedBreakBackward(minIdx: Int, end: Int, targetW: Float, isCaretLine: Boolean): Int? {
+            if (verifiedWrapBreaks.isEmpty() || end <= minIdx) return null
+            val prevNl = findPrevNewlineAfter(fullText, minIdx, end)
+            var bestVb: Int? = null
+            for (vb in verifiedWrapBreaks) {
+                if (vb in (prevNl + 1) until end) {
+                    if (bestVb == null || vb > bestVb) {
+                        bestVb = vb
+                    }
+                }
+            }
+            val cand = bestVb ?: return null
+            val w = sumWidths(fullText, cand, end, charWidth)
+            return if (isCaretLine) {
+                val tol = (lineHeightPx * 0.95f).coerceAtLeast(36f)
+                if (abs(w - targetW) <= tol) cand else null
+            } else {
+                if (w in (targetW * 0.28f)..(targetW * 1.18f)) cand else null
+            }
+        }
+
+        fun findVerifiedBreakForward(maxIdx: Int, start: Int, targetW: Float): Int? {
+            if (verifiedWrapBreaks.isEmpty() || start >= maxIdx) return null
+            val nextNl = findNextNewlineAtOrEnd(fullText, maxIdx, start)
+            var bestVb: Int? = null
+            for (vb in verifiedWrapBreaks) {
+                if (vb in (start + 1) until nextNl) {
+                    if (bestVb == null || vb < bestVb) {
+                        bestVb = vb
+                    }
+                }
+            }
+            val cand = bestVb ?: return null
+            val w = sumWidths(fullText, start, cand, charWidth)
+            return if (w in (targetW * 0.28f)..(targetW * 1.18f)) cand else null
+        }
 
         // Build current line around caret first
         val leftAvail = (caretWindowX - wrapLeft).coerceAtLeast(0f)
         val rightAvail = (wrapRight - caretWindowX).coerceAtLeast(0f)
-        val curStart = walkBackwardToWidth(fullText, winStart, safeCaret, leftAvail, charWidth)
-        val curEnd = walkForwardToWidth(fullText, winEnd, safeCaret, rightAvail, charWidth)
+        val curStart = findVerifiedBreakBackward(winStart, safeCaret, leftAvail, isCaretLine = true)
+            ?: walkBackwardToWidth(fullText, winStart, safeCaret, leftAvail, charWidth)
+        val curEnd = findVerifiedBreakForward(winEnd, safeCaret, rightAvail)
+            ?: walkForwardToWidth(fullText, winEnd, safeCaret, rightAvail, charWidth)
 
-        // Derive actual inner text left margin from caret line when curStart starts a paragraph
-        // (avoids 16dp OutlinedTextField outer-border offset on lines above/below!)
-        val caretLineLeftPx = if (curStart == 0 || (curStart > 0 && fullText[curStart - 1] == '\n')) {
+        // Derive actual inner text left margin: prefer direct host-learned margin when available,
+        // else derive from caret line when curStart starts a paragraph!
+        val caretLineLeftPx = if (hasLearnedLeftMargin) {
+            wrapLeft
+        } else if (curStart == 0 || (curStart > 0 && fullText[curStart - 1] == '\n')) {
             val leftW = sumWidths(fullText, curStart, safeCaret, charWidth)
             (caretWindowX - leftW).coerceIn(wrapLeft, caretWindowX)
         } else {
@@ -776,7 +1335,8 @@ internal object TrackpadTextLayoutBuilder {
         while (back > winStart && upCount < 6) {
             if (fullText[back - 1] == '\n') back -= 1
             val end = back
-            val start = walkBackwardToWidth(fullText, winStart, end, effectiveLineW, charWidth)
+            val start = findVerifiedBreakBackward(winStart, end, effectiveLineW, isCaretLine = false)
+                ?: walkBackwardToWidth(fullText, winStart, end, effectiveLineW, charWidth)
             aboveRanges.add(0, Pair(start, end))
             back = start
             upCount++
@@ -790,7 +1350,8 @@ internal object TrackpadTextLayoutBuilder {
         while (fwd < winEnd && downCount < 6) {
             if (fullText[fwd] == '\n') fwd += 1
             val start = fwd
-            val end = walkForwardToWidth(fullText, winEnd, start, effectiveLineW, charWidth)
+            val end = findVerifiedBreakForward(winEnd, start, effectiveLineW)
+                ?: walkForwardToWidth(fullText, winEnd, start, effectiveLineW, charWidth)
             belowRanges.add(Pair(start, end))
             fwd = end
             downCount++
@@ -965,6 +1526,7 @@ internal object TrackpadTextLayoutBuilder {
         bottom: Float,
         lineIndex: Int,
         isHardLineEnd: Boolean,
+        noStretch: Boolean = false,
         charWidth: (Int) -> Float,
         out: MutableList<TrackedCharBox>,
     ) {
@@ -975,9 +1537,10 @@ internal object TrackpadTextLayoutBuilder {
         }
         val targetSpan = (spanRight - spanLeft).coerceAtLeast(1f)
         // Guard against Android EditText views reporting container-wide `visibleLineBounds.right`
-        // for short '\n'-terminated lines: if calibrated rawSum is much narrower than targetSpan,
-        // lay out characters at calibrated 1.0x width from spanLeft instead of stretching them!
-        val isContainerWidePadded = isHardLineEnd && rawSum > 1f && rawSum < targetSpan * 0.72f
+        // (for short '\n'-terminated lines OR early word-wrap lines when host widths are directly known):
+        // lay out characters at exact 1.0x host width from spanLeft instead of stretching them!
+        val isContainerWidePadded = (isHardLineEnd && rawSum > 1f && rawSum < targetSpan * 0.72f) ||
+            (noStretch && rawSum > 1f && rawSum <= targetSpan * 1.03f)
         val scale = if (isContainerWidePadded) {
             1f
         } else if (rawSum > 0.5f) {
