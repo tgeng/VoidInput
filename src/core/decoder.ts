@@ -81,6 +81,8 @@ export interface DecodeOptions {
   finalizeTrailing?: boolean;
   /** When true (touchscreen / mobile), apply more aggressive QWERTY-aware English spell correction */
   touchMode?: boolean;
+  /** Explicitly control 1-key QWERTY neighbor / adjacent-key typo correction (default false on desktop; true on touch) */
+  enableNeighborKeyCorrection?: boolean;
   /** Optional committed text immediately preceding the active clause (without trailing trim) */
   leftContext?: string;
 }
@@ -118,8 +120,10 @@ export interface ReselectOption {
   highlightRangeInReplacement?: { start: number; end: number };
   /** Resulting per-character permanent pin map for `replacementText` if chosen */
   pinnedCharsInReplacement?: Record<number, string>;
-  /** Canonical even-length Xiaohe code preserved on 1-drop Chinese reselect options */
+  /** Canonical even-length Xiaohe code preserved on 1-drop or Quanpin Chinese reselect options */
   canonicalRaw?: string;
+  /** Per-character physical syllables preserved on Quanpin / Mode-A reselect options */
+  syllables?: string[];
   /** True when option replaces or adjusts a 1-drop recovered Chinese segment/window */
   isOneDrop?: boolean;
   /** Optional subtle hint */
@@ -466,6 +470,8 @@ export class JointDecoder {
   private adapter: ShuangpinAdapter = getShuangpinAdapter('xiaohe');
   private touchMode = false;
   private activeTouchMode = false;
+  private explicitNeighborKeyCorrection: boolean | undefined = undefined;
+  private activeNeighborKeyCorrection = false;
   private compositionalPairPoolCache = new Map<
     string,
     Array<{ text: string; c1: string; c2: string; score: number }>
@@ -474,7 +480,9 @@ export class JointDecoder {
   constructor(
     lexicon: LexiconData,
     userLexicon?: UserLexicon,
-    options?: { pinyinScheme?: InputSchemeId; touchMode?: boolean } | InputSchemeId
+    options?:
+      | { pinyinScheme?: InputSchemeId; touchMode?: boolean; enableNeighborKeyCorrection?: boolean }
+      | InputSchemeId
   ) {
     this.lexicon = lexicon;
     initStatisticalBigrams(lexicon.bigramPack);
@@ -484,8 +492,13 @@ export class JointDecoder {
       this.pinyinScheme = scheme === 'quanpin' ? 'quanpin' : getShuangpinAdapter(scheme).id;
       this.adapter = getShuangpinAdapter(this.pinyinScheme);
     }
-    if (typeof options === 'object' && options?.touchMode) {
-      this.touchMode = true;
+    if (typeof options === 'object') {
+      if (options?.touchMode) {
+        this.touchMode = true;
+      }
+      if (options?.enableNeighborKeyCorrection !== undefined) {
+        this.explicitNeighborKeyCorrection = Boolean(options.enableNeighborKeyCorrection);
+      }
     }
     if (userLexicon) {
       this.userLexicon = userLexicon;
@@ -510,12 +523,24 @@ export class JointDecoder {
     return this.touchMode;
   }
 
+  setEnableNeighborKeyCorrection(enabled: boolean): void {
+    this.explicitNeighborKeyCorrection = Boolean(enabled);
+  }
+
+  isNeighborKeyCorrectionEnabled(): boolean {
+    return this.explicitNeighborKeyCorrection ?? this.touchMode;
+  }
+
   getPinyinScheme(): InputSchemeId {
     return this.pinyinScheme;
   }
 
   getShuangpinAdapter(): ShuangpinAdapter {
     return this.adapter;
+  }
+
+  getLexiconData(): LexiconData {
+    return this.lexicon;
   }
 
   setPinyinScheme(scheme: InputSchemeId): void {
@@ -1122,7 +1147,9 @@ export class JointDecoder {
 
     if (lower.length >= 2) {
       const maxDist = lower.length <= 3 ? 1 : 2;
-      const hits = this.spellChecker.suggest(lower, maxDist, { touchMode: true });
+      const hits = this.spellChecker.suggest(lower, maxDist, {
+        touchMode: this.isNeighborKeyCorrectionEnabled(),
+      });
       for (const h of hits) {
         if (out.length >= maxResults) break;
         if (lower.length === 2 && h.lower.length > 3) continue;
@@ -2349,16 +2376,17 @@ export class JointDecoder {
 
       // 3. Fault-tolerant typo / phase-shift recovery inside Chinese streams (keeps all surrounding Chinese intact!)
       if (allowFaultTolerant) {
-        // 3a. QWERTY-Adjacent 1-Key Shuangpin Phrase Self-Healing (physical & touch keyboards):
+        // 3a. QWERTY-Adjacent 1-Key Shuangpin Phrase Self-Healing (touchscreen / neighbor-key mode only):
         //     When a 2- or 3-char slice has EXACTLY ONE illegal Xiaohe pair (e.g. "uursfa" -> "uurufa" 输入法,
         //     "womfjmts" -> "womfjmtr" 今天), probe physically adjacent QWERTY keys for that illegal pair
         //     and emit matching dictionary phrases with a modest typo penalty + uncertain flag for Layer 2.
         const isGuardedEnWord =
-          len <= 10 &&
-          (this.spellChecker.hasBaseWord(lower) ||
-            this.spellChecker
-              .suggest(lower, 3)
-              .some((s) => s.distance <= 1 && s.freq >= 8.2));
+          !this.activeNeighborKeyCorrection ||
+          (len <= 10 &&
+            (this.spellChecker.hasBaseWord(lower) ||
+              this.spellChecker
+                .suggest(lower, 3)
+                .some((s) => s.distance <= 1 && s.freq >= 8.2)));
         if (!isGuardedEnWord) {
           for (const edgeLen of [4, 6] as const) {
             if (pos + edgeLen > evenLen || crossesAnyPrior(pos, pos + edgeLen)) continue;
@@ -3994,7 +4022,7 @@ export class JointDecoder {
     //   neighbor/edit-1 slips ("helli"->"hello", "wirld"->"world", "reavt"->"React", "abour"->"about"),
     //   and >=6-letter edit-2 slips ("definatly"->"definitely", "probaly"->"probably", "becasue"->"because"),
     //   while still protecting valid live prefixes, ALL-CAPS acronyms, mixed-case identifiers, and exact Chinese phrases.
-    const isTouchMode = this.activeTouchMode;
+    const isTouchMode = this.activeTouchMode && this.activeNeighborKeyCorrection;
     const isShortAllCapsAcronym =
       raw.length <= 5 && raw === raw.toUpperCase() && /[A-Z]/.test(raw);
     const hasInternalCamelUpper = /[a-z][A-Z]/.test(raw);
@@ -4679,6 +4707,7 @@ export class JointDecoder {
           }
         } else if (
           this.activeTouchMode &&
+          this.activeNeighborKeyCorrection &&
           edgeLen >= 4 &&
           !/[a-z][A-Z]/.test(sliceRaw) &&
           !this.quanpin.canSegmentFull(sub)
@@ -5109,17 +5138,18 @@ export class JointDecoder {
         }
 
         // Typo-corrected embedded English word (desktop: len >= 5 edit-1/transposition; touchMode: also len 4 QWERTY/transposition and len >= 6 edit-2)
-        const minEmbeddedTypoLen = this.activeTouchMode ? 4 : 5;
+        const embeddedNeighborTouch = this.activeTouchMode && this.activeNeighborKeyCorrection;
+        const minEmbeddedTypoLen = embeddedNeighborTouch ? 4 : 5;
         if (edgeLen >= minEmbeddedTypoLen && this.adapter.hasIllegalPair(sub)) {
           const suggestions = this.spellChecker.suggest(sub, edgeLen <= 4 ? 1 : 2, {
-            touchMode: this.activeTouchMode,
+            touchMode: embeddedNeighborTouch,
           });
           if (suggestions.length > 0 && suggestions[0].word.length >= 4) {
             const best = suggestions[0];
             const isTrans = isSingleTransposition(sub, best.word.toLowerCase());
             const isNeighbor =
               best.distance === 1 && isQwertyNeighborSubstitution(sub, best.lower);
-            const eligibleEmbedded = this.activeTouchMode
+            const eligibleEmbedded = embeddedNeighborTouch
               ? edgeLen === 4
                 ? best.distance === 1 && (isNeighbor || isTrans) && best.freq >= 8.0
                 : best.distance === 1 ||
@@ -5127,7 +5157,7 @@ export class JointDecoder {
                   (edgeLen >= 6 && best.distance === 2 && (best.freq >= 7.5 || best.isHotword))
               : best.distance === 1 || isTrans;
             if (eligibleEmbedded) {
-              const penaltyPerEdit = this.activeTouchMode
+              const penaltyPerEdit = embeddedNeighborTouch
                 ? isNeighbor
                   ? 3.2
                   : 4.2
@@ -5852,11 +5882,21 @@ export class JointDecoder {
 
   decodeClause(tokens: ClauseToken[], options: DecodeOptions = {}): DecodedSegment[] {
     const prevTouchMode = this.activeTouchMode;
+    const prevNeighborKey = this.activeNeighborKeyCorrection;
     this.activeTouchMode = options.touchMode ?? this.touchMode;
+    this.activeNeighborKeyCorrection =
+      options.enableNeighborKeyCorrection !== undefined
+        ? Boolean(options.enableNeighborKeyCorrection)
+        : this.explicitNeighborKeyCorrection !== undefined
+          ? this.explicitNeighborKeyCorrection
+          : options.touchMode !== undefined
+            ? Boolean(options.touchMode)
+            : this.touchMode;
     try {
       return this.decodeClauseInternal(tokens, options);
     } finally {
       this.activeTouchMode = prevTouchMode;
+      this.activeNeighborKeyCorrection = prevNeighborKey;
     }
   }
 
@@ -6416,12 +6456,12 @@ export class JointDecoder {
       seg.alternatives = ensureRawFallback(promotedAlts, seg.raw);
     }
 
-    // General 1-key QWERTY neighbor CJK candidate injection for OpenJev & Honeycomb:
+    // General 1-key QWERTY neighbor CJK candidate injection for OpenJev & Honeycomb (touchscreen / neighbor-key mode only):
     // Whenever a 2-letter lowercase illegal Shuangpin pair (e.g. "ms", "je", "fe", "oe", "bs")
     // is glued directly after Chinese with NO space/digit and is not a tech acronym, attach its
     // 1-key QWERTY neighbor valid-Shuangpin Chinese characters ranked by corpus freq + bigram and
-    // mark uncertain so OpenJev (Qwen) decides semantically instead of dropping the slot!
-    if (!this.isQuanpin) {
+    // mark uncertain so OpenJev decides semantically instead of dropping the slot!
+    if (this.activeNeighborKeyCorrection && !this.isQuanpin) {
       const SKIP_SHORT_ACRONYMS = new Set([
         'ui', 'ai', 'pr', 'go', 'js', 'ts', 'db', 'os', 'io', 'ip', 'id', 'ok', 'ci', 'cd',
       ]);
@@ -7070,7 +7110,8 @@ export class JointDecoder {
     const segChars = [...seg.text];
     const isOneDropZh =
       seg.lang === 'zh' &&
-      (Boolean(seg.isOneDrop) || (this.adapter.isCodeString(rawLower) && rawLower.length % 2 === 1));
+      (Boolean(seg.isOneDrop) ||
+        (!this.isQuanpin && this.adapter.isCodeString(rawLower) && rawLower.length % 2 === 1));
 
     // === MODE 1-DROP: RECOVERED DROPPED-KEY WINDOW + SAFE CANONICAL HOMOPHONES ===
     if (isOneDropZh) {
@@ -7117,6 +7158,122 @@ export class JointDecoder {
         .slice(useWinStart, useWinEnd + 1)
         .map((s) => s.canonicalRaw ?? s.raw)
         .join('');
+      const prefixTextWin = segments
+        .slice(useWinStart, segIndex)
+        .map((s) => s.text)
+        .join('');
+      const suffixTextWin = segments
+        .slice(segIndex + 1, useWinEnd + 1)
+        .map((s) => s.text)
+        .join('');
+      const segStartInWin = [...prefixTextWin].length;
+      const targetCharIdxInWin = segStartInWin + targetCharIdxInSeg;
+      const winChars = [...winText];
+
+      const winPinned = new Map<number, string>();
+      {
+        let charCursor = 0;
+        for (let wi = useWinStart; wi <= useWinEnd; wi++) {
+          const ws = segments[wi];
+          const wsc = [...ws.text];
+          if (!(ws.synthesizedFromDom && !ws.userLocked)) {
+            const pEntries = ws.pinnedChars ? Object.entries(ws.pinnedChars) : [];
+            if (pEntries.length > 0) {
+              for (const [k, ch] of pEntries) {
+                const rel = Number(k);
+                if (Number.isInteger(rel) && rel >= 0 && rel < wsc.length && ch) {
+                  winPinned.set(charCursor + rel, ch);
+                }
+              }
+            } else if (ws.userLocked) {
+              for (let k = 0; k < wsc.length; k++) {
+                winPinned.set(charCursor + k, wsc[k]);
+              }
+            }
+          }
+          charCursor += wsc.length;
+        }
+      }
+
+      const buildOneDropPinnedMap = (
+        repText: string,
+        fallbackStart: number,
+        fallbackEnd: number
+      ): { pins: Record<number, string>; hlStart: number; hlEnd: number } => {
+        const repChars = [...repText];
+        const nextPins = new Map<number, string>();
+        let hlStart = fallbackStart;
+        let hlEnd = fallbackEnd;
+
+        if (repChars.length === winChars.length) {
+          for (const [idx, ch] of winPinned) {
+            if (idx >= 0 && idx < repChars.length && repChars[idx] === ch) {
+              nextPins.set(idx, ch);
+            }
+          }
+          let firstDiff = -1;
+          let lastDiff = -1;
+          for (let ci = 0; ci < repChars.length; ci++) {
+            if (repChars[ci] !== winChars[ci]) {
+              nextPins.set(ci, repChars[ci]);
+              if (firstDiff < 0) firstDiff = ci;
+              lastDiff = ci;
+            }
+          }
+          if (firstDiff >= 0) {
+            hlStart = firstDiff;
+            hlEnd = lastDiff + 1;
+          } else {
+            nextPins.set(targetCharIdxInWin, repChars[targetCharIdxInWin] ?? '');
+          }
+        } else {
+          let lcp = 0;
+          while (
+            lcp < repChars.length &&
+            lcp < winChars.length &&
+            repChars[lcp] === winChars[lcp]
+          ) {
+            lcp++;
+          }
+          let lcs = 0;
+          while (
+            lcs < repChars.length - lcp &&
+            lcs < winChars.length - lcp &&
+            repChars[repChars.length - 1 - lcs] === winChars[winChars.length - 1 - lcs]
+          ) {
+            lcs++;
+          }
+          const modStart = Math.min(lcp, repChars.length);
+          const modEnd = Math.max(modStart, repChars.length - lcs);
+          for (let ci = modStart; ci < modEnd; ci++) {
+            nextPins.set(ci, repChars[ci]);
+          }
+          if (modEnd > modStart) {
+            hlStart = modStart;
+            hlEnd = modEnd;
+          } else {
+            for (let ci = 0; ci < repChars.length; ci++) {
+              nextPins.set(ci, repChars[ci]);
+            }
+          }
+          for (const [idx, ch] of winPinned) {
+            if (idx < modStart && repChars[idx] === ch) {
+              nextPins.set(idx, ch);
+            } else if (idx >= winChars.length - lcs) {
+              const mapped = repChars.length - (winChars.length - idx);
+              if (mapped >= 0 && mapped < repChars.length && repChars[mapped] === ch) {
+                nextPins.set(mapped, ch);
+              }
+            }
+          }
+        }
+
+        return {
+          pins: Object.fromEntries(nextPins),
+          hlStart,
+          hlEnd,
+        };
+      };
 
       const centerOpt: ReselectOption = {
         text: winText,
@@ -7131,6 +7288,9 @@ export class JointDecoder {
         isOneDrop: true,
         caretOffsetInReplacement: winText.length,
         highlightRangeInReplacement: { start: 0, end: winText.length },
+        ...(winPinned.size > 0
+          ? { pinnedCharsInReplacement: Object.fromEntries(winPinned) }
+          : {}),
       };
 
       const seenOpts = new Set<string>([winText]);
@@ -7258,6 +7418,7 @@ export class JointDecoder {
           } else {
             candCanonicalRaw = cand.segments.find((s) => s.isOneDrop)?.canonicalRaw;
           }
+          const pinInfo = buildOneDropPinnedMap(cand.text, 0, cand.text.length);
           lowerWing.push({
             text: cand.text,
             replacementText: cand.text,
@@ -7269,14 +7430,34 @@ export class JointDecoder {
             learnText: '',
             canonicalRaw: candCanonicalRaw,
             isOneDrop: true,
-            caretOffsetInReplacement: cand.text.length,
-            highlightRangeInReplacement: { start: 0, end: cand.text.length },
+            caretOffsetInReplacement: pinInfo.hlEnd,
+            highlightRangeInReplacement: { start: pinInfo.hlStart, end: pinInfo.hlEnd },
+            pinnedCharsInReplacement: pinInfo.pins,
           });
         }
       } else {
         for (const alt of seg.alternatives) {
           if (!alt || isAsciiWord(alt) || seenOpts.has(alt)) continue;
           seenOpts.add(alt);
+          const altChars = [...alt];
+          const altPins = new Map<number, string>();
+          if (altChars.length === segChars.length) {
+            for (const [idx, ch] of winPinned) {
+              const rel = idx - segStartInWin;
+              if (rel >= 0 && rel < altChars.length && altChars[rel] === ch) {
+                altPins.set(rel, ch);
+              }
+            }
+            for (let ci = 0; ci < altChars.length; ci++) {
+              if (altChars[ci] !== segChars[ci]) {
+                altPins.set(ci, altChars[ci]);
+              }
+            }
+          } else {
+            for (let ci = 0; ci < altChars.length; ci++) {
+              altPins.set(ci, altChars[ci]);
+            }
+          }
           lowerWing.push({
             text: alt,
             replacementText: alt,
@@ -7290,6 +7471,9 @@ export class JointDecoder {
             isOneDrop: true,
             caretOffsetInReplacement: alt.length,
             highlightRangeInReplacement: { start: 0, end: alt.length },
+            ...(altPins.size > 0
+              ? { pinnedCharsInReplacement: Object.fromEntries(altPins) }
+              : {}),
           });
         }
       }
@@ -7303,14 +7487,8 @@ export class JointDecoder {
         !this.adapter.hasIllegalPair(canonLower)
       ) {
         const targetSyl = canonLower.slice(targetCharIdxInSeg * 2, targetCharIdxInSeg * 2 + 2);
-        const prefixText = segments
-          .slice(useWinStart, segIndex)
-          .map((s) => s.text)
-          .join('');
-        const suffixText = segments
-          .slice(segIndex + 1, useWinEnd + 1)
-          .map((s) => s.text)
-          .join('');
+        const prefixText = prefixTextWin;
+        const suffixText = suffixTextWin;
         for (const c of this.getZhCharCandidates(targetSyl).slice(0, 8)) {
           if (!c.text || c.text === segChars[targetCharIdxInSeg]) continue;
           const nextSegText = segChars
@@ -7319,6 +7497,8 @@ export class JointDecoder {
           const nextWinText = prefixText + nextSegText + suffixText;
           if (seenOpts.has(nextWinText)) continue;
           seenOpts.add(nextWinText);
+          const charPins = new Map(winPinned);
+          charPins.set(targetCharIdxInWin, c.text);
           lowerWing.push({
             text: segChars.length === 1 && !hasAlignedWindow ? c.text : nextWinText,
             replacementText: nextWinText,
@@ -7330,8 +7510,12 @@ export class JointDecoder {
             learnText: '',
             canonicalRaw: windowCanonicalRaw,
             isOneDrop: true,
-            caretOffsetInReplacement: nextWinText.length,
-            highlightRangeInReplacement: { start: 0, end: nextWinText.length },
+            caretOffsetInReplacement: targetCharIdxInWin + 1,
+            highlightRangeInReplacement: {
+              start: targetCharIdxInWin,
+              end: targetCharIdxInWin + 1,
+            },
+            pinnedCharsInReplacement: Object.fromEntries(charPins),
           });
         }
       }
@@ -7405,8 +7589,10 @@ export class JointDecoder {
       }
 
       const syls: string[] = [];
+      const physSyls: string[] = [];
       const curChars: string[] = [];
       const basePinned = new Map<number, string>();
+      const userBasePinned = new Map<number, string>();
       let runRaw = '';
       let freeStart = 0;
       let freeEnd = 0;
@@ -7416,6 +7602,17 @@ export class JointDecoder {
         const s = segments[i];
         const sc = [...s.text];
         const rl = getZhCanonRaw(s) ?? s.raw.toLowerCase();
+        const segPhysSyls = this.isQuanpin
+          ? s.syllables && s.syllables.length === sc.length
+            ? s.syllables
+            : this.quanpin.alignSyllablesForText(s.raw.toLowerCase(), s.text, this.lexicon)
+                ?.syllables ??
+              sc.map((_, k) => {
+                const c2 = rl.slice(k * 2, k * 2 + 2);
+                return this.quanpin.fromCanonicalSyllable(c2) ?? c2;
+              })
+          : sc.map((_, k) => s.raw.slice(k * 2, k * 2 + 2) || rl.slice(k * 2, k * 2 + 2));
+
         const segBaseOffset = curChars.length;
         if (i === segIndex) {
           freeStart = segBaseOffset;
@@ -7423,29 +7620,38 @@ export class JointDecoder {
           globalCharIdx = segBaseOffset + targetCharIdxInSeg;
         }
         // Carry forward EVERY previously user-pinned character in this run as a hard lock!
+        // Note: temporary `pinnedChars` on DOM-synthesized segments (`synthesizedFromDom && !userLocked`)
+        // freeze neighboring pasted characters during Mode-A L1 candidate preview, but MUST NOT
+        // pollute `pinnedCharsInReplacement` so unedited neighbors remain unlocked for OpenJev.
+        const isSynthHintOnly = Boolean(s.synthesizedFromDom && !s.userLocked);
         const pinnedEntries = s.pinnedChars ? Object.entries(s.pinnedChars) : [];
         if (pinnedEntries.length > 0) {
           for (const [relKey, ch] of pinnedEntries) {
             const relIdx = Number(relKey);
             if (Number.isInteger(relIdx) && relIdx >= 0 && relIdx < sc.length && ch) {
               basePinned.set(segBaseOffset + relIdx, ch);
+              if (!isSynthHintOnly) {
+                userBasePinned.set(segBaseOffset + relIdx, ch);
+              }
             }
           }
         } else if (s.userLocked) {
           for (let k = 0; k < sc.length; k++) {
             basePinned.set(segBaseOffset + k, sc[k]);
+            userBasePinned.set(segBaseOffset + k, sc[k]);
           }
         }
         runRaw += s.raw;
         for (let k = 0; k < sc.length; k++) {
           curChars.push(sc[k]);
           syls.push(rl.slice(k * 2, k * 2 + 2));
+          physSyls.push(segPhysSyls[k] ?? rl.slice(k * 2, k * 2 + 2));
         }
       }
 
       const baseRunText = curChars.join('');
       const basePinnedRecord =
-        basePinned.size > 0 ? Object.fromEntries(basePinned) : undefined;
+        userBasePinned.size > 0 ? Object.fromEntries(userBasePinned) : undefined;
 
       // Center option: the exact 1 character right before the caret
       const centerOpt: ReselectOption = {
@@ -7460,12 +7666,14 @@ export class JointDecoder {
         caretOffsetInReplacement: globalCharIdx + 1,
         highlightRangeInReplacement: { start: globalCharIdx, end: globalCharIdx + 1 },
         pinnedCharsInReplacement: basePinnedRecord,
+        canonicalRaw: syls.join(''),
+        syllables: [...physSyls],
       };
 
-      // Check whether `seg` contains any OTHER pinned characters outside `targetCharIdxInSeg`.
+      // Check whether `seg` contains any OTHER user-pinned characters outside `targetCharIdxInSeg`.
       // If so, Upper Wing (`↑`) must not overwrite the entire merged segment and destroy those pins!
       let hasOtherPinnedInSeg = false;
-      for (const pinnedPos of basePinned.keys()) {
+      for (const pinnedPos of userBasePinned.keys()) {
         if (pinnedPos >= freeStart && pinnedPos < freeEnd && pinnedPos !== globalCharIdx) {
           hasOtherPinnedInSeg = true;
           break;
@@ -7585,7 +7793,8 @@ export class JointDecoder {
       const buildLowerForReading = (
         sylCode: string,
         sylsForRun: string[],
-        rawForRun: string
+        rawForRun: string,
+        physSylsForRun: string[]
       ): Array<{ opt: ReselectOption; rankScore: number }> => {
         const items: Array<{ opt: ReselectOption; rankScore: number }> = [];
         for (const c of this.getZhCharCandidates(sylCode)) {
@@ -7594,6 +7803,8 @@ export class JointDecoder {
 
           const nextPinned = new Map(basePinned);
           nextPinned.set(globalCharIdx, c.text);
+          const nextUserPinned = new Map(userBasePinned);
+          nextUserPinned.set(globalCharIdx, c.text);
 
           const solved = this.solveConstrainedChineseRun(
             sylsForRun,
@@ -7606,7 +7817,9 @@ export class JointDecoder {
           );
           const solvedChars = [...solved.text];
           const adjustedSegText = solvedChars.slice(freeStart, freeEnd).join('');
-          const adjustedSegRaw = sylsForRun.slice(freeStart, freeEnd).join('');
+          const adjustedSegRaw = (this.isQuanpin ? physSylsForRun : sylsForRun)
+            .slice(freeStart, freeEnd)
+            .join('');
           const extraLearn =
             freeEnd - freeStart >= 2 && adjustedSegText !== seg.text
               ? { raw: adjustedSegRaw, text: adjustedSegText }
@@ -7621,12 +7834,16 @@ export class JointDecoder {
               endSegIndex: runEnd,
               raw: rawForRun,
               kind: 'char',
-              learnRaw: sylCode,
+              learnRaw: this.isQuanpin
+                ? physSylsForRun[globalCharIdx] ?? sylCode
+                : sylCode,
               learnText: c.text,
               extraLearn,
               caretOffsetInReplacement: globalCharIdx + 1,
               highlightRangeInReplacement: { start: globalCharIdx, end: globalCharIdx + 1 },
-              pinnedCharsInReplacement: Object.fromEntries(nextPinned),
+              pinnedCharsInReplacement: Object.fromEntries(nextUserPinned),
+              canonicalRaw: sylsForRun.join(''),
+              syllables: [...physSylsForRun],
             },
           });
         }
@@ -7638,7 +7855,7 @@ export class JointDecoder {
       // ONLY expand secondary polyphonic readings (e.g. 行: xing -> hang, 的: de -> di) when
       // the clause was statelessly reverse-synthesized from pasted/pre-existing DOM text where
       // original keystrokes are unknown! When the user explicitly typed `xk`, NEVER leak `hang`!
-      const scoredLower = buildLowerForReading(targetSyl, syls, runRaw);
+      const scoredLower = buildLowerForReading(targetSyl, syls, runRaw, physSyls);
       const lowerWing = scoredLower.map((item) => item.opt);
       if (seg.synthesizedFromDom) {
         const allReadings = this.getAllSchemeCodesForChar(currentChar);
@@ -7648,8 +7865,17 @@ export class JointDecoder {
             if (this.adapter.canonicalizePair(altSyl) === this.adapter.canonicalizePair(targetSyl)) continue;
             const altSyls = [...syls];
             altSyls[globalCharIdx] = altSyl;
-            const altRunRaw = altSyls.join('');
-            for (const item of buildLowerForReading(altSyl, altSyls, altRunRaw).slice(0, 6)) {
+            const altPhysSyls = [...physSyls];
+            altPhysSyls[globalCharIdx] = this.isQuanpin
+              ? this.quanpin.fromCanonicalSyllable(altSyl) ?? altSyl
+              : altSyl;
+            const altRunRaw = (this.isQuanpin ? altPhysSyls : altSyls).join('');
+            for (const item of buildLowerForReading(
+              altSyl,
+              altSyls,
+              altRunRaw,
+              altPhysSyls
+            ).slice(0, 6)) {
               lowerWing.push(item.opt);
             }
             secondaryCount++;
@@ -8471,7 +8697,7 @@ export class JointDecoder {
   buildChineseSpanCandidates(
     segments: DecodedSegment[],
     maxSpans = 8,
-    options?: { allowSingleDictPhrase?: boolean }
+    options?: { allowSingleDictPhrase?: boolean; enableNeighborKeyCorrection?: boolean }
   ): RescoreSpanCandidate[] {
     const isUnanchoredEnHomograph = (
       seg: DecodedSegment | undefined,
@@ -8697,12 +8923,16 @@ export class JointDecoder {
       if (charLen < 2 || charLen > 7) return;
 
       const windowSegs = segments.slice(startIdx, endIdx + 1);
-      const typoCands = this.findQwertyTypoSpanAlternatives(
-        combinedRaw,
-        currentText,
-        windowSegs,
-        4
-      );
+      const allowNeighborKey =
+        options?.enableNeighborKeyCorrection ?? this.isNeighborKeyCorrectionEnabled();
+      const typoCands = allowNeighborKey
+        ? this.findQwertyTypoSpanAlternatives(
+            combinedRaw,
+            currentText,
+            windowSegs,
+            4
+          )
+        : [];
 
       // Skip single 1-char segments (per-slot scoring) AND 2-char verified low-ambiguity
       // dict phrases UNLESS post-edit/stabilize re-scoring is explicitly active.
@@ -9913,7 +10143,7 @@ export class JointDecoder {
   synthesizeClauseFromDom(
     blockText: string,
     caretOffset: number,
-    options?: { preferRight?: boolean }
+    options?: { preferRight?: boolean; maxWindowChars?: number }
   ): SynthesizedDomClause | null {
     if (!blockText) return null;
     const norm = blockText.replace(/\u00A0/g, ' ');
@@ -9993,11 +10223,13 @@ export class JointDecoder {
       while (cjkStart > 0 && SYNTH_CJK_CHAR_RE.test(norm[cjkStart - 1])) cjkStart--;
       while (cjkEnd < norm.length && SYNTH_CJK_CHAR_RE.test(norm[cjkEnd])) cjkEnd++;
 
-      // Bounded <=6-char window centered around targetIdx (matches Mode A max neighborhood)
-      let winStart = Math.max(cjkStart, targetIdx - 3);
-      let winEnd = Math.min(cjkEnd, winStart + 6);
-      if (winEnd - winStart < 6 && winStart > cjkStart) {
-        winStart = Math.max(cjkStart, winEnd - 6);
+      // Bounded window centered around targetIdx (default <=6 chars for Mode A, wider up to ~20 chars for mid-sentence reconciliation)
+      const maxWin = Math.max(1, options?.maxWindowChars ?? 6);
+      const halfWin = Math.floor(maxWin / 2);
+      let winStart = Math.max(cjkStart, targetIdx - halfWin);
+      let winEnd = Math.min(cjkEnd, winStart + maxWin);
+      if (winEnd - winStart < maxWin && winStart > cjkStart) {
+        winStart = Math.max(cjkStart, winEnd - maxWin);
       }
 
       let windowText = norm.slice(winStart, winEnd);

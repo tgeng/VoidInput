@@ -37,6 +37,8 @@ data class EngineSnapshot(
     val revision: Int = 0,
     val needsRescore: Boolean = false,
     val committedRescoreId: Int? = null,
+    val extraCommittedRescoreIds: List<Int> = emptyList(),
+    val supersededCommittedRescoreIds: List<Int> = emptyList(),
     val hasMorePasses: Boolean = false,
     val userLexiconDirty: Boolean = false,
     val resolvedLastRaw: String? = null,
@@ -167,10 +169,6 @@ class VoidInputEngineBridge(private val context: Context) {
             Log.w(TAG, "QuickJS bytecode compile fallback to source eval", t)
             qjs.evaluate<Any?>(coreBundle, "voidinput-core.js")
         }
-    }
-
-    companion object {
-        private const val TAG = "VoidInputEngineBridge"
     }
 
     suspend fun updateSettings(
@@ -321,16 +319,44 @@ class VoidInputEngineBridge(private val context: Context) {
         parseSnapshot(qjs.evaluate<String>("VoidInputEngine.onBackspace($isRepeat)"))
     }
 
-    suspend fun commit(preserveSpace: Boolean = false): EngineSnapshot = withContext(jsDispatcher) {
+    suspend fun commit(
+        preserveSpace: Boolean = false,
+        trailingContext: String = "",
+    ): EngineSnapshot = withContext(jsDispatcher) {
         lastSentLeftContext = null
         val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
-        parseSnapshot(qjs.evaluate<String>("VoidInputEngine.commit($preserveSpace)"))
+        parseSnapshot(
+            qjs.evaluate<String>(
+                "VoidInputEngine.commit($preserveSpace, ${JSONObject.quote(trailingContext)})"
+            )
+        )
     }
 
-    suspend fun clearComposingKeepHistory(): EngineSnapshot = withContext(jsDispatcher) {
+    suspend fun clearComposingKeepHistory(trailingContext: String = ""): EngineSnapshot =
+        withContext(jsDispatcher) {
+            lastSentLeftContext = null
+            val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
+            parseSnapshot(
+                qjs.evaluate<String>(
+                    "VoidInputEngine.clearComposingKeepHistory(${JSONObject.quote(trailingContext)})"
+                )
+            )
+        }
+
+    suspend fun reconcileMidSentenceWindow(
+        textBefore: String,
+        textAfter: String = "",
+        preDeleteTextBefore: String? = null,
+        maxWindowChars: Int = 20,
+    ): EngineSnapshot = withContext(jsDispatcher) {
         lastSentLeftContext = null
         val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
-        parseSnapshot(qjs.evaluate<String>("VoidInputEngine.clearComposingKeepHistory()"))
+        val preArg = if (preDeleteTextBefore != null) JSONObject.quote(preDeleteTextBefore) else "null"
+        parseSnapshot(
+            qjs.evaluate<String>(
+                "VoidInputEngine.reconcileMidSentenceWindow(${JSONObject.quote(textBefore)}, ${JSONObject.quote(textAfter)}, $preArg, $maxWindowChars)"
+            )
+        )
     }
 
     suspend fun reset(): EngineSnapshot = withContext(jsDispatcher) {
@@ -380,13 +406,12 @@ class VoidInputEngineBridge(private val context: Context) {
         leftContext: String,
         appLabel: String,
         model: String? = null,
+        trailingContext: String = "",
     ): OpenJevPendingRequest? = withContext(jsDispatcher) {
         val qjs = quickJs ?: return@withContext null
-        val callExpr = if (!model.isNullOrBlank()) {
-            "VoidInputEngine.buildOpenJevScoreRequest(${JSONObject.quote(leftContext)}, ${JSONObject.quote(appLabel)}, ${JSONObject.quote(model)})"
-        } else {
-            "VoidInputEngine.buildOpenJevScoreRequest(${JSONObject.quote(leftContext)}, ${JSONObject.quote(appLabel)})"
-        }
+        val modelArg = if (!model.isNullOrBlank()) JSONObject.quote(model) else "undefined"
+        val callExpr =
+            "VoidInputEngine.buildOpenJevScoreRequest(${JSONObject.quote(leftContext)}, ${JSONObject.quote(appLabel)}, $modelArg, ${JSONObject.quote(trailingContext)})"
         val raw = qjs.evaluate<String>(callExpr)
         if (raw == "null" || raw.isBlank()) return@withContext null
         val obj = JSONObject(raw)
@@ -400,13 +425,13 @@ class VoidInputEngineBridge(private val context: Context) {
         leftContext: String,
         appLabel: String,
         model: String? = null,
+        trailingContext: String? = null,
     ): OpenJevPendingRequest? = withContext(jsDispatcher) {
         val qjs = quickJs ?: return@withContext null
-        val callExpr = if (!model.isNullOrBlank()) {
-            "VoidInputEngine.buildNextOpenJevScoreRequest($expectedRevision, ${JSONObject.quote(leftContext)}, ${JSONObject.quote(appLabel)}, ${JSONObject.quote(model)})"
-        } else {
-            "VoidInputEngine.buildNextOpenJevScoreRequest($expectedRevision, ${JSONObject.quote(leftContext)}, ${JSONObject.quote(appLabel)})"
-        }
+        val modelArg = if (!model.isNullOrBlank()) JSONObject.quote(model) else "undefined"
+        val trailingArg = if (trailingContext != null) JSONObject.quote(trailingContext) else "undefined"
+        val callExpr =
+            "VoidInputEngine.buildNextOpenJevScoreRequest($expectedRevision, ${JSONObject.quote(leftContext)}, ${JSONObject.quote(appLabel)}, $modelArg, $trailingArg)"
         val raw = qjs.evaluate<String>(callExpr)
         if (raw == "null" || raw.isBlank()) return@withContext null
         val obj = JSONObject(raw)
@@ -432,13 +457,18 @@ class VoidInputEngineBridge(private val context: Context) {
         historyId: Int,
         appLabel: String,
         model: String? = null,
+        trailingContext: String = "",
+        currentTextBeforeCursor: String? = null,
+        currentTextAfterCursor: String? = null,
     ): OpenJevCommittedRequest? = withContext(jsDispatcher) {
         val qjs = quickJs ?: return@withContext null
-        val callExpr = if (!model.isNullOrBlank()) {
-            "VoidInputEngine.buildOpenJevScoreRequestForCommitted($historyId, ${JSONObject.quote(appLabel)}, ${JSONObject.quote(model)})"
-        } else {
-            "VoidInputEngine.buildOpenJevScoreRequestForCommitted($historyId, ${JSONObject.quote(appLabel)})"
-        }
+        val modelArg = if (!model.isNullOrBlank()) JSONObject.quote(model) else "undefined"
+        val beforeArg =
+            if (currentTextBeforeCursor != null) JSONObject.quote(currentTextBeforeCursor) else "undefined"
+        val afterArg =
+            if (currentTextAfterCursor != null) JSONObject.quote(currentTextAfterCursor) else "undefined"
+        val callExpr =
+            "VoidInputEngine.buildOpenJevScoreRequestForCommitted($historyId, ${JSONObject.quote(appLabel)}, $modelArg, ${JSONObject.quote(trailingContext)}, $beforeArg, $afterArg)"
         val raw = qjs.evaluate<String>(callExpr)
         if (raw == "null" || raw.isBlank()) return@withContext null
         val obj = JSONObject(raw)
@@ -451,13 +481,19 @@ class VoidInputEngineBridge(private val context: Context) {
         historyId: Int,
         appLabel: String,
         model: String? = null,
+        trailingContext: String? = null,
+        currentTextBeforeCursor: String? = null,
+        currentTextAfterCursor: String? = null,
     ): OpenJevCommittedRequest? = withContext(jsDispatcher) {
         val qjs = quickJs ?: return@withContext null
-        val callExpr = if (!model.isNullOrBlank()) {
-            "VoidInputEngine.buildNextOpenJevScoreRequestForCommitted($historyId, ${JSONObject.quote(appLabel)}, ${JSONObject.quote(model)})"
-        } else {
-            "VoidInputEngine.buildNextOpenJevScoreRequestForCommitted($historyId, ${JSONObject.quote(appLabel)})"
-        }
+        val modelArg = if (!model.isNullOrBlank()) JSONObject.quote(model) else "undefined"
+        val trailingArg = if (trailingContext != null) JSONObject.quote(trailingContext) else "undefined"
+        val beforeArg =
+            if (currentTextBeforeCursor != null) JSONObject.quote(currentTextBeforeCursor) else "undefined"
+        val afterArg =
+            if (currentTextAfterCursor != null) JSONObject.quote(currentTextAfterCursor) else "undefined"
+        val callExpr =
+            "VoidInputEngine.buildNextOpenJevScoreRequestForCommitted($historyId, ${JSONObject.quote(appLabel)}, $modelArg, $trailingArg, $beforeArg, $afterArg)"
         val raw = qjs.evaluate<String>(callExpr)
         if (raw == "null" || raw.isBlank()) return@withContext null
         val obj = JSONObject(raw)
@@ -512,8 +548,13 @@ class VoidInputEngineBridge(private val context: Context) {
         parseSnapshot(raw)
     }
 
-    private fun parseSnapshot(json: String): EngineSnapshot {
-        val obj = JSONObject(json)
+    private fun parseSnapshot(json: String): EngineSnapshot = parseSnapshotJson(json)
+
+    companion object {
+        private const val TAG = "VoidInputEngineBridge"
+
+        internal fun parseSnapshotJson(json: String): EngineSnapshot {
+            val obj = JSONObject(json)
         val ranges = mutableListOf<IntRange>()
         val rawRanges: JSONArray? = obj.optJSONArray("uncertainRanges")
         if (rawRanges != null) {
@@ -577,6 +618,18 @@ class VoidInputEngineBridge(private val context: Context) {
         } else {
             null
         }
+        val extraCommittedIdsArr = obj.optJSONArray("extraCommittedRescoreIds")
+        val extraCommittedRescoreIds = if (extraCommittedIdsArr != null && extraCommittedIdsArr.length() > 0) {
+            List(extraCommittedIdsArr.length()) { idx -> extraCommittedIdsArr.optInt(idx) }.filter { it > 0 }
+        } else {
+            emptyList()
+        }
+        val supersededCommittedIdsArr = obj.optJSONArray("supersededCommittedRescoreIds")
+        val supersededCommittedRescoreIds = if (supersededCommittedIdsArr != null && supersededCommittedIdsArr.length() > 0) {
+            List(supersededCommittedIdsArr.length()) { idx -> supersededCommittedIdsArr.optInt(idx) }.filter { it > 0 }
+        } else {
+            emptyList()
+        }
         val wholeSpanEnIndex = if (obj.has("wholeSpanEnIndex") && !obj.isNull("wholeSpanEnIndex")) {
             obj.optInt("wholeSpanEnIndex")
         } else {
@@ -616,9 +669,12 @@ class VoidInputEngineBridge(private val context: Context) {
             revision = obj.optInt("revision", 0),
             needsRescore = obj.optBoolean("needsRescore", false),
             committedRescoreId = committedRescoreId,
+            extraCommittedRescoreIds = extraCommittedRescoreIds,
+            supersededCommittedRescoreIds = supersededCommittedRescoreIds,
             hasMorePasses = obj.optBoolean("hasMorePasses", false),
             userLexiconDirty = obj.optBoolean("userLexiconDirty", false),
             resolvedLastRaw = resolvedRaw,
         )
+        }
     }
 }

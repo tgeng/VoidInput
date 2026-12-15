@@ -458,5 +458,240 @@ class OpenJevLocalTest {
             tails.all { it.endsWith("这个输入法的推理") },
         )
     }
+
+    @Test
+    fun parseSnapshotJsonPreservesExtraCommittedRescoreIdsAndStraddleInsertAfterText() {
+        val json = """
+            {
+              "composingText": "",
+              "commitText": null,
+              "handled": true,
+              "ghostKey": "",
+              "uncertainRanges": [],
+              "reselectCenterText": "",
+              "reselectOptions": [],
+              "reselectSelectedIndex": 0,
+              "reselectActive": false,
+              "revision": 4,
+              "needsRescore": false,
+              "committedRescoreId": 12,
+              "extraCommittedRescoreIds": [10, -1, 11, 13],
+              "committedEdit": {
+                "deleteBefore": 2,
+                "deleteAfter": 1,
+                "insertText": "应该",
+                "insertAfterText": "去"
+              },
+              "hasMorePasses": false,
+              "userLexiconDirty": false
+            }
+        """.trimIndent()
+        val snap = VoidInputEngineBridge.parseSnapshotJson(json)
+        assertEquals(12, snap.committedRescoreId)
+        assertEquals(listOf(10, 11, 13), snap.extraCommittedRescoreIds)
+        val ce = snap.committedEdit!!
+        assertEquals(2, ce.deleteBefore)
+        assertEquals(1, ce.deleteAfter)
+        assertEquals("应该", ce.insertText)
+        assertEquals("去", ce.insertAfterText)
+    }
+
+    @Test
+    fun parseSystemOneRequestThreadsAndroidTrailingContextWithoutLossIntoPromptSuffix() {
+        val body = """
+            {
+              "model": "qwen3-0.6b-q4",
+              "state": "",
+              "questions": {
+                "s0": {
+                  "type": "choice",
+                  "prefix": "第一句。我们",
+                  "suffix": "今天去开会",
+                  "current": "是",
+                  "options": ["是", "时", "事"]
+                }
+              }
+            }
+        """.trimIndent()
+        val parsed = OpenJevPromptFormatter.parseSystemOneRequest(body)
+        assertNotNull(parsed)
+        val q = parsed!!.questions.single()
+        assertEquals("第一句。我们", q.prefix)
+        assertEquals("今天去开会", q.suffix)
+        val (_, tails) = OpenJevPromptFormatter.buildPromptCandidates(parsed.sharedHeader, q)
+        assertEquals(listOf("是今天去开会", "时今天去开会", "事今天去开会"), tails.toList())
+    }
+
+    @Test
+    fun finding1LiveRescoreContinuesWhenPendingLettersEmptyAndAbortsWhenNonEmpty() {
+        assertTrue(
+            "Live rescore MUST continue when active, not reselecting, and pendingLetters is empty",
+            OpenJevRescoreGuards.shouldContinueLiveRescore(
+                isActive = true,
+                reselectActive = false,
+                hasPendingLetters = false,
+            ),
+        )
+        assertFalse(
+            "Live rescore MUST stop when new pending letters arrive",
+            OpenJevRescoreGuards.shouldContinueLiveRescore(
+                isActive = true,
+                reselectActive = false,
+                hasPendingLetters = true,
+            ),
+        )
+        assertFalse(
+            OpenJevRescoreGuards.shouldContinueLiveRescore(
+                isActive = false,
+                reselectActive = false,
+                hasPendingLetters = false,
+            ),
+        )
+        assertFalse(
+            OpenJevRescoreGuards.shouldContinueLiveRescore(
+                isActive = true,
+                reselectActive = true,
+                hasPendingLetters = false,
+            ),
+        )
+    }
+
+    @Test
+    fun finding6bPreservesNonSupersededCommittedRescoreIdsOnMidSentenceCommit() {
+        val json = """
+            {
+              "composingText": "",
+              "commitText": null,
+              "handled": true,
+              "ghostKey": "",
+              "uncertainRanges": [],
+              "reselectCenterText": "",
+              "reselectOptions": [],
+              "reselectSelectedIndex": 0,
+              "reselectActive": false,
+              "revision": 0,
+              "needsRescore": false,
+              "committedRescoreId": 11,
+              "extraCommittedRescoreIds": [12],
+              "supersededCommittedRescoreIds": [9],
+              "hasMorePasses": false,
+              "userLexiconDirty": false
+            }
+        """.trimIndent()
+        val reconciled = VoidInputEngineBridge.parseSnapshotJson(json)
+        assertEquals(listOf(9), reconciled.supersededCommittedRescoreIds)
+
+        // When "我们 " (id 10) or "React " (id 10) is committed before "去公园" (reconciled id 11),
+        // id 10 is NOT in supersededCommittedRescoreIds so BOTH 11 and 10 (+ non-superseded extras) are preserved!
+        val (primaryPreserved, extrasPreserved) = OpenJevRescoreGuards.resolveMidSentenceCommitRescoreQueue(
+            snapCommittedId = 10,
+            snapExtraIds = listOf(8, 9),
+            reconciled = reconciled,
+        )
+        assertEquals(11, primaryPreserved)
+        assertEquals(listOf(12, 10, 8), extrasPreserved)
+
+        // When reconciled returned null committedRescoreId and id 10 wasn't superseded, id 10 stays primary!
+        val noReconTarget = reconciled.copy(committedRescoreId = null, extraCommittedRescoreIds = emptyList())
+        val (fallbackPrimary, fallbackExtras) = OpenJevRescoreGuards.resolveMidSentenceCommitRescoreQueue(
+            snapCommittedId = 10,
+            snapExtraIds = listOf(8, 9),
+            reconciled = noReconTarget,
+        )
+        assertEquals(10, fallbackPrimary)
+        assertEquals(listOf(8), fallbackExtras)
+    }
+
+    @Test
+    fun finding6cAnd6dGuardsEnforceActiveModeSelectionCancelAndComposingConsistency() {
+        // #6c: modeActive == false MUST block midSentenceReconcileJob even if engineReady & isOpenJevActive
+        assertFalse(
+            OpenJevRescoreGuards.shouldRunMidSentenceReconcile(
+                isActive = true,
+                modeActive = false,
+                engineReady = true,
+                hasActiveClause = false,
+                reselectActive = false,
+                hasPendingLetters = false,
+                openJevActive = true,
+            ),
+        )
+        assertTrue(
+            OpenJevRescoreGuards.shouldRunMidSentenceReconcile(
+                isActive = true,
+                modeActive = true,
+                engineReady = true,
+                hasActiveClause = false,
+                reselectActive = false,
+                hasPendingLetters = false,
+                openJevActive = true,
+            ),
+        )
+
+        // #6c: selection echo from KEYCODE_DEL (< INTERNAL_EDIT_ECHO_WINDOW_MS) must NOT cancel,
+        // while external tap or non-echo selection drag MUST cancel
+        assertFalse(
+            OpenJevRescoreGuards.shouldCancelMidSentenceReconcileOnSelection(
+                action = SelectionTapAction.IGNORE,
+                isApplyingEngineEdit = false,
+                newSelStart = 5,
+                newSelEnd = 5,
+                nowMs = 1000L,
+                lastInternalEditAtMs = 950L,
+            ),
+        )
+        assertTrue(
+            OpenJevRescoreGuards.shouldCancelMidSentenceReconcileOnSelection(
+                action = SelectionTapAction.SINGLE_TAP,
+                isApplyingEngineEdit = false,
+                newSelStart = 2,
+                newSelEnd = 2,
+                nowMs = 1250L,
+                lastInternalEditAtMs = 950L,
+            ),
+        )
+        assertTrue(
+            OpenJevRescoreGuards.shouldCancelMidSentenceReconcileOnSelection(
+                action = SelectionTapAction.IGNORE,
+                isApplyingEngineEdit = false,
+                newSelStart = 2,
+                newSelEnd = 6,
+                nowMs = 1250L,
+                lastInternalEditAtMs = 950L,
+            ),
+        )
+
+        // #6d: stale curDisplayed / changed InputConnection MUST abort committed rescore IC mutation
+        assertFalse(
+            OpenJevRescoreGuards.shouldApplyCommittedRescoreToIc(
+                isActive = true,
+                modeActive = true,
+                reselectActive = false,
+                sameIc = true,
+                expectedDisplayed = "你",
+                liveDisplayed = "你好",
+            ),
+        )
+        assertFalse(
+            OpenJevRescoreGuards.shouldApplyCommittedRescoreToIc(
+                isActive = true,
+                modeActive = true,
+                reselectActive = false,
+                sameIc = false,
+                expectedDisplayed = "",
+                liveDisplayed = "",
+            ),
+        )
+        assertTrue(
+            OpenJevRescoreGuards.shouldApplyCommittedRescoreToIc(
+                isActive = true,
+                modeActive = true,
+                reselectActive = false,
+                sameIc = true,
+                expectedDisplayed = "你好",
+                liveDisplayed = "你好",
+            ),
+        )
+    }
 }
 

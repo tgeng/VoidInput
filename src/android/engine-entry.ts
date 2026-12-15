@@ -14,6 +14,10 @@ import {
   type OpenJevTargetSlot,
 } from '../ai/openjev';
 import {
+  applySurvivingPinsToSynthesizedSegments,
+  splitReplacementAroundPins,
+} from '../core/pinned-replacement';
+import {
   JointDecoder,
   renderSegmentsWithSpans,
   type ClauseToken,
@@ -130,6 +134,10 @@ export interface AndroidEngineSnapshot {
   needsRescore: boolean;
   /** Non-null when a just-committed clause (on punct/Space) should run a post-commit OpenJev pass */
   committedRescoreId?: number;
+  /** Adjacent same-sentence committed clause IDs invalidated for bounded OpenJev propagation */
+  extraCommittedRescoreIds?: number[];
+  /** Existing committed history IDs superseded and removed by mid-sentence reconciliation */
+  supersededCommittedRescoreIds?: number[];
   /** True when the iterative OpenJev fixpoint loop has another neighbor/joint pass queued */
   hasMorePasses?: boolean;
   /** Serialized UserLexicon JSON when dirty after manual candidate selection */
@@ -181,6 +189,10 @@ interface CommittedClauseRecord {
   trailingSuffix: string;
   /** Left context immediately preceding this committed clause */
   leftContext: string;
+  /** Same-line trailing context immediately following this committed clause */
+  trailingContext?: string;
+  /** Guard preventing recursive ping-pong propagation between adjacent committed clauses */
+  isPropagationTarget?: boolean;
   segments: DecodedSegment[];
   spans: RenderedSpan[];
   tokens: ClauseToken[];
@@ -204,6 +216,10 @@ interface CommittedReselectTarget {
   curBefore: number;
   /** UTF-16 chars of curWindowText after current caret */
   curAfter: number;
+  /** Exact snapped left context preceding `baseRenderedText` for promoted history records */
+  leftContextForClause?: string;
+  /** Exact same-line trailing context immediately after `baseRenderedText` */
+  trailingContextForClause?: string;
   /** Optional reference into committedHistory so confirmed edits update history in place */
   historyRef?: CommittedClauseRecord;
 }
@@ -440,6 +456,7 @@ export class AndroidVoidInputEngine {
     this.decoder = new JointDecoder(lexicon, this.userLexicon, {
       pinyinScheme: scheme,
       touchMode: true,
+      enableNeighborKeyCorrection: true,
     });
     this.clause = null;
     this.reselect = null;
@@ -480,19 +497,31 @@ export class AndroidVoidInputEngine {
 
   private committedIdCounter = 0;
 
+  private sanitizeTrailingContext(raw = ''): string {
+    if (!raw) return '';
+    const norm = raw.replace(/\u00A0/g, ' ');
+    const nl = norm.indexOf('\n');
+    const sameLine = (nl >= 0 ? norm.slice(0, nl) : norm).slice(0, 160);
+    return sameLine.trim().length > 0 ? sameLine : '';
+  }
+
   private recordCommittedClause(
     clause: ActiveAndroidClause | null,
     trailingSuffix = '',
-    leftContext = this.lastLeftContext
+    leftContext = this.lastLeftContext,
+    trailingContext = ''
   ): CommittedClauseRecord | null {
     if (!clause || clause.segments.length === 0) return null;
     const trimmedText = clause.renderedText.trimEnd();
     if (!trimmedText) return null;
+    const cleanTrailing = this.sanitizeTrailingContext(trailingContext);
     const rec: CommittedClauseRecord = {
       id: ++this.committedIdCounter,
       renderedText: trimmedText,
       trailingSuffix,
       leftContext: snapPrefixForKvCache(leftContext, 240, 120),
+      ...(cleanTrailing ? { trailingContext: cleanTrailing } : {}),
+      isPropagationTarget: false,
       segments: cloneSegments(clause.segments),
       spans: clause.spans.map((sp) => ({ ...sp })),
       tokens: clause.tokens.map((t) => ({ ...t })),
@@ -857,12 +886,142 @@ export class AndroidVoidInputEngine {
     return false;
   }
 
+  private insertCommittedRecordInDocumentOrder(
+    rec: CommittedClauseRecord,
+    hints?: {
+      anchorIdx?: number;
+      preEditText?: string;
+    }
+  ): void {
+    const hist = this.committedHistory;
+    if (hist.length === 0) {
+      hist.push(rec);
+      return;
+    }
+
+    const recNeedle = rec.renderedText;
+    const altNeedle =
+      hints?.preEditText && hints.preEditText !== recNeedle ? hints.preEditText : undefined;
+
+    const matchPrefixAlignment = (
+      textBeforeCandidate: string,
+      candidateLeftCtx: string
+    ): boolean => {
+      if (textBeforeCandidate.length >= 2 && candidateLeftCtx.length === 0) return false;
+      const cmpLen = Math.min(8, textBeforeCandidate.length, candidateLeftCtx.length);
+      if (cmpLen < 2) return true;
+      return textBeforeCandidate.slice(-cmpLen) === candidateLeftCtx.slice(-cmpLen);
+    };
+
+    const containsRec = (haystack: string): boolean => {
+      for (const needle of altNeedle ? [recNeedle, altNeedle] : [recNeedle]) {
+        if (!needle) continue;
+        let pos = haystack.indexOf(needle);
+        while (pos >= 0) {
+          if (matchPrefixAlignment(haystack.slice(0, pos), rec.leftContext)) {
+            return true;
+          }
+          pos = haystack.indexOf(needle, pos + 1);
+        }
+      }
+      return false;
+    };
+
+    const isExistingBeforeNew = (existing: CommittedClauseRecord, idx: number): boolean => {
+      if (hints?.anchorIdx !== undefined && idx < hints.anchorIdx) {
+        return true;
+      }
+      if (existing.renderedText) {
+        let pos = rec.leftContext.lastIndexOf(existing.renderedText);
+        while (pos >= 0) {
+          if (matchPrefixAlignment(rec.leftContext.slice(0, pos), existing.leftContext)) {
+            return true;
+          }
+          pos = pos > 0 ? rec.leftContext.lastIndexOf(existing.renderedText, pos - 1) : -1;
+        }
+      }
+      if (existing.trailingContext) {
+        for (const needle of altNeedle ? [recNeedle, altNeedle] : [recNeedle]) {
+          if (!needle) continue;
+          let pos = existing.trailingContext.indexOf(needle);
+          while (pos >= 0) {
+            if (
+              matchPrefixAlignment(
+                `${existing.leftContext}${existing.renderedText}${existing.trailingContext.slice(0, pos)}`,
+                rec.leftContext
+              )
+            ) {
+              return true;
+            }
+            pos = existing.trailingContext.indexOf(needle, pos + 1);
+          }
+        }
+      }
+      return false;
+    };
+
+    const isNewBeforeExisting = (existing: CommittedClauseRecord, idx: number): boolean => {
+      if (hints?.anchorIdx !== undefined && idx >= hints.anchorIdx) {
+        return true;
+      }
+      if (rec.trailingContext && existing.renderedText) {
+        let pos = rec.trailingContext.indexOf(existing.renderedText);
+        while (pos >= 0) {
+          if (
+            matchPrefixAlignment(
+              `${rec.leftContext}${rec.renderedText}${rec.trailingContext.slice(0, pos)}`,
+              existing.leftContext
+            )
+          ) {
+            return true;
+          }
+          pos = rec.trailingContext.indexOf(existing.renderedText, pos + 1);
+        }
+      }
+      if (existing.leftContext && containsRec(existing.leftContext)) {
+        return true;
+      }
+      return false;
+    };
+
+    let insertIdx = hist.length;
+    if (hints?.anchorIdx !== undefined) {
+      insertIdx = Math.max(0, Math.min(hints.anchorIdx, hist.length));
+    } else {
+      let lastBefore = -1;
+      let firstAfter = hist.length;
+      for (let i = 0; i < hist.length; i++) {
+        const existing = hist[i];
+        const before = isExistingBeforeNew(existing, i);
+        const after = isNewBeforeExisting(existing, i);
+        if (before && !after) {
+          lastBefore = i;
+        } else if (after && !before && firstAfter === hist.length) {
+          firstAfter = i;
+        }
+      }
+      if (firstAfter < hist.length) {
+        insertIdx = Math.max(lastBefore + 1, firstAfter);
+      } else if (lastBefore >= 0) {
+        insertIdx = lastBefore + 1;
+      }
+    }
+
+    hist.splice(insertIdx, 0, rec);
+    while (hist.length > AndroidVoidInputEngine.MAX_COMMITTED_HISTORY) {
+      const evictIdx = hist[0] === rec && hist.length > 1 ? 1 : 0;
+      hist.splice(evictIdx, 1);
+    }
+  }
+
   private buildSnapshot(
     handled: boolean,
     commitText?: string,
     committedEdit?: AndroidCommittedEdit,
     committedRescoreId?: number,
-    hasMorePasses?: boolean
+    hasMorePasses?: boolean,
+    extraCommittedRescoreIds?: number[],
+    supersededCommittedRescoreIds?: number[]
   ): AndroidEngineSnapshot {
     const c = this.clause;
     const uncertainRanges: [number, number][] = [];
@@ -950,6 +1109,12 @@ export class AndroidVoidInputEngine {
       revision: c?.revision ?? 0,
       needsRescore,
       committedRescoreId,
+      ...(extraCommittedRescoreIds && extraCommittedRescoreIds.length > 0
+        ? { extraCommittedRescoreIds }
+        : {}),
+      ...(supersededCommittedRescoreIds && supersededCommittedRescoreIds.length > 0
+        ? { supersededCommittedRescoreIds }
+        : {}),
       ...(hasMorePasses ? { hasMorePasses: true } : {}),
       userLexiconDirty: this.userLexiconDirty || undefined,
       resolvedLastRaw: c?.resolvedLastRaw,
@@ -1451,7 +1616,7 @@ export class AndroidVoidInputEngine {
     return this.buildSnapshot(true);
   }
 
-  commit(preserveSpace = false): AndroidEngineSnapshot {
+  commit(preserveSpace = false, trailingContext = ''): AndroidEngineSnapshot {
     this.reselect = null;
     this.lastZhSyllableLandedAt = 0;
     if (!this.clause) {
@@ -1463,12 +1628,21 @@ export class AndroidVoidInputEngine {
     const text = preserveSpace
       ? this.clause.renderedText
       : this.clause.renderedText.trimEnd();
-    this.recordCommittedClause(this.clause);
+    const rec = this.recordCommittedClause(
+      this.clause,
+      '',
+      snapPrefixForKvCache(this.lastLeftContext, 240, 120),
+      trailingContext
+    );
+    const rescoreId =
+      rec && this.settings.openjevEnabled && this.hasOpenJevTargetsForSegments(rec.segments, true)
+        ? rec.id
+        : undefined;
     this.clause = null;
     this.lastRescoreReq = null;
     this.liveFixpointSession = null;
     this.lastLeftContext = '';
-    return this.buildSnapshot(true, text);
+    return this.buildSnapshot(true, text, undefined, rescoreId);
   }
 
   /**
@@ -1476,13 +1650,26 @@ export class AndroidVoidInputEngine {
    * decoded segments inside committedHistory (used when user taps outside composing
    * onto already-committed text).
    */
-  clearComposingKeepHistory(): AndroidEngineSnapshot {
+  clearComposingKeepHistory(trailingContext = ''): AndroidEngineSnapshot {
     this.lastZhSyllableLandedAt = 0;
+    let rescoreId: number | undefined;
     if (this.clause) {
       if (this.clause.ghostKey) {
         this.flushGhostKey();
       }
-      this.recordCommittedClause(this.clause);
+      const rec = this.recordCommittedClause(
+        this.clause,
+        '',
+        snapPrefixForKvCache(this.lastLeftContext, 240, 120),
+        trailingContext
+      );
+      if (
+        rec &&
+        this.settings.openjevEnabled &&
+        this.hasOpenJevTargetsForSegments(rec.segments, true)
+      ) {
+        rescoreId = rec.id;
+      }
     }
     this.clause = null;
     this.reselect = null;
@@ -1490,7 +1677,324 @@ export class AndroidVoidInputEngine {
     this.liveFixpointSession = null;
     this.lastLeftContext = '';
     this.pendingEnglishAfterSpace = false;
-    return this.buildSnapshot(false);
+    return this.buildSnapshot(false, undefined, undefined, rescoreId);
+  }
+
+  private extractCommittedRecordPins(
+    rec: CommittedClauseRecord,
+    recStartOffset: number
+  ): Array<{ absOffset: number; ch: string }> {
+    const out: Array<{ absOffset: number; ch: string }> = [];
+    for (let i = 0; i < rec.segments.length && i < rec.spans.length; i++) {
+      const seg = rec.segments[i];
+      const sp = rec.spans[i];
+      if (!seg || !sp || seg.lang === 'punct' || seg.lang === 'raw') continue;
+      if (seg.synthesizedFromDom && !seg.userLocked) continue;
+      const chars = [...seg.text];
+      const entries = seg.pinnedChars ? Object.entries(seg.pinnedChars) : [];
+      if (entries.length > 0) {
+        for (const [k, ch] of entries) {
+          const rel = Number(k);
+          if (Number.isInteger(rel) && rel >= 0 && rel < chars.length && ch) {
+            let off = recStartOffset + sp.start;
+            for (let c = 0; c < rel; c++) off += chars[c].length;
+            out.push({ absOffset: off, ch });
+          }
+        }
+      } else if (seg.userLocked) {
+        let off = recStartOffset + sp.start;
+        for (const ch of chars) {
+          out.push({ absOffset: off, ch });
+          off += ch.length;
+        }
+      }
+    }
+    return out;
+  }
+
+  private collectSurvivingCommittedPins(
+    combined: string,
+    preCombined?: string,
+    delStart = 0,
+    delEnd = 0,
+    extraSourceRecs: ReadonlyArray<{ rec: CommittedClauseRecord; startOffset: number }> = []
+  ): Map<number, string> {
+    const pins = new Map<number, string>();
+    const addMapped = (absOffset: number, ch: string, wasFromPreCombined: boolean): void => {
+      if (!ch) return;
+      let targetOffset = absOffset;
+      if (wasFromPreCombined && preCombined !== undefined && delEnd > delStart) {
+        if (absOffset >= delEnd) {
+          targetOffset = absOffset - (delEnd - delStart);
+        } else if (absOffset >= delStart) {
+          return;
+        }
+      }
+      if (
+        targetOffset >= 0 &&
+        combined.slice(targetOffset, targetOffset + ch.length) === ch
+      ) {
+        pins.set(targetOffset, ch);
+      }
+    };
+
+    for (const { rec, startOffset } of extraSourceRecs) {
+      for (const p of this.extractCommittedRecordPins(rec, startOffset)) {
+        addMapped(p.absOffset, p.ch, false);
+      }
+    }
+
+    const searchText = preCombined ?? combined;
+    const fromPre = preCombined !== undefined;
+    for (let h = this.committedHistory.length - 1; h >= 0; h--) {
+      const rec = this.committedHistory[h];
+      if (!rec.renderedText || !rec.segments.some((s) => this.isSegUserPinned(s))) {
+        continue;
+      }
+      const pos = searchText.lastIndexOf(rec.renderedText);
+      if (pos < 0) continue;
+      for (const p of this.extractCommittedRecordPins(rec, pos)) {
+        addMapped(p.absOffset, p.ch, fromPre);
+      }
+    }
+    return pins;
+  }
+
+  /**
+   * Reconcile a mid-sentence native edit (Backspace when composing is empty, OR mid-sentence
+   * retype commit) into a sentence-scoped CJK window (`<= maxWindowChars`, stopping at sentence
+   * punctuation / newline), preserving ALL surviving `userLocked` pins from overlapping
+   * `committedHistory` records and scheduling OpenJev re-evaluation on the FIFO queue.
+   */
+  reconcileMidSentenceWindow(
+    currentTextBeforeCursor: string,
+    currentTextAfterCursor = '',
+    preDeleteTextBefore?: string,
+    maxWindowChars = 20
+  ): AndroidEngineSnapshot {
+    if (!this.decoder) {
+      return this.buildSnapshot(false);
+    }
+    const normBefore = (currentTextBeforeCursor ?? '').replace(/\u00A0/g, ' ');
+    const normAfter = (currentTextAfterCursor ?? '').replace(/\u00A0/g, ' ');
+    const combined = normBefore + normAfter;
+    const caret = normBefore.length;
+    if (!combined) return this.buildSnapshot(false);
+
+    const hasRightCjk = caret < combined.length && /[\u4e00-\u9fff]/.test(combined[caret]);
+    const hasLeftCjk = caret > 0 && /[\u4e00-\u9fff]/.test(combined[caret - 1]);
+    if (!hasRightCjk && !hasLeftCjk) {
+      return this.buildSnapshot(false);
+    }
+
+    const synth = this.decoder.synthesizeClauseFromDom(combined, caret, {
+      preferRight: hasRightCjk,
+      maxWindowChars,
+    });
+    if (!synth || synth.segments.length === 0 || !synth.segments.some((s) => s.lang === 'zh')) {
+      return this.buildSnapshot(false);
+    }
+
+    const winStart = synth.anchorOffset;
+    const winEnd = winStart + synth.renderedText.length;
+
+    const preCombined =
+      preDeleteTextBefore !== undefined
+        ? preDeleteTextBefore.replace(/\u00A0/g, ' ') + normAfter
+        : undefined;
+    const delStart = caret;
+    const delEnd =
+      preDeleteTextBefore !== undefined
+        ? preDeleteTextBefore.replace(/\u00A0/g, ' ').length
+        : caret;
+
+    // Identify recently committed records sitting inside `[winStart..winEnd)` so their exact typed
+    // raw codes and userLocked choices can be preserved while neighbors are reconciled.
+    const extraPinSources: Array<{ rec: CommittedClauseRecord; startOffset: number }> = [];
+    const overlappedIndices = new Set<number>();
+    let bestAnchorRec: { rec: CommittedClauseRecord; startPos: number } | null = null;
+    for (let h = this.committedHistory.length - 1; h >= 0; h--) {
+      const rec = this.committedHistory[h];
+      if (!rec.renderedText) continue;
+      let idx = combined.lastIndexOf(rec.renderedText, winEnd);
+      while (idx >= 0 && idx + rec.renderedText.length > winStart) {
+        const recEnd = idx + rec.renderedText.length;
+        if (idx >= winStart && recEnd <= winEnd) {
+          extraPinSources.push({ rec, startOffset: idx });
+          overlappedIndices.add(h);
+          if (
+            !bestAnchorRec ||
+            rec.renderedText.length > bestAnchorRec.rec.renderedText.length
+          ) {
+            bestAnchorRec = { rec, startPos: idx };
+          }
+          break;
+        }
+        idx = idx > 0 ? combined.lastIndexOf(rec.renderedText, idx - 1) : -1;
+      }
+      if (preCombined !== undefined && delEnd > delStart) {
+        const preWinEnd = winEnd + (delEnd - delStart);
+        let preIdx =
+          preWinEnd > 0 ? preCombined.lastIndexOf(rec.renderedText, preWinEnd - 1) : -1;
+        while (preIdx >= 0 && preIdx + rec.renderedText.length > winStart) {
+          const preRecEnd = preIdx + rec.renderedText.length;
+          if (preIdx < preWinEnd && preRecEnd > winStart) {
+            let isDownstreamDuplicate = false;
+            const laterIdx = preCombined.indexOf(rec.renderedText, preWinEnd);
+            if (laterIdx >= preWinEnd && rec.leftContext.length >= 2) {
+              const laterPrefix = preCombined.slice(Math.max(0, laterIdx - 40), laterIdx);
+              const prePrefix = preCombined.slice(Math.max(0, preIdx - 40), preIdx);
+              const tailLater = laterPrefix.slice(
+                -Math.min(rec.leftContext.length, laterPrefix.length)
+              );
+              const tailPre = prePrefix.slice(-Math.min(rec.leftContext.length, prePrefix.length));
+              if (
+                tailLater.length >= 2 &&
+                rec.leftContext.endsWith(tailLater) &&
+                !rec.leftContext.endsWith(tailPre || '\u0000')
+              ) {
+                isDownstreamDuplicate = true;
+              }
+            }
+            if (!isDownstreamDuplicate) {
+              overlappedIndices.add(h);
+              break;
+            }
+          }
+          preIdx = preIdx > 0 ? preCombined.lastIndexOf(rec.renderedText, preIdx - 1) : -1;
+        }
+      }
+    }
+
+    const pins = this.collectSurvivingCommittedPins(
+      combined,
+      preCombined,
+      delStart,
+      delEnd,
+      extraPinSources
+    );
+
+    let finalSegments: DecodedSegment[] = [];
+    if (
+      bestAnchorRec &&
+      bestAnchorRec.rec.segments.some((s) => s.lang === 'zh' && !s.synthesizedFromDom)
+    ) {
+      const anchorStart = bestAnchorRec.startPos;
+      const anchorEnd = anchorStart + bestAnchorRec.rec.renderedText.length;
+      const leftLen = anchorStart - winStart;
+      const rightLen = winEnd - anchorEnd;
+      const leftSide =
+        leftLen > 0
+          ? this.decoder.synthesizeClauseFromDom(combined.slice(winStart, anchorStart), leftLen, {
+              preferRight: false,
+              maxWindowChars: leftLen,
+            })
+          : null;
+      const rightSide =
+        rightLen > 0
+          ? this.decoder.synthesizeClauseFromDom(combined.slice(anchorEnd, winEnd), 0, {
+              preferRight: true,
+              maxWindowChars: rightLen,
+            })
+          : null;
+
+      if (
+        (leftLen === 0 || (leftSide && leftSide.renderedText === combined.slice(winStart, anchorStart))) &&
+        (rightLen === 0 || (rightSide && rightSide.renderedText === combined.slice(anchorEnd, winEnd)))
+      ) {
+        const leftPinned = leftSide
+          ? applySurvivingPinsToSynthesizedSegments(
+              leftSide.segments,
+              leftSide.spans,
+              winStart,
+              pins,
+              this.decoder,
+              this.lexicon,
+              (baseId, ci) => `${baseId}_ml${ci}_${++this.requestCounter}`
+            )
+          : [];
+        const rightPinned = rightSide
+          ? applySurvivingPinsToSynthesizedSegments(
+              rightSide.segments,
+              rightSide.spans,
+              anchorEnd,
+              pins,
+              this.decoder,
+              this.lexicon,
+              (baseId, ci) => `${baseId}_mr${ci}_${++this.requestCounter}`
+            )
+          : [];
+        const midSegs = cloneSegments(bestAnchorRec.rec.segments);
+        this.resetUnlockedAiStateForRescore(midSegs);
+        finalSegments = [...leftPinned, ...midSegs, ...rightPinned].map((s, idx) => ({
+          ...s,
+          id: `seg-${idx}`,
+          ...(idx === 0 ? {} : { spaceBefore: false }),
+        }));
+      }
+    }
+
+    if (finalSegments.length === 0) {
+      finalSegments = applySurvivingPinsToSynthesizedSegments(
+        synth.segments,
+        synth.spans,
+        winStart,
+        pins,
+        this.decoder,
+        this.lexicon,
+        (baseId, ci) => `${baseId}_ms${ci}_${++this.requestCounter}`
+      ).map((s, idx) => ({ ...s, id: `seg-${idx}` }));
+    }
+
+    const rendered = renderSegmentsWithSpans(
+      finalSegments,
+      this.settings.autoSpaceCjkLatin
+    );
+    if (rendered.text !== synth.renderedText) {
+      return this.buildSnapshot(false);
+    }
+
+    // Remove superseded overlapping history records cleanly so back-patch & Honeycomb stay aligned
+    let firstOverlappedIdx: number | undefined;
+    const supersededIds: number[] = [];
+    if (overlappedIndices.size > 0) {
+      const sortedOverlapped = Array.from(overlappedIndices).sort((a, b) => a - b);
+      firstOverlappedIdx = sortedOverlapped[0];
+      for (const idx of sortedOverlapped) {
+        const removed = this.committedHistory[idx];
+        if (removed) supersededIds.push(removed.id);
+      }
+      this.committedHistory = this.committedHistory.filter((_, idx) => !overlappedIndices.has(idx));
+    }
+
+    const cleanTrailing = this.sanitizeTrailingContext(combined.slice(winEnd));
+    const rec: CommittedClauseRecord = {
+      id: ++this.committedIdCounter,
+      renderedText: rendered.text,
+      trailingSuffix: '',
+      leftContext: snapPrefixForKvCache(combined.slice(0, winStart), 240, 120),
+      ...(cleanTrailing ? { trailingContext: cleanTrailing } : {}),
+      isPropagationTarget: false,
+      segments: finalSegments,
+      spans: rendered.spans.map((sp) => ({ ...sp })),
+      tokens: rebuildTokensFromSegments(finalSegments),
+      tokenTouchStreams: [],
+    };
+    this.insertCommittedRecordInDocumentOrder(rec, { anchorIdx: firstOverlappedIdx });
+
+    const rescoreId =
+      this.settings.openjevEnabled && this.hasOpenJevTargetsForSegments(rec.segments, true)
+        ? rec.id
+        : undefined;
+    return this.buildSnapshot(
+      true,
+      undefined,
+      undefined,
+      rescoreId,
+      undefined,
+      undefined,
+      supersededIds.length > 0 ? supersededIds : undefined
+    );
   }
 
   reset(): AndroidEngineSnapshot {
@@ -2602,6 +3106,7 @@ export class AndroidVoidInputEngine {
 
     let baseSegments: DecodedSegment[] | null = null;
     let baseSpans: RenderedSpan[] | null = null;
+    let baseStartOffset = 0;
     let baseRenderedText = '';
     let relCaret = 0;
     let targetSegIdx = -1;
@@ -2677,6 +3182,15 @@ export class AndroidVoidInputEngine {
           ? pos <= caret && caret < pos + needle.length
           : pos < caret && caret <= pos + needle.length;
         if (inRange) {
+          const domPrefix = combined.slice(Math.max(0, pos - 40), pos);
+          const recLeftTail = rec.leftContext.slice(
+            -Math.min(rec.leftContext.length, domPrefix.length)
+          );
+          const domLeftTail = domPrefix.slice(-recLeftTail.length);
+          if (recLeftTail.length >= 2 && domLeftTail !== recLeftTail) {
+            searchFrom = pos + 1;
+            continue;
+          }
           const resolved = resolveTargetInSpans(
             rec.spans,
             rec.segments,
@@ -2696,6 +3210,7 @@ export class AndroidVoidInputEngine {
       baseSegments = cloneSegments(bestHistMatch.rec.segments);
       baseSpans = bestHistMatch.rec.spans.map((sp) => ({ ...sp }));
       baseRenderedText = bestHistMatch.rec.renderedText;
+      baseStartOffset = bestHistMatch.startPos;
       relCaret = caret - bestHistMatch.startPos;
       targetSegIdx = bestHistMatch.resolved.segIdx;
       charOffsetInSeg = bestHistMatch.resolved.charOffset;
@@ -2713,12 +3228,47 @@ export class AndroidVoidInputEngine {
           !preferRight
         );
         if (resolved) {
-          baseSegments = cloneSegments(synth.segments);
-          baseSpans = synth.spans.map((sp) => ({ ...sp }));
-          baseRenderedText = synth.renderedText;
-          relCaret = synth.relCaret;
-          targetSegIdx = resolved.segIdx;
-          charOffsetInSeg = resolved.charOffset;
+          const survivingPins = this.collectSurvivingCommittedPins(combined);
+          const migrated = applySurvivingPinsToSynthesizedSegments(
+            synth.segments,
+            synth.spans,
+            synth.anchorOffset,
+            survivingPins,
+            this.decoder,
+            this.lexicon,
+            (baseId, ci) => `${baseId}_sp${ci}_${++this.requestCounter}`
+          );
+          // Re-align spans if partial pins split any synthesized multi-char word segment
+          const migratedRendered = renderSegmentsWithSpans(
+            migrated,
+            this.settings.autoSpaceCjkLatin
+          );
+          const resolvedAfterSplit =
+            migratedRendered.text === synth.renderedText
+              ? resolveTargetInSpans(
+                  migratedRendered.spans,
+                  migrated,
+                  synth.relCaret,
+                  !preferRight
+                )
+              : null;
+          if (resolvedAfterSplit) {
+            baseSegments = migrated.map((s, idx) => ({ ...s, id: `seg-${idx}` }));
+            baseSpans = migratedRendered.spans;
+            baseRenderedText = migratedRendered.text;
+            baseStartOffset = synth.anchorOffset;
+            relCaret = synth.relCaret;
+            targetSegIdx = resolvedAfterSplit.segIdx;
+            charOffsetInSeg = resolvedAfterSplit.charOffset;
+          } else {
+            baseSegments = cloneSegments(synth.segments);
+            baseSpans = synth.spans.map((sp) => ({ ...sp }));
+            baseRenderedText = synth.renderedText;
+            baseStartOffset = synth.anchorOffset;
+            relCaret = synth.relCaret;
+            targetSegIdx = resolved.segIdx;
+            charOffsetInSeg = resolved.charOffset;
+          }
         }
       }
     }
@@ -2788,6 +3338,15 @@ export class AndroidVoidInputEngine {
     const centerOpt = grouped.options[grouped.centerIndex];
     const centerText = centerOpt?.text || seg.text;
 
+    const leftContextForClause = snapPrefixForKvCache(
+      combined.slice(0, baseStartOffset),
+      240,
+      120
+    );
+    const cleanTrailingForClause = this.sanitizeTrailingContext(
+      combined.slice(baseStartOffset + baseRenderedText.length)
+    );
+
     const origBefore = clampedRelCaret - windowStart;
     this.reselect = {
       centerText,
@@ -2811,6 +3370,10 @@ export class AndroidVoidInputEngine {
         curWindowText: origWindowText,
         curBefore: origBefore,
         curAfter: windowEnd - clampedRelCaret,
+        leftContextForClause,
+        ...(cleanTrailingForClause
+          ? { trailingContextForClause: cleanTrailingForClause }
+          : {}),
         historyRef,
       },
     };
@@ -2826,145 +3389,25 @@ export class AndroidVoidInputEngine {
     replacementSeg: DecodedSegment;
     rendered: ReturnType<typeof renderSegmentsWithSpans>;
   } | null {
-    const nextSegments = cloneSegments(baseSegments);
-    const firstReplaced = nextSegments[opt.startSegIndex];
-    if (!firstReplaced) {
-      return null;
-    }
-
-    const chosenLang: DecodedSegment['lang'] =
-      opt.kind === 'en' ? 'en' : opt.kind === 'raw' ? 'raw' : 'zh';
-    const repChars = [...opt.replacementText];
-    const removeCount = opt.endSegIndex - opt.startSegIndex + 1;
-
-    // Collect EVERY previously user-locked / pinned character across the replaced range
-    // AND union with `opt.pinnedCharsInReplacement` so a manually selected char can NEVER be unpinned!
-    const pinnedIndices = new Set<number>();
-    if (!isInitial && chosenLang === 'zh') {
-      if (opt.pinnedCharsInReplacement) {
-        for (const k of Object.keys(opt.pinnedCharsInReplacement)) {
-          const ci = Number(k);
-          if (Number.isInteger(ci) && ci >= 0 && ci < repChars.length) {
-            pinnedIndices.add(ci);
-          }
-        }
-      }
-      // Belt-and-suspenders: carry forward existing pins from baseSegments when char count aligns
-      let totalBaseChars = 0;
-      for (let i = opt.startSegIndex; i <= opt.endSegIndex && i < nextSegments.length; i++) {
-        totalBaseChars += [...nextSegments[i].text].length;
-      }
-      if (totalBaseChars === repChars.length) {
-        let baseOffset = 0;
-        for (let i = opt.startSegIndex; i <= opt.endSegIndex && i < nextSegments.length; i++) {
-          const bs = nextSegments[i];
-          const bChars = [...bs.text];
-          const bPins = bs.pinnedChars ? Object.entries(bs.pinnedChars) : [];
-          if (bPins.length > 0) {
-            for (const [k] of bPins) {
-              const rel = Number(k);
-              if (Number.isInteger(rel) && rel >= 0 && rel < bChars.length) {
-                pinnedIndices.add(baseOffset + rel);
-              }
-            }
-          } else if (bs.userLocked) {
-            for (let k = 0; k < bChars.length; k++) {
-              pinnedIndices.add(baseOffset + k);
-            }
-          }
-          baseOffset += bChars.length;
-        }
-      }
-      if (pinnedIndices.size === 0 && opt.highlightRangeInReplacement) {
-        for (
-          let ci = opt.highlightRangeInReplacement.start;
-          ci < opt.highlightRangeInReplacement.end && ci < repChars.length;
-          ci++
-        ) {
-          if (ci >= 0) pinnedIndices.add(ci);
-        }
-      }
-    }
-
-    const fullPinnedRecord: Record<number, string> | undefined =
-      !isInitial && chosenLang === 'zh' && repChars.length > 0
-        ? Object.fromEntries(
-            (pinnedIndices.size > 0
-              ? Array.from(pinnedIndices)
-              : repChars.map((_, idx) => idx)
-            ).map((idx) => [idx, repChars[idx]])
-          )
-        : undefined;
-
-    const replacementSeg: DecodedSegment = {
-      ...firstReplaced,
-      raw: opt.raw,
-      text: opt.replacementText,
-      lang: chosenLang,
-      alternatives: Array.from(
-        new Set([opt.replacementText, ...firstReplaced.alternatives, opt.raw])
-      ),
-      selectedIndex: 0,
-      uncertain: isInitial ? firstReplaced.uncertain : false,
-      userLocked: isInitial ? firstReplaced.userLocked : true,
-      ...(fullPinnedRecord ? { pinnedChars: fullPinnedRecord } : {}),
-    };
-
-    const repRawLower = (opt.canonicalRaw || opt.raw).toLowerCase();
-    const canSplitAroundPins =
-      !isInitial &&
-      chosenLang === 'zh' &&
-      this.decoder != null &&
-      this.lexicon != null &&
-      repChars.length >= 2 &&
-      repRawLower.length === repChars.length * 2 &&
-      pinnedIndices.size > 0 &&
-      pinnedIndices.size < repChars.length;
-
-    if (canSplitAroundPins) {
-      const adapter = this.decoder!.getShuangpinAdapter();
-      const splitSegs: DecodedSegment[] = [];
-      for (let ci = 0; ci < repChars.length; ci++) {
-        const ch = repChars[ci];
-        const sylRaw = opt.raw.slice(ci * 2, ci * 2 + 2) || repRawLower.slice(ci * 2, ci * 2 + 2);
-        const canonSyl = adapter.toCanonicalPair(sylRaw.toLowerCase()) ?? sylRaw.toLowerCase();
-        const charEntries = this.lexicon!.chars[canonSyl] ?? [];
-        const charAlts = Array.from(
-          new Set([ch, ...charEntries.slice(0, 12).map(([c]) => c), sylRaw])
-        );
-        const isPinned = pinnedIndices.has(ci);
-        splitSegs.push({
-          ...firstReplaced,
-          id: `${firstReplaced.id}_p${ci}_${++this.requestCounter}`,
-          raw: sylRaw,
-          text: ch,
-          lang: 'zh',
-          alternatives: charAlts,
-          selectedIndex: 0,
-          uncertain: false,
-          userLocked: isPinned,
-          spaceBefore: ci === 0 ? firstReplaced.spaceBefore : false,
-          suppressedSpaceBefore: ci === 0 ? firstReplaced.suppressedSpaceBefore : false,
-          isDictPhrase: false,
-          dictPhrases: undefined,
-          pinnedChars: isPinned ? { 0: ch } : undefined,
-          aiResolved: false,
-          aiPass2Verified: false,
-          aiConfidence: undefined,
-          aiHadRightContext: undefined,
-          aiRightContextLen: undefined,
-        });
-      }
-      nextSegments.splice(opt.startSegIndex, removeCount, ...splitSegs);
-    } else {
-      nextSegments.splice(opt.startSegIndex, removeCount, replacementSeg);
-    }
+    const splitRes = splitReplacementAroundPins({
+      option: opt,
+      baseSegments,
+      decoder: this.decoder,
+      lexicon: this.lexicon,
+      isInitial,
+      nextId: (baseId, ci) => `${baseId}_p${ci}_${++this.requestCounter}`,
+    });
+    if (!splitRes) return null;
 
     const rendered = renderSegmentsWithSpans(
-      nextSegments,
+      splitRes.nextSegments,
       this.settings.autoSpaceCjkLatin
     );
-    return { nextSegments, replacementSeg, rendered };
+    return {
+      nextSegments: splitRes.nextSegments,
+      replacementSeg: splitRes.replacementSeg,
+      rendered,
+    };
   }
 
   private extractCommittedWindowText(
@@ -3206,8 +3649,7 @@ export class AndroidVoidInputEngine {
     // After the user manually corrects a character/word, clear settled AI flags on all OTHER
     // unlocked segments so OpenJev immediately re-scores surrounding words using the newly
     // userLocked choice as ground-truth context (while never overwriting userLocked segments!).
-    const shouldFollowUpRescore =
-      textChanged && nextSegments.length > 1 && replacementSeg.lang !== 'punct';
+    const shouldFollowUpRescore = textChanged && replacementSeg.lang !== 'punct';
     if (shouldFollowUpRescore) {
       this.resetUnlockedAiStateForRescore(nextSegments);
     }
@@ -3227,6 +3669,7 @@ export class AndroidVoidInputEngine {
         nextBefore
       );
       let rescoreId: number | undefined;
+      let targetRec: CommittedClauseRecord;
       if (target.historyRef) {
         target.historyRef.segments = nextSegments;
         target.historyRef.spans = rendered.spans;
@@ -3234,6 +3677,14 @@ export class AndroidVoidInputEngine {
         target.historyRef.tokens = rebuildTokensFromSegments(nextSegments);
         target.historyRef.fixpointSession = null;
         target.historyRef.lastOpenJevReq = null;
+        target.historyRef.isPropagationTarget = false;
+        if (target.leftContextForClause !== undefined) {
+          target.historyRef.leftContext = target.leftContextForClause;
+        }
+        if (target.trailingContextForClause !== undefined) {
+          target.historyRef.trailingContext = target.trailingContextForClause;
+        }
+        targetRec = target.historyRef;
         if (
           shouldFollowUpRescore &&
           this.settings.openjevEnabled &&
@@ -3248,19 +3699,22 @@ export class AndroidVoidInputEngine {
           id: ++this.committedIdCounter,
           renderedText: rendered.text,
           trailingSuffix: '',
-          leftContext: snapPrefixForKvCache(this.lastLeftContext, 240, 120),
+          leftContext:
+            target.leftContextForClause ??
+            snapPrefixForKvCache(this.lastLeftContext, 240, 120),
+          ...(target.trailingContextForClause
+            ? { trailingContext: target.trailingContextForClause }
+            : {}),
+          isPropagationTarget: false,
           segments: cloneSegments(nextSegments),
           spans: rendered.spans.map((sp) => ({ ...sp })),
           tokens: rebuildTokensFromSegments(nextSegments),
           tokenTouchStreams: [],
         };
-        this.committedHistory.push(promoted);
-        if (this.committedHistory.length > AndroidVoidInputEngine.MAX_COMMITTED_HISTORY) {
-          this.committedHistory.splice(
-            0,
-            this.committedHistory.length - AndroidVoidInputEngine.MAX_COMMITTED_HISTORY
-          );
-        }
+        this.insertCommittedRecordInDocumentOrder(promoted, {
+          preEditText: this.reselect.baseRenderedText,
+        });
+        targetRec = promoted;
         if (
           shouldFollowUpRescore &&
           this.settings.openjevEnabled &&
@@ -3269,8 +3723,15 @@ export class AndroidVoidInputEngine {
           rescoreId = promoted.id;
         }
       }
+      const extraIds = shouldFollowUpRescore
+        ? this.propagateAdjacentCommittedClauses(
+            targetRec,
+            true,
+            this.reselect.baseRenderedText
+          )
+        : undefined;
       this.reselect = null;
-      return this.buildSnapshot(true, undefined, edit, rescoreId);
+      return this.buildSnapshot(true, undefined, edit, rescoreId, undefined, extraIds);
     }
 
     this.clause!.segments = nextSegments;
@@ -3306,7 +3767,8 @@ export class AndroidVoidInputEngine {
     leftContext = this.lastLeftContext,
     pageSummary = this.settings.pageSummary || 'Android',
     model = this.settings.openjevModel || 'qwen3-0.6b-q4',
-    stabilizeMode = false
+    stabilizeMode = false,
+    trailingContext = ''
   ): RescoreRequest | null {
     if (segments.length === 0) return null;
 
@@ -3334,14 +3796,18 @@ export class AndroidVoidInputEngine {
     const spanCandidates = this.decoder
       ? this.decoder.buildChineseSpanCandidates(segments, 8, {
           allowSingleDictPhrase: stabilizeMode,
+          enableNeighborKeyCorrection: true,
         })
       : [];
+
+    const cleanTrailing = this.sanitizeTrailingContext(trailingContext);
 
     return {
       requestId: `android-${++this.requestCounter}`,
       pageSummary,
       domainKind: 'generic',
       leftContext: snapPrefixForKvCache(leftContext, 240, 120),
+      ...(cleanTrailing ? { trailingContext: cleanTrailing } : {}),
       segments: segInputs,
       ...(spanCandidates.length > 0 ? { spanCandidates } : {}),
       ...(stabilizeMode ? { stabilizeMode: true } : {}),
@@ -3359,11 +3825,19 @@ export class AndroidVoidInputEngine {
   private buildRescoreRequest(
     leftContext = this.lastLeftContext,
     pageSummary = this.settings.pageSummary || 'Android',
-    model = this.settings.openjevModel || 'qwen3-0.6b-q4'
+    model = this.settings.openjevModel || 'qwen3-0.6b-q4',
+    trailingContext = ''
   ): RescoreRequest | null {
     const c = this.clause;
     if (!c || c.segments.length === 0) return null;
-    return this.buildRescoreRequestFromSegments(c.segments, leftContext, pageSummary, model, false);
+    return this.buildRescoreRequestFromSegments(
+      c.segments,
+      leftContext,
+      pageSummary,
+      model,
+      false,
+      trailingContext
+    );
   }
 
   private buildMergedOpenJevBody(
@@ -3843,7 +4317,8 @@ export class AndroidVoidInputEngine {
       leftContext,
       pageSummary,
       model,
-      true
+      true,
+      session.req.trailingContext ?? ''
     );
     if (!req) {
       session.hasMorePasses = false;
@@ -3931,13 +4406,14 @@ export class AndroidVoidInputEngine {
   buildOpenJevScoreRequest(
     leftContext: string,
     pageSummary = this.settings.pageSummary || 'Android',
-    model = this.settings.openjevModel || 'qwen3-0.6b-q4'
+    model = this.settings.openjevModel || 'qwen3-0.6b-q4',
+    trailingContext = ''
   ): { revision: number; body: Record<string, unknown> } | null {
     const c = this.clause;
     if (!c || c.segments.length === 0) return null;
     this.lastLeftContext = leftContext;
 
-    const req = this.buildRescoreRequest(leftContext, pageSummary, model);
+    const req = this.buildRescoreRequest(leftContext, pageSummary, model, trailingContext);
     if (!req) return null;
 
     const built = this.buildMergedOpenJevBody(req, model);
@@ -3957,12 +4433,20 @@ export class AndroidVoidInputEngine {
     expectedRevision: number,
     leftContext: string,
     pageSummary = this.settings.pageSummary || 'Android',
-    model = this.settings.openjevModel || 'qwen3-0.6b-q4'
+    model = this.settings.openjevModel || 'qwen3-0.6b-q4',
+    trailingContext?: string
   ): { revision: number; body: Record<string, unknown> } | null {
     const c = this.clause;
     const session = this.liveFixpointSession;
     if (!c || !session || c.revision !== expectedRevision) return null;
     this.lastLeftContext = leftContext;
+    if (trailingContext !== undefined) {
+      const cleanTrailing = this.sanitizeTrailingContext(trailingContext);
+      session.req = {
+        ...session.req,
+        ...(cleanTrailing ? { trailingContext: cleanTrailing } : { trailingContext: undefined }),
+      };
+    }
 
     const body = this.buildNextFixpointBody(c.segments, leftContext, pageSummary, model, session);
     if (!body) return null;
@@ -4024,6 +4508,220 @@ export class AndroidVoidInputEngine {
     return this.buildSnapshot(true, undefined, undefined, undefined, result.hasMorePasses);
   }
 
+  private resolveCommittedTrailingContext(
+    rec: CommittedClauseRecord,
+    explicitTrailing = '',
+    currentTextBeforeCursor?: string,
+    currentTextAfterCursor?: string
+  ): string {
+    const direct = this.sanitizeTrailingContext(explicitTrailing);
+    if (direct) return direct;
+
+    if (currentTextBeforeCursor !== undefined || currentTextAfterCursor !== undefined) {
+      const before = (currentTextBeforeCursor ?? '').replace(/\u00A0/g, ' ');
+      const after = (currentTextAfterCursor ?? '').replace(/\u00A0/g, ' ');
+      const oldRendered = rec.renderedText;
+      const expectedTail = `${oldRendered}${rec.trailingSuffix}`;
+      if (expectedTail && before.endsWith(expectedTail)) {
+        return this.sanitizeTrailingContext(after);
+      }
+      if (oldRendered.length >= 2 || after.startsWith(rec.trailingSuffix || '')) {
+        for (let split = oldRendered.length; split >= 0; split--) {
+          const bp = oldRendered.slice(0, split);
+          const ap = oldRendered.slice(split);
+          if (bp.length > 0 && !before.endsWith(bp)) continue;
+          if (ap.length > 0 && !after.startsWith(ap)) continue;
+          if (split === 0 && rec.leftContext.length > 0) {
+            const ctxTail = rec.leftContext.slice(-Math.min(4, rec.leftContext.length));
+            if (!before.endsWith(ctxTail)) continue;
+          }
+          const tailAfterRecord = after.slice(ap.length);
+          const strippedSuffix =
+            rec.trailingSuffix && tailAfterRecord.startsWith(rec.trailingSuffix)
+              ? tailAfterRecord.slice(rec.trailingSuffix.length)
+              : tailAfterRecord;
+          return this.sanitizeTrailingContext(
+            rec.trailingSuffix ? `${rec.trailingSuffix}${strippedSuffix}` : strippedSuffix
+          );
+        }
+      }
+      if (expectedTail.length >= 2) {
+        const idx = before.lastIndexOf(expectedTail);
+        if (idx >= 0 && before.length - (idx + expectedTail.length) <= 140) {
+          const between = before.slice(idx + expectedTail.length);
+          return this.sanitizeTrailingContext(`${rec.trailingSuffix}${between}${after}`);
+        }
+      }
+    }
+
+    return this.sanitizeTrailingContext(rec.trailingContext ?? '');
+  }
+
+  private propagateAdjacentCommittedClauses(
+    sourceRec: CommittedClauseRecord,
+    fromUserEdit: boolean,
+    preEditSourceText?: string
+  ): number[] {
+    const srcIdx = this.committedHistory.indexOf(sourceRec);
+    if (srcIdx < 0) return [];
+
+    const SENTENCE_STOP_RE = /[.。!！?？\n]/;
+    const neighborEntries: Array<{ idx: number; gapFromSource: string }> = [];
+
+    // Scan up to 2 clauses LEFT (stop immediately when non-adjacent in leftContext or at sentence stop)
+    let prevCursor = sourceRec;
+    let accumGapLeft = '';
+    for (let i = srcIdx - 1, visited = 0; i >= 0 && visited < 2; i--) {
+      if (/[.。!！?？\n]\s*$/.test(prevCursor.leftContext)) {
+        break;
+      }
+      const adj = this.committedHistory[i];
+      if (
+        !adj.renderedText ||
+        SENTENCE_STOP_RE.test(adj.trailingSuffix) ||
+        SENTENCE_STOP_RE.test(adj.renderedText)
+      ) {
+        break;
+      }
+      const lc = prevCursor.leftContext;
+      const adjInLc = lc.lastIndexOf(adj.renderedText);
+      if (adjInLc < 0) {
+        break;
+      }
+      const gapAfterAdj = lc.slice(adjInLc + adj.renderedText.length);
+      if (SENTENCE_STOP_RE.test(gapAfterAdj)) {
+        break;
+      }
+      if (adj.leftContext.length >= 2 && adjInLc >= 2) {
+        const cmpLen = Math.min(8, adjInLc, adj.leftContext.length);
+        if (cmpLen >= 2 && lc.slice(adjInLc - cmpLen, adjInLc) !== adj.leftContext.slice(-cmpLen)) {
+          break;
+        }
+      }
+      const nextAccum =
+        i === srcIdx - 1
+          ? gapAfterAdj
+          : `${gapAfterAdj}${prevCursor.renderedText}${accumGapLeft}`;
+      neighborEntries.push({ idx: i, gapFromSource: nextAccum });
+      accumGapLeft = nextAccum;
+      prevCursor = adj;
+      if (adj.segments.some((s) => s.lang !== 'punct')) {
+        visited += 1;
+      }
+    }
+
+    // Scan up to 2 clauses RIGHT (verify adjacency against leftContext / trailingContext!)
+    let nextPrev = sourceRec;
+    let accumPrefixRight = `${sourceRec.leftContext}${sourceRec.renderedText}`;
+    for (let i = srcIdx + 1, visited = 0; i < this.committedHistory.length && visited < 2; i++) {
+      if (
+        SENTENCE_STOP_RE.test(nextPrev.trailingSuffix) ||
+        SENTENCE_STOP_RE.test(nextPrev.renderedText)
+      ) {
+        break;
+      }
+      const adj = this.committedHistory[i];
+      if (!adj.renderedText) break;
+
+      const prevNeedles =
+        nextPrev === sourceRec && preEditSourceText && preEditSourceText !== nextPrev.renderedText
+          ? [nextPrev.renderedText, preEditSourceText]
+          : [nextPrev.renderedText];
+
+      let matchedGap: string | null = null;
+      if (nextPrev.trailingContext) {
+        const adjInTrailing = nextPrev.trailingContext.indexOf(adj.renderedText);
+        if (adjInTrailing >= 0) {
+          const gap = nextPrev.trailingContext.slice(0, adjInTrailing);
+          if (SENTENCE_STOP_RE.test(gap)) {
+            break;
+          }
+          matchedGap = gap;
+        }
+      }
+
+      let adjLcMatched = false;
+      for (const needle of prevNeedles) {
+        if (!needle) continue;
+        const prevInAdjLc = adj.leftContext.lastIndexOf(needle);
+        if (prevInAdjLc >= 0) {
+          if (needle.length === 1 && nextPrev.leftContext.length >= 2 && prevInAdjLc >= 2) {
+            const cmpLen = Math.min(8, prevInAdjLc, nextPrev.leftContext.length);
+            if (
+              cmpLen >= 2 &&
+              adj.leftContext.slice(prevInAdjLc - cmpLen, prevInAdjLc) !==
+                nextPrev.leftContext.slice(-cmpLen)
+            ) {
+              continue;
+            }
+          }
+          const gapInLc = adj.leftContext.slice(prevInAdjLc + needle.length);
+          if (SENTENCE_STOP_RE.test(gapInLc)) {
+            adjLcMatched = false;
+            matchedGap = null;
+            break;
+          }
+          if (matchedGap === null) {
+            matchedGap = gapInLc;
+          }
+          adjLcMatched = true;
+          break;
+        }
+      }
+
+      if (matchedGap === null && !adjLcMatched) {
+        break;
+      }
+      if (nextPrev.trailingContext && matchedGap === null && SENTENCE_STOP_RE.test(nextPrev.trailingContext)) {
+        break;
+      }
+
+      const gapToAdj = matchedGap ?? nextPrev.trailingSuffix;
+      accumPrefixRight = `${accumPrefixRight}${gapToAdj}`;
+      neighborEntries.push({ idx: i, gapFromSource: accumPrefixRight });
+      accumPrefixRight = `${accumPrefixRight}${adj.renderedText}`;
+      nextPrev = adj;
+
+      if (adj.segments.some((s) => s.lang !== 'punct')) {
+        visited += 1;
+      }
+      if (SENTENCE_STOP_RE.test(adj.renderedText) || SENTENCE_STOP_RE.test(adj.trailingSuffix)) {
+        break;
+      }
+    }
+
+    const extraIds: number[] = [];
+    for (const entry of neighborEntries) {
+      const idx = entry.idx;
+      const adj = this.committedHistory[idx];
+      if (!adj || adj.segments.length === 0) continue;
+
+      if (idx < srcIdx) {
+        const trailing = `${entry.gapFromSource}${sourceRec.renderedText}${sourceRec.trailingSuffix}${sourceRec.trailingContext ?? ''}`;
+        const cleanT = this.sanitizeTrailingContext(trailing);
+        adj.trailingContext = cleanT || undefined;
+      } else {
+        adj.leftContext = snapPrefixForKvCache(entry.gapFromSource, 240, 120);
+      }
+
+      if (fromUserEdit) {
+        for (const seg of adj.segments) {
+          if (this.isSegUserPinned(seg)) continue;
+          seg.aiResolved = false;
+        }
+      }
+      this.resetUnlockedAiStateForRescore(adj.segments);
+      adj.fixpointSession = null;
+      adj.lastOpenJevReq = null;
+      adj.isPropagationTarget = true;
+
+      if (this.settings.openjevEnabled && this.hasOpenJevTargetsForSegments(adj.segments, true)) {
+        extraIds.push(adj.id);
+      }
+    }
+    return extraIds;
+  }
+
   /**
    * Build an OpenJev `/v1/systemone` request for a recently committed clause (e.g. right after
    * punctuation `,` / `。`, Space committed Chinese, or Honeycomb candidate selection).
@@ -4031,17 +4729,31 @@ export class AndroidVoidInputEngine {
   buildOpenJevScoreRequestForCommitted(
     historyId: number,
     pageSummary = this.settings.pageSummary || 'Android',
-    model = this.settings.openjevModel || 'qwen3-0.6b-q4'
+    model = this.settings.openjevModel || 'qwen3-0.6b-q4',
+    trailingContext = '',
+    currentTextBeforeCursor?: string,
+    currentTextAfterCursor?: string
   ): { historyId: number; body: Record<string, unknown> } | null {
     const rec = this.committedHistory.find((r) => r.id === historyId);
     if (!rec || rec.segments.length === 0) return null;
+
+    const effectiveTrailing = this.resolveCommittedTrailingContext(
+      rec,
+      trailingContext,
+      currentTextBeforeCursor,
+      currentTextAfterCursor
+    );
+    if (effectiveTrailing) {
+      rec.trailingContext = effectiveTrailing;
+    }
 
     const req = this.buildRescoreRequestFromSegments(
       rec.segments,
       rec.leftContext,
       pageSummary,
       model,
-      true
+      true,
+      effectiveTrailing
     );
     if (!req) return null;
 
@@ -4060,11 +4772,34 @@ export class AndroidVoidInputEngine {
   buildNextOpenJevScoreRequestForCommitted(
     historyId: number,
     pageSummary = this.settings.pageSummary || 'Android',
-    model = this.settings.openjevModel || 'qwen3-0.6b-q4'
+    model = this.settings.openjevModel || 'qwen3-0.6b-q4',
+    trailingContext?: string,
+    currentTextBeforeCursor?: string,
+    currentTextAfterCursor?: string
   ): { historyId: number; body: Record<string, unknown> } | null {
     const rec = this.committedHistory.find((r) => r.id === historyId);
     const session = rec?.fixpointSession;
     if (!rec || !session || rec.segments.length === 0) return null;
+    if (
+      trailingContext !== undefined ||
+      currentTextBeforeCursor !== undefined ||
+      currentTextAfterCursor !== undefined
+    ) {
+      const resolved =
+        currentTextBeforeCursor !== undefined || currentTextAfterCursor !== undefined
+          ? this.resolveCommittedTrailingContext(
+              rec,
+              trailingContext ?? '',
+              currentTextBeforeCursor,
+              currentTextAfterCursor
+            )
+          : this.sanitizeTrailingContext(trailingContext ?? '');
+      rec.trailingContext = resolved || undefined;
+      session.req = {
+        ...session.req,
+        ...(resolved ? { trailingContext: resolved } : { trailingContext: undefined }),
+      };
+    }
 
     const body = this.buildNextFixpointBody(
       rec.segments,
@@ -4250,6 +4985,9 @@ export class AndroidVoidInputEngine {
             rec.spans = heurRendered.spans;
             rec.renderedText = heurRendered.text;
             propagateHealedLeftContext(heurRendered.text);
+            const heurExtraIds = !rec.isPropagationTarget
+              ? this.propagateAdjacentCommittedClauses(rec, false)
+              : undefined;
             const edit = this.buildCommittedDiffEdit(
               oldRendered,
               heurRendered.text,
@@ -4262,7 +5000,9 @@ export class AndroidVoidInputEngine {
               heurRendered.spans,
               trailingAfterMatch
             );
-            return edit ? this.buildSnapshot(true, undefined, edit, undefined, false) : null;
+            return edit
+              ? this.buildSnapshot(true, undefined, edit, undefined, false, heurExtraIds)
+              : null;
           }
         }
       }
@@ -4285,6 +5025,9 @@ export class AndroidVoidInputEngine {
     rec.spans = result.nextRendered.spans;
     rec.renderedText = result.nextRendered.text;
     propagateHealedLeftContext(result.nextRendered.text);
+    const extraIds = !rec.isPropagationTarget
+      ? this.propagateAdjacentCommittedClauses(rec, false)
+      : undefined;
 
     const edit = this.buildCommittedDiffEdit(
       oldRendered,
@@ -4299,12 +5042,19 @@ export class AndroidVoidInputEngine {
       trailingAfterMatch
     );
     if (!edit) {
-      return result.hasMorePasses
-        ? this.buildSnapshot(true, undefined, undefined, undefined, true)
+      return result.hasMorePasses || (extraIds && extraIds.length > 0)
+        ? this.buildSnapshot(
+            true,
+            undefined,
+            undefined,
+            undefined,
+            result.hasMorePasses,
+            extraIds
+          )
         : null;
     }
 
-    return this.buildSnapshot(true, undefined, edit, undefined, result.hasMorePasses);
+    return this.buildSnapshot(true, undefined, edit, undefined, result.hasMorePasses, extraIds);
   }
 
   private buildCommittedDiffEdit(
@@ -4439,11 +5189,26 @@ const rpc = {
   onBackspace(isRepeat = false): string {
     return JSON.stringify(engine.onBackspace(Boolean(isRepeat)));
   },
-  commit(preserveSpace = false): string {
-    return JSON.stringify(engine.commit(preserveSpace));
+  commit(preserveSpace = false, trailingContext = ''): string {
+    return JSON.stringify(engine.commit(preserveSpace, trailingContext));
   },
-  clearComposingKeepHistory(): string {
-    return JSON.stringify(engine.clearComposingKeepHistory());
+  clearComposingKeepHistory(trailingContext = ''): string {
+    return JSON.stringify(engine.clearComposingKeepHistory(trailingContext));
+  },
+  reconcileMidSentenceWindow(
+    textBefore = '',
+    textAfter = '',
+    preDeleteTextBefore?: string | null,
+    maxWindowChars = 20
+  ): string {
+    return JSON.stringify(
+      engine.reconcileMidSentenceWindow(
+        textBefore,
+        textAfter,
+        preDeleteTextBefore ?? undefined,
+        maxWindowChars
+      )
+    );
   },
   reset(): string {
     return JSON.stringify(engine.reset());
@@ -4472,17 +5237,31 @@ const rpc = {
   rescoreOffline(leftContext = '', pageSummary = 'Android', expectedRevision?: number): string {
     return JSON.stringify(engine.rescoreOffline(leftContext, pageSummary, expectedRevision));
   },
-  buildOpenJevScoreRequest(leftContext = '', pageSummary = 'Android', model?: string): string {
-    return JSON.stringify(engine.buildOpenJevScoreRequest(leftContext, pageSummary, model));
+  buildOpenJevScoreRequest(
+    leftContext = '',
+    pageSummary = 'Android',
+    model?: string,
+    trailingContext = ''
+  ): string {
+    return JSON.stringify(
+      engine.buildOpenJevScoreRequest(leftContext, pageSummary, model, trailingContext)
+    );
   },
   buildNextOpenJevScoreRequest(
     expectedRevision: number,
     leftContext = '',
     pageSummary = 'Android',
-    model?: string
+    model?: string,
+    trailingContext?: string
   ): string {
     return JSON.stringify(
-      engine.buildNextOpenJevScoreRequest(expectedRevision, leftContext, pageSummary, model)
+      engine.buildNextOpenJevScoreRequest(
+        expectedRevision,
+        leftContext,
+        pageSummary,
+        model,
+        trailingContext
+      )
     );
   },
   applyOpenJevScoreResponse(expectedRevision: number, rawResponseJson?: string | null): string {
@@ -4500,16 +5279,42 @@ const rpc = {
     );
     return JSON.stringify(res);
   },
-  buildOpenJevScoreRequestForCommitted(historyId: number, pageSummary = 'Android', model?: string): string {
-    return JSON.stringify(engine.buildOpenJevScoreRequestForCommitted(historyId, pageSummary, model));
+  buildOpenJevScoreRequestForCommitted(
+    historyId: number,
+    pageSummary = 'Android',
+    model?: string,
+    trailingContext = '',
+    currentTextBeforeCursor?: string,
+    currentTextAfterCursor?: string
+  ): string {
+    return JSON.stringify(
+      engine.buildOpenJevScoreRequestForCommitted(
+        historyId,
+        pageSummary,
+        model,
+        trailingContext,
+        currentTextBeforeCursor,
+        currentTextAfterCursor
+      )
+    );
   },
   buildNextOpenJevScoreRequestForCommitted(
     historyId: number,
     pageSummary = 'Android',
-    model?: string
+    model?: string,
+    trailingContext?: string,
+    currentTextBeforeCursor?: string,
+    currentTextAfterCursor?: string
   ): string {
     return JSON.stringify(
-      engine.buildNextOpenJevScoreRequestForCommitted(historyId, pageSummary, model)
+      engine.buildNextOpenJevScoreRequestForCommitted(
+        historyId,
+        pageSummary,
+        model,
+        trailingContext,
+        currentTextBeforeCursor,
+        currentTextAfterCursor
+      )
     );
   },
   applyOpenJevResponseForCommitted(

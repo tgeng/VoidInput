@@ -88,6 +88,8 @@ class VoidInputImeService :
     private var currentEditorInfo: EditorInfo? = null
     private var rescoreJob: Job? = null
     private var committedRescoreJob: Job? = null
+    private var midSentenceReconcileJob: Job? = null
+    private var midSentencePreBefore: String? = null
     /** FIFO queue of committed clause IDs awaiting background OpenJev rescoring (never drops Clause 1 when typing Clause 2!) */
     private val pendingCommittedRescoreIds = ArrayDeque<Int>()
     private var selectionReselectJob: Job? = null
@@ -744,7 +746,14 @@ class VoidInputImeService :
         }
         if (engine.isInitialized) {
             serviceScope.launch {
-                engine.clearComposingKeepHistory()
+                val snap = engine.clearComposingKeepHistory()
+                if (isOpenJevActive()) {
+                    enqueueCommittedRescore(
+                        snap.committedRescoreId,
+                        snap.extraCommittedRescoreIds,
+                        prioritize = false,
+                    )
+                }
             }
         }
         lastAppliedUncertainRanges = emptyList()
@@ -818,6 +827,19 @@ class VoidInputImeService :
             lastTapAtMs = lastTextTapAtMs,
         )
 
+        if (OpenJevRescoreGuards.shouldCancelMidSentenceReconcileOnSelection(
+                action = action,
+                isApplyingEngineEdit = isApplyingEngineEdit,
+                newSelStart = newSelStart,
+                newSelEnd = newSelEnd,
+                nowMs = now,
+                lastInternalEditAtMs = lastInternalEditAtMs,
+            )
+        ) {
+            midSentenceReconcileJob?.cancel()
+            midSentencePreBefore = null
+        }
+
         when (action) {
             SelectionTapAction.IGNORE -> return
             SelectionTapAction.SINGLE_TAP -> {
@@ -884,6 +906,8 @@ class VoidInputImeService :
         OpenJevLocalEngine.cancelIdleUnload()
         inputStartedAtMs = SystemClock.uptimeMillis()
         selectionReselectJob?.cancel()
+        midSentenceReconcileJob?.cancel()
+        midSentencePreBefore = null
         committedRescoreJob?.cancel()
         pendingCommittedRescoreIds.clear()
         letterDrainJob?.cancel()
@@ -1140,6 +1164,8 @@ class VoidInputImeService :
     override fun onFinishInput() {
         super.onFinishInput()
         rescoreJob?.cancel()
+        midSentenceReconcileJob?.cancel()
+        midSentencePreBefore = null
         committedRescoreJob?.cancel()
         pendingCommittedRescoreIds.clear()
         selectionReselectJob?.cancel()
@@ -1200,6 +1226,8 @@ class VoidInputImeService :
     override fun onDestroy() {
         prefs.unregisterChangeListener(prefsChangeListener)
         rescoreJob?.cancel()
+        midSentenceReconcileJob?.cancel()
+        midSentencePreBefore = null
         committedRescoreJob?.cancel()
         selectionReselectJob?.cancel()
         postTrackpadDisarmJob?.cancel()
@@ -1288,6 +1316,53 @@ class VoidInputImeService :
         val fresh = getLeftContext()
         cachedClauseLeftContext = fresh
         return fresh
+    }
+
+    private fun getSameLineAfterContext(ic: InputConnection?): String {
+        val raw = ic?.getTextAfterCursor(160, 0)?.toString().orEmpty()
+        if (raw.isEmpty()) return ""
+        val norm = raw.replace('\u00A0', ' ')
+        val nl = norm.indexOf('\n')
+        val line = if (nl >= 0) norm.substring(0, nl) else norm
+        return if (line.isBlank()) "" else line
+    }
+
+    private fun hasSameSentenceAfterCjk(ic: InputConnection?): Boolean {
+        val line = getSameLineAfterContext(ic)
+        if (line.isEmpty()) return false
+        val stopIdx = line.indexOfAny(charArrayOf('.', '。', '!', '！', '?', '？'))
+        val sentencePart = if (stopIdx >= 0) line.substring(0, stopIdx) else line
+        return sentencePart.any { ch -> ch in '\u4e00'..'\u9fff' }
+    }
+
+    private fun enqueueCommittedRescore(
+        historyId: Int?,
+        extraIds: List<Int> = emptyList(),
+        prioritize: Boolean = false,
+    ) {
+        if (!isOpenJevActive()) return
+        if (historyId != null) {
+            scheduleCommittedOpenJevRescore(historyId, prioritize = prioritize)
+        }
+        for (extraId in extraIds) {
+            if (extraId > 0 && extraId != historyId) {
+                scheduleCommittedOpenJevRescore(extraId, prioritize = false)
+            }
+        }
+    }
+
+    /** Commit the active composing clause in place and queue any pending OpenJev re-score. */
+    private suspend fun commitActiveClauseAndEnqueueRescore(): Boolean {
+        if (!uiState.hasActiveClause || !engine.isInitialized) return false
+        val trailingCtx = getSameLineAfterContext(currentInputConnection)
+        val committed = engine.commit(preserveSpace = false, trailingContext = trailingCtx)
+        applySnapshotToInputConnection(committed, allowRescore = false)
+        enqueueCommittedRescore(
+            committed.committedRescoreId,
+            committed.extraCommittedRescoreIds,
+            prioritize = false,
+        )
+        return true
     }
 
     private fun buildComposingSpannable(
@@ -1565,9 +1640,29 @@ class VoidInputImeService :
         }
 
         val committedRescoreId = snap.committedRescoreId
-        if (allowRescore && committedRescoreId != null && isOpenJevActive()) {
+        val extraCommittedIds = snap.extraCommittedRescoreIds
+        val hadMidSentenceCommit =
+            allowRescore &&
+                !snap.commitText.isNullOrEmpty() &&
+                snap.committedEdit == null &&
+                isOpenJevActive() &&
+                hasSameSentenceAfterCjk(ic)
+        if (hadMidSentenceCommit && ic != null && engine.isInitialized) {
             rescoreJob?.cancel()
-            scheduleCommittedOpenJevRescore(committedRescoreId, prioritize = immediateRescore)
+            val postBefore = ic.getTextBeforeCursor(240, 0)?.toString().orEmpty()
+            val postAfter = ic.getTextAfterCursor(240, 0)?.toString().orEmpty()
+            serviceScope.launch {
+                val reconciled = engine.reconcileMidSentenceWindow(postBefore, postAfter)
+                val (targetId, mergedExtras) = OpenJevRescoreGuards.resolveMidSentenceCommitRescoreQueue(
+                    snapCommittedId = committedRescoreId,
+                    snapExtraIds = extraCommittedIds,
+                    reconciled = reconciled,
+                )
+                enqueueCommittedRescore(targetId, mergedExtras, prioritize = immediateRescore)
+            }
+        } else if (allowRescore && (committedRescoreId != null || extraCommittedIds.isNotEmpty()) && isOpenJevActive()) {
+            rescoreJob?.cancel()
+            enqueueCommittedRescore(committedRescoreId, extraCommittedIds, prioritize = immediateRescore)
         } else if (allowRescore && snap.needsRescore && isOpenJevActive() && snap.composingText.isNotEmpty() && !snap.reselectActive) {
             scheduleOpenJevRescore(snap.revision, immediate = immediateRescore)
         } else if (allowRescore) {
@@ -1592,9 +1687,10 @@ class VoidInputImeService :
             delay(debounceMs)
             if (!isActive || !engine.isInitialized || uiState.reselectActive || pendingLetters.isNotEmpty()) return@launch
             val leftCtx = getCachedOrLiveLeftContext()
+            val trailingCtx = getSameLineAfterContext(currentInputConnection)
             val appLabel = currentPackageName ?: "Android"
             val modelLabel = activeOpenJevModelName()
-            var pending = engine.buildOpenJevRequest(leftCtx, appLabel, modelLabel)
+            var pending = engine.buildOpenJevRequest(leftCtx, appLabel, modelLabel, trailingCtx)
             if (pending == null) {
                 val fallback = engine.rescoreOffline(leftCtx, appLabel, targetRevision)
                 if (fallback != null) {
@@ -1605,10 +1701,10 @@ class VoidInputImeService :
             if (pending.revision != targetRevision || pendingLetters.isNotEmpty()) return@launch
 
             var pass = 0
-            while (pending != null && pass < 8 && isActive && !uiState.reselectActive && pendingLetters.isEmpty()) {
+            while (pending != null && pass < 8 && OpenJevRescoreGuards.shouldContinueLiveRescore(isActive, uiState.reselectActive, pendingLetters.isNotEmpty())) {
                 if (pending.revision != targetRevision) return@launch
                 val rawResp: String? = runOpenJevScore(pending.bodyJson, isCommitted = false)
-                if (!isActive || uiState.reselectActive || pendingLetters.isNotEmpty()) return@launch
+                if (!OpenJevRescoreGuards.shouldContinueLiveRescore(isActive, uiState.reselectActive, pendingLetters.isNotEmpty())) return@launch
 
                 val patched = if (rawResp != null) {
                     engine.applyOpenJevResponse(pending.revision, rawResp)
@@ -1621,7 +1717,8 @@ class VoidInputImeService :
                 applySnapshotToInputConnection(patched, allowRescore = false)
                 if (!patched.hasMorePasses) break
                 pass++
-                pending = engine.buildNextOpenJevRequest(targetRevision, leftCtx, appLabel, modelLabel)
+                val nextTrailing = getSameLineAfterContext(currentInputConnection)
+                pending = engine.buildNextOpenJevRequest(targetRevision, leftCtx, appLabel, modelLabel, nextTrailing)
             }
         }
     }
@@ -1656,7 +1753,23 @@ class VoidInputImeService :
                 val nextHistoryId = pendingCommittedRescoreIds.removeFirst()
                 val appLabel = currentPackageName ?: "Android"
                 val modelLabel = activeOpenJevModelName()
-                var pending = engine.buildOpenJevRequestForCommitted(nextHistoryId, appLabel, modelLabel)
+                val reqIc = currentInputConnection
+                val reqDisplayed = uiState.composingText + uiState.ghostKey
+                val reqRawBefore = reqIc?.getTextBeforeCursor(520 + reqDisplayed.length, 0)?.toString().orEmpty()
+                val reqCommittedBefore =
+                    if (reqDisplayed.isNotEmpty() && reqRawBefore.endsWith(reqDisplayed)) {
+                        reqRawBefore.dropLast(reqDisplayed.length)
+                    } else {
+                        reqRawBefore
+                    }
+                val reqRawAfter = reqIc?.getTextAfterCursor(360, 0)?.toString().orEmpty()
+                var pending = engine.buildOpenJevRequestForCommitted(
+                    historyId = nextHistoryId,
+                    appLabel = appLabel,
+                    model = modelLabel,
+                    currentTextBeforeCursor = reqCommittedBefore,
+                    currentTextAfterCursor = reqRawAfter,
+                )
                 var pass = 0
 
                 while (pending != null && pass < 8 && isActive && !uiState.reselectActive) {
@@ -1675,6 +1788,7 @@ class VoidInputImeService :
                     val textBefore = ic.getTextBeforeCursor(520 + curDisplayed.length, 0)?.toString().orEmpty()
                     val textAfter = ic.getTextAfterCursor(360, 0)?.toString().orEmpty()
 
+                    var abortLoopAfterApply = false
                     val patched: EngineSnapshot? = if (curDisplayed.isEmpty()) {
                         val snap = engine.applyOpenJevResponseForCommitted(
                             historyId = pending.historyId,
@@ -1683,8 +1797,21 @@ class VoidInputImeService :
                             currentTextAfterCursor = textAfter,
                         )
                         if (snap?.committedEdit != null) {
-                            applySnapshotToInputConnection(snap, allowRescore = false)
-                            cachedClauseLeftContext = null
+                            val liveDisplayed = uiState.composingText + uiState.ghostKey
+                            val canApply = OpenJevRescoreGuards.shouldApplyCommittedRescoreToIc(
+                                isActive = isActive,
+                                modeActive = uiState.mode == ActivationMode.ACTIVE,
+                                reselectActive = uiState.reselectActive,
+                                sameIc = (currentInputConnection === ic),
+                                expectedDisplayed = curDisplayed,
+                                liveDisplayed = liveDisplayed,
+                            ) && ic.getTextBeforeCursor(520, 0)?.toString().orEmpty() == textBefore
+                            if (canApply) {
+                                applySnapshotToInputConnection(snap, allowRescore = false)
+                                cachedClauseLeftContext = null
+                            } else {
+                                abortLoopAfterApply = true
+                            }
                         }
                         snap
                     } else if (textBefore.endsWith(curDisplayed)) {
@@ -1693,41 +1820,87 @@ class VoidInputImeService :
                             historyId = pending.historyId,
                             rawResponseJson = rawResp,
                             currentTextBeforeCursor = committedBefore,
-                            currentTextAfterCursor = "",
+                            currentTextAfterCursor = textAfter,
                         )
                         val edit = snap?.committedEdit
-                        if (edit != null && edit.deleteAfter == 0 && edit.insertAfterText.isEmpty()) {
-                            // Atomically patch the committed clause right behind the active composing text!
-                            isApplyingEngineEdit = true
-                            lastInternalEditAtMs = SystemClock.uptimeMillis()
-                            ic.beginBatchEdit()
-                            try {
-                                ic.finishComposingText()
-                                ic.deleteSurroundingText(edit.deleteBefore + curDisplayed.length, edit.deleteAfter)
-                                if (edit.insertText.isNotEmpty()) {
-                                    ic.commitText(edit.insertText, 1)
-                                }
-                                ic.setComposingText(
-                                    buildComposingSpannable(curComposing, curGhost, lastAppliedUncertainRanges),
-                                    1,
-                                )
-                            } finally {
-                                ic.endBatchEdit()
+                        if (edit != null) {
+                            val liveDisplayed = uiState.composingText + uiState.ghostKey
+                            val canApply = OpenJevRescoreGuards.shouldApplyCommittedRescoreToIc(
+                                isActive = isActive,
+                                modeActive = uiState.mode == ActivationMode.ACTIVE,
+                                reselectActive = uiState.reselectActive,
+                                sameIc = (currentInputConnection === ic),
+                                expectedDisplayed = curDisplayed,
+                                liveDisplayed = liveDisplayed,
+                            ) && ic.getTextBeforeCursor(520 + curDisplayed.length, 0)?.toString().orEmpty() == textBefore
+                            if (canApply) {
+                                // Atomically patch the committed clause around the active composing text!
+                                isApplyingEngineEdit = true
                                 lastInternalEditAtMs = SystemClock.uptimeMillis()
-                                isApplyingEngineEdit = false
+                                ic.beginBatchEdit()
+                                try {
+                                    ic.finishComposingText()
+                                    ic.deleteSurroundingText(edit.deleteBefore + curDisplayed.length, edit.deleteAfter)
+                                    if (edit.insertText.isNotEmpty()) {
+                                        ic.commitText(edit.insertText, 1)
+                                    }
+                                    if (edit.insertAfterText.isNotEmpty()) {
+                                        ic.commitText(edit.insertAfterText, 0)
+                                    }
+                                    ic.setComposingText(
+                                        buildComposingSpannable(curComposing, curGhost, lastAppliedUncertainRanges),
+                                        1,
+                                    )
+                                } finally {
+                                    ic.endBatchEdit()
+                                    lastInternalEditAtMs = SystemClock.uptimeMillis()
+                                    isApplyingEngineEdit = false
+                                }
+                                // Invalidate cached leftContext so the active clause immediately sees the healed
+                                // prior clause and stays aligned with the warm KV prefix!
+                                cachedClauseLeftContext = null
+                            } else {
+                                abortLoopAfterApply = true
                             }
-                            // Invalidate cached leftContext so the active clause immediately sees the healed
-                            // prior clause and stays aligned with the warm KV prefix!
-                            cachedClauseLeftContext = null
                         }
                         snap
                     } else {
                         null
                     }
+                    if (abortLoopAfterApply) break
+
+                    for (extraId in patched?.extraCommittedRescoreIds.orEmpty()) {
+                        if (extraId > 0 && extraId != pending.historyId && !pendingCommittedRescoreIds.contains(extraId)) {
+                            pendingCommittedRescoreIds.addLast(extraId)
+                            while (pendingCommittedRescoreIds.size > 4) {
+                                pendingCommittedRescoreIds.removeFirst()
+                            }
+                        }
+                    }
 
                     if (patched == null || !patched.hasMorePasses) break
                     pass++
-                    pending = engine.buildNextOpenJevRequestForCommitted(pending.historyId, appLabel, modelLabel)
+                    val nextIc = currentInputConnection
+                    val nextDisplayed = uiState.composingText + uiState.ghostKey
+                    val nextRawBefore = nextIc?.getTextBeforeCursor(520 + nextDisplayed.length, 0)?.toString()
+                    val nextCommittedBefore = if (nextRawBefore != null) {
+                        if (nextDisplayed.isNotEmpty() && nextRawBefore.endsWith(nextDisplayed)) {
+                            nextRawBefore.dropLast(nextDisplayed.length)
+                        } else {
+                            nextRawBefore
+                        }
+                    } else {
+                        null
+                    }
+                    val nextRawAfter = nextIc?.getTextAfterCursor(360, 0)?.toString()
+                    pending = engine.buildNextOpenJevRequestForCommitted(
+                        pending.historyId,
+                        appLabel,
+                        modelLabel,
+                        trailingContext = if (nextIc != null) "" else null,
+                        currentTextBeforeCursor = nextCommittedBefore,
+                        currentTextAfterCursor = nextRawAfter,
+                    )
                 }
             }
         }
@@ -1825,6 +1998,8 @@ class VoidInputImeService :
         ) {
             disarmTapCatchers(clearLastTap = true)
             dismissReselectUiIfNeeded()
+            midSentenceReconcileJob?.cancel()
+            midSentencePreBefore = null
             // Cancel live OpenJev IMMEDIATELY on UI thread (0ms) so llama.cpp stops competing with typing!
             rescoreJob?.cancel()
             if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
@@ -1849,6 +2024,8 @@ class VoidInputImeService :
         override fun onSymbol(ch: String) {
             disarmTapCatchers(clearLastTap = true)
             dismissReselectUiIfNeeded()
+            midSentenceReconcileJob?.cancel()
+            midSentencePreBefore = null
             rescoreJob?.cancel()
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             flushSpatialCalibration()
@@ -1860,11 +2037,12 @@ class VoidInputImeService :
             serviceScope.launch {
                 flushPendingLettersBeforeControl()
                 cachedClauseLeftContext = null
+                val trailingCtx = getSameLineAfterContext(currentInputConnection)
                 val snap = engine.onPunctuation(ch, getLeftContext())
                 if (snap.handled) {
                     applySnapshotToInputConnection(snap)
                 } else {
-                    val committed = engine.commit(preserveSpace = true)
+                    val committed = engine.commit(preserveSpace = true, trailingContext = trailingCtx)
                     if (committed.handled) {
                         applySnapshotToInputConnection(committed)
                     }
@@ -1877,6 +2055,8 @@ class VoidInputImeService :
         override fun onSpace() {
             disarmTapCatchers(clearLastTap = true)
             dismissReselectUiIfNeeded()
+            midSentenceReconcileJob?.cancel()
+            midSentencePreBefore = null
             rescoreJob?.cancel()
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             flushSpatialCalibration()
@@ -1921,11 +2101,51 @@ class VoidInputImeService :
                 flushPendingLettersBeforeControl()
                 val snap = engine.onBackspace(isRepeat = isRepeat)
                 if (snap.handled) {
+                    midSentenceReconcileJob?.cancel()
+                    midSentencePreBefore = null
                     applySnapshotToInputConnection(snap)
                 } else {
                     cachedClauseLeftContext = null
                     lastInternalEditAtMs = SystemClock.uptimeMillis()
+                    val ic = currentInputConnection
+                    if (midSentenceReconcileJob?.isActive != true || midSentencePreBefore == null) {
+                        midSentencePreBefore = ic?.getTextBeforeCursor(240, 0)?.toString().orEmpty()
+                    }
                     sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+                    if (isOpenJevActive()) {
+                        midSentenceReconcileJob?.cancel()
+                        midSentenceReconcileJob = serviceScope.launch {
+                            delay(320L)
+                            val preBefore = midSentencePreBefore
+                            midSentencePreBefore = null
+                            if (!OpenJevRescoreGuards.shouldRunMidSentenceReconcile(
+                                    isActive = isActive,
+                                    modeActive = uiState.mode == ActivationMode.ACTIVE,
+                                    engineReady = engine.isInitialized,
+                                    hasActiveClause = uiState.hasActiveClause,
+                                    reselectActive = uiState.reselectActive,
+                                    hasPendingLetters = pendingLetters.isNotEmpty(),
+                                    openJevActive = isOpenJevActive(),
+                                )
+                            ) {
+                                return@launch
+                            }
+                            val liveIc = currentInputConnection ?: return@launch
+                            val postBefore = liveIc.getTextBeforeCursor(240, 0)?.toString().orEmpty()
+                            val postAfter = liveIc.getTextAfterCursor(240, 0)?.toString().orEmpty()
+                            if (preBefore != null && postBefore == preBefore) return@launch
+                            val reconciled = engine.reconcileMidSentenceWindow(
+                                textBefore = postBefore,
+                                textAfter = postAfter,
+                                preDeleteTextBefore = preBefore,
+                            )
+                            enqueueCommittedRescore(
+                                reconciled.committedRescoreId,
+                                reconciled.extraCommittedRescoreIds,
+                                prioritize = false,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1934,6 +2154,8 @@ class VoidInputImeService :
             disarmTapCatchers(clearLastTap = true)
             val hadReselect = uiState.reselectActive
             dismissReselectUiIfNeeded()
+            midSentenceReconcileJob?.cancel()
+            midSentencePreBefore = null
             rescoreJob?.cancel()
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             flushSpatialCalibration()
@@ -1945,7 +2167,8 @@ class VoidInputImeService :
                     engine.closeReselect()
                 }
                 if (uiState.hasActiveClause && engine.isInitialized) {
-                    val committed = engine.commit(preserveSpace = false)
+                    val trailingCtx = getSameLineAfterContext(ic)
+                    val committed = engine.commit(preserveSpace = false, trailingContext = trailingCtx)
                     applySnapshotToInputConnection(committed)
                 }
 
@@ -2114,16 +2337,15 @@ class VoidInputImeService :
             if (dx == 0 && dy == 0) return
             val hadReselect = uiState.reselectActive
             dismissReselectUiIfNeeded()
+            midSentenceReconcileJob?.cancel()
+            midSentencePreBefore = null
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             flushSpatialCalibration()
             serviceScope.launch {
                 if (hadReselect && !uiState.hasActiveClause && engine.isInitialized) {
                     engine.closeReselect()
                 }
-                if (uiState.hasActiveClause && engine.isInitialized) {
-                    val committed = engine.commit(preserveSpace = false)
-                    applySnapshotToInputConnection(committed, allowRescore = false)
-                }
+                commitActiveClauseAndEnqueueRescore()
                 lastInternalEditAtMs = SystemClock.uptimeMillis()
                 if (dx != 0) {
                     val ic = currentInputConnection
@@ -2373,10 +2595,7 @@ class VoidInputImeService :
                 trackpadLayoutJob = serviceScope.launch {
                     flushPendingLettersBeforeControl()
                     cachedClauseLeftContext = null
-                    if (uiState.hasActiveClause && engine.isInitialized) {
-                        val committed = engine.commit(preserveSpace = false)
-                        applySnapshotToInputConnection(committed, allowRescore = false)
-                    }
+                    commitActiveClauseAndEnqueueRescore()
                     requestRichCursorUpdates()
                     val (cx1, cy1) = resolveCursorAnchorInImeWindow()
                     val freshLayout = buildLiveTrackpadTextLayout()
@@ -2496,9 +2715,7 @@ class VoidInputImeService :
                 if (hadReselect && !uiState.hasActiveClause && engine.isInitialized) {
                     engine.closeReselect()
                 }
-                if (uiState.hasActiveClause && engine.isInitialized) {
-                    val committed = engine.commit(preserveSpace = false)
-                    applySnapshotToInputConnection(committed, allowRescore = false)
+                if (commitActiveClauseAndEnqueueRescore()) {
                     requestRichCursorUpdates()
                     awaitNextCursorAnchor(36L)
                 }
@@ -3056,6 +3273,91 @@ class VoidInputImeService :
 
         lastTextTapSelStart = curAbs
         return true
+    }
+}
+
+internal object OpenJevRescoreGuards {
+    fun shouldContinueLiveRescore(
+        isActive: Boolean,
+        reselectActive: Boolean,
+        hasPendingLetters: Boolean,
+    ): Boolean = isActive && !reselectActive && !hasPendingLetters
+
+    fun shouldRunMidSentenceReconcile(
+        isActive: Boolean,
+        modeActive: Boolean,
+        engineReady: Boolean,
+        hasActiveClause: Boolean,
+        reselectActive: Boolean,
+        hasPendingLetters: Boolean,
+        openJevActive: Boolean,
+    ): Boolean =
+        isActive &&
+            modeActive &&
+            engineReady &&
+            !hasActiveClause &&
+            !reselectActive &&
+            !hasPendingLetters &&
+            openJevActive
+
+    fun shouldCancelMidSentenceReconcileOnSelection(
+        action: SelectionTapAction,
+        isApplyingEngineEdit: Boolean,
+        newSelStart: Int,
+        newSelEnd: Int,
+        nowMs: Long,
+        lastInternalEditAtMs: Long,
+    ): Boolean {
+        if (action != SelectionTapAction.IGNORE) return true
+        return !isApplyingEngineEdit &&
+            newSelStart >= 0 &&
+            newSelStart != newSelEnd &&
+            (nowMs - lastInternalEditAtMs) >= SelectionTapGuard.INTERNAL_EDIT_ECHO_WINDOW_MS
+    }
+
+    fun shouldApplyCommittedRescoreToIc(
+        isActive: Boolean,
+        modeActive: Boolean,
+        reselectActive: Boolean,
+        sameIc: Boolean,
+        expectedDisplayed: String,
+        liveDisplayed: String,
+    ): Boolean =
+        isActive &&
+            modeActive &&
+            !reselectActive &&
+            sameIc &&
+            liveDisplayed == expectedDisplayed
+
+    fun resolveMidSentenceCommitRescoreQueue(
+        snapCommittedId: Int?,
+        snapExtraIds: List<Int>,
+        reconciled: EngineSnapshot,
+    ): Pair<Int?, List<Int>> {
+        val superseded = reconciled.supersededCommittedRescoreIds.toSet()
+        val ordered = ArrayList<Int>(4)
+        fun addUnique(id: Int?) {
+            if (id != null && id > 0 && !ordered.contains(id)) {
+                ordered.add(id)
+            }
+        }
+        addUnique(reconciled.committedRescoreId)
+        for (id in reconciled.extraCommittedRescoreIds) {
+            addUnique(id)
+        }
+        if (snapCommittedId != null && snapCommittedId !in superseded) {
+            addUnique(snapCommittedId)
+        }
+        for (id in snapExtraIds) {
+            if (id !in superseded) {
+                addUnique(id)
+            }
+        }
+        return if (ordered.isEmpty()) {
+            null to emptyList()
+        } else {
+            ordered.first() to ordered.drop(1)
+        }
     }
 }
 

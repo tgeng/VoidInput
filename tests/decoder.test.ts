@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { cleanOptionsForSlot } from '../src/ai/openjev';
 import lexiconJson from '../src/data/lexicon.generated.json';
+import { splitReplacementAroundPins } from '../src/core/pinned-replacement';
 import {
   JointDecoder,
   getEditableRightTargetKind,
@@ -3292,6 +3293,165 @@ describe('OOV English Decoding, Whole-Word ReselectBar Recovery, and aj->an Alia
           uncertain: false,
         });
       }
+    });
+  });
+
+  describe('Task A.1 / Task A.3 / Task B: Physical Neighbor-Key Disable, Shared Pinned Split & Widened Synthesis', () => {
+    const fullLexicon = lexiconJson as unknown as LexiconData;
+
+    it('Task B: never injects QWERTY adjacent-key candidates (e.g. b <-> n/v/g/h) on physical keyboard in L1 or L2', () => {
+      const physical = new JointDecoder(fullLexicon, undefined, {
+        enableNeighborKeyCorrection: false,
+      });
+      expect(physical.isNeighborKeyCorrectionEnabled()).toBe(false);
+
+      // Illegal 2-letter Xiaohe pairs with 'b' ("tb" where neighbor 'n'="tn"=天, "bs" where neighbor 'n'="ns"=农)
+      for (const raw of ['tb', 'bs']) {
+        const segs = physical.decodeClause([{ kind: 'word', raw }]);
+        const text = renderSegmentsWithSpans(segs).text;
+        expect(text, `raw=${raw}`).toBe(raw);
+      }
+
+      // On legal pair "bm" (bian), L1 alternatives & L2 span candidates must NOT inject 'n'-initial neighbor syllables (nm=nian)
+      const bmSegs = physical.decodeClause([{ kind: 'word', raw: 'bm' }]);
+      const nianChars = new Set(
+        fullLexicon.chars['nm']?.map(([ch]) => ch).filter((ch) => !(fullLexicon.chars['bm'] ?? []).some(([bch]) => bch === ch)) ?? []
+      );
+      for (const alt of bmSegs[0]?.alternatives ?? []) {
+        expect(nianChars.has(alt), `bm injected neighbor 'nm' char '${alt}'`).toBe(false);
+      }
+
+      // Layer 2 span candidates must NOT contain QWERTY neighbor typo substitutions (e.g. uu ru fq -> 输入法)
+      const fqSegs = physical.decodeClause([{ kind: 'word', raw: 'uurufq' }]);
+      const fqSpans = physical.buildChineseSpanCandidates(fqSegs);
+      for (const sp of fqSpans) {
+        expect(sp.typoAlternatives ?? []).toEqual([]);
+        expect(sp.alternatives).not.toContain('输入法');
+      }
+
+      // Explicit touch + neighbor-key correction still yields QWERTY span typo recovery
+      const touch = new JointDecoder(fullLexicon, undefined, {
+        touchMode: true,
+        enableNeighborKeyCorrection: true,
+      });
+      expect(touch.isNeighborKeyCorrectionEnabled()).toBe(true);
+      const touchFqSegs = touch.decodeClause([{ kind: 'word', raw: 'uurufq' }]);
+      expect(renderSegmentsWithSpans(touchFqSegs).text).toBe('输入法');
+    });
+
+    it('Task A.1: splitReplacementAroundPins locks only user-edited chars across Shuangpin, Quanpin, and One-Drop', () => {
+      // 1. Shuangpin Mode A single-char edit in a multi-char clause leaves unedited neighbor unlocked
+      const spDecoder = new JointDecoder(fullLexicon);
+      const spSegs = spDecoder.decodeClause([{ kind: 'word', raw: 'jbtmwomf' }]);
+      const slot0 = spDecoder.getSlotMachineCandidatesForClause(spSegs, 0, 0, {
+        startSegIndex: 0,
+        endSegIndex: spSegs.length - 1,
+        raw: 'jbtmwomf',
+      });
+      const altOpt = slot0.options.find(
+        (o) => (o.kind === 'char' || o.kind === 'phrase') && o.text !== slot0.options[slot0.centerIndex]?.text
+      );
+      expect(altOpt).toBeDefined();
+      const splitSp = splitReplacementAroundPins({
+        option: altOpt!,
+        baseSegments: spSegs,
+        decoder: spDecoder,
+        lexicon: fullLexicon,
+        isInitial: false,
+        nextId: (id, idx) => `${id}_c${idx}`,
+      });
+      expect(splitSp).not.toBeNull();
+      const pinnedCountSp = splitSp!.chosenSegments.filter((s) => s.userLocked).length;
+      const unlockedCountSp = splitSp!.chosenSegments.filter((s) => !s.userLocked).length;
+      expect(pinnedCountSp).toBe(1);
+      expect(unlockedCountSp).toBeGreaterThanOrEqual(1);
+
+      // 2. Quanpin Mode A populates canonicalRaw + syllables and splits cleanly around pins
+      const qpDecoder = new JointDecoder(fullLexicon, undefined, { pinyinScheme: 'quanpin' });
+      const qpSegs = qpDecoder.decodeClause([{ kind: 'word', raw: 'womenjintian' }]);
+      const qpText = renderSegmentsWithSpans(qpSegs).text;
+      expect(qpText.length).toBeGreaterThanOrEqual(2);
+      const qpSlot = qpDecoder.getSlotMachineCandidatesForClause(qpSegs, 0, 0, {
+        startSegIndex: 0,
+        endSegIndex: qpSegs.length - 1,
+        raw: 'womenjintian',
+      });
+      const qpCenter = qpSlot.options[qpSlot.centerIndex];
+      expect(qpCenter?.canonicalRaw).toBe('womfjbtm');
+      expect(qpCenter?.syllables).toEqual(['wo', 'men', 'jin', 'tian']);
+      const qpAlt = qpSlot.options.find(
+        (o) =>
+          (o.kind === 'char' || o.kind === 'phrase') &&
+          o.pinnedCharsInReplacement &&
+          o.pinnedCharsInReplacement[0] &&
+          o.text !== qpCenter?.text
+      );
+      expect(qpAlt).toBeDefined();
+      const splitQp = splitReplacementAroundPins({
+        option: qpAlt!,
+        baseSegments: qpSegs,
+        decoder: qpDecoder,
+        lexicon: fullLexicon,
+        isInitial: false,
+        nextId: (id, idx) => `${id}_q${idx}`,
+      });
+      expect(splitQp).not.toBeNull();
+      expect(splitQp!.didSplitAroundPins).toBe(true);
+      expect(splitQp!.chosenSegments[0].userLocked).toBe(true);
+      expect(splitQp!.chosenSegments.slice(1).every((s) => !s.userLocked)).toBe(true);
+      expect(splitQp!.chosenSegments[0].raw).toBe('wo');
+      expect(splitQp!.chosenSegments[1].raw).toBe('men');
+
+      // 3. One-Drop Mode A candidate pins ONLY the chosen char(s), never all repChars
+      const odDecoder = new JointDecoder(fullLexicon);
+      const odSegs = odDecoder.decodeClause(
+        [{ kind: 'word', raw: 'womjbtm' }],
+        { finalizeTrailing: true }
+      );
+      const odIdx = odSegs.findIndex((s) => Boolean(s.oneDropWindow));
+      expect(odIdx).toBeGreaterThanOrEqual(0);
+      const odSlot = odDecoder.getSlotMachineCandidatesForClause(
+        odSegs,
+        odIdx,
+        0,
+        { startSegIndex: 0, endSegIndex: odSegs.length - 1, raw: 'womjbtm' }
+      );
+      const odCenterText = odSlot.options[odSlot.centerIndex]?.text ?? '';
+      const odZhAlt = odSlot.options.find(
+        (o) =>
+          (o.kind === 'char' || o.kind === 'phrase') &&
+          o.text !== odCenterText &&
+          [...o.text].length >= 2 &&
+          o.pinnedCharsInReplacement &&
+          Object.keys(o.pinnedCharsInReplacement).length === 1
+      );
+      expect(odZhAlt).toBeDefined();
+      const splitOd = splitReplacementAroundPins({
+        option: odZhAlt!,
+        baseSegments: odSegs,
+        decoder: odDecoder,
+        lexicon: fullLexicon,
+        isInitial: false,
+        nextId: (id, idx) => `${id}_od${idx}`,
+      });
+      expect(splitOd).not.toBeNull();
+      const odSeg = splitOd!.chosenSegments[0];
+      expect(odSeg.isOneDrop).toBe(true);
+      expect(odSeg.userLocked).toBe(false);
+      expect(Object.keys(odSeg.pinnedChars ?? {})).toHaveLength(1);
+    });
+
+    it('Task A.3: synthesizeClauseFromDom widens sentence window up to maxWindowChars while stopping at sentence punct', () => {
+      const decoder = new JointDecoder(fullLexicon);
+      const text = '第一句。我们今天要去公司开会讨论方案吧！第二句';
+      const caretInSecondSentence = text.indexOf('去公司');
+      const synth = decoder.synthesizeClauseFromDom(text, caretInSecondSentence, {
+        maxWindowChars: 20,
+      });
+      expect(synth).not.toBeNull();
+      expect(synth!.renderedText).toBe('我们今天要去公司开会讨论方案吧');
+      expect(synth!.renderedText).not.toContain('第一句');
+      expect(synth!.renderedText).not.toContain('第二句');
     });
   });
 });

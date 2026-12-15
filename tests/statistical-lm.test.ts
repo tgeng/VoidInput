@@ -167,29 +167,46 @@ describe('Statistical Chinese Bigram/Trigram LM, BOS-2, Native mmap Parity & Spa
     }
   });
 
-  it('heals single QWERTY-adjacent illegal Xiaohe slips on physical keyboards without hurting English', () => {
-    const decoder = new JointDecoder(lexicon);
+  it('disables QWERTY-adjacent CJK substitution on physical keyboards while preserving it in touch mode without hurting English', () => {
+    const physicalDecoder = new JointDecoder(lexicon);
 
-    // "uurufq" (typed 'q' adjacent to 'a' in "uurufa" 输入法; "fq" is illegal in Xiaohe) -> heals to 输入法!
+    // Physical keyboard must NOT guess adjacent-key substitutions ("uurufq" stays literal, no a/q swap)
+    const phys1 = renderSegmentsWithSpans(
+      physicalDecoder.decodeClause([{ kind: 'word', raw: 'uurufq' }])
+    ).text;
+    expect(phys1).toBe('uurufq');
+
+    // "gm" is NOT substituted to adjacent-key "tm" (今天): literal raw "gm" stays un-substituted
+    const phys2 = renderSegmentsWithSpans(
+      physicalDecoder.decodeClause([{ kind: 'word', raw: 'womfjbgm' }]),
+      true
+    ).text;
+    expect(phys2).toBe('我们进 gm');
+    expect(phys2).not.toContain('天');
+
+    // Touch keyboard with neighbor-key correction still heals single QWERTY-adjacent Xiaohe slips
+    const touchDecoder = new JointDecoder(lexicon, undefined, {
+      touchMode: true,
+      enableNeighborKeyCorrection: true,
+    });
     const healed1 = renderSegmentsWithSpans(
-      decoder.decodeClause([{ kind: 'word', raw: 'uurufq' }])
+      touchDecoder.decodeClause([{ kind: 'word', raw: 'uurufq' }])
     ).text;
     expect(healed1).toBe('输入法');
 
-    // "womfjbgm" (typed 'g' adjacent to 't' in "jbtm" 今天; "gm" is illegal in Xiaohe) -> heals to 我们今天!
     const healed2 = renderSegmentsWithSpans(
-      decoder.decodeClause([{ kind: 'word', raw: 'womfjbgm' }])
+      touchDecoder.decodeClause([{ kind: 'word', raw: 'womfjbgm' }])
     ).text;
     expect(healed2).toBe('我们今天');
 
     // English typos must remain strictly English (zero Chinese hijack!)
     const enTypo1 = renderSegmentsWithSpans(
-      decoder.decodeClause([{ kind: 'word', raw: 'prosemiror' }])
+      physicalDecoder.decodeClause([{ kind: 'word', raw: 'prosemiror' }])
     ).text;
     expect(enTypo1).toBe('ProseMirror');
 
     const enTypo2 = renderSegmentsWithSpans(
-      decoder.decodeClause([{ kind: 'word', raw: 'typescipt' }])
+      physicalDecoder.decodeClause([{ kind: 'word', raw: 'typescipt' }])
     ).text;
     expect(enTypo2).toBe('TypeScript');
   });

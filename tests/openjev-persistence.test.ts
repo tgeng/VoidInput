@@ -3607,5 +3607,522 @@ describe('Scraped English casing protection, OpenJev Pass 2 gatekeeping & aiOver
 
       releaseSecondCall();
     });
+
+    it('Task B: Chrome controller never injects QWERTY neighbor substitutions (e.g. b -> n/v/g/h or a/q) into L1 or OpenJev', async () => {
+      document.body.innerHTML = `<textarea id="no-nb-area"></textarea>`;
+      const area = document.getElementById('no-nb-area') as HTMLTextAreaElement;
+      const recordedReqs: RescoreRequest[] = [];
+      const noNbController = new VoidInputController({
+        doc: document,
+        lexicon,
+        idlePatchWindowMs: 5,
+        settings: {
+          defaultActive: true,
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          rescoreDelayMs: 10,
+        },
+        rescoreTransport: async (req) => {
+          recordedReqs.push(req);
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [],
+          };
+        },
+      });
+      controller = noNbController;
+      await noNbController.init();
+
+      area.focus();
+      area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      // Typing "uurufq" on Chrome desktop physical keyboard must NOT inject '输入法'
+      typeString(area, 'uurufq');
+      await new Promise((r) => setTimeout(r, 30));
+      expect(area.value).toBe('uurufq');
+      for (const r of recordedReqs) {
+        expect(
+          r.spanCandidates?.some((sp) => sp.alternatives.includes('输入法')) ?? false
+        ).toBe(false);
+      }
+
+      // Typing "bm" (bian) + "womf" must NOT inject 'nm' (nian) neighbor alternatives into OpenJev slots
+      fireKey(area, 'Enter');
+      area.value = '';
+      area.setSelectionRange(0, 0);
+      recordedReqs.length = 0;
+      const nianOnly = new Set(
+        (lexicon.chars['nm'] ?? [])
+          .map(([c]) => c)
+          .filter((c) => !(lexicon.chars['bm'] ?? []).some(([bc]) => bc === c))
+      );
+      typeString(area, 'bmwomf');
+      await waitFor(() => recordedReqs.length >= 1);
+      const bmSeg = recordedReqs.flatMap((r) => r.segments).find((s) => s.raw === 'bm');
+      if (bmSeg) {
+        for (const alt of bmSeg.alternatives) {
+          expect(nianOnly.has(alt)).toBe(false);
+        }
+      }
+    });
+
+    it('Task A.1 + A.2: Chrome post-edit pick keeps unedited neighbors unlocked, runs forceFromUserEdit stabilize with trailingContext, and propagates +-2 same-sentence clauses stopping at period', async () => {
+      document.body.innerHTML = `<textarea id="prop-area"></textarea>`;
+      const area = document.getElementById('prop-area') as HTMLTextAreaElement;
+      const recordedReqs: Array<{
+        clauseId?: string;
+        leftContext: string;
+        trailingContext?: string;
+        stabilizeMode?: boolean;
+        segments: Array<{ id: string; raw: string; text: string; userLocked?: boolean }>;
+      }> = [];
+      const propController = new VoidInputController({
+        doc: document,
+        lexicon,
+        idlePatchWindowMs: 5,
+        settings: {
+          defaultActive: true,
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          rescoreDelayMs: 10,
+        },
+        rescoreTransport: async (req) => {
+          recordedReqs.push({
+            clauseId: req.clauseId,
+            leftContext: req.leftContext,
+            trailingContext: req.trailingContext,
+            stabilizeMode: req.stabilizeMode,
+            segments: req.segments.map((s) => ({
+              id: s.id,
+              raw: s.raw,
+              text: s.text,
+              userLocked: s.userLocked,
+            })),
+          });
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [],
+            confirmations: req.segments.map((s) => ({
+              segmentId: s.id,
+              text: s.text,
+              confidence: 0.96,
+            })),
+          };
+        },
+      });
+      controller = propController;
+      await propController.init();
+
+      area.focus();
+      area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      // Sentence 1: "我们。" (ends with period -> must NOT be propagated into!)
+      // Sentence 2: "womf uijm viui" across 3 space-separated clauses -> "我们 时间 知识"
+      typeString(area, 'womf.womf uijm viui ');
+      await waitFor(() => recordedReqs.length >= 3);
+      await new Promise((r) => setTimeout(r, 40));
+
+      const beforePickCount = recordedReqs.length;
+      expect(area.value).toContain('我们。');
+
+      // Place caret at first char of "时间" (C2), pick an alternate char via Shift + ArrowDown + Enter
+      const targetPos = area.value.indexOf('时间');
+      expect(targetPos).toBeGreaterThan(0);
+      area.setSelectionRange(targetPos, targetPos);
+      fireKey(area, 'Shift');
+      const bar = propController.getReselectBar();
+      expect(bar.isVisible()).toBe(true);
+      fireKey(area, 'ArrowDown');
+      fireKey(area, 'Enter');
+
+      // Wait for post-edit follow-up + bounded same-sentence propagation
+      await waitFor(() => recordedReqs.length >= beforePickCount + 2, 60, 20);
+      await new Promise((r) => setTimeout(r, 60));
+
+      const postEditReqs = recordedReqs.slice(beforePickCount);
+      // Edited clause C2 (containing "时间"'s edited neighbor) ran with stabilizeMode + trailingContext!
+      const editedClauseReq = postEditReqs.find(
+        (r) =>
+          r.stabilizeMode === true &&
+          (r.trailingContext?.includes('只是') ?? false) &&
+          r.segments.some((s) => s.raw === 'ui' && s.userLocked === true)
+      );
+      expect(editedClauseReq).toBeDefined();
+      // Neighbor char 'jm' in the edited clause was NOT locked by the single-char edit!
+      const jmSeg = editedClauseReq!.segments.find((s) => s.raw === 'jm');
+      expect(jmSeg).toBeDefined();
+      expect(jmSeg!.userLocked).not.toBe(true);
+
+      // Adjacent same-sentence clause C3 ("只是") propagated with refreshed leftContext and NO Sentence-1 C0 leak!
+      expect(
+        postEditReqs.some(
+          (r) =>
+            r.segments.some((s) => s.text === '只是' || s.raw === 'viui') &&
+            r.stabilizeMode === true
+        )
+      ).toBe(true);
+      // Sentence 1 ("我们。") before '。' was NEVER re-sent because propagation stops at sentence punct
+      const s1Resent = postEditReqs.some(
+        (r) => r.leftContext === '' && r.segments.some((s) => s.text === '我们')
+      );
+      expect(s1Resent).toBe(false);
+    });
+
+    it('Task A.3: Chrome mid-sentence native Backspace widens sentence window, preserves surviving userLocked pins, and runs stabilize OpenJev', async () => {
+      document.body.innerHTML = `<textarea id="mid-del-area"></textarea>`;
+      const area = document.getElementById('mid-del-area') as HTMLTextAreaElement;
+      const recordedReqs: Array<{
+        leftContext: string;
+        trailingContext?: string;
+        stabilizeMode?: boolean;
+        segments: Array<{ raw: string; text: string; userLocked?: boolean }>;
+      }> = [];
+      const midController = new VoidInputController({
+        doc: document,
+        lexicon,
+        idlePatchWindowMs: 5,
+        settings: {
+          defaultActive: true,
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          rescoreDelayMs: 10,
+        },
+        rescoreTransport: async (req) => {
+          recordedReqs.push({
+            leftContext: req.leftContext,
+            trailingContext: req.trailingContext,
+            stabilizeMode: req.stabilizeMode,
+            segments: req.segments.map((s) => ({
+              raw: s.raw,
+              text: s.text,
+              userLocked: s.userLocked,
+            })),
+          });
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [],
+            confirmations: req.segments.map((s) => ({
+              segmentId: s.id,
+              text: s.text,
+              confidence: 0.95,
+            })),
+          };
+        },
+      });
+      controller = midController;
+      await midController.init();
+
+      area.focus();
+      area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      // Type "我们。今天去公司开会 "
+      typeString(area, 'womf.jbtmqugssikshk ');
+      await waitFor(() => recordedReqs.length >= 2);
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Lock first char of "今天" manually via ReselectBar (ArrowDown changes selection so dirty=true locks it)
+      const jinIdx = area.value.indexOf('今');
+      expect(jinIdx).toBeGreaterThan(0);
+      area.setSelectionRange(jinIdx, jinIdx);
+      fireKey(area, 'Shift');
+      const bar = midController.getReselectBar();
+      fireKey(area, 'ArrowDown');
+      const lockedText = bar.getState().candidates[bar.getState().selectedIndex];
+      fireKey(area, 'Enter');
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Move caret after "去" in "今天去公司开会 ", simulate native collapsed Backspace deleting "去"
+      const delPos = area.value.indexOf('去') + 1;
+      expect(delPos).toBeGreaterThan(jinIdx + 1);
+      const countBeforeDel = recordedReqs.length;
+      area.setSelectionRange(delPos, delPos);
+      fireKey(area, 'Backspace');
+      area.value = area.value.slice(0, delPos - 1) + area.value.slice(delPos);
+      area.setSelectionRange(delPos - 1, delPos - 1);
+      area.dispatchEvent(new Event('input', { bubbles: true }));
+
+      await waitFor(() => recordedReqs.length > countBeforeDel, 60, 20);
+      const postDelReqs = recordedReqs.slice(countBeforeDel);
+      const winReq = postDelReqs.find((r) => r.segments.length >= 1);
+      expect(winReq).toBeDefined();
+      expect(winReq!.stabilizeMode).toBe(true);
+      // Surviving locked char (from before deletion) stayed userLocked!
+      const lockedSeg = winReq!.segments.find((s) => s.text.includes(lockedText) && s.userLocked === true);
+      expect(lockedSeg).toBeDefined();
+    });
+
+    it('Findings #2a/#2b/#2c/#2d: mid-sentence active rescore expands chained spanPatches, preserves activeClause anchor/caret, keeps downstream clauses on shrink, and preserves surviving pins', async () => {
+      document.body.innerHTML = `<textarea id="mid-active-fix-area"></textarea>`;
+      const area = document.getElementById('mid-active-fix-area') as HTMLTextAreaElement;
+
+      let sentMidReq: RescoreRequest | null = null;
+      const midActiveController = new VoidInputController({
+        doc: document,
+        lexicon,
+        idlePatchWindowMs: 5,
+        settings: {
+          defaultActive: true,
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          rescoreDelayMs: 10,
+        },
+        rescoreTransport: async (req) => {
+          const joined = req.segments.map((s) => s.text).join('');
+          if (joined === '指出我们今天' && !sentMidReq) {
+            sentMidReq = req;
+            const leftIdx = req.segments.findIndex((s) => s.text === '指出');
+            const rightIdx = req.segments.findIndex((s) => s.text === '今天');
+            expect(leftIdx).toBeGreaterThanOrEqual(0);
+            expect(rightIdx).toBeGreaterThan(leftIdx);
+            // #2a: left span expands 1 segment ("指出") -> 2 segments ("直","出") via normalizeSpanPatchItems,
+            //      then chained Pass-2 patches seg-1 ("出" -> "处").
+            // #2b/#2c: right span ("今天", 2 chars) shrinks to 1 char ("今"), testing totalDelta = -1
+            //          while mid ("我们") stays intact and caret excludes rightText length change!
+            return {
+              requestId: req.requestId,
+              backendUsed: 'openjev',
+              latencyMs: 5,
+              pass2Chained: true,
+              spanPatches: [
+                {
+                  spanId: 'span_left',
+                  startSegIndex: leftIdx,
+                  endSegIndex: leftIdx,
+                  newText: '直出',
+                  confidence: 0.94,
+                  newSegments: [{ raw: 'viiu', text: '直出', isDictPhrase: false }],
+                },
+                {
+                  spanId: 'span_right',
+                  startSegIndex: rightIdx,
+                  endSegIndex: rightIdx,
+                  newText: '今',
+                  confidence: 0.92,
+                },
+              ],
+              patches: [{ segmentId: `seg-${leftIdx + 1}`, newText: '处', confidence: 0.96 }],
+            };
+          }
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches: [],
+          };
+        },
+      });
+      controller = midActiveController;
+      await midActiveController.init();
+
+      area.focus();
+      area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      // Build "指出今天。末尾" with downstream history clause at offset 5..7 ('末尾')
+      typeString(area, 'viiujbtm.moww');
+      fireKey(area, 'Enter');
+      await new Promise((r) => setTimeout(r, 30));
+      expect(area.value).toBe('指出今天。末尾');
+
+      // Pin '我' in a surviving pin map inside [0..6) AND verify downstream '末尾' stays at anchor 5 -> 4
+      const internal = midActiveController as unknown as {
+        clauseHistory: WeakMap<HTMLElement, Array<{ anchorOffset: number; renderedText: string }>>;
+        getBlockPinMap: (
+          host: HTMLElement,
+          block: HTMLElement | null,
+          create?: boolean
+        ) => Map<number, string> | null;
+      };
+      const tailClause = internal
+        .clauseHistory.get(area)
+        ?.find((c) => c.renderedText.includes('末尾'));
+      expect(tailClause).toBeDefined();
+      const tailAnchorBefore = tailClause!.anchorOffset;
+
+      // Move caret between '指出' (offset 2) and '今天' and type 'womf' -> '我们' (mid activeClause!)
+      area.setSelectionRange(2, 2);
+      document.dispatchEvent(new Event('selectionchange'));
+      typeString(area, 'womf');
+      expect(area.value).toBe('指出我们今天。末尾');
+      expect(midActiveController.getActiveClause()?.renderedText).toBe('我们');
+
+      // Lock '我' (segment 0 of activeClause, offset 2) so it is a surviving pin inside [winStart..winEnd)
+      midActiveController.getActiveClause()!.segments[0].userLocked = true;
+      midActiveController.getActiveClause()!.segments[0].pinnedChars = { 0: '我' };
+      internal.getBlockPinMap(area, null, true)!.set(2, '我');
+
+      await waitFor(() => area.value === '直处我们今。末尾', 60, 20);
+      expect(sentMidReq).not.toBeNull();
+      // #2a: Pass-1 normalizeSpanPatchItems + chained Pass-2 segment IDs applied cleanly ('直处')
+      expect(area.value).toBe('直处我们今。末尾');
+      // #2b: activeClause stayed non-empty at anchorOffset 2 and caret stays right after '我们' (offset 4),
+      //      NOT shifted by rightText shrink (-1) or reset to 0!
+      const activeAfter = midActiveController.getActiveClause();
+      expect(activeAfter).not.toBeNull();
+      expect(activeAfter!.renderedText).toBe('我们');
+      expect(activeAfter!.segments.length).toBeGreaterThan(0);
+      expect(activeAfter!.anchorOffset).toBe(2);
+      expect(area.selectionStart).toBe(4);
+      // #2c: untouched downstream clause ('末尾') was NOT pruned when window shrank, and shifted by totalDelta (-1)
+      const histAfter = internal.clauseHistory.get(area) ?? [];
+      expect(histAfter.includes(tailClause!)).toBe(true);
+      expect(tailClause!.anchorOffset).toBe(tailAnchorBefore + 2 - 1); // +2 from '我们', -1 from '今天'->'今'
+      // #2d: surviving pin '我' at offset 2 inside [winStart..winEnd) was NOT wiped!
+      expect(internal.getBlockPinMap(area, null, false)?.get(2)).toBe('我');
+    });
+
+    it('Findings #8a/#8b/#8c/#10: Chrome pin tracking avoids double-shift on collapsed delete, avoids re-shifting internal/split pins, prunes partial overlap on deleted-window reconcile, and syncs setTouchMode', async () => {
+      document.body.innerHTML = `<textarea id="pin-fix-area"></textarea>`;
+      const area = document.getElementById('pin-fix-area') as HTMLTextAreaElement;
+
+      const pinController = new VoidInputController({
+        doc: document,
+        lexicon,
+        idlePatchWindowMs: 5,
+        settings: {
+          defaultActive: true,
+          aiBackend: 'heuristic',
+          rescoreDelayMs: 25,
+        },
+      });
+      controller = pinController;
+      await pinController.init();
+
+      const internal = pinController as unknown as {
+        decoder: JointDecoder;
+        clauseHistory: WeakMap<
+          HTMLElement,
+          Array<{
+            anchorOffset: number;
+            renderedLength: number;
+            renderedText: string;
+            segments: DecodedSegment[];
+          }>
+        >;
+        getBlockPinMap: (
+          host: HTMLElement,
+          block: HTMLElement | null,
+          create?: boolean
+        ) => Map<number, string> | null;
+        scheduleCollapsedDeleteReconcile: (
+          host: HTMLElement,
+          key: 'Backspace' | 'Delete',
+          prePos: { text: string; caretOffset: number },
+          preBlock: HTMLElement | null
+        ) => void;
+        reconcileDeletedMidSentenceWindow: (
+          host: HTMLElement,
+          block: HTMLElement | null,
+          blockText: string,
+          caretOffset: number,
+          deletedHadCjk: boolean
+        ) => void;
+      };
+
+      // #10: setTouchMode keeps decoder neighbor-key correction in sync and persists across setLexicon
+      expect(internal.decoder.isNeighborKeyCorrectionEnabled()).toBe(false);
+      pinController.setTouchMode(true);
+      expect(internal.decoder.isNeighborKeyCorrectionEnabled()).toBe(true);
+      pinController.setLexicon(lexicon);
+      expect(internal.decoder.isNeighborKeyCorrectionEnabled()).toBe(true);
+      pinController.setTouchMode(false);
+      expect(internal.decoder.isNeighborKeyCorrectionEnabled()).toBe(false);
+
+      area.focus();
+      area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+      // #8b Part 1: inserting a new clause inside a split history clause extracts & shifts split pins ONCE
+      //              (prunes split clause so repeated keystrokes never re-extract/re-shift!)
+      typeString(area, 'womfjbtm');
+      fireKey(area, 'Enter');
+      expect(area.value).toBe('我们今天');
+      const hist1 = internal.clauseHistory.get(area)!;
+      expect(hist1.length).toBe(1);
+      // Pin '天' (index 3 inside '我们今天')
+      hist1[0].segments[1].userLocked = true;
+      hist1[0].segments[1].pinnedChars = { 1: '天' };
+
+      // Click at offset 2 (between '我们' and '今天') and type 1 syllable ('ni' -> '你'),
+      // pin offset 2 ('你'), then continue typing ('hc' -> '你好', 'ba' -> '你好吧')
+      area.setSelectionRange(2, 2);
+      document.dispatchEvent(new Event('selectionchange'));
+      typeString(area, 'ni');
+      expect(area.value).toBe('我们你今天');
+      // '天' moved from offset 3 -> 4 (3 + 1), NOT corrupted!
+      expect(internal.getBlockPinMap(area, null, false)?.get(4)).toBe('天');
+      // Original split clause '我们今天' was pruned once extracted
+      expect(
+        (internal.clauseHistory.get(area) ?? []).some((c) => c.renderedText === '我们今天')
+      ).toBe(false);
+
+      // #8b Part 2: typing inside an activeClause that already has an internal pin at offset 2 keeps offset 2 untouched
+      internal.getBlockPinMap(area, null, true)!.set(2, '你');
+      typeString(area, 'hcba');
+      expect(area.value).toBe('我们你好吧今天');
+      expect(internal.getBlockPinMap(area, null, false)?.get(2)).toBe('你');
+      expect(internal.getBlockPinMap(area, null, false)?.get(6)).toBe('天');
+
+      // #8a: scheduleCollapsedDeleteReconcile with a desynced downstream pinned clause shifts pin ONCE (not twice!)
+      fireKey(area, 'Enter');
+      area.value = '';
+      area.setSelectionRange(0, 0);
+      typeString(area, 'womf');
+      fireKey(area, 'Enter');
+      typeString(area, 'jbtm');
+      fireKey(area, 'Enter');
+      expect(area.value).toBe('我们今天');
+      const hist8a = internal.clauseHistory.get(area)!;
+      const jbtmClause = hist8a[hist8a.length - 1];
+      jbtmClause.segments[0].userLocked = true;
+      jbtmClause.segments[0].pinnedChars = { 0: '今' };
+      internal.getBlockPinMap(area, null, true)!.clear();
+      internal.getBlockPinMap(area, null, false)!.set(2, '今');
+
+      // Simulate native Backspace deleting '们' (offset 1) AND '天' -> '日' making jbtmClause desynced
+      const preText = '我们今天';
+      area.value = '我今日';
+      area.setSelectionRange(1, 1);
+      internal.scheduleCollapsedDeleteReconcile(
+        area,
+        'Backspace',
+        { text: preText, caretOffset: 2 },
+        null
+      );
+      area.dispatchEvent(new Event('input', { bubbles: true }));
+      expect(internal.getBlockPinMap(area, null, false)?.get(1)).toBe('今');
+      expect(internal.getBlockPinMap(area, null, false)?.has(0)).toBe(false);
+
+      // #8c: reconcileDeletedMidSentenceWindow prunes partially overlapping clauses cleanly
+      const segs = pinController['decoder'].decodeClause([{ kind: 'word', raw: 'womfjbtm' }]);
+      const partialClause = {
+        id: 'partial_test',
+        element: area,
+        blockElement: null,
+        anchorOffset: 2,
+        renderedLength: 4,
+        renderedText: '今日去公',
+        trailingSpace: false,
+        tokens: [{ kind: 'word' as const, raw: 'jbriqigs' }],
+        segments: segs,
+        spans: [{ segmentId: 'seg-0', index: 0, start: 0, end: 4, prefixSpaceLen: 0 }],
+        lockedChoices: new Map(),
+        ghostKey: '',
+        revision: 0,
+        aiOverrides: [],
+        lastKeystrokeAt: Date.now(),
+      };
+      const hist8c = internal.clauseHistory.get(area) ?? [];
+      hist8c.push(partialClause);
+      internal.clauseHistory.set(area, hist8c);
+      area.value = '我们去公园';
+      internal.reconcileDeletedMidSentenceWindow(area, null, '我们去公园', 2, true);
+      const after8c = internal.clauseHistory.get(area) ?? [];
+      expect(after8c.some((c) => c.renderedText === '今日去公')).toBe(false);
+    });
   });
 });

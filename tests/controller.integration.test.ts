@@ -203,7 +203,10 @@ describe('VoidInputController end-to-end integration', () => {
     expect(area.value).toBe(confirmedVal);
 
     const clauses = controller.getTrackedClauses(area);
-    expect(clauses[0].segments[0].userLocked).toBe(true);
+    // Caret was at offset 1 ("那|么", Look-Right-First targets char 1): only edited neighbor is userLocked!
+    expect(clauses[0].segments).toHaveLength(2);
+    expect(clauses[0].segments[0].userLocked).toBe(false);
+    expect(clauses[0].segments[1].userLocked).toBe(true);
   });
 
   it('types full English sentences with visible spaces, zero caret jumps, and calm non-aggressive spell checking', () => {

@@ -1491,6 +1491,412 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     }
     expect(capsTypoSnap.composingText).toBe('SYSTEM');
   });
+
+  it('Task B: Android touchscreen engine retains QWERTY neighbor-key typo correction', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon);
+    let snap = engine.onLetter('u');
+    for (const ch of 'urufq') {
+      snap = engine.onLetter(ch);
+    }
+    expect(snap.composingText).toBe('输入法');
+  });
+
+  it('Task A.1 + A.2: Android selectCandidate keeps unedited neighbors unlocked, derives DOM-promoted leftContext from actual textBefore, and propagates +-2 same-sentence clauses stopping at period', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, null, { openjevEnabled: true, openjevModel: 'qwen3-0.6b-q4' });
+
+    // Sentence 1: "今天" (preceded by period in Sentence 2's leftContext so Sentence 1 stays isolated!)
+    for (const ch of 'jbtm') engine.onLetter(ch);
+    const c0 = engine.commit(false, '。我们 时间 知识');
+    expect(c0.committedRescoreId).toBeGreaterThan(0);
+
+    // S2_A: "我们" (preceded by period in leftContext -> same sentence starts after '。')
+    for (const ch of 'womf') engine.onLetter(ch, '今天。');
+    const c1 = engine.commit(true, '时间 知识');
+    const c1Id = c1.committedRescoreId!;
+    expect(c1Id).toBeGreaterThan(0);
+
+    // S2_B: "时间"
+    for (const ch of 'uijm') engine.onLetter(ch, '今天。我们 ');
+    const c2 = engine.commit(true, '知识');
+    const c2Id = c2.committedRescoreId!;
+    expect(c2Id).toBeGreaterThan(0);
+
+    // S2_C: "知识" (multi-candidate phrase "知识/只是/指示")
+    for (const ch of 'viui') engine.onLetter(ch, '今天。我们 时间 ');
+    const c3 = engine.commit(false, '');
+    const c3Id = c3.committedRescoreId!;
+    expect(c3Id).toBeGreaterThan(0);
+
+    // Simulate editing an UNTRACKED / DOM-synthesized copy (different leftContext "旧文。我们 ")
+    // when this.lastLeftContext is empty (cleared by c3 = commit()).
+    const targetBefore = '旧文。我们 ';
+    const targetAfter = '时间 开会';
+    const openSnap = engine.openReselectForCommittedText(targetBefore, targetAfter);
+    expect(openSnap.reselectActive).toBe(true);
+    const altIdx = openSnap.reselectOptions.findIndex(
+      (o, idx) => idx !== openSnap.reselectSelectedIndex && o.kind === 'zh'
+    );
+    expect(altIdx).toBeGreaterThanOrEqual(0);
+    const pickSnap = engine.selectCandidate(altIdx);
+    const promotedId = pickSnap.committedRescoreId!;
+    expect(promotedId).toBeGreaterThan(0);
+
+    // Promoted leftContext MUST come from targetBefore ("旧文。我们 "), NOT stale lastLeftContext!
+    const reqObj = engine.buildOpenJevScoreRequestForCommitted(
+      promotedId,
+      'Android',
+      'qwen3-0.6b-q4',
+      ' 开会',
+      targetBefore + (pickSnap.committedEdit?.insertText ?? '时间'),
+      ' 开会'
+    );
+    expect(reqObj).not.toBeNull();
+    const req = reqObj!.body as {
+      questions: Record<string, { prefix: string; suffix: string; current: string; options: string[] }>;
+    };
+    const qKeys = Object.keys(req.questions);
+    expect(qKeys.length).toBeGreaterThanOrEqual(1);
+    const firstQ = req.questions[qKeys[0]];
+    expect(firstQ.prefix.startsWith('旧文。我们')).toBe(true);
+    expect(firstQ.suffix).toContain('开会');
+    // Unedited neighbor char in the synthesized multi-char segment must remain unlocked so it gets rescored!
+    expect(qKeys.some((k) => req.questions[k].options.length >= 2)).toBe(true);
+
+    // Adjacent same-sentence propagation respects sentence stop '。'
+    // Re-test history propagation on C2 edit:
+    const openC2 = engine.openReselectForCommittedText('今天。我们 ', '时间 知识');
+    expect(openC2.reselectActive).toBe(true);
+    const altC2 = openC2.reselectOptions.findIndex(
+      (o, idx) => idx !== openC2.reselectSelectedIndex && o.kind === 'zh'
+    );
+    expect(altC2).toBeGreaterThanOrEqual(0);
+    const selectC2 = engine.selectCandidate(altC2);
+    expect(selectC2.committedRescoreId).toBeGreaterThan(0);
+    // C1 ("我们 ") and C3 ("知识") are in the same sentence, while S1 ("今天。") before '。' is excluded!
+    expect(selectC2.extraCommittedRescoreIds).toBeDefined();
+    expect(selectC2.extraCommittedRescoreIds!).toContain(c1Id);
+    expect(selectC2.extraCommittedRescoreIds!).toContain(c3Id);
+    expect(selectC2.extraCommittedRescoreIds!).not.toContain(c0.committedRescoreId);
+
+    // One-Drop on Android: choosing single-char alternative locks ONLY edited char, not all neighbors
+    engine.reset();
+    for (const ch of 'womjbtm') engine.onLetter(ch, '');
+    const odFin = engine.onSpace(); // finalizes trailing One-Drop or commits
+    expect((odFin.commitText ?? '').length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('Task A.3 + A.4: Android commit/clearComposingKeepHistory emit committedRescoreId, reconcileMidSentenceWindow preserves pins, trailingContext is threaded without suffix duplication, and straddling patch matches textAfter', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, null, { openjevEnabled: true, openjevModel: 'qwen3-0.6b-q4' });
+
+    // 1. clearComposingKeepHistory emits committedRescoreId when OpenJev targets exist
+    for (const ch of 'jbtm') engine.onLetter(ch, '今天。');
+    const keepSnap = engine.clearComposingKeepHistory('要去开会');
+    expect(keepSnap.committedRescoreId).toBeGreaterThan(0);
+    expect(keepSnap.composingText).toBe('');
+    expect(keepSnap.ghostKey).toBe('');
+
+    // 2. commit emits committedRescoreId and threads trailingContext cleanly without duplicating straddle afterPart
+    engine.reset();
+    for (const ch of 'jbtm') engine.onLetter(ch, '之前');
+    const cSnap = engine.commit(false, '后面的字');
+    const cid = cSnap.committedRescoreId!;
+    expect(cid).toBeGreaterThan(0);
+
+    const committedReqObj = engine.buildOpenJevScoreRequestForCommitted(
+      cid,
+      'Android',
+      'qwen3-0.6b-q4',
+      '后面的字',
+      '之前今天',
+      '后面的字'
+    );
+    expect(committedReqObj).not.toBeNull();
+    const committedReq = committedReqObj!.body as {
+      questions: Record<string, { suffix: string }>;
+    };
+    const lastQ = committedReq.questions[Object.keys(committedReq.questions).slice(-1)[0]];
+    expect(lastQ.suffix).toContain('后面的字');
+    // Suffix should NOT contain duplicated "后面的字"
+    expect(lastQ.suffix.indexOf('后面的字')).toBe(lastQ.suffix.lastIndexOf('后面的字'));
+
+    // 3. Active composing straddle after Honeycomb: applyOpenJevResponseForCommitted uses textAfter for straddle
+    const openStraddle = engine.openReselectForCommittedText('之前今', '天后面的字');
+    expect(openStraddle.reselectActive).toBe(true);
+    const pickIdx = openStraddle.reselectOptions.findIndex(
+      (o, i) => i !== openStraddle.reselectSelectedIndex && o.kind === 'zh'
+    );
+    expect(pickIdx).toBeGreaterThanOrEqual(0);
+    const pickRes = engine.selectCandidate(pickIdx);
+    const straddleId = pickRes.committedRescoreId!;
+    const ce = pickRes.committedEdit!;
+    const rawBeforeStraddle = '之前今';
+    const rawAfterStraddle = '天后面的字';
+    const fullAfterPick =
+      rawBeforeStraddle.slice(0, rawBeforeStraddle.length - ce.deleteBefore) +
+      ce.insertText +
+      (ce.insertAfterText ?? '') +
+      rawAfterStraddle.slice(ce.deleteAfter);
+    const tailAnchor = fullAfterPick.indexOf('后面的字');
+    expect(tailAnchor).toBeGreaterThan(2);
+    // Caret straddles promoted clause: tail char stays in textAfter alongside "后面的字"
+    const splitPos = tailAnchor - 1;
+    const straddleBefore = fullAfterPick.slice(0, splitPos);
+    const straddleAfter = fullAfterPick.slice(splitPos);
+    const pickedChar = ce.insertText[0] ?? openStraddle.reselectOptions[pickIdx].text;
+    const straddleReqObj = engine.buildOpenJevScoreRequestForCommitted(
+      straddleId,
+      'Android',
+      'qwen3-0.6b-q4',
+      straddleAfter,
+      straddleBefore,
+      straddleAfter
+    );
+    expect(straddleReqObj).not.toBeNull();
+    const straddleReq = straddleReqObj!.body as {
+      questions: Record<string, { options: string[] }>;
+    };
+    const qId = Object.keys(straddleReq.questions).find((k) => {
+      const opts: string[] = straddleReq.questions[k].options;
+      return opts.length >= 2 && opts[0] !== opts[1];
+    });
+    expect(qId).toBeDefined();
+    const chosenOpt = straddleReq.questions[qId!].options[1];
+    const fakeResp = {
+      choices: [chosenOpt],
+      model: 'qwen3-0.6b-q4',
+      answers: { [qId!]: chosenOpt },
+      confidences: { [qId!]: 0.97 },
+    };
+    const patchSnap = engine.applyOpenJevResponseForCommitted(
+      straddleId,
+      fakeResp,
+      straddleBefore,
+      straddleAfter
+    );
+    expect(patchSnap).not.toBeNull();
+    expect(patchSnap!.committedEdit).toBeDefined();
+
+    // 4. reconcileMidSentenceWindow reconciles widened window after mid-sentence Delete and keeps surviving pin
+    const beforePick = `第一句。之前${pickedChar}天`;
+    const reconSnap = engine.reconcileMidSentenceWindow(
+      beforePick,
+      '去开会吧',
+      `${beforePick}要`,
+      20
+    );
+    expect(reconSnap.committedRescoreId).toBeGreaterThan(0);
+    const reconReqObj = engine.buildOpenJevScoreRequestForCommitted(
+      reconSnap.committedRescoreId!,
+      'Android',
+      'qwen3-0.6b-q4',
+      '去开会吧',
+      beforePick,
+      '去开会吧'
+    );
+    expect(reconReqObj).not.toBeNull();
+    const reconReq = reconReqObj!.body as {
+      questions: Record<string, { current: string }>;
+    };
+    const allOpts = Object.values(reconReq.questions).map((q) => q.current);
+    expect(allOpts.join('')).toContain(pickedChar);
+    expect(allOpts.join('')).not.toContain('第一句');
+  });
+
+  it('Findings #3/#4/#5/#6b/#9: reconcileMidSentenceWindow preserves downstream committedHistory, maintains document order in propagation, prevents Pass-1+ trailingContext duplication, and handles 1-char end-of-phrase reconciliation without off-by-one', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, null, { openjevEnabled: true, openjevModel: 'qwen3-0.6b-q4' });
+
+    // 1. Finding #9: cursor at end of 1-char CJK ('我', caret=1, hasRightCjk=false) reconciles cleanly instead of failing with probeOffset=0!
+    const singleRecon = engine.reconcileMidSentenceWindow('我', '，今天', undefined, 20);
+    expect(singleRecon.handled).toBe(true);
+    expect(singleRecon.committedRescoreId).toBeGreaterThan(0);
+
+    // 2. Finding #3 + #6b: reconcileMidSentenceWindow with preDeleteTextBefore MUST preserve downstream committedHistory
+    //    starting >= winEnd + (delEnd - delStart), while reporting only overlapped IDs as supersededCommittedRescoreIds
+    engine.reset();
+    for (const ch of 'womfjbtm') engine.onLetter(ch, '');
+    const s1 = engine.onPunctuation('.', ''); // "我们今天。"
+    const s1Id = s1.committedRescoreId!;
+    for (const ch of 'dierju') engine.onLetter(ch, '我们今天。');
+    const s2 = engine.commit(false, ''); // "第二句" (or whatever 2-syllable/3-syllable)
+    const s2Id = s2.committedRescoreId!;
+    const s2Text = s2.commitText!;
+    for (const ch of 'kshk') engine.onLetter(ch, `我们今天。${s2Text}`);
+    const s3 = engine.commit(false, ''); // "开会"
+    const s3Id = s3.committedRescoreId!;
+
+    // Delete 1 char ('今') inside Sentence 1 ("我们天。" instead of "我们今天。")
+    const reconS1 = engine.reconcileMidSentenceWindow(
+      '我们',
+      `天。${s2Text}开会`,
+      '我们今',
+      20
+    );
+    expect(reconS1.handled).toBe(true);
+    expect(reconS1.supersededCommittedRescoreIds).toEqual([s1Id]);
+
+    // Downstream s2 and s3 MUST STILL exist in committedHistory and still be buildable!
+    const s2After = engine.buildOpenJevScoreRequestForCommitted(
+      s2Id,
+      'Android',
+      'qwen3-0.6b-q4',
+      '开会',
+      '我们天。' + s2Text,
+      '开会'
+    );
+    const s3After = engine.buildOpenJevScoreRequestForCommitted(
+      s3Id,
+      'Android',
+      'qwen3-0.6b-q4',
+      '',
+      `我们天。${s2Text}开会`,
+      ''
+    );
+    expect(s2After).not.toBeNull();
+    expect(s3After).not.toBeNull();
+
+    // Finding #6b: when reconciling after space before CJK ("我们 " before "去公园"), "我们" is NOT superseded!
+    engine.reset();
+    for (const ch of 'womf') engine.onLetter(ch, '');
+    const cLeft = engine.onSpace(''); // "我们 "
+    expect(cLeft.committedRescoreId).toBeGreaterThan(0);
+    const reconRightOnly = engine.reconcileMidSentenceWindow('我们 ', '去公园');
+    expect(reconRightOnly.committedRescoreId).toBeGreaterThan(0);
+    expect(reconRightOnly.supersededCommittedRescoreIds ?? []).not.toContain(cLeft.committedRescoreId);
+
+    // 3. Finding #4: inserting an earlier reconciled/promoted clause preserves document order in committedHistory
+    //    AND propagateAdjacentCommittedClauses verifies left/right adjacency against contexts!
+    engine.reset();
+    // Sentence 1: "我们 " (cA), "时间" (cB), "。"
+    for (const ch of 'womf') engine.onLetter(ch, '');
+    const cA = engine.onSpace('');
+    const cAId = cA.committedRescoreId!;
+    for (const ch of 'uijm') engine.onLetter(ch, '我们 ');
+    const cB = engine.onPunctuation('.', '我们 ');
+    const cBId = cB.committedRescoreId!;
+    // Sentence 2: "今天 " (cC), "开会" (cD)
+    for (const ch of 'jbtm') engine.onLetter(ch, '我们 时间。');
+    const cC = engine.onSpace('我们 时间。');
+    const cCId = cC.committedRescoreId!;
+    for (const ch of 'kshk') engine.onLetter(ch, '我们 时间。今天 ');
+    const cD = engine.commit(false, '');
+    const cDId = cD.committedRescoreId!;
+
+    // Edit cB ("时间") in Sentence 1 via Honeycomb (while Sentence 2 cC/cD already follow it in committedHistory!)
+    // First remove cB from committedHistory via reconcile or promote from DOM-synthesized Sentence 1:
+    // Reconcile cB's window in Sentence 1 (deleting trailing '。'->no, re-synthesize Sentence 1's "时间" before "。" or edit cA):
+    const openB = engine.openReselectForCommittedText('我们 ', '时间。今天 开会');
+    expect(openB.reselectActive).toBe(true);
+    const altB = openB.reselectOptions.findIndex(
+      (o, idx) => idx !== openB.reselectSelectedIndex && o.kind === 'zh'
+    );
+    expect(altB).toBeGreaterThanOrEqual(0);
+    const selB = engine.selectCandidate(altB);
+    // Must propagate ONLY to cA ("我们 ") in Sentence 1, NEVER to Sentence 2 (cC / cD)!
+    expect(selB.extraCommittedRescoreIds ?? []).toContain(cAId);
+    expect(selB.extraCommittedRescoreIds ?? []).not.toContain(cCId);
+    expect(selB.extraCommittedRescoreIds ?? []).not.toContain(cDId);
+
+    // Also test promoting a DOM-only earlier clause before cC/cD via selectCandidate:
+    engine.reset();
+    for (const ch of 'jbtm') engine.onLetter(ch, '今天。'); // c1 in Sentence 2 (not S1!)
+    const s2Only = engine.commit(false, '');
+    const s2OnlyId = s2Only.committedRescoreId!;
+    // Tap earlier DOM text "我们" in Sentence 1 ("我们 公园。今天"), pick candidate -> promoted into index 0 (before s2Only)!
+    const openDomS1 = engine.openReselectForCommittedText('', '我们 公园。今天');
+    expect(openDomS1.reselectActive).toBe(true);
+    const altDom = openDomS1.reselectOptions.findIndex(
+      (o, idx) => idx !== openDomS1.reselectSelectedIndex && o.kind === 'zh'
+    );
+    expect(altDom).toBeGreaterThanOrEqual(0);
+    const selDom = engine.selectCandidate(altDom);
+    // Because Sentence 1 ends with '。', promoted S1 MUST NOT propagate into Sentence 2 (`s2OnlyId`)!
+    expect(selDom.extraCommittedRescoreIds ?? []).not.toContain(s2OnlyId);
+
+    // 4. Finding #5: Multi-pass committed OpenJev (Pass 0 -> Pass 1+) while cursor straddles clause
+    //    MUST NOT duplicate the post-cursor half of rec.renderedText into Pass 1+ suffix!
+    engine.reset();
+    // 6-char straddling clause "我们以后一起" (3 multi-char segments) followed by "去公园"
+    for (const ch of 'womfyihzyiqi') engine.onLetter(ch, '');
+    const commit6 = engine.commit(false, '去公园');
+    const id6 = commit6.committedRescoreId!;
+    const fullStraddleText = commit6.commitText!;
+    expect(id6).toBeGreaterThan(0);
+    expect(fullStraddleText.length).toBeGreaterThanOrEqual(4);
+
+    // Cursor sits inside fullStraddleText (after first 2 chars)
+    const straddleBefore0 = fullStraddleText.slice(0, 2);
+    const straddleAfterHalf = fullStraddleText.slice(2);
+    const straddleAfter0 = `${straddleAfterHalf}去公园`;
+    const p0Req = engine.buildOpenJevScoreRequestForCommitted(
+      id6,
+      'Android',
+      'qwen3-0.6b-q4',
+      '',
+      straddleBefore0,
+      straddleAfter0
+    );
+    expect(p0Req).not.toBeNull();
+    const p0Questions = (p0Req!.body as {
+      questions: Record<string, { current: string; options: string[]; suffix: string | null }>;
+    }).questions;
+    const p0Keys = Object.keys(p0Questions);
+    expect(p0Keys.length).toBeGreaterThanOrEqual(2);
+    // Verify Pass 0 suffix is "去公园" (NOT straddleAfterHalf + "去公园")
+    const p0LastSuffix = p0Questions[p0Keys[p0Keys.length - 1]].suffix ?? '';
+    expect(p0LastSuffix).toBe('去公园');
+
+    // Feed a Pass 0 patch on a per-slot segment question (leaving spans unchanged) so neighbor pass triggers (`hasMorePasses = true`)
+    const firstSlotId = p0Keys.find((k) => !k.startsWith('span')) ?? p0Keys[0];
+    const altOpt = p0Questions[firstSlotId].options.find(
+      (o) => o !== p0Questions[firstSlotId].current
+    )!;
+    expect(altOpt).toBeDefined();
+    const p0Resp = {
+      choices: [altOpt],
+      model: 'qwen3-0.6b-q4',
+      answers: Object.fromEntries(
+        p0Keys.map((k) => [k, k === firstSlotId ? altOpt : p0Questions[k].current])
+      ),
+      confidences: Object.fromEntries(p0Keys.map((k) => [k, 0.92])),
+    };
+    const p0Snap = engine.applyOpenJevResponseForCommitted(
+      id6,
+      p0Resp,
+      straddleBefore0,
+      straddleAfter0
+    );
+    expect(p0Snap).not.toBeNull();
+    expect(p0Snap!.hasMorePasses).toBe(true);
+    const ce0 = p0Snap!.committedEdit!;
+    expect(ce0).toBeDefined();
+    const postBefore =
+      straddleBefore0.slice(0, straddleBefore0.length - ce0.deleteBefore) + ce0.insertText;
+    const postAfter =
+      (ce0.insertAfterText ?? '') + straddleAfter0.slice(ce0.deleteAfter);
+
+    const p1Req = engine.buildNextOpenJevScoreRequestForCommitted(
+      id6,
+      'Android',
+      'qwen3-0.6b-q4',
+      '',
+      postBefore,
+      postAfter
+    );
+    expect(p1Req).not.toBeNull();
+    const p1Questions = (p1Req!.body as {
+      questions: Record<string, { suffix: string | null }>;
+    }).questions;
+    for (const q of Object.values(p1Questions)) {
+      // Post-cursor half MUST NOT be duplicated into suffix!
+      expect(q.suffix ?? '').not.toContain(`${straddleAfterHalf}去公园`);
+    }
+    const lastP1Q = p1Questions[Object.keys(p1Questions).slice(-1)[0]];
+    expect(lastP1Q.suffix).toBe('去公园');
+  });
 });
 
 

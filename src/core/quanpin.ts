@@ -223,45 +223,51 @@ export class QuanpinIndex {
 
   /**
    * Align a Quanpin raw sequence (`fangan`) against known Chinese characters (`方案` vs `反感`)
-   * using `lexicon.chars` to produce an exact, unambiguous canonical Xiaohe key (`fhan` vs `fjgj`).
-   * Used by `UserLexicon` so learned Quanpin phrases are 100% portable across all 7 Shuangpin schemes.
+   * using `lexicon.chars` to produce both per-character raw syllables and an exact canonical
+   * Xiaohe key (`fhan` vs `fjgj`).
    */
-  canonicalizeSequenceForText(
+  alignSyllablesForText(
     rawLower: string,
     cjkText: string,
     lexicon?: LexiconData | null
-  ): string | null {
+  ): { canon: string; syllables: string[] } | null {
     const lower = rawLower.toLowerCase();
     const chars = Array.from(cjkText);
     if (!lower || chars.length === 0) return null;
     const edges = this.buildSyllableEdges(lower);
     const n = lower.length;
 
-    const memo = new Map<string, string | null>();
-    const dfs = (pos: number, charIdx: number): string | null => {
+    const memo = new Map<string, { canon: string; syllables: string[] } | null>();
+    const dfs = (
+      pos: number,
+      charIdx: number
+    ): { canon: string; syllables: string[] } | null => {
       if (charIdx === chars.length) {
-        return pos === n ? '' : null;
+        return pos === n ? { canon: '', syllables: [] } : null;
       }
       if (pos >= n) return null;
       const key = `${pos}:${charIdx}`;
       if (memo.has(key)) return memo.get(key)!;
 
       const targetChar = chars[charIdx];
-      let fallbackResult: string | null = null;
+      let fallbackResult: { canon: string; syllables: string[] } | null = null;
 
       for (const edge of edges[pos]) {
         const rest = dfs(edge.end, charIdx + 1);
         if (rest === null) continue;
-        const candidateCanon = edge.canon + rest;
+        const candidate = {
+          canon: edge.canon + rest.canon,
+          syllables: [edge.rawSyl, ...rest.syllables],
+        };
         if (lexicon) {
           const bucket = lexicon.chars[edge.canon];
           if (bucket?.some(([ch]) => ch === targetChar)) {
-            memo.set(key, candidateCanon);
-            return candidateCanon;
+            memo.set(key, candidate);
+            return candidate;
           }
         }
         if (fallbackResult === null) {
-          fallbackResult = candidateCanon;
+          fallbackResult = candidate;
         }
       }
 
@@ -270,6 +276,19 @@ export class QuanpinIndex {
     };
 
     return dfs(0, 0);
+  }
+
+  /**
+   * Align a Quanpin raw sequence (`fangan`) against known Chinese characters (`方案` vs `反感`)
+   * using `lexicon.chars` to produce an exact, unambiguous canonical Xiaohe key (`fhan` vs `fjgj`).
+   * Used by `UserLexicon` so learned Quanpin phrases are 100% portable across all 7 Shuangpin schemes.
+   */
+  canonicalizeSequenceForText(
+    rawLower: string,
+    cjkText: string,
+    lexicon?: LexiconData | null
+  ): string | null {
+    return this.alignSyllablesForText(rawLower, cjkText, lexicon)?.canon ?? null;
   }
 
   /**

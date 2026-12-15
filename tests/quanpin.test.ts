@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import lexiconJson from '../src/data/lexicon.generated.json';
 import { VoidInputController } from '../src/content/controller';
 import { JointDecoder, renderSegmentsWithSpans, type ClauseToken } from '../src/core/decoder';
+import { applySurvivingPinsToSynthesizedSegments } from '../src/core/pinned-replacement';
 import { getQuanpinIndex } from '../src/core/quanpin';
 import { UserLexicon } from '../src/core/user-lexicon';
 import { translateDemoPreset } from '../src/demo/demo';
@@ -301,5 +302,37 @@ describe('Quanpin (全拼) Core Index, Decoder, Mixed Disambiguation & Zero-Flic
     expect(decodeText(decoder, "you're right")).toBe("you're right");
     expect(decodeText(decoder, 'can you help me')).toBe('can you help me');
     expect(decodeText(decoder, 'she is a good person')).toBe('she is a good person');
+  });
+
+  it('splits partially-pinned DOM-synthesized multi-char segments in Quanpin mode so neighbors stay unlocked', () => {
+    const decoder = new JointDecoder(lexicon, undefined, { pinyinScheme: 'quanpin' });
+    const synth = decoder.synthesizeClauseFromDom('我们今天去', 2, {
+      preferRight: true,
+      maxWindowChars: 10,
+    });
+    expect(synth).not.toBeNull();
+    // Pin ONLY '我' at offset 0 (leaving '们' and '今天去' unlocked!)
+    const pins = new Map<number, string>([[0, '我']]);
+    const migrated = applySurvivingPinsToSynthesizedSegments(
+      synth!.segments,
+      synth!.spans,
+      synth!.anchorOffset,
+      pins,
+      decoder,
+      lexicon,
+      (baseId, ci) => `${baseId}_qp${ci}`
+    );
+
+    expect(migrated.map((s) => s.text).join('')).toBe('我们今天去');
+    const woSeg = migrated.find((s) => s.text === '我');
+    const menSeg = migrated.find((s) => s.text === '们');
+    expect(woSeg).toBeDefined();
+    expect(menSeg).toBeDefined();
+    expect(woSeg!.userLocked).toBe(true);
+    expect(woSeg!.raw).toBe('wo');
+    expect(menSeg!.userLocked).toBe(false);
+    expect(menSeg!.raw).toBe('men');
+    expect(menSeg!.canonicalRaw).toBe('mf');
+    expect(menSeg!.syllables).toEqual(['men']);
   });
 });
