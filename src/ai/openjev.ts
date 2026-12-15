@@ -81,8 +81,105 @@ export interface OpenJevChoiceQuestion {
   /** Optional prefix/suffix around this slot for shared-prefix direct log-likelihood scoring */
   prefix?: string;
   suffix?: string;
+  /** True when the slot left boundary directly abuts preceding ASCII text with zero whitespace */
+  glueLeft?: boolean;
+  /** True when the slot right boundary directly abuts following ASCII text with zero whitespace */
+  glueRight?: boolean;
   /** Currently selected text from Layer 1 */
   current?: string;
+}
+
+export function getSlotBoundaryAsciiGlue(
+  segments: ReadonlyArray<
+    Pick<RescoreSegmentInput, 'lang' | 'text' | 'spaceBefore'> &
+      Partial<Pick<RescoreSegmentInput, 'raw' | 'alternatives'>>
+  >,
+  leftContext: string | undefined,
+  trailingContext: string | undefined,
+  startIndex: number,
+  endIndex: number = startIndex
+): { glueLeft: boolean; glueRight: boolean } {
+  const startSeg = segments[startIndex];
+  const endSeg = segments[endIndex];
+
+  const rawTrailing = trailingContext ?? '';
+  const hasRightAsciiNeighbor =
+    endSeg && endSeg.lang !== 'punct'
+      ? endIndex + 1 < segments.length
+        ? Boolean(
+            segments[endIndex + 1] &&
+              segments[endIndex + 1].spaceBefore !== true &&
+              segments[endIndex + 1].lang !== 'punct' &&
+              segments[endIndex + 1].text.length > 0 &&
+              /^[A-Za-z0-9_]/.test(segments[endIndex + 1].text)
+          )
+        : rawTrailing.length > 0 && !/^\s/.test(rawTrailing) && /^[A-Za-z0-9_]/.test(rawTrailing)
+      : false;
+
+  let glueLeft = false;
+  if (startSeg && startSeg.lang !== 'punct' && startSeg.spaceBefore !== true) {
+    const startRaw = startSeg.raw ?? startSeg.text;
+    const startAllLower = startRaw.length > 0 && startRaw === startRaw.toLowerCase();
+    const isStandaloneAllCapsLeft = (leftAlphaTail: string): boolean =>
+      !hasRightAsciiNeighbor &&
+      startAllLower &&
+      ((leftAlphaTail.length >= 2 && /^[A-Z]+$/.test(leftAlphaTail)) ||
+        leftAlphaTail === 'I' ||
+        leftAlphaTail === 'A');
+
+    if (startIndex === 0) {
+      const rawLeft = leftContext ?? '';
+      if (rawLeft.length > 0 && !/\s$/.test(rawLeft) && /[A-Za-z0-9_.-]$/.test(rawLeft)) {
+        const leftAlphaTail = rawLeft.match(/([A-Za-z]+)$/)?.[1] ?? '';
+        glueLeft = !isStandaloneAllCapsLeft(leftAlphaTail);
+      }
+    } else {
+      const prevSeg = segments[startIndex - 1];
+      if (
+        prevSeg &&
+        prevSeg.lang !== 'punct' &&
+        prevSeg.text.length > 0 &&
+        /[A-Za-z0-9_.-]$/.test(prevSeg.text)
+      ) {
+        const leftAlphaTail = prevSeg.text.match(/([A-Za-z]+)$/)?.[1] ?? '';
+        const startHasPromotedAsciiAlt = Boolean(
+          startSeg.alternatives &&
+            startSeg.raw &&
+            /^[A-Za-z]+$/.test(startSeg.raw) &&
+            startSeg.alternatives.some(
+              (a, idx) => a === startSeg.raw && idx < startSeg.alternatives!.length - 1
+            )
+        );
+        glueLeft =
+          !isStandaloneAllCapsLeft(leftAlphaTail) &&
+          (startSeg.lang === 'en' || startSeg.lang === 'raw' || startHasPromotedAsciiAlt);
+      }
+    }
+  }
+
+  let glueRight = false;
+  if (endSeg && endSeg.lang !== 'punct') {
+    if (endIndex + 1 < segments.length) {
+      if (hasRightAsciiNeighbor) {
+        const endRaw = endSeg.raw ?? '';
+        const hasPromotedAsciiAlt = Boolean(
+          endSeg.alternatives &&
+            endRaw &&
+            /^[A-Za-z]+$/.test(endRaw) &&
+            endSeg.alternatives.some((a, idx) => a === endRaw && idx < endSeg.alternatives!.length - 1)
+        );
+        glueRight =
+          endSeg.lang === 'en' ||
+          endSeg.lang === 'raw' ||
+          glueLeft ||
+          hasPromotedAsciiAlt;
+      }
+    } else {
+      glueRight = hasRightAsciiNeighbor;
+    }
+  }
+
+  return { glueLeft, glueRight };
 }
 
 export interface OpenJevSystemOneRequest {
@@ -103,8 +200,10 @@ export interface OpenJevChoiceAnswer {
 
 export function cleanOptionsForSlot(
   seg: RescoreSegmentInput,
-  scheme: InputSchemeId = 'xiaohe'
+  scheme: InputSchemeId = 'xiaohe',
+  options?: { allowRawAscii?: boolean }
 ): string[] {
+  const allowRawAscii = Boolean(options?.allowRawAscii);
   // Explicit user uppercase locks the segment to English and preserves exact user capitalization.
   if (seg.lang === 'en' && /[A-Z]/.test(seg.raw)) {
     return seg.text ? [seg.text] : [];
@@ -137,6 +236,7 @@ export function cleanOptionsForSlot(
     // bilingual homographs (e.g. 'ui' alongside 'UI'/'是', 'ai' alongside 'AI'/'爱') so lowercase raw
     // doesn't dilute probability mass against the canonical acronym and CJK choices.
     if (
+      !allowRawAscii &&
       isHomograph &&
       hasCjkOptions &&
       hasUppercaseCanonicalHomograph &&
@@ -148,6 +248,7 @@ export function cleanOptionsForSlot(
     }
     // Skip raw Xiaohe manual escape hatch at tail of Chinese segments so OpenJev scores real words only
     if (
+      !allowRawAscii &&
       seg.lang === 'zh' &&
       !isHomograph &&
       alt === seg.raw &&
@@ -163,6 +264,23 @@ export function cleanOptionsForSlot(
     seen.add(alt);
     deduped.push(alt);
     if (deduped.length >= MAX_OPENJEV_OPTIONS) break;
+  }
+
+  // Preserve typed ASCII option when immediately glued to ASCII left/right context
+  if (
+    allowRawAscii &&
+    seg.lang !== 'punct' &&
+    /^[A-Za-z]+$/.test(seg.raw) &&
+    !seen.has(seg.raw)
+  ) {
+    if (deduped.length >= MAX_OPENJEV_OPTIONS) {
+      const replaceIdx =
+        deduped[deduped.length - 1] === seg.text ? deduped.length - 2 : deduped.length - 1;
+      if (replaceIdx >= 0) deduped[replaceIdx] = seg.raw;
+    } else {
+      deduped.push(seg.raw);
+    }
+    seen.add(seg.raw);
   }
 
   // Always ensure Layer 1's current text is present so OpenJev can keep it if best
@@ -285,7 +403,13 @@ export function getOpenJevTargetSlots(
     if (seg.userLocked || (seg.lang === 'raw' && !hasCjkAlts)) continue;
 
     const scheme: InputSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
-    const options = cleanOptionsForSlot(seg, scheme);
+    const { glueLeft, glueRight } = getSlotBoundaryAsciiGlue(
+      req.segments,
+      req.leftContext,
+      req.trailingContext,
+      i
+    );
+    const options = cleanOptionsForSlot(seg, scheme, { allowRawAscii: glueLeft || glueRight });
     if (options.length < 2) continue;
 
     const hasFollowingContentSeg = req.segments
@@ -424,6 +548,7 @@ export function buildOpenJevRequestForSlots(
       ? `${sentenceWithPlaceholders}${normTrailing}`
       : normTrailing.trimStart();
   }
+  const leftHasTrailingSpace = /\s$/.test(req.leftContext ?? '');
   const { state, left } = formatOpenJevState(req, sentenceWithPlaceholders);
 
   const questions: Record<string, OpenJevChoiceQuestion> = {};
@@ -435,8 +560,17 @@ export function buildOpenJevRequestForSlots(
       leftSegs.map((s) => s.spaceBefore),
       leftSegs.map((s) => s.lang === 'punct')
     );
+    const firstLeftGluesToLeft =
+      leftSegs.length > 0 &&
+      !leftHasTrailingSpace &&
+      !leftSegs[0].spaceBefore &&
+      leftSegs[0].lang !== 'punct' &&
+      /[A-Za-z0-9_.-]$/.test(left) &&
+      /^[A-Za-z0-9_.-]/.test(clausePrefix);
     const fullPrefix = left
-      ? joinSegmentsNatural([left, clausePrefix])
+      ? firstLeftGluesToLeft
+        ? `${left}${clausePrefix}`
+        : joinSegmentsNatural([left, clausePrefix])
       : clausePrefix;
     const rawSuffix = joinSegmentsNatural(
       rightSegs.map((s) => s.text),
@@ -476,7 +610,14 @@ export function buildOpenJevRequestForSlots(
       continue;
     }
 
-    // Add natural boundary spacing hints around the slot when joining Latin/CJK
+    const { glueLeft, glueRight } = getSlotBoundaryAsciiGlue(
+      req.segments,
+      req.leftContext,
+      req.trailingContext,
+      index
+    );
+
+    // Add natural boundary spacing hints around the slot when joining Latin/CJK unless glued to ASCII
     const prefixHasAsciiTail = fullPrefix.length > 0 && ASCII_WORD_RE.test(fullPrefix[fullPrefix.length - 1]);
     const combinedSuffix = rightSegs.length > 0
       ? (normTrailing ? `${rawSuffix}${normTrailing}` : rawSuffix)
@@ -494,8 +635,10 @@ export function buildOpenJevRequestForSlots(
       type: 'choice',
       instructions: `Pick the most natural Chinese/English option for [${seg.id}] in this input sentence.`,
       options,
-      prefix: prefixHasAsciiTail ? `${fullPrefix} ` : fullPrefix,
-      suffix: suffixHasAsciiHead ? ` ${combinedSuffix}` : combinedSuffix,
+      prefix: glueLeft ? fullPrefix : prefixHasAsciiTail ? `${fullPrefix} ` : fullPrefix,
+      suffix: glueRight ? combinedSuffix : suffixHasAsciiHead ? ` ${combinedSuffix}` : combinedSuffix,
+      ...(glueLeft ? { glueLeft: true } : {}),
+      ...(glueRight ? { glueRight: true } : {}),
       current: seg.text,
     };
   }
@@ -749,10 +892,24 @@ export function parseOpenJevResponseDetailed(
 
     // Require strong posterior before prematurely flipping a Chinese bilingual homograph (e.g. "是")
     // to its unspaced English acronym ("UI") when no right-hand context has arrived yet.
+    const { glueLeft, glueRight } = getSlotBoundaryAsciiGlue(
+      req.segments,
+      req.leftContext,
+      req.trailingContext,
+      segIndex
+    );
+    const homo = isHomograph ? getBilingualHomographForScheme(seg.raw, scheme) : undefined;
+    const isUpperCanonicalAcronym = Boolean(
+      homo &&
+        homo.en === homo.en.toUpperCase() &&
+        homo.en !== seg.raw.toLowerCase() &&
+        chosen === homo.en
+    );
     const isZhHomographToEnWithoutRight =
       seg.lang === 'zh' &&
       !hasRightContext &&
       !seg.spaceBefore &&
+      (isUpperCanonicalAcronym || !(glueLeft || glueRight)) &&
       isHomograph &&
       /^[\x00-\x7F]+$/.test(chosen);
     if (isZhHomographToEnWithoutRight) {
@@ -858,14 +1015,27 @@ export function buildOpenJevSpanRequest(
       ? `${sentenceFull}${normTrailing}`
       : normTrailing.trimStart()
     : sentenceFull;
+  const leftHasTrailingSpace = /\s$/.test(req.leftContext ?? '');
   const { state, left } = formatOpenJevState(req, sentenceWithTrailing);
 
   const questions: Record<string, OpenJevChoiceQuestion> = {};
   for (const sp of validSpans) {
-    const leftSegTexts = req.segments.slice(0, sp.startSegIndex).map((s) => s.text);
+    const leftSegs = req.segments.slice(0, sp.startSegIndex);
+    const leftSegTexts = leftSegs.map((s) => s.text);
     const rightSegTexts = req.segments.slice(sp.endSegIndex + 1).map((s) => s.text);
     const clausePrefix = joinSegmentsNatural(leftSegTexts);
-    const fullPrefix = left ? joinSegmentsNatural([left, clausePrefix]) : clausePrefix;
+    const firstLeftGluesToLeft =
+      leftSegs.length > 0 &&
+      !leftHasTrailingSpace &&
+      !leftSegs[0].spaceBefore &&
+      leftSegs[0].lang !== 'punct' &&
+      /[A-Za-z0-9_.-]$/.test(left) &&
+      /^[A-Za-z0-9_.-]/.test(clausePrefix);
+    const fullPrefix = left
+      ? firstLeftGluesToLeft
+        ? `${left}${clausePrefix}`
+        : joinSegmentsNatural([left, clausePrefix])
+      : clausePrefix;
     const rawSuffix = joinSegmentsNatural(rightSegTexts);
     const suffix =
       rightSegTexts.length > 0
@@ -874,6 +1044,13 @@ export function buildOpenJevSpanRequest(
           : rawSuffix
         : normTrailing.trimStart();
 
+    const { glueLeft, glueRight } = getSlotBoundaryAsciiGlue(
+      req.segments,
+      req.leftContext,
+      req.trailingContext,
+      sp.startSegIndex,
+      sp.endSegIndex
+    );
     const prefixHasAsciiTail =
       fullPrefix.length > 0 && ASCII_WORD_RE.test(fullPrefix[fullPrefix.length - 1]);
     const suffixHasAsciiHead = suffix.length > 0 && ASCII_WORD_RE.test(suffix[0]);
@@ -889,8 +1066,10 @@ export function buildOpenJevSpanRequest(
       type: 'choice',
       instructions: `Pick the most natural Chinese phrase/segmentation for [${sp.spanId}] in this input sentence.`,
       options: opts,
-      prefix: prefixHasAsciiTail ? `${fullPrefix} ` : fullPrefix,
-      suffix: suffixHasAsciiHead ? ` ${suffix}` : suffix,
+      prefix: glueLeft ? fullPrefix : prefixHasAsciiTail ? `${fullPrefix} ` : fullPrefix,
+      suffix: glueRight ? suffix : suffixHasAsciiHead ? ` ${suffix}` : suffix,
+      ...(glueLeft ? { glueLeft: true } : {}),
+      ...(glueRight ? { glueRight: true } : {}),
       current: sp.currentText,
     };
   }
@@ -1286,6 +1465,12 @@ export function applyPatchesToRequestInMemory(
       if (seg.lang !== 'punct') {
         seg.lang = /^[\x00-\x7F]+$/.test(patch.newText) ? 'en' : 'zh';
       }
+      if (seg.lang !== 'zh') {
+        seg.isOneDrop = undefined;
+        seg.canonicalRaw = undefined;
+        seg.isDictPhrase = undefined;
+        seg.dictPhrases = undefined;
+      }
       changedIndices.add(idx);
     }
     seg.aiResolved = true;
@@ -1343,9 +1528,10 @@ export interface OpenJevJointPairMeta {
 function pickTop2OptionsForJoint(
   seg: RescoreSegmentInput,
   scheme: InputSchemeId,
-  tel?: OpenJevSlotTelemetry
+  tel?: OpenJevSlotTelemetry,
+  options?: { allowRawAscii?: boolean }
 ): string[] {
-  const clean = cleanOptionsForSlot(seg, scheme);
+  const clean = cleanOptionsForSlot(seg, scheme, options);
   if (clean.length < 2) return clean;
   const out: string[] = [seg.text];
   const rankedAlts: string[] = [];
@@ -1432,8 +1618,14 @@ export function buildOpenJevJointPairRequest(
 
     if (!isOscillating && !coupledLowConfidence) continue;
 
-    const optsA = pickTop2OptionsForJoint(segA, scheme, telA);
-    const optsB = pickTop2OptionsForJoint(segB, scheme, telB);
+    const glueA = getSlotBoundaryAsciiGlue(req.segments, req.leftContext, req.trailingContext, i);
+    const glueB = getSlotBoundaryAsciiGlue(req.segments, req.leftContext, req.trailingContext, i + 1);
+    const optsA = pickTop2OptionsForJoint(segA, scheme, telA, {
+      allowRawAscii: glueA.glueLeft || glueA.glueRight,
+    });
+    const optsB = pickTop2OptionsForJoint(segB, scheme, telB, {
+      allowRawAscii: glueB.glueLeft || glueB.glueRight,
+    });
     if (optsA.length < 2 || optsB.length < 2) continue;
 
     const optionMap = new Map<string, [string, string]>();
@@ -1523,6 +1715,7 @@ export function buildOpenJevJointPairRequest(
       ? `${sentenceWithPlaceholders}${normTrailing}`
       : normTrailing.trimStart();
   }
+  const leftHasTrailingSpace = /\s$/.test(req.leftContext ?? '');
   const { state, left } = formatOpenJevState(req, sentenceWithPlaceholders);
 
   const questions: Record<string, OpenJevChoiceQuestion> = {};
@@ -1534,11 +1727,29 @@ export function buildOpenJevJointPairRequest(
       leftSegs.map((s) => s.spaceBefore),
       leftSegs.map((s) => s.lang === 'punct')
     );
-    const fullPrefix = left ? joinSegmentsNatural([left, clausePrefix]) : clausePrefix;
+    const firstLeftGluesToLeft =
+      leftSegs.length > 0 &&
+      !leftHasTrailingSpace &&
+      !leftSegs[0].spaceBefore &&
+      leftSegs[0].lang !== 'punct' &&
+      /[A-Za-z0-9_.-]$/.test(left) &&
+      /^[A-Za-z0-9_.-]/.test(clausePrefix);
+    const fullPrefix = left
+      ? firstLeftGluesToLeft
+        ? `${left}${clausePrefix}`
+        : joinSegmentsNatural([left, clausePrefix])
+      : clausePrefix;
     const rawSuffix = joinSegmentsNatural(
       rightSegs.map((s) => s.text),
       rightSegs.map((s) => s.spaceBefore),
       rightSegs.map((s) => s.lang === 'punct')
+    );
+    const { glueLeft, glueRight } = getSlotBoundaryAsciiGlue(
+      req.segments,
+      req.leftContext,
+      req.trailingContext,
+      cand.leftIndex,
+      cand.rightIndex
     );
     const prefixHasAsciiTail =
       fullPrefix.length > 0 && ASCII_WORD_RE.test(fullPrefix[fullPrefix.length - 1]);
@@ -1561,8 +1772,10 @@ export function buildOpenJevJointPairRequest(
       type: 'choice',
       instructions: `Pick the most natural joint Chinese/English phrase for [${cand.meta.pairId}] in this input sentence.`,
       options: cand.options,
-      prefix: prefixHasAsciiTail ? `${fullPrefix} ` : fullPrefix,
-      suffix: suffixHasAsciiHead ? ` ${combinedSuffix}` : combinedSuffix,
+      prefix: glueLeft ? fullPrefix : prefixHasAsciiTail ? `${fullPrefix} ` : fullPrefix,
+      suffix: glueRight ? combinedSuffix : suffixHasAsciiHead ? ` ${combinedSuffix}` : combinedSuffix,
+      ...(glueLeft ? { glueLeft: true } : {}),
+      ...(glueRight ? { glueRight: true } : {}),
       current: cand.meta.currentJoined,
     };
   }

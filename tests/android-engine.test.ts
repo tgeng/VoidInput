@@ -1897,6 +1897,213 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     const lastP1Q = p1Questions[Object.keys(p1Questions).slice(-1)[0]];
     expect(lastP1Q.suffix).toBe('去公园');
   });
+
+  it('v0.10.11: repairs glued ASCII mid-word edits on Android with trailingContext, spatial safety, and standalone EN non-regression', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon);
+
+    // 1. Mid-word repair after "这个值是 fal" with " 的" trailing -> 's' bypasses ghostKey, 'e' decodes "se"
+    const s1 = engine.onLetter('s', '这个值是 fal', undefined, ' 的');
+    expect(s1.ghostKey).toBe('');
+    expect(s1.composingText).toBe('s');
+    const s2 = engine.onLetter('e', '这个值是 fal', undefined, ' 的');
+    expect(s2.composingText).toBe('se');
+
+    // Also verify fast burst batch path keeps 'se'
+    engine.reset();
+    const burst = engine.onLettersBatch(
+      [{ ch: 's' }, { ch: 'e' }],
+      '这个值是 fal',
+      ' 的'
+    );
+    expect(burst.ghostKey).toBe('');
+    expect(burst.composingText).toBe('se');
+
+    // 2. Spatial neighbor key ambiguity ('s'/'d' adjacent keys) behind "fal" still keeps 'se' over '的'
+    engine.reset();
+    engine.onLetter('s', '这个值是 fal', [
+      { key: 's', logProb: -0.35 },
+      { key: 'd', logProb: -0.9 },
+    ], ' 的');
+    const spatialSe = engine.onLetter('e', '这个值是 fal', [
+      { key: 'e', logProb: -0.1 },
+    ], ' 的');
+    expect(spatialSe.composingText).toBe('se');
+
+    // 3. 1-letter mid-word insertion with trailingContext ("fa" + 'l' + "se") bypasses ghostKey immediately
+    engine.reset();
+    const midL = engine.onLetter('l', 'fa', undefined, 'se');
+    expect(midL.ghostKey).toBe('');
+    expect(midL.composingText).toBe('l');
+
+    // 4. Standalone English words ("jev", "false", "in") still use ghostKey and produce Chinese "的"
+    for (const prefixWord of ['jev', 'false', 'in']) {
+      engine.reset();
+      const d1 = engine.onLetter('d', prefixWord, undefined, '');
+      expect(d1.ghostKey, `prefix=${prefixWord}`).toBe('d');
+      const d2 = engine.onLetter('e', prefixWord, undefined, '');
+      expect(d2.composingText, `prefix=${prefixWord}`).toBe('的');
+    }
+  });
+
+  it('[HIGH-2 + HIGH-3] fixes Android ghostKey boundary leaks/traps and preserves Space/Punctuation trailingContext in OpenJev requests', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, null, { openjevEnabled: true, openjevModel: 'qwen3-0.6b-q4' });
+
+    // 1. [HIGH-2] "fal|" -> type "se " -> type 's' MUST hold 's' in ghostKey (NOT leak 'fal' across Space!)
+    engine.onLetter('s', 'fal', undefined, '');
+    engine.onLetter('e', 'fal', undefined, '');
+    engine.onSpace('fal', '');
+    const afterSpaceS = engine.onLetter('s', 'fal', undefined, '');
+    expect(afterSpaceS.ghostKey).toBe('s');
+
+    // 2. [HIGH-2] Typing before standalone ASCII words ("我们|React", "你好|world", "hello |world") keeps ghostKey
+    for (const [leftCtx, rightCtx] of [
+      ['我们', 'React'],
+      ['你好', 'world'],
+      ['hello ', 'world'],
+    ] as const) {
+      engine.reset();
+      const w1 = engine.onLetter('w', leftCtx, undefined, rightCtx);
+      expect(w1.ghostKey, `${leftCtx}|${rightCtx}`).toBe('w');
+    }
+
+    // 3. [HIGH-2] Odd-zh after glued fragment before "|ing": "co" + 'd' MUST NOT trap 'd' in ghostKey ("coding")
+    engine.reset();
+    engine.onLetter('c', '', undefined, 'ing');
+    engine.onLetter('o', '', undefined, 'ing');
+    const dBeforeIng = engine.onLetter('d', '', undefined, 'ing');
+    expect(dBeforeIng.ghostKey).toBe('');
+    expect(dBeforeIng.composingText).toBe('cod');
+
+    // Also verify onLettersBatch path for "co" + 'd' before "|ing"
+    engine.reset();
+    engine.onLetter('c', '', undefined, 'ing');
+    engine.onLetter('o', '', undefined, 'ing');
+    const batchD = engine.onLettersBatch([{ ch: 'd' }], '', 'ing');
+    expect(batchD.ghostKey).toBe('');
+    expect(batchD.composingText).toBe('cod');
+
+    // 4. [HIGH-3] Active clause with trailingSpace before "world" ("us" + "er " or "这个值是 " + "go " before "world")
+    //    MUST prepend ' ' so suffix is ' world' and glueRight is NOT set!
+    engine.reset();
+    engine.onLetter('e', 'us', undefined, '');
+    engine.onLetter('r', 'us', undefined, '');
+    engine.onSpace('us', '');
+    const activeReq = engine.buildOpenJevScoreRequest(
+      'us',
+      'Android',
+      'qwen3-0.6b-q4',
+      'world'
+    );
+    expect(activeReq).not.toBeNull();
+    const activeQ = (
+      activeReq!.body.questions as Record<string, { suffix: string; glueRight?: boolean }>
+    )['seg-0'];
+    expect(activeQ).toBeDefined();
+    expect(activeQ.glueRight).toBeUndefined();
+    expect(activeQ.suffix).toBe(' world');
+
+    // Also verify live typing directly before "world" ("这个值是 |world" + "go ")
+    engine.reset();
+    engine.onLetter('g', '这个值是 ', undefined, 'world');
+    engine.onLetter('o', '这个值是 ', undefined, 'world');
+    const goSpaceSnap = engine.onSpace('这个值是 ', 'world');
+    expect(goSpaceSnap.composingText).toBe('go ');
+    const goActiveReq = engine.buildOpenJevScoreRequest(
+      '这个值是 ',
+      'Android',
+      'qwen3-0.6b-q4',
+      'world'
+    );
+    expect(goActiveReq).not.toBeNull();
+    const goQ = (
+      goActiveReq!.body.questions as Record<string, { suffix: string; glueRight?: boolean }>
+    )['seg-0'];
+    expect(goQ).toBeDefined();
+    expect(goQ.glueRight).toBeUndefined();
+    expect(goQ.suffix).toBe(' world');
+
+    // Also check buildNextOpenJevScoreRequest preserves leading ' ' when trailingContext is passed
+    const nextReq = engine.buildNextOpenJevScoreRequest(
+      goActiveReq!.revision,
+      '这个值是 ',
+      'Android',
+      'qwen3-0.6b-q4',
+      'world'
+    );
+    if (nextReq) {
+      const nextQ = (
+        nextReq.body.questions as Record<string, { suffix: string; glueRight?: boolean }>
+      )['seg-0'];
+      if (nextQ) {
+        expect(nextQ.glueRight).toBeUndefined();
+        expect(nextQ.suffix).toBe(' world');
+      }
+    }
+
+    // 5. [HIGH-3] onSpace commit before "world" preserves ' ' in recorded & resolved trailingContext
+    engine.reset();
+    for (const ch of 'nihc') engine.onLetter(ch, '这里', undefined, 'world');
+    const spaceCommit = engine.onSpace('这里', 'world');
+    expect(spaceCommit.commitText).toBe('你好 ');
+    expect(spaceCommit.committedRescoreId).toBeDefined();
+    const spaceReqDirect = engine.buildOpenJevScoreRequestForCommitted(
+      spaceCommit.committedRescoreId!,
+      'Android',
+      'qwen3-0.6b-q4'
+    );
+    const spaceQDirect = Object.values(
+      spaceReqDirect!.body.questions as Record<string, { suffix: string; glueRight?: boolean }>
+    ).pop()!;
+    expect(spaceQDirect.glueRight).toBeUndefined();
+    expect(spaceQDirect.suffix).toBe(' world');
+
+    const spaceReqFromCursor = engine.buildOpenJevScoreRequestForCommitted(
+      spaceCommit.committedRescoreId!,
+      'Android',
+      'qwen3-0.6b-q4',
+      '',
+      '这里你好 ',
+      'world'
+    );
+    const spaceQCursor = Object.values(
+      spaceReqFromCursor!.body.questions as Record<string, { suffix: string; glueRight?: boolean }>
+    ).pop()!;
+    expect(spaceQCursor.glueRight).toBeUndefined();
+    expect(spaceQCursor.suffix).toBe(' world');
+
+    // 6. [HIGH-3] onPunctuation commit before "world" preserves '，' in recorded & resolved trailingContext
+    engine.reset();
+    for (const ch of 'nihc') engine.onLetter(ch, '这里', undefined, 'world');
+    const punctCommit = engine.onPunctuation(',', '这里', 'world');
+    expect(punctCommit.commitText).toBe('你好，');
+    expect(punctCommit.committedRescoreId).toBeDefined();
+    const punctReqDirect = engine.buildOpenJevScoreRequestForCommitted(
+      punctCommit.committedRescoreId!,
+      'Android',
+      'qwen3-0.6b-q4'
+    );
+    const punctQDirect = Object.values(
+      punctReqDirect!.body.questions as Record<string, { suffix: string; glueRight?: boolean }>
+    ).pop()!;
+    expect(punctQDirect.glueRight).toBeUndefined();
+    expect(punctQDirect.suffix).toBe('，world');
+
+    const punctReqFromCursor = engine.buildOpenJevScoreRequestForCommitted(
+      punctCommit.committedRescoreId!,
+      'Android',
+      'qwen3-0.6b-q4',
+      '',
+      '这里你好，',
+      'world'
+    );
+    const punctQCursor = Object.values(
+      punctReqFromCursor!.body.questions as Record<string, { suffix: string; glueRight?: boolean }>
+    ).pop()!;
+    expect(punctQCursor.glueRight).toBeUndefined();
+    expect(punctQCursor.suffix).toBe('，world');
+  });
 });
 
 

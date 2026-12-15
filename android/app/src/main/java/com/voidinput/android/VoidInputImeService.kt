@@ -1941,13 +1941,15 @@ class VoidInputImeService :
                         continue
                     }
                     val leftCtx = getCachedOrLiveLeftContext()
+                    val trailingCtx = getSameLineAfterContext(currentInputConnection)
                     val snap = if (batch.size == 1) {
                         val single = batch[0]
-                        engine.onLetter(single.primaryKey, leftCtx, single.distribution)
+                        engine.onLetter(single.primaryKey, leftCtx, single.distribution, trailingCtx)
                     } else {
                         engine.onLettersBatch(
                             items = batch.map { it.primaryKey to it.distribution },
                             leftContext = leftCtx,
+                            trailingContext = trailingCtx,
                         )
                     }
                     if (snap.handled) {
@@ -1975,10 +1977,15 @@ class VoidInputImeService :
                 batch.add(pendingLetters.removeFirst())
             }
             val leftCtx = getCachedOrLiveLeftContext()
+            val trailingCtx = getSameLineAfterContext(currentInputConnection)
             val snap = if (batch.size == 1) {
-                engine.onLetter(batch[0].primaryKey, leftCtx, batch[0].distribution)
+                engine.onLetter(batch[0].primaryKey, leftCtx, batch[0].distribution, trailingCtx)
             } else {
-                engine.onLettersBatch(batch.map { it.primaryKey to it.distribution }, leftCtx)
+                engine.onLettersBatch(
+                    items = batch.map { it.primaryKey to it.distribution },
+                    leftContext = leftCtx,
+                    trailingContext = trailingCtx,
+                )
             }
             if (snap.handled) {
                 applySnapshotToInputConnection(snap, allowRescore = false)
@@ -2038,7 +2045,7 @@ class VoidInputImeService :
                 flushPendingLettersBeforeControl()
                 cachedClauseLeftContext = null
                 val trailingCtx = getSameLineAfterContext(currentInputConnection)
-                val snap = engine.onPunctuation(ch, getLeftContext())
+                val snap = engine.onPunctuation(ch, getLeftContext(), trailingCtx)
                 if (snap.handled) {
                     applySnapshotToInputConnection(snap)
                 } else {
@@ -2067,7 +2074,8 @@ class VoidInputImeService :
             serviceScope.launch {
                 flushPendingLettersBeforeControl()
                 cachedClauseLeftContext = null
-                val snap = engine.onSpace(getLeftContext())
+                val trailingCtx = getSameLineAfterContext(currentInputConnection)
+                val snap = engine.onSpace(getLeftContext(), trailingCtx)
                 if (snap.handled) {
                     applySnapshotToInputConnection(snap)
                 } else {
@@ -2099,7 +2107,8 @@ class VoidInputImeService :
             }
             serviceScope.launch {
                 flushPendingLettersBeforeControl()
-                val snap = engine.onBackspace(isRepeat = isRepeat)
+                val trailingCtx = getSameLineAfterContext(currentInputConnection)
+                val snap = engine.onBackspace(isRepeat = isRepeat, trailingContext = trailingCtx)
                 if (snap.handled) {
                     midSentenceReconcileJob?.cancel()
                     midSentencePreBefore = null

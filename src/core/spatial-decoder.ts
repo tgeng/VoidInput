@@ -409,7 +409,13 @@ function scoreDecodedSegments(
   lexicon: LexiconData,
   adapter: ShuangpinAdapter,
   initialLeftZh = '',
-  gluedToInitialLeftZh = false
+  gluedToInitialLeftZh = false,
+  gluedAscii?: {
+    leftRaw: string;
+    rightRaw: string;
+    blockedRight: boolean;
+    isSpatialSlip?: boolean;
+  }
 ): number {
   let score = 0;
   let prevZhText = initialLeftZh ? initialLeftZh.slice(-2) : '';
@@ -418,7 +424,8 @@ function scoreDecodedSegments(
   let sawAnyContent = Boolean(initialLeftZh);
   let zhSegIndex = initialLeftZh ? 2 : 0;
 
-  for (const seg of segments) {
+  for (let segIdx = 0; segIdx < segments.length; segIdx++) {
+    const seg = segments[segIdx];
     if (seg.lang === 'punct') {
       prevZhText = '';
       prev2ZhText = '';
@@ -438,9 +445,46 @@ function scoreDecodedSegments(
     if (seg.lang === 'en') {
       const lowerRaw = seg.raw.toLowerCase();
       const entry = lexicon.english[seg.text.toLowerCase()] ?? lexicon.english[lowerRaw];
+      const leftGlueRaw = segIdx === 0 && !seg.spaceBefore ? (gluedAscii?.leftRaw ?? '') : '';
+      const rightGlueRaw =
+        segIdx === segments.length - 1 && !gluedAscii?.blockedRight
+          ? (gluedAscii?.rightRaw ?? '')
+          : '';
+      const isAlphaGlue =
+        (leftGlueRaw.length > 0 || rightGlueRaw.length > 0) && /^[A-Za-z]+$/.test(seg.text);
+      const hasStandaloneAllCapsLeft =
+        rightGlueRaw.length === 0 &&
+        seg.raw === lowerRaw &&
+        ((leftGlueRaw.length >= 2 && /^[A-Z]+$/.test(leftGlueRaw)) ||
+          leftGlueRaw === 'I' ||
+          leftGlueRaw === 'A');
+      const combinedLower = isAlphaGlue
+        ? `${leftGlueRaw.toLowerCase()}${seg.text.toLowerCase()}${rightGlueRaw.toLowerCase()}`
+        : '';
+      const combinedEntry =
+        isAlphaGlue && !hasStandaloneAllCapsLeft ? lexicon.english[combinedLower] : undefined;
+      const leftStandalone = Boolean(leftGlueRaw && lexicon.english[leftGlueRaw.toLowerCase()]);
+      const rightStandalone = Boolean(
+        rightGlueRaw && lexicon.english[rightGlueRaw.toLowerCase()]
+      );
+      const isSlipAfterStandaloneLeft = Boolean(
+        gluedAscii?.isSpatialSlip &&
+          leftStandalone &&
+          !rightGlueRaw &&
+          seg.raw === lowerRaw &&
+          seg.raw.length >= 2 &&
+          seg.raw.length <= 3
+      );
+      const hasNonStandaloneGlue = Boolean(
+        isAlphaGlue &&
+          !hasStandaloneAllCapsLeft &&
+          !combinedEntry &&
+          ((leftGlueRaw && !leftStandalone) || (rightGlueRaw && !rightStandalone))
+      );
       const isGluedShortNonAcronymEn =
         prevZhIsGlued &&
         !seg.spaceBefore &&
+        !combinedEntry &&
         seg.raw.length === 2 &&
         seg.raw === lowerRaw &&
         !SHORT_GLUED_EN_ACRONYMS.has(lowerRaw);
@@ -449,6 +493,40 @@ function scoreDecodedSegments(
         // (e.g. "能看懂ms" / "是ms") is almost certainly a spatial slip or transient live prefix,
         // NOT an intentional full English word — never award it a +19 full-word bonus!
         score -= 3.5;
+      } else if (isSlipAfterStandaloneLeft) {
+        // After a committed standalone English word (e.g. "program", "since", "thin", "deadlock"),
+        // never let a spatial slip ("ne"->"me", "de"->"re", "ge"->"gs", "er"->"ed") hijack
+        // a valid Chinese character, while still beating unmatched raw fallbacks.
+        score += 1.0;
+      } else if (combinedEntry) {
+        const lenBonus = Math.min(seg.raw.length, 14) * 2.75;
+        const glueRepairBonus =
+          !leftStandalone && !rightStandalone
+            ? 3.5
+            : !leftStandalone || !rightStandalone
+              ? 2.0
+              : 0;
+        const gluePenalty =
+          leftStandalone || rightStandalone
+            ? Math.max(
+                0,
+                Math.max(
+                  leftStandalone ? lexicon.english[leftGlueRaw.toLowerCase()][1] : 0,
+                  rightStandalone ? lexicon.english[rightGlueRaw.toLowerCase()][1] : 0
+                ) - combinedEntry[1]
+              ) * 0.5
+            : 0;
+        score +=
+          2.0 +
+          lenBonus +
+          glueRepairBonus +
+          combinedEntry[1] * 1.15 +
+          seg.confidence * 2.0 -
+          gluePenalty;
+      } else if (hasNonStandaloneGlue && seg.raw.length <= 3) {
+        // Short English token glued to a non-standalone fragment that doesn't form a valid combined
+        // word (e.g. "fal"+"we", "ex"+"an"+"ple") must not outscore valid combined repairs.
+        score += 1.0;
       } else if (entry) {
         // Scale valid dictionary English words proportionally to keystroke coverage so long exact
         // words (e.g. "disassembly", 11 chars) never lose to fragmented 1-char Chinese + short EN!
@@ -733,7 +811,19 @@ export function decodeClauseWithSpatialModel(
         /[\u4e00-\u9fff]$/.test(options.leftContext) &&
         !options.preferEnglishAfterSpace
     );
-    const lmScore = scoreDecodedSegments(segs, lexicon, adapter, initialLeftZh, gluedToLeftZh);
+    const trailingRawGlue = options.trailingContext?.match(/^([A-Za-z]+)/)?.[1] ?? '';
+    const leftRawGlue = options.leftContext?.match(/([A-Za-z]+)$/)?.[1] ?? '';
+    const lastActiveToken = tokens[tokens.length - 1];
+    const blockedRight = Boolean(
+      lastActiveToken && (lastActiveToken.kind !== 'word' || !lastActiveToken.raw)
+    );
+    const isSpatialSlip = Boolean(!hyp.splitTokens && hyp.raw !== targetTok.raw);
+    const lmScore = scoreDecodedSegments(segs, lexicon, adapter, initialLeftZh, gluedToLeftZh, {
+      leftRaw: leftRawGlue,
+      rightRaw: trailingRawGlue,
+      blockedRight,
+      isSpatialSlip,
+    });
     const trailingSeg = segs[segs.length - 1];
     const spatialLambda = trailingSeg?.lang === 'en' ? 2.4 : SPATIAL_LAMBDA;
     const jointScore = lmScore + spatialLambda * hyp.spatialLogProb;

@@ -85,6 +85,8 @@ export interface DecodeOptions {
   enableNeighborKeyCorrection?: boolean;
   /** Optional committed text immediately preceding the active clause (without trailing trim) */
   leftContext?: string;
+  /** Optional committed text immediately following the active clause on the same line */
+  trailingContext?: string;
 }
 
 export interface RenderedSpan {
@@ -338,6 +340,12 @@ interface TokenHypothesis {
   longRawPenaltyApplied?: number;
   /** True when the English hypothesis is an unverified live-prefix guess (not an exact/hotword/learned word) */
   isLivePrefix?: boolean;
+  /** Preserve Chinese cross-alternatives even when glued English wins cleanly */
+  keepCjkCrossAlts?: boolean;
+  /** Force uncertain=true when a glued-ASCII word boundary collides with a standalone neighbor */
+  forceUncertainOnGlue?: boolean;
+  /** True when evaluated in an immediately glued left/right ASCII context */
+  isGluedAsciiCandidate?: boolean;
 }
 
 interface WordItem {
@@ -351,6 +359,8 @@ interface WordItem {
   streamStart: number;
   streamEnd: number;
   suppressScrapedRecase?: boolean;
+  leftGluedWord?: string;
+  rightGluedWord?: string;
 }
 
 interface PunctItem {
@@ -3540,6 +3550,97 @@ export class JointDecoder {
     return lower.length >= 3 || this.adapter.hasIllegalPair(lower);
   }
 
+  private isGluedCombinedExactWord(combinedLower: string): { freq: number } | null {
+    if (!combinedLower || !/^[a-z]+$/.test(combinedLower)) return null;
+    const exact = this.spellChecker.lookupExact(combinedLower);
+    if (exact && (!exact.isHotword || exact.isCustomHotword || exact.baseFreq > 0 || combinedLower.length >= 3)) {
+      const freq = exact.baseFreq > 0 ? exact.baseFreq : exact.freq;
+      return { freq };
+    }
+    const learned = this.getLearnedEnglishCandidate(combinedLower);
+    if (learned && (combinedLower.length >= 3 || this.adapter.hasIllegalPair(combinedLower))) {
+      return { freq: Math.min(10.5, 6.0 + Math.log1p(learned.count) * 1.4) };
+    }
+    return null;
+  }
+
+  private resolveGluedAsciiBoundary(
+    gluedRaw: string,
+    hasOppositeGlue: boolean,
+    activeRaw: string
+  ): { isStandalone: boolean; freq: number } {
+    if (!gluedRaw) {
+      return { isStandalone: false, freq: 0 };
+    }
+    const activeAllLower = activeRaw === activeRaw.toLowerCase();
+    const isStandaloneAllCaps =
+      !hasOppositeGlue &&
+      activeAllLower &&
+      ((gluedRaw.length >= 2 && /^[A-Z]+$/.test(gluedRaw)) || gluedRaw === 'I' || gluedRaw === 'A');
+    const gluedLower = gluedRaw.toLowerCase();
+    const exact = this.spellChecker.lookupExact(gluedLower);
+    if (exact && (!exact.isHotword || exact.isCustomHotword || exact.baseFreq >= 3.0)) {
+      const freq = exact.baseFreq > 0 ? exact.baseFreq : exact.freq;
+      return {
+        isStandalone: true,
+        freq: isStandaloneAllCaps ? Math.max(freq, 11.0) : freq,
+      };
+    }
+    const learned = this.getLearnedEnglishCandidate(gluedLower);
+    if (learned && gluedLower.length >= 3) {
+      return {
+        isStandalone: true,
+        freq: Math.max(8.5, 6.5 + Math.log1p(learned.count) * 1.2),
+      };
+    }
+    if (isStandaloneAllCaps) {
+      return { isStandalone: true, freq: 11.0 };
+    }
+    return { isStandalone: false, freq: 0 };
+  }
+
+  /**
+   * Bypass the 1-letter `ghostKey` deferral when typing directly against a glued ASCII word fragment
+   * (e.g. `fa|se + l`, `ex|mple + a`, `debu| + g`, `fal| + s`, `bi| + n`), while keeping `ghostKey`
+   * active after standalone words (`in| + d`, `jev| + d`, `false| + d`, `CPU| + l`).
+   */
+  shouldBypassGhostKeyForGluedAscii(
+    ch: string,
+    leftContext = '',
+    trailingContext = ''
+  ): boolean {
+    if (ch.length !== 1 || !/[A-Za-z]/.test(ch)) return false;
+    const leftRaw = leftContext.match(/([A-Za-z]+)$/)?.[1] ?? '';
+    const rightRaw = trailingContext.match(/^([A-Za-z]+)/)?.[1] ?? '';
+    if (!leftRaw && !rightRaw) return false;
+    if (rightRaw.length > 0) {
+      const rightBoundary = this.resolveGluedAsciiBoundary(rightRaw, leftRaw.length > 0, ch);
+      if (!leftRaw) {
+        if (!rightBoundary.isStandalone) return true;
+        return Boolean(
+          this.isGluedCombinedExactWord(`${ch.toLowerCase()}${rightRaw.toLowerCase()}`)
+        );
+      }
+      const leftBoundary = this.resolveGluedAsciiBoundary(leftRaw, true, ch);
+      if (leftBoundary.isStandalone && rightBoundary.isStandalone) {
+        return Boolean(
+          this.isGluedCombinedExactWord(
+            `${leftRaw.toLowerCase()}${ch.toLowerCase()}${rightRaw.toLowerCase()}`
+          )
+        );
+      }
+      return true;
+    }
+    const leftBoundary = this.resolveGluedAsciiBoundary(leftRaw, false, ch);
+    if (leftBoundary.isStandalone) return false;
+    const combinedLower = `${leftRaw.toLowerCase()}${ch.toLowerCase()}`;
+    return Boolean(
+      this.isGluedCombinedExactWord(combinedLower) ||
+        this.isValidEnglishPrefix(combinedLower) ||
+        this.isMorphologicalEnglishPrefix(combinedLower)
+    );
+  }
+
   private resolveEnglishCandidatePresentation(
     raw: string,
     lower: string,
@@ -3689,10 +3790,124 @@ export class JointDecoder {
     preferEnglishAfterSpace = false,
     preferDotSuffix = false
   ): (TokenHypothesis & { strongEn?: boolean }) | null {
-    const { raw, lower, spaceBefore, spaceAfter, isTrailing, suppressScrapedRecase } = word;
+    const {
+      raw,
+      lower,
+      spaceBefore,
+      spaceAfter,
+      isTrailing,
+      suppressScrapedRecase,
+      leftGluedWord,
+      rightGluedWord,
+    } = word;
     if (raw.includes(';')) return null;
 
     const startsUpper = raw.length > 0 && raw[0] >= 'A' && raw[0] <= 'Z';
+    const hasExplicitUpper = /[A-Z]/.test(raw);
+    const capBonus = hasExplicitUpper ? 6.5 : 0;
+
+    // Immediately glued-ASCII evaluation (zero whitespace between typed ASCII letters and adjacent
+    // leftContext/trailingContext ASCII letters): preserves Layer 1 fairness when editing mid-word
+    // (e.g. "fal| + se -> false", "fa|l|se -> false", "debu| + g -> debug", "co| + de -> code",
+    // "us| + er -> user"), while keeping standalone words ("jev| + de", "in| + de", "false| + de",
+    // "AI| + de", "CPU| + limf") in Chinese.
+    const leftGluedRaw = leftGluedWord ?? '';
+    const rightGluedRaw = rightGluedWord ?? '';
+    const isGluedAlphaWord = (leftGluedRaw.length > 0 || rightGluedRaw.length > 0) && /^[A-Za-z]+$/.test(raw);
+    if (isGluedAlphaWord) {
+      const leftBoundary = this.resolveGluedAsciiBoundary(leftGluedRaw, rightGluedRaw.length > 0, raw);
+      const rightBoundary = this.resolveGluedAsciiBoundary(rightGluedRaw, leftGluedRaw.length > 0, raw);
+      const hasStandaloneAllCapsLeft =
+        rightGluedRaw.length === 0 &&
+        raw === lower &&
+        ((leftGluedRaw.length >= 2 && /^[A-Z]+$/.test(leftGluedRaw)) ||
+          leftGluedRaw === 'I' ||
+          leftGluedRaw === 'A');
+      if (!hasStandaloneAllCapsLeft) {
+        const combinedLower = `${leftGluedRaw.toLowerCase()}${lower}${rightGluedRaw.toLowerCase()}`;
+        const combinedEntry = this.isGluedCombinedExactWord(combinedLower);
+        if (combinedEntry) {
+          const hasStandaloneNeighbor = leftBoundary.isStandalone || rightBoundary.isStandalone;
+          if (!hasStandaloneNeighbor) {
+            const score = Math.max(2.5, combinedEntry.freq - EN_BASELINE + 10.5) + capBonus;
+            return {
+              lang: 'en',
+              totalScore: score,
+              strongEn: true,
+              keepCjkCrossAlts: true,
+              isGluedAsciiCandidate: true,
+              segments: [
+                {
+                  raw,
+                  text: raw,
+                  lang: 'en',
+                  alternatives: [raw],
+                  score,
+                  secondScore: score - 6.0,
+                  spaceBefore,
+                },
+              ],
+              topTexts: [raw],
+            };
+          }
+          const boundaryFreq = Math.max(leftBoundary.freq, rightBoundary.freq);
+          const score =
+            combinedEntry.freq -
+            EN_BASELINE +
+            10.2 -
+            Math.max(0, boundaryFreq - combinedEntry.freq) * 0.22 +
+            capBonus;
+          return {
+            lang: 'en',
+            totalScore: score,
+            strongEn: score >= 0,
+            keepCjkCrossAlts: true,
+            forceUncertainOnGlue: true,
+            isGluedAsciiCandidate: true,
+            segments: [
+              {
+                raw,
+                text: raw,
+                lang: 'en',
+                alternatives: [raw],
+                score,
+                secondScore: score - 0.5,
+                spaceBefore,
+              },
+            ],
+            topTexts: [raw],
+          };
+        }
+
+        if (
+          isTrailing &&
+          !leftBoundary.isStandalone &&
+          (this.isValidEnglishPrefix(combinedLower) ||
+            this.isMorphologicalEnglishPrefix(combinedLower))
+        ) {
+          const score = 0.5 + capBonus;
+          return {
+            lang: 'en',
+            totalScore: score,
+            isLivePrefix: true,
+            keepCjkCrossAlts: true,
+            isGluedAsciiCandidate: true,
+            segments: [
+              {
+                raw,
+                text: raw,
+                lang: 'en',
+                alternatives: [raw],
+                score,
+                secondScore: score - 1.5,
+                spaceBefore,
+              },
+            ],
+            topTexts: [raw],
+          };
+        }
+      }
+    }
 
     const CONTRACTION_SUFFIXES = new Set(['re', 'll', 've', 'm', 's', 't', 'd']);
     if (preferEnglish && CONTRACTION_SUFFIXES.has(lower)) {
@@ -3757,8 +3972,6 @@ export class JointDecoder {
         : 0;
     const illegalBonus = illegalXiaohe ? ILLEGAL_XIAOHE_EN_BONUS : shieldBonus;
     // Users never hold Shift to type Chinese; explicit uppercase strongly signals English (e.g. "Next", "PR", "Edge")
-    const hasExplicitUpper = /[A-Z]/.test(raw);
-    const capBonus = hasExplicitUpper ? 6.5 : 0;
 
     // 1. Exact lexicon, hotword, or user-learned English/ASCII match
     const exact = this.spellChecker.lookupExact(lower);
@@ -5912,6 +6125,13 @@ export class JointDecoder {
     let pendingSpace = false;
     let pendingSuppressedSpace = false;
     let streamOffset = 0;
+    let lastNonEmptyTokenIndex = -1;
+    for (let i = tokens.length - 1; i >= 0; i--) {
+      if (tokens[i]?.raw) {
+        lastNonEmptyTokenIndex = i;
+        break;
+      }
+    }
 
     // Identify index of final token to detect live trailing typing
     const lastTokenIndex = tokens.length - 1;
@@ -5968,6 +6188,38 @@ export class JointDecoder {
         });
         pendingSpace = false;
         pendingSuppressedSpace = false;
+      }
+    }
+
+    if (wordItems.length > 0) {
+      const firstWord = wordItems[0];
+      if (
+        firstWord.tokenIndex === 0 &&
+        !firstWord.spaceBefore &&
+        options.leftContext &&
+        /^[A-Za-z]+$/.test(firstWord.raw)
+      ) {
+        const leftMatch = options.leftContext.match(/([A-Za-z]+)$/);
+        if (leftMatch) {
+          firstWord.leftGluedWord = leftMatch[1];
+        }
+      }
+      const lastWord = wordItems[wordItems.length - 1];
+      if (
+        lastWord.tokenIndex === lastNonEmptyTokenIndex &&
+        !lastWord.spaceAfter &&
+        options.trailingContext &&
+        /^[A-Za-z]+$/.test(lastWord.raw)
+      ) {
+        const rightMatch = options.trailingContext.match(/^([A-Za-z]+)/);
+        if (rightMatch) {
+          lastWord.rightGluedWord = rightMatch[1];
+        }
+      }
+      for (const w of wordItems) {
+        if ((w.leftGluedWord || w.rightGluedWord) && w.raw === w.lower) {
+          w.suppressScrapedRecase = true;
+        }
       }
     }
 
@@ -6209,6 +6461,7 @@ export class JointDecoder {
 
     // Merge word and punct items back into token order
     const decoded: DecodedSegment[] = [];
+    const gluedPromoteRawSegIds = new Set<string>();
     let wPtr = 0;
     let pPtr = 0;
     let segCounter = 0;
@@ -6218,10 +6471,38 @@ export class JointDecoder {
       const nextPunctIdx = pPtr < punctItems.length ? punctItems[pPtr].tokenIndex : Infinity;
 
       if (nextWordIdx < nextPunctIdx) {
+        const wordItem = wordItems[wPtr];
         const chosen = chosenHypotheses[wPtr];
         const allHyps = wordHypotheses[wPtr];
         const runnerUpScore = runnerUpEffectiveScores[wPtr];
         const prePriorRunnerUpScore = prePriorRunnerUpEffectiveScores[wPtr];
+        const isGluedAlphaWord = Boolean(
+          chosen.segments.length === 1 &&
+            (wordItem.leftGluedWord || wordItem.rightGluedWord) &&
+            /^[A-Za-z]+$/.test(wordItem.raw)
+        );
+        let gluedUncertainEligible = false;
+        if (isGluedAlphaWord) {
+          const leftRawGlue = wordItem.leftGluedWord ?? '';
+          const rightRawGlue = wordItem.rightGluedWord ?? '';
+          const leftBoundary = this.resolveGluedAsciiBoundary(
+            leftRawGlue,
+            rightRawGlue.length > 0,
+            wordItem.raw
+          );
+          const combinedEntry = this.isGluedCombinedExactWord(
+            `${leftRawGlue.toLowerCase()}${wordItem.lower}${rightRawGlue.toLowerCase()}`
+          );
+          const hasStandaloneAllCapsLeft =
+            rightRawGlue.length === 0 &&
+            wordItem.raw === wordItem.lower &&
+            ((leftRawGlue.length >= 2 && /^[A-Z]+$/.test(leftRawGlue)) ||
+              leftRawGlue === 'I' ||
+              leftRawGlue === 'A');
+          gluedUncertainEligible =
+            !hasStandaloneAllCapsLeft &&
+            (!leftBoundary.isStandalone || rightRawGlue.length > 0 || Boolean(combinedEntry));
+        }
 
         for (let sIdx = 0; sIdx < chosen.segments.length; sIdx++) {
           const seg = chosen.segments[sIdx];
@@ -6254,6 +6535,7 @@ export class JointDecoder {
             segLower.length >= 3;
 
           const skipLosingCjkCrossAlts =
+            !chosen.keepCjkCrossAlts &&
             chosen.segments.length === 1 &&
             prePriorStrongEn &&
             seg.lang === 'en' &&
@@ -6266,7 +6548,9 @@ export class JointDecoder {
               if (hyp === chosen) continue;
               // Do not promote weak non-dictionary raw English fallbacks into top cross-alternatives;
               // `ensureRawFallback` already appends `seg.raw` at the tail for manual Ctrl+Space selection.
-              if (hyp.lang === 'en' && !hyp.strongEn && hyp.totalScore < -7.0) continue;
+              if (hyp.lang === 'en' && !hyp.strongEn && hyp.totalScore < -7.0 && !gluedUncertainEligible) {
+                continue;
+              }
               // Do not pollute strong English words with incomplete "zh + trailing raw char" hybrids (e.g. "提么欧t")
               if (chosen.strongEn && hyp.segments.some((s) => s.lang === 'raw')) continue;
               for (const t of hyp.topTexts) {
@@ -6276,12 +6560,22 @@ export class JointDecoder {
             }
           }
 
-          const mergedAlts = [
-            ...seg.alternatives.slice(0, 2),
-            ...crossAlts,
-            ...(homo ? [homo.en, ...homo.zh] : []),
-            ...seg.alternatives.slice(2),
-          ];
+          const mergedAlts =
+            gluedUncertainEligible && seg.lang === 'zh'
+              ? [
+                  seg.text,
+                  seg.raw,
+                  ...seg.alternatives.slice(0, 2),
+                  ...crossAlts,
+                  ...(homo ? [homo.en, ...homo.zh] : []),
+                  ...seg.alternatives.slice(2),
+                ]
+              : [
+                  ...seg.alternatives.slice(0, 2),
+                  ...crossAlts,
+                  ...(homo ? [homo.en, ...homo.zh] : []),
+                  ...seg.alternatives.slice(2),
+                ];
 
           const finalAlts = ensureRawFallback(mergedAlts, seg.raw);
           const isPureEnglishSentence =
@@ -6297,6 +6591,10 @@ export class JointDecoder {
             Boolean(chosen.isRawFallback) &&
             !chosen.strongEn &&
             allHyps.some((h) => h !== chosen && h.segments.some((s) => s.lang === 'zh'));
+          const forceGluedUncertain =
+            !prior &&
+            finalAlts.length > 1 &&
+            (Boolean(chosen.forceUncertainOnGlue) || (seg.lang === 'zh' && gluedUncertainEligible));
           const isUncertain = prior
             ? prior.uncertain !== undefined
               ? prior.uncertain && finalAlts.length > 1
@@ -6304,7 +6602,7 @@ export class JointDecoder {
                   prior.pass2Verified &&
                   (prior.confidence ?? 0) >= AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD
                 )
-            : isOneDropSeg || lostValidMixedToRaw
+            : isOneDropSeg || lostValidMixedToRaw || forceGluedUncertain
               ? true
               : (isExplicitUpperEn || isExplicitPostSpaceEn) && chosen.strongEn
                 ? false
@@ -6315,8 +6613,12 @@ export class JointDecoder {
           const dictCode = resolvedCanonicalRaw?.toLowerCase() ?? segLower;
           const dictInfo =
             seg.lang === 'zh' ? this.getVerifiedDictPhraseInfo(dictCode, seg.text) : {};
+          const segId = `seg-${segCounter++}`;
+          if (seg.lang === 'zh' && gluedUncertainEligible) {
+            gluedPromoteRawSegIds.add(segId);
+          }
           decoded.push({
-            id: `seg-${segCounter++}`,
+            id: segId,
             raw: seg.raw,
             text: seg.text,
             lang: seg.lang,
@@ -6453,7 +6755,9 @@ export class JointDecoder {
         prefix,
         16
       );
-      seg.alternatives = ensureRawFallback(promotedAlts, seg.raw);
+      seg.alternatives = gluedPromoteRawSegIds.has(seg.id)
+        ? dedupeStrings([seg.text, seg.raw, ...promotedAlts], 17)
+        : ensureRawFallback(promotedAlts, seg.raw);
     }
 
     // General 1-key QWERTY neighbor CJK candidate injection for OpenJev & Honeycomb (touchscreen / neighbor-key mode only):
@@ -9468,13 +9772,32 @@ export class JointDecoder {
    */
   extractLearnedWordsFromEditedClause(
     finalSegments: DecodedSegment[],
-    initialSnapshot: ClauseInitialSegmentSnapshot[]
+    initialSnapshot: ClauseInitialSegmentSnapshot[],
+    context?: { leftContext?: string; trailingContext?: string }
   ): EditedClauseExtractionResult {
     const toLearn: EditedClauseLearnItem[] = [];
     const rejected: EditedClauseLearnItem[] = [];
     if (finalSegments.length === 0 || initialSnapshot.length === 0) {
       return { toLearn, rejected };
     }
+
+    const isGluedAsciiSegAt = (segIdx: number): boolean => {
+      const seg = finalSegments[segIdx];
+      if (!seg || !/^[A-Za-z]+$/.test(seg.raw)) return false;
+      const leftNeighbor =
+        seg.spaceBefore
+          ? ''
+          : segIdx > 0
+            ? finalSegments[segIdx - 1].text
+            : (context?.leftContext ?? '');
+      const rightNeighbor =
+        segIdx + 1 < finalSegments.length
+          ? finalSegments[segIdx + 1].spaceBefore
+            ? ''
+            : finalSegments[segIdx + 1].text
+          : (context?.trailingContext ?? '');
+      return /[A-Za-z]$/.test(leftNeighbor) || /^[A-Za-z]/.test(rightNeighbor);
+    };
 
     // Build an initial-clause map from raw offset -> character/segment text so we can align
     // accurately even when segments split, merge, or switch languages (zh <-> en).
@@ -9542,6 +9865,7 @@ export class JointDecoder {
     let prevTokenText: string | undefined;
 
     while (idx < finalSegments.length) {
+      const curSegIdx = idx;
       const seg = finalSegments[idx];
 
       if (!isPureZhSeg(seg)) {
@@ -9550,12 +9874,20 @@ export class JointDecoder {
         rawCursor = segRawEnd;
         idx++;
 
+        const isGluedAsciiFrag =
+          isGluedAsciiSegAt(curSegIdx) && /^[A-Za-z]+$/.test(seg.text);
         const isOddOrOneDropZh =
           seg.lang === 'zh' &&
           (Boolean(seg.isOneDrop) ||
             seg.raw.length % 2 === 1 ||
             this.adapter.hasIllegalPair(seg.raw.toLowerCase()));
-        if (seg.userLocked && seg.lang !== 'punct' && seg.lang !== 'raw' && !isOddOrOneDropZh) {
+        if (
+          seg.userLocked &&
+          seg.lang !== 'punct' &&
+          seg.lang !== 'raw' &&
+          !isOddOrOneDropZh &&
+          !isGluedAsciiFrag
+        ) {
           const initText = getInitialTextForRawRange(segRawStart, segRawEnd);
           if (initText !== null && initText !== seg.text) {
             const rawLower = seg.raw.toLowerCase();
@@ -9701,7 +10033,7 @@ export class JointDecoder {
           text: tok.text,
           prevText: ctxPrev,
         });
-        if (initText && initText !== tok.text) {
+        if (initText && initText !== tok.text && !(isGluedAsciiSegAt(idx - 1) && /^[A-Za-z]+$/.test(initText))) {
           rejected.push({
             raw: tok.raw,
             text: initText,

@@ -238,6 +238,7 @@ class VoidInputEngineBridge(private val context: Context) {
         ch: String,
         leftContext: String,
         touchDist: List<TouchKeyProb>? = null,
+        trailingContext: String = "",
     ): EngineSnapshot = withContext(jsDispatcher) {
         val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
         val distArg = if (!touchDist.isNullOrEmpty()) {
@@ -252,7 +253,7 @@ class VoidInputEngineBridge(private val context: Context) {
             JSONObject.quote(leftContext)
         }
         val raw = qjs.evaluate<String>(
-            "VoidInputEngine.onLetter(${JSONObject.quote(ch)}, $leftArg, $distArg)"
+            "VoidInputEngine.onLetter(${JSONObject.quote(ch)}, $leftArg, $distArg, ${JSONObject.quote(trailingContext)})"
         )
         parseSnapshot(raw)
     }
@@ -260,10 +261,11 @@ class VoidInputEngineBridge(private val context: Context) {
     suspend fun onLettersBatch(
         items: List<Pair<String, List<TouchKeyProb>?>>,
         leftContext: String,
+        trailingContext: String = "",
     ): EngineSnapshot {
         if (items.isEmpty()) return EngineSnapshot(handled = false)
         if (items.size == 1) {
-            return onLetter(items[0].first, leftContext, items[0].second)
+            return onLetter(items[0].first, leftContext, items[0].second, trailingContext)
         }
         val arr = JSONArray()
         for ((ch, dist) in items) {
@@ -291,32 +293,50 @@ class VoidInputEngineBridge(private val context: Context) {
                 JSONObject.quote(leftContext)
             }
             val raw = qjs.evaluate<String>(
-                "VoidInputEngine.onLettersBatch($arrJson, $leftArg)"
+                "VoidInputEngine.onLettersBatch($arrJson, $leftArg, ${JSONObject.quote(trailingContext)})"
             )
             parseSnapshot(raw)
         }
     }
 
-    suspend fun onSpace(leftContext: String): EngineSnapshot = withContext(jsDispatcher) {
-        lastSentLeftContext = null
-        val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
-        parseSnapshot(qjs.evaluate<String>("VoidInputEngine.onSpace(${JSONObject.quote(leftContext)})"))
-    }
-
-    suspend fun onPunctuation(ch: String, leftContext: String): EngineSnapshot = withContext(jsDispatcher) {
+    suspend fun onSpace(
+        leftContext: String,
+        trailingContext: String = "",
+    ): EngineSnapshot = withContext(jsDispatcher) {
         lastSentLeftContext = null
         val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
         parseSnapshot(
             qjs.evaluate<String>(
-                "VoidInputEngine.onPunctuation(${JSONObject.quote(ch)}, ${JSONObject.quote(leftContext)})"
+                "VoidInputEngine.onSpace(${JSONObject.quote(leftContext)}, ${JSONObject.quote(trailingContext)})"
             )
         )
     }
 
-    suspend fun onBackspace(isRepeat: Boolean = false): EngineSnapshot = withContext(jsDispatcher) {
+    suspend fun onPunctuation(
+        ch: String,
+        leftContext: String,
+        trailingContext: String = "",
+    ): EngineSnapshot = withContext(jsDispatcher) {
         lastSentLeftContext = null
         val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
-        parseSnapshot(qjs.evaluate<String>("VoidInputEngine.onBackspace($isRepeat)"))
+        parseSnapshot(
+            qjs.evaluate<String>(
+                "VoidInputEngine.onPunctuation(${JSONObject.quote(ch)}, ${JSONObject.quote(leftContext)}, ${JSONObject.quote(trailingContext)})"
+            )
+        )
+    }
+
+    suspend fun onBackspace(
+        isRepeat: Boolean = false,
+        trailingContext: String = "",
+    ): EngineSnapshot = withContext(jsDispatcher) {
+        lastSentLeftContext = null
+        val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
+        parseSnapshot(
+            qjs.evaluate<String>(
+                "VoidInputEngine.onBackspace($isRepeat, ${JSONObject.quote(trailingContext)})"
+            )
+        )
     }
 
     suspend fun commit(

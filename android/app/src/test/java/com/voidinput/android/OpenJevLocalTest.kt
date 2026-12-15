@@ -693,5 +693,91 @@ class OpenJevLocalTest {
             ),
         )
     }
+
+    @Test
+    fun gluedAsciiFlagsSuppressAsciiSpaceWhilePreservingCjkSpace_v0_10_11() {
+        assertEquals(
+            "这个值是 false 的",
+            OpenJevPromptFormatter.joinWithNaturalSpace(
+                prefix = "这个值是 fal",
+                option = "se",
+                suffix = "的",
+                glueLeft = true,
+                glueRight = false,
+            ),
+        )
+        assertEquals(
+            "这个值是 fal 色的",
+            OpenJevPromptFormatter.joinWithNaturalSpace(
+                prefix = "这个值是 fal",
+                option = "色",
+                suffix = "的",
+                glueLeft = true,
+                glueRight = false,
+            ),
+        )
+        assertEquals(
+            "jev 的",
+            OpenJevPromptFormatter.joinWithNaturalSpace(
+                prefix = "jev",
+                option = "的",
+                suffix = "",
+                glueLeft = true,
+            ),
+        )
+        assertEquals(
+            "jevde",
+            OpenJevPromptFormatter.joinWithNaturalSpace(
+                prefix = "jev",
+                option = "de",
+                suffix = "",
+                glueLeft = true,
+            ),
+        )
+        assertEquals(
+            "false",
+            OpenJevPromptFormatter.joinWithNaturalSpace(
+                prefix = "fa",
+                option = "l",
+                suffix = "se",
+                glueLeft = true,
+                glueRight = true,
+            ),
+        )
+
+        val reqJson = """
+            {
+              "model": "qwen3-0.6b-q4",
+              "state": "Page(generic): Android\nLeft: 这个值是 fal\nSentence: [seg-0] 的",
+              "questions": {
+                "seg-0": {
+                  "type": "choice",
+                  "options": ["色", "se"],
+                  "prefix": "这个值是 fal",
+                  "suffix": "的",
+                  "glueLeft": true
+                },
+                "seg-1": {
+                  "type": "choice",
+                  "options": ["hello", "world"],
+                  "prefix": "hello",
+                  "suffix": ""
+                }
+              }
+            }
+        """.trimIndent()
+        val parsed = OpenJevPromptFormatter.parseSystemOneRequest(reqJson)!!
+        val q0 = parsed.questions.first { it.id == "seg-0" }
+        val q1 = parsed.questions.first { it.id == "seg-1" }
+        assertTrue(q0.glueLeft)
+        assertFalse(q0.glueRight)
+        assertFalse(q1.glueLeft)
+        assertFalse(q1.glueRight)
+
+        val (sharedPrefix, tails) = OpenJevPromptFormatter.buildPromptCandidates(parsed.sharedHeader, q0)
+        assertTrue(sharedPrefix.endsWith("这个值是 fal"))
+        assertEquals(" 色的", tails[0])
+        assertEquals("se 的", tails[1])
+    }
 }
 

@@ -3453,5 +3453,87 @@ describe('OOV English Decoding, Whole-Word ReselectBar Recovery, and aj->an Alia
       expect(synth!.renderedText).not.toContain('第一句');
       expect(synth!.renderedText).not.toContain('第二句');
     });
+
+    it('v0.10.11: evaluates glued ASCII fragments fairly while preserving Chinese after standalone English/acronyms', () => {
+      const decoder = new JointDecoder(fullLexicon);
+
+      const decodeText = (raw: string, leftContext = '', trailingContext = '') => {
+        const segs = decoder.decodeClause([{ kind: 'word', raw }], {
+          leftContext,
+          trailingContext,
+        });
+        return {
+          segs,
+          text: renderSegmentsWithSpans(segs).text,
+        };
+      };
+
+      expect(decodeText('se', '这个值是 fal', ' 的').text).toBe('se');
+      expect(decodeText('l', 'fa', 'se').text).toBe('l');
+      expect(decodeText('fa', '', 'lse').text).toBe('fa');
+      expect(decodeText('tu', 're', 'rn').text).toBe('tu');
+      expect(decodeText('de', 'co', '').text).toBe('de');
+      expect(decodeText('se', 'ca', '').text).toBe('se');
+      expect(decodeText('ke', 'ma', '').text).toBe('ke');
+      expect(decodeText('g', 'debu', '').text).toBe('g');
+
+      // Boundary collision with standalone EN word ("us" + "er" -> "user"): wins competitively
+      // and keeps Chinese alternatives + uncertain=true for Layer 2 disambiguation.
+      const userCase = decodeText('er', 'us', '');
+      expect(userCase.text).toBe('er');
+      expect(userCase.segs[0]?.lang).toBe('en');
+      expect(userCase.segs[0]?.uncertain).toBe(true);
+      expect(userCase.segs[0]?.alternatives.some((a) => /[\u4e00-\u9fff]/.test(a))).toBe(true);
+
+      // Non-regressions: standalone English words and ALL-CAPS acronyms followed by Chinese stay Chinese!
+      expect(decodeText('de', 'jev', '').text).toBe('的');
+      expect(decodeText('de', 'false', '').text).toBe('的');
+      expect(decodeText('de', 'in', '').text).toBe('的');
+      expect(decodeText('limf', 'CPU', '').text).toBe('里们');
+      expect(decodeText('de', 'AI', '').text).toBe('的');
+
+      // OOV glued identifier ("myvar" + "se"): keeps 'se' promoted inside top 8 and marks uncertain
+      const oovCase = decodeText('se', 'myvar', '');
+      expect(oovCase.segs[0]?.lang).toBe('zh');
+      expect(oovCase.segs[0]?.uncertain).toBe(true);
+      expect(oovCase.segs[0]?.alternatives.slice(0, 8)).toContain('se');
+
+      // Rule D ghostKey bypass helper
+      expect(decoder.shouldBypassGhostKeyForGluedAscii('l', 'fa', 'se')).toBe(true);
+      expect(decoder.shouldBypassGhostKeyForGluedAscii('g', 'debu', '')).toBe(true);
+      expect(decoder.shouldBypassGhostKeyForGluedAscii('s', 'fal', '')).toBe(true);
+      expect(decoder.shouldBypassGhostKeyForGluedAscii('d', 'jev', '')).toBe(false);
+      expect(decoder.shouldBypassGhostKeyForGluedAscii('d', 'false', '')).toBe(false);
+      expect(decoder.shouldBypassGhostKeyForGluedAscii('d', 'in', '')).toBe(false);
+      expect(decoder.shouldBypassGhostKeyForGluedAscii('l', 'CPU', '')).toBe(false);
+      // [HIGH-2] Standalone right-context ASCII words keep ghostKey active unless ch+right forms an exact word
+      expect(decoder.shouldBypassGhostKeyForGluedAscii('w', '我们', 'React')).toBe(false);
+      expect(decoder.shouldBypassGhostKeyForGluedAscii('w', '你好', 'world')).toBe(false);
+      expect(decoder.shouldBypassGhostKeyForGluedAscii('w', 'hello ', 'world')).toBe(false);
+      expect(decoder.shouldBypassGhostKeyForGluedAscii('c', '', 'all')).toBe(true);
+      expect(decoder.shouldBypassGhostKeyForGluedAscii('f', '', 'lse')).toBe(true);
+
+      // Learning hygiene: selecting a glued ASCII fragment does not pollute UserLexicon with standalone 'se'
+      const learned = decoder.extractLearnedWordsFromEditedClause(
+        [
+          {
+            id: 'seg-0',
+            raw: 'se',
+            text: 'se',
+            lang: 'en',
+            alternatives: ['se', '色'],
+            selectedIndex: 0,
+            confidence: 0.9,
+            uncertain: false,
+            userLocked: true,
+            spaceBefore: false,
+          },
+        ],
+        [{ raw: 'se', text: '色', lang: 'zh' }],
+        { leftContext: '这个值是 fal', trailingContext: ' 的' }
+      );
+      expect(learned.toLearn).toEqual([]);
+      expect(learned.rejected).toEqual([]);
+    });
   });
 });

@@ -22,6 +22,8 @@ object OpenJevPromptFormatter {
         val options: List<String>,
         val prefixHadSpace: Boolean,
         val suffixHadSpace: Boolean,
+        val glueLeft: Boolean = false,
+        val glueRight: Boolean = false,
     )
 
     data class ParsedSystemOneRequest(
@@ -62,6 +64,8 @@ object OpenJevPromptFormatter {
         suffix: String,
         suffixHadSpace: Boolean = false,
         prefixHadSpace: Boolean = false,
+        glueLeft: Boolean = false,
+        glueRight: Boolean = false,
     ): String {
         val out = StringBuilder(prefix.length + option.length + suffix.length + 2)
         out.append(prefix)
@@ -77,7 +81,8 @@ object OpenJevPromptFormatter {
                 } else if (prefixHadSpace && (option == "(" || option == "[" || option == "{")) {
                     out.append(' ').append(option)
                 } else {
-                    if (needsNaturalBoundarySpace(prevCh, nxtCh)) {
+                    val suppressAsciiGlue = glueLeft && isAsciiWordChar(prevCh) && isAsciiWordChar(nxtCh)
+                    if (!suppressAsciiGlue && needsNaturalBoundarySpace(prevCh, nxtCh)) {
                         out.append(' ')
                     }
                     out.append(option)
@@ -96,7 +101,8 @@ object OpenJevPromptFormatter {
                 } else if (suffixHadSpace && prevCh in HALFWIDTH_SPACED_RIGHT_PUNCT) {
                     out.append(' ').append(suffix)
                 } else {
-                    if (needsNaturalBoundarySpace(prevCh, nxtCh)) {
+                    val suppressAsciiGlue = glueRight && isAsciiWordChar(prevCh) && isAsciiWordChar(nxtCh)
+                    if (!suppressAsciiGlue && needsNaturalBoundarySpace(prevCh, nxtCh)) {
                         out.append(' ')
                     }
                     out.append(suffix)
@@ -270,6 +276,8 @@ object OpenJevPromptFormatter {
             val rawSuffix = optNullableString(qObj, "suffix")
             val prefixHadSpace = rawPrefix.isNotEmpty() && rawPrefix.last().isWhitespace()
             val suffixHadSpace = rawSuffix.isNotEmpty() && rawSuffix.first().isWhitespace()
+            val glueLeft = qObj.optBoolean("glueLeft", false)
+            val glueRight = qObj.optBoolean("glueRight", false)
 
             parsedQuestions.add(
                 ParsedChoiceQuestion(
@@ -280,6 +288,8 @@ object OpenJevPromptFormatter {
                     options = options,
                     prefixHadSpace = prefixHadSpace,
                     suffixHadSpace = suffixHadSpace,
+                    glueLeft = glueLeft,
+                    glueRight = glueRight,
                 )
             )
             originalIds.add(qid)
@@ -315,6 +325,8 @@ object OpenJevPromptFormatter {
                 suffix = trimmedSuffix,
                 suffixHadSpace = question.suffixHadSpace,
                 prefixHadSpace = question.prefixHadSpace,
+                glueLeft = question.glueLeft,
+                glueRight = question.glueRight,
             )
             if (sentence.startsWith(question.prefix)) {
                 sentence.substring(question.prefix.length)

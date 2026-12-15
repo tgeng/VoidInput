@@ -540,6 +540,132 @@ describe('Statistical Chinese Bigram/Trigram LM, BOS-2, Native mmap Parity & Spa
     const phraseHealed = decoder.decodeClause([{ kind: 'word', raw: 'kjdsvems' }], { touchMode: true });
     expect(phraseHealed.map((s) => s.text).join('')).toBe('看懂这么');
   });
+
+  it('[HIGH-1] prevents glued spatial slips after standalone EN words while preserving true glued repairs and finalized right-glue (v0.10.11)', () => {
+    const decoder = new JointDecoder(lexicon, undefined, {
+      touchMode: true,
+      enableNeighborKeyCorrection: true,
+    });
+
+    // 1. Standalone EN leftContext + 1-key spatial slip on 2-key Chinese syllable MUST stay Chinese!
+    const safeZhCases: Array<{
+      left: string;
+      tap: string;
+      dist: TouchKeyDistribution[];
+      expected: string;
+      customLexicon?: LexiconData;
+    }> = [
+      {
+        left: 'program',
+        tap: 'ne',
+        dist: [
+          [{ key: 'n', logProb: 0 }, { key: 'm', logProb: -0.4 }],
+          [{ key: 'e', logProb: 0 }],
+        ],
+        expected: '呢',
+      },
+      {
+        left: 'since',
+        tap: 'de',
+        dist: [
+          [{ key: 'd', logProb: 0 }, { key: 'r', logProb: -0.4 }],
+          [{ key: 'e', logProb: 0 }],
+        ],
+        expected: '的',
+      },
+      {
+        left: 'thin',
+        tap: 'ge',
+        dist: [
+          [{ key: 'g', logProb: 0 }],
+          [{ key: 'e', logProb: 0 }, { key: 's', logProb: -0.4 }],
+        ],
+        expected: '个',
+      },
+      {
+        left: 'deadlock',
+        tap: 'er',
+        dist: [
+          [{ key: 'e', logProb: 0 }],
+          [{ key: 'r', logProb: 0 }, { key: 'd', logProb: -0.4 }],
+        ],
+        expected: '而',
+        customLexicon: {
+          ...lexicon,
+          english: { ...lexicon.english, ed: ['ed', 5.0] },
+        },
+      },
+    ];
+
+    for (const tc of safeZhCases) {
+      const dec = tc.customLexicon
+        ? new JointDecoder(tc.customLexicon, undefined, {
+            touchMode: true,
+            enableNeighborKeyCorrection: true,
+          })
+        : decoder;
+      const res = decodeClauseWithSpatialModel(
+        dec,
+        tc.customLexicon ?? lexicon,
+        [{ kind: 'word', raw: tc.tap }],
+        tc.dist,
+        { leftContext: tc.left }
+      );
+      expect(res.segments.map((s) => s.text).join(''), `${tc.left}+${tc.tap}`).toBe(tc.expected);
+      expect(res.segments[0]?.lang, `${tc.left}+${tc.tap}`).toBe('zh');
+    }
+
+    // 2. Genuine glued ASCII repairs (non-standalone left="fal" + "se"/"de") still win cleanly!
+    const falSe = decodeClauseWithSpatialModel(
+      decoder,
+      lexicon,
+      [{ kind: 'word', raw: 'se' }],
+      [
+        [{ key: 's', logProb: -0.35 }, { key: 'd', logProb: -0.9 }],
+        [{ key: 'e', logProb: -0.1 }],
+      ],
+      { leftContext: 'fal' }
+    );
+    expect(falSe.segments.map((s) => s.text).join('')).toBe('se');
+    expect(falSe.segments[0]?.lang).toBe('en');
+
+    const falDeToSe = decodeClauseWithSpatialModel(
+      decoder,
+      lexicon,
+      [{ kind: 'word', raw: 'de' }],
+      [
+        [{ key: 'd', logProb: -0.3 }, { key: 's', logProb: -0.5 }],
+        [{ key: 'e', logProb: 0 }],
+      ],
+      { leftContext: 'fal' }
+    );
+    expect(falDeToSe.segments.map((s) => s.text).join('')).toBe('se');
+    expect(falDeToSe.segments[0]?.lang).toBe('en');
+
+    // 3. Finalized right-glue (`finalizeTrailing: true`) still repairs mid-word edits on Android!
+    const exAmPle = decodeClauseWithSpatialModel(
+      decoder,
+      lexicon,
+      [{ kind: 'word', raw: 'an' }],
+      [
+        [{ key: 'a', logProb: 0 }],
+        [{ key: 'n', logProb: -0.2 }, { key: 'm', logProb: -0.4 }],
+      ],
+      { leftContext: 'ex', trailingContext: 'ple', finalizeTrailing: true }
+    );
+    expect(exAmPle.segments.map((s) => s.text).join('')).toBe('am');
+    expect(exAmPle.segments[0]?.lang).toBe('en');
+
+    const faLSe = decodeClauseWithSpatialModel(
+      decoder,
+      lexicon,
+      [{ kind: 'word', raw: 'l' }],
+      [[{ key: 'l', logProb: -0.3 }, { key: 'k', logProb: -0.6 }]],
+      { leftContext: 'fa', trailingContext: 'se', finalizeTrailing: true }
+    );
+    expect(faLSe.segments.map((s) => s.text).join('')).toBe('l');
+    expect(faLSe.segments[0]?.lang).toBe('en');
+  });
 });
 
 

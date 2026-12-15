@@ -4,14 +4,21 @@ import lexiconJson from '../src/data/lexicon.generated.json';
 import {
   buildOpenJevRequest,
   buildOpenJevSpanRequest,
+  cleanOptionsForSlot,
   getOpenJevTargetSlots,
+  getSlotBoundaryAsciiGlue,
   isSettledAiSegment,
   parseOpenJevResponse,
+  parseOpenJevResponseDetailed,
   parseOpenJevResponseWithConfirmations,
 } from '../src/ai/openjev';
+import { rescoreHeuristically } from '../src/ai/heuristic-rescorer';
 import { SemanticRescorer, clearOpenJevHealthCache } from '../src/ai/rescorer';
 import { handleRuntimeMessage } from '../src/background/service-worker';
-import { VoidInputController } from '../src/content/controller';
+import {
+  VoidInputController,
+  markSingleOptionSegmentsVerified,
+} from '../src/content/controller';
 import { resetStatisticalBigramScales, setStatisticalBigramScales } from '../src/core/bigram';
 import { JointDecoder, renderSegmentsWithSpans, type ClauseToken } from '../src/core/decoder';
 import { DEFAULT_SETTINGS } from '../src/shared/constants';
@@ -4123,6 +4130,377 @@ describe('Scraped English casing protection, OpenJev Pass 2 gatekeeping & aiOver
       internal.reconcileDeletedMidSentenceWindow(area, null, '我们去公园', 2, true);
       const after8c = internal.clauseHistory.get(area) ?? [];
       expect(after8c.some((c) => c.renderedText === '今日去公')).toBe(false);
+    });
+
+    it('v0.10.11: preserves glued ASCII options + glueLeft/glueRight flags for OpenJev, updates seg.lang to en on patch, and protects heuristic fallback & UserLexicon', async () => {
+      // 1. OOV glued ASCII ("这个值是 myvar" + "se") keeps 'se' in cleanOptionsForSlot & builds glueLeft: true without trailing space
+      const dec = new JointDecoder(lexicon);
+      const oovSegs = dec.decodeClause([{ kind: 'word', raw: 'se' }], {
+        leftContext: '这个值是 myvar',
+        trailingContext: ' 的',
+      });
+      expect(oovSegs[0]?.lang).toBe('zh');
+      expect(oovSegs[0]?.uncertain).toBe(true);
+      expect(cleanOptionsForSlot(oovSegs[0], 'xiaohe', { allowRawAscii: true })).toContain('se');
+
+      const oovReq: RescoreRequest = {
+        requestId: 'glued-oov',
+        pageSummary: '',
+        domainKind: 'generic',
+        leftContext: '这个值是 myvar',
+        trailingContext: ' 的',
+        segments: oovSegs.map((s) => ({
+          id: s.id,
+          raw: s.raw,
+          text: s.text,
+          alternatives: s.alternatives,
+          uncertain: s.uncertain,
+          userLocked: s.userLocked,
+          lang: s.lang,
+          spaceBefore: s.spaceBefore,
+        })),
+        settings: {
+          aiBackend: 'openjev',
+          ollamaUrl: DEFAULT_SETTINGS.ollamaUrl,
+          ollamaModel: DEFAULT_SETTINGS.ollamaModel,
+          pinyinScheme: 'xiaohe',
+        },
+      };
+      const ojReq = buildOpenJevRequest(oovReq, 'openjev-local', true);
+      expect(ojReq).not.toBeNull();
+      const q0 = ojReq!.questions['seg-0'];
+      expect(q0).toBeDefined();
+      expect(q0.prefix).toBe('这个值是 myvar');
+      expect(q0.suffix).toBe('的');
+      expect(q0.glueLeft).toBe(true);
+      expect(q0.glueRight).toBeUndefined();
+      expect(q0.options).toContain('se');
+
+      // Also check "jev" + "的": glueLeft=true and 'de' option retained for OpenJev contrast ("jev 的" vs "jevde")
+      const jevDeSegs = dec.decodeClause([{ kind: 'word', raw: 'de' }], {
+        leftContext: 'jev',
+        trailingContext: '',
+      });
+      expect(jevDeSegs[0]?.text).toBe('的');
+      const jevReq = buildOpenJevRequest(
+        {
+          ...oovReq,
+          requestId: 'glued-jev-de',
+          leftContext: 'jev',
+          trailingContext: '',
+          segments: jevDeSegs.map((s) => ({
+            id: s.id,
+            raw: s.raw,
+            text: s.text,
+            alternatives: s.alternatives,
+            uncertain: s.uncertain,
+            userLocked: s.userLocked,
+            lang: s.lang,
+            spaceBefore: s.spaceBefore,
+          })),
+        },
+        'openjev-local',
+        true
+      );
+      expect(jevReq?.questions['seg-0']?.prefix).toBe('jev');
+      expect(jevReq?.questions['seg-0']?.glueLeft).toBe(true);
+      expect(jevReq?.questions['seg-0']?.options).toContain('de');
+
+      // 2. Heuristic rescorer resolves glued "fal" + "se" -> "se" with englishLexicon and NEVER hijacks "jev" + "的" -> "de"
+      const falSegs = [
+        {
+          id: 'seg-0',
+          raw: 'se',
+          text: '色',
+          alternatives: ['色', 'se'],
+          uncertain: true,
+          userLocked: false,
+          lang: 'zh' as const,
+          spaceBefore: false,
+        },
+      ];
+      const falPatches = rescoreHeuristically(
+        {
+          ...oovReq,
+          requestId: 'heur-fal',
+          leftContext: '这个值是 fal',
+          trailingContext: ' 的',
+          segments: falSegs,
+        },
+        { englishLexicon: lexicon.english }
+      );
+      expect(falPatches).toEqual([
+        { segmentId: 'seg-0', newText: 'se', reason: 'heuristic-context' },
+      ]);
+
+      const jevHeurPatches = rescoreHeuristically(
+        {
+          ...oovReq,
+          requestId: 'heur-jev',
+          leftContext: 'jev',
+          trailingContext: '',
+          segments: [
+            {
+              id: 'seg-0',
+              raw: 'de',
+              text: '的',
+              alternatives: ['的', 'de'],
+              uncertain: true,
+              userLocked: false,
+              lang: 'zh',
+              spaceBefore: false,
+            },
+          ],
+        },
+        { englishLexicon: lexicon.english }
+      );
+      expect(jevHeurPatches).toEqual([]);
+
+      // 3. Full controller OpenJev pipeline on OOV "这个值是 myvar" + "se": patches '色' -> 'se', sets seg.lang='en', and skips UserLexicon learn
+      const ojPayloads: Array<{ req: RescoreRequest; oj: ReturnType<typeof buildOpenJevRequest> }> = [];
+      const ojController = new VoidInputController({
+        doc: document,
+        lexicon,
+        idlePatchWindowMs: 5,
+        settings: {
+          defaultActive: true,
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          rescoreDelayMs: 10,
+        },
+        rescoreTransport: async (req) => {
+          const oj = buildOpenJevRequest(req, 'openjev-local', true);
+          ojPayloads.push({ req, oj });
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 4,
+            patches: [{ segmentId: 'seg-0', newText: 'se', confidence: 0.96 }],
+          };
+        },
+      });
+      await ojController.init();
+      const input = document.createElement('input');
+      input.type = 'text';
+      document.body.appendChild(input);
+      try {
+        input.value = '这个值是 myvar 的';
+        input.setSelectionRange(10, 10);
+        input.focus();
+        input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+        document.dispatchEvent(new Event('selectionchange'));
+        typeString(input, 'se');
+
+        await waitFor(() => input.value === '这个值是 myvarse 的');
+        expect(ojPayloads.length).toBeGreaterThanOrEqual(1);
+        expect(ojPayloads[0]!.oj?.questions['seg-0']?.glueLeft).toBe(true);
+        expect(ojPayloads[0]!.oj?.questions['seg-0']?.options).toContain('se');
+        expect(ojController.getActiveClause()?.segments[0]?.lang).toBe('en');
+        expect(ojController.getActiveClause()?.segments[0]?.isOneDrop).toBeUndefined();
+        expect(ojController['userLexicon'].getLearnedCandidates('se')).toEqual([]);
+      } finally {
+        ojController.destroy();
+        input.remove();
+      }
+    });
+
+    it('[HIGH-3 + HIGH-4] keeps trailingSpace in Chrome OpenJev & flushClauseLearning and prevents false glueLeft on React是 / CPU的 / AI是', async () => {
+      // 1. [HIGH-4] getSlotBoundaryAsciiGlue MUST NOT set glueLeft=true on React是, CPU的, AI是,
+      //    while keeping glueLeft=true on fal+se and myvar+se.
+      const reactShiSegs: RescoreRequest['segments'] = [
+        { id: 'seg-0', raw: 'React', text: 'React', lang: 'en', alternatives: ['React'], uncertain: false, userLocked: false, spaceBefore: false },
+        { id: 'seg-1', raw: 'ui', text: '是', lang: 'zh', alternatives: ['是', '时', 'UI', 'ui'], uncertain: true, userLocked: false, spaceBefore: false },
+      ];
+      expect(getSlotBoundaryAsciiGlue(reactShiSegs, '', '', 1)).toEqual({
+        glueLeft: false,
+        glueRight: false,
+      });
+
+      const cpuDeSegs: RescoreRequest['segments'] = [
+        { id: 'seg-0', raw: 'CPU', text: 'CPU', lang: 'en', alternatives: ['CPU'], uncertain: false, userLocked: false, spaceBefore: false },
+        { id: 'seg-1', raw: 'de', text: '的', lang: 'zh', alternatives: ['的', '得', '地', 'de'], uncertain: false, userLocked: false, spaceBefore: false },
+      ];
+      expect(getSlotBoundaryAsciiGlue(cpuDeSegs, '', '', 1)).toEqual({
+        glueLeft: false,
+        glueRight: false,
+      });
+      expect(
+        getSlotBoundaryAsciiGlue(
+          [{ raw: 'de', text: '的', lang: 'zh', alternatives: ['的', '得', '地', 'de'], spaceBefore: false }],
+          'CPU',
+          '',
+          0
+        )
+      ).toEqual({ glueLeft: false, glueRight: false });
+
+      const aiShiIntraSegs: RescoreRequest['segments'] = [
+        { id: 'seg-0', raw: 'AI', text: 'AI', lang: 'en', alternatives: ['AI'], uncertain: false, userLocked: false, spaceBefore: false },
+        { id: 'seg-1', raw: 'ui', text: '是', lang: 'zh', alternatives: ['是', '时', 'UI', 'ui'], uncertain: false, userLocked: false, spaceBefore: false },
+      ];
+      expect(getSlotBoundaryAsciiGlue(aiShiIntraSegs, '', '', 1)).toEqual({
+        glueLeft: false,
+        glueRight: false,
+      });
+      expect(
+        getSlotBoundaryAsciiGlue(
+          [{ raw: 'ui', text: '是', lang: 'zh', alternatives: ['是', '时', 'UI', 'ui'], spaceBefore: false }],
+          'AI',
+          '',
+          0
+        )
+      ).toEqual({ glueLeft: false, glueRight: false });
+
+      // Non-regression: fal+se & myvar+se still set glueLeft=true
+      expect(
+        getSlotBoundaryAsciiGlue(
+          [{ raw: 'se', text: '色', lang: 'zh', alternatives: ['色', 'se', '瑟'], spaceBefore: false }],
+          'myvar',
+          '',
+          0
+        )
+      ).toEqual({ glueLeft: true, glueRight: false });
+      expect(
+        getSlotBoundaryAsciiGlue(
+          [{ raw: 'se', text: 'se', lang: 'en', alternatives: ['se', '色'], spaceBefore: false }],
+          'fal',
+          '',
+          0
+        )
+      ).toEqual({ glueLeft: true, glueRight: false });
+
+      // 2. [HIGH-4] markSingleOptionSegmentsVerified marks single-option Chinese slots after CPU cleanly
+      const cpuBaSegs: DecodedSegment[] = [
+        { id: 'seg-0', raw: 'CPU', text: 'CPU', lang: 'en', alternatives: ['CPU'], selectedIndex: 0, confidence: 1, uncertain: false, userLocked: false, spaceBefore: false },
+        { id: 'seg-1', raw: 'ba', text: '把', lang: 'zh', alternatives: ['把', 'ba'], selectedIndex: 0, confidence: 1, uncertain: false, userLocked: false, spaceBefore: false },
+      ];
+      expect(markSingleOptionSegmentsVerified(cpuBaSegs, 'xiaohe', '', '')).toBe(true);
+      expect(cpuBaSegs[1].aiPass2Verified).toBe(true);
+
+      // 3. [HIGH-4] OpenJev prompts for React是 / AI是 preserve boundary space (never ReactUI / AIUI)
+      //    and parseOpenJevResponseDetailed preserves the 0.88 homograph floor without right context!
+      const baseReq: RescoreRequest = {
+        requestId: 'high4-test',
+        pageSummary: '',
+        domainKind: 'generic',
+        leftContext: '',
+        segments: reactShiSegs,
+        settings: {
+          aiBackend: 'openjev',
+          ollamaUrl: DEFAULT_SETTINGS.ollamaUrl,
+          ollamaModel: DEFAULT_SETTINGS.ollamaModel,
+          pinyinScheme: 'xiaohe',
+        },
+      };
+      const reactOj = buildOpenJevRequest(baseReq, 'openjev-local', true);
+      expect(reactOj?.questions['seg-1']?.glueLeft).toBeUndefined();
+      expect(reactOj?.questions['seg-1']?.prefix).toBe('React ');
+      expect(reactOj?.questions['seg-1']?.options).not.toContain('ui');
+
+      const aiReq: RescoreRequest = { ...baseReq, segments: aiShiIntraSegs };
+      const aiOj = buildOpenJevRequest(aiReq, 'openjev-local', true);
+      expect(aiOj?.questions['seg-1']?.glueLeft).toBeUndefined();
+      expect(aiOj?.questions['seg-1']?.prefix).toBe('AI ');
+      expect(aiOj?.questions['seg-1']?.options).not.toContain('ui');
+
+      // 0.78 confidence (< 0.88) MUST NOT flip '是' -> 'UI' on React是 / AI是 (both intra-clause and leftContext)
+      for (const reqCase of [
+        baseReq,
+        aiReq,
+        {
+          ...baseReq,
+          leftContext: 'React',
+          segments: [{ id: 'seg-0', raw: 'ui', text: '是', lang: 'zh' as const, alternatives: ['是', '时', 'UI', 'ui'], uncertain: false, userLocked: false, spaceBefore: false }],
+        },
+        {
+          ...baseReq,
+          leftContext: 'AI',
+          segments: [{ id: 'seg-0', raw: 'ui', text: '是', lang: 'zh' as const, alternatives: ['是', '时', 'UI', 'ui'], uncertain: false, userLocked: false, spaceBefore: false }],
+        },
+      ]) {
+        const targetId = reqCase.segments[reqCase.segments.length - 1].id;
+        const parsed = parseOpenJevResponseDetailed(
+          {
+            answers: {
+              [targetId]: { answer: 'UI', confidence: 0.78, probabilities: { UI: 0.78, '是': 0.22 } },
+            },
+          },
+          reqCase,
+          0.55
+        );
+        expect(parsed?.patches).toEqual([]);
+      }
+
+      // 4. [HIGH-3] Chrome controller OpenJev request + flushClauseLearning on "|world" + "go " / "se "
+      const chromePayloads: Array<{ req: RescoreRequest; oj: ReturnType<typeof buildOpenJevRequest> }> = [];
+      const chController = new VoidInputController({
+        doc: document,
+        lexicon,
+        idlePatchWindowMs: 5,
+        settings: {
+          defaultActive: true,
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          rescoreDelayMs: 10,
+        },
+        rescoreTransport: async (req) => {
+          const oj = buildOpenJevRequest(req, 'openjev-local', true);
+          chromePayloads.push({ req, oj });
+          return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 4, patches: [] };
+        },
+      });
+      await chController.init();
+      const input = document.createElement('input');
+      input.type = 'text';
+      document.body.appendChild(input);
+      try {
+        input.value = '这个值是 world';
+        input.setSelectionRange(5, 5);
+        input.focus();
+        input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+        document.dispatchEvent(new Event('selectionchange'));
+        typeString(input, 'go');
+        fireKey(input, ' ', { code: 'Space' });
+        expect(input.value).toBe('这个值是 go world');
+        expect(chController.getActiveClause()?.trailingSpace).toBe(true);
+
+        await waitFor(() => chromePayloads.some((p) => p.req.trailingContext === ' world'));
+        const spaceReq = chromePayloads.find((p) => p.req.trailingContext === ' world')!;
+        expect(spaceReq.oj?.questions['seg-0']?.glueRight).toBeUndefined();
+        expect(spaceReq.oj?.questions['seg-0']?.suffix).toBe(' world');
+
+        // Also check "fal" + "se " with trailingSpace=true before "world" (e.g. if clause is followed by "world")
+        const seClause = chController.getActiveClause()!;
+        seClause.segments[0] = {
+          ...seClause.segments[0],
+          raw: 'se',
+          text: 'se',
+          lang: 'en',
+          alternatives: ['se', '色'],
+          uncertain: true,
+        };
+        const seCtx = chController['getClauseBlockDecodeContext'](seClause);
+        expect(seCtx.trailingContext).toBe(' world');
+
+        // Verify flushClauseLearning sees ' world' (not 'world') when trailingSpace=true before 'world'
+        const clause = chController.getActiveClause()!;
+        expect(clause.trailingSpace).toBe(true);
+        // Simulate manual edit on trailingSpace clause before 'world': '过' -> 'go'
+        clause.initialSnapshot = [{ raw: 'go', text: '过', lang: 'zh' }];
+        clause.segments[0] = {
+          ...clause.segments[0],
+          raw: 'go',
+          text: 'go',
+          lang: 'en',
+          userLocked: true,
+        };
+        clause.learningDirty = true;
+        chController['pendingLearningClauses'].add(clause);
+        chController.flushPendingLearnings(true);
+        expect(chController['userLexicon'].getLearnedCandidates('go').some((c) => c.text === 'go')).toBe(true);
+      } finally {
+        chController.destroy();
+        input.remove();
+      }
     });
   });
 });

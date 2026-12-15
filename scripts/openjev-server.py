@@ -103,6 +103,8 @@ if BaseModel is not None and Field is not None:
         prefix: Optional[str] = None
         suffix: Optional[str] = None
         current: Optional[str] = None
+        glueLeft: bool = False
+        glueRight: bool = False
 
     class SystemOneRequest(BaseModel):
         model: str = "openjev-local"
@@ -122,6 +124,8 @@ else:
         prefix: Optional[str] = None
         suffix: Optional[str] = None
         current: Optional[str] = None
+        glueLeft: bool = False
+        glueRight: bool = False
 
     @dataclass
     class SystemOneRequest:  # type: ignore[no-redef]
@@ -164,6 +168,8 @@ def join_with_natural_space(
     right: str,
     suffix_had_space: bool = False,
     prefix_had_space: bool = False,
+    glue_left: bool = False,
+    glue_right: bool = False,
 ) -> str:
     """Assemble prefix + candidate + suffix with natural CJK/Latin/punctuation spacing."""
     out = left
@@ -183,7 +189,7 @@ def join_with_natural_space(
                 prev_zh = bool(CJK_RE.match(prev_ch))
                 nxt_zh = bool(CJK_RE.match(nxt_ch))
                 need_space = (
-                    (prev_ascii and nxt_ascii)
+                    (prev_ascii and nxt_ascii and not glue_left)
                     or (prev_ascii and nxt_zh)
                     or (prev_zh and nxt_ascii)
                 )
@@ -205,7 +211,7 @@ def join_with_natural_space(
                 prev_zh = bool(CJK_RE.match(prev_ch))
                 nxt_zh = bool(CJK_RE.match(nxt_ch))
                 need_space = (
-                    (prev_ascii and nxt_ascii)
+                    (prev_ascii and nxt_ascii and not glue_right)
                     or (prev_ascii and nxt_zh)
                     or (prev_zh and nxt_ascii)
                 )
@@ -319,6 +325,8 @@ class BaseOpenJevEngine:
                     suffix,
                     suffix_had_space=suffix_had_space,
                     prefix_had_space=prefix_had_space,
+                    glue_left=bool(getattr(q, "glueLeft", False)),
+                    glue_right=bool(getattr(q, "glueRight", False)),
                 )
                 full_text = f"{prefix_header}{sentence}"
                 out.append(self._tokenize(full_text, add_bos=True))

@@ -1,4 +1,4 @@
-import { rescoreHeuristically } from '../ai/heuristic-rescorer';
+import { rescoreHeuristically, setHeuristicEnglishLexicon } from '../ai/heuristic-rescorer';
 import {
   buildOpenJevJointPairRequest,
   buildOpenJevRequestForSlots,
@@ -416,6 +416,7 @@ export class AndroidVoidInputEngine {
   private lastRescoreReq: RescoreRequest | null = null;
   private liveFixpointSession: OpenJevFixpointSession | null = null;
   private lastLeftContext = '';
+  private lastTrailingContext = '';
   private requestCounter = 0;
   private pendingEnglishAfterSpace = false;
   private lastZhSyllableLandedAt = 0;
@@ -458,6 +459,7 @@ export class AndroidVoidInputEngine {
       touchMode: true,
       enableNeighborKeyCorrection: true,
     });
+    setHeuristicEnglishLexicon(lexicon.english);
     this.clause = null;
     this.reselect = null;
     this.committedHistory = [];
@@ -465,6 +467,7 @@ export class AndroidVoidInputEngine {
     this.lastRescoreReq = null;
     this.liveFixpointSession = null;
     this.lastLeftContext = '';
+    this.lastTrailingContext = '';
     this.pendingEnglishAfterSpace = false;
     this.lastZhSyllableLandedAt = 0;
   }
@@ -715,9 +718,13 @@ export class AndroidVoidInputEngine {
     }
   }
 
-  private redecodeClause(leftContext = this.lastLeftContext): void {
+  private redecodeClause(
+    leftContext = this.lastLeftContext,
+    trailingContext = this.lastTrailingContext
+  ): void {
     if (!this.decoder || !this.lexicon || !this.clause) return;
     this.lastLeftContext = leftContext;
+    this.lastTrailingContext = trailingContext;
     const c = this.clause;
     if (c.tokens.length === 0) {
       c.segments = [];
@@ -732,6 +739,7 @@ export class AndroidVoidInputEngine {
     }
 
     const spanPriors = this.getSpanPriorsForClause(c);
+    const cleanTrailing = this.sanitizeTrailingContext(trailingContext);
     const spatialRes = decodeClauseWithSpatialModel(
       this.decoder,
       this.lexicon,
@@ -742,6 +750,7 @@ export class AndroidVoidInputEngine {
         autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
         preferEnglishAfterSpace: Boolean(c.preferEnglishAfterSpace),
         leftContext,
+        ...(cleanTrailing ? { trailingContext: cleanTrailing } : {}),
         ...(spanPriors.length > 0 ? { spanPriors } : {}),
       }
     );
@@ -784,12 +793,16 @@ export class AndroidVoidInputEngine {
     if (!this.settings.openjevEnabled) {
       this.applyHeuristicOffline(
         leftContext,
-        this.settings.pageSummary || 'Android'
+        this.settings.pageSummary || 'Android',
+        trailingContext
       );
     }
   }
 
-  private flushGhostKey(leftContext = this.lastLeftContext): void {
+  private flushGhostKey(
+    leftContext = this.lastLeftContext,
+    trailingContext = this.lastTrailingContext
+  ): void {
     if (!this.clause || !this.clause.ghostKey) return;
     const g = this.clause.ghostKey;
     const gDist = this.clause.ghostTouchDist ?? [{ key: g, logProb: 0 }];
@@ -807,12 +820,13 @@ export class AndroidVoidInputEngine {
       this.clause.tokenTouchStreams.push(stream);
       this.clause.lastWordTouchStream = stream;
     }
-    this.redecodeClause(leftContext);
+    this.redecodeClause(leftContext, trailingContext);
   }
 
   private hasOpenJevTargetsForSegments(
     segments: DecodedSegment[],
-    ignoreSettled = false
+    ignoreSettled = false,
+    trailingContext = this.lastTrailingContext
   ): boolean {
     if (!this.decoder || segments.length === 0) return false;
     const req = this.buildRescoreRequestFromSegments(
@@ -820,7 +834,8 @@ export class AndroidVoidInputEngine {
       this.lastLeftContext,
       this.settings.pageSummary || 'Android',
       this.settings.openjevModel || 'qwen3-0.6b-q4',
-      ignoreSettled
+      ignoreSettled,
+      trailingContext
     );
     if (!req) return false;
     if ((req.spanCandidates?.length ?? 0) > 0) return true;
@@ -1146,7 +1161,8 @@ export class AndroidVoidInputEngine {
   onLetter(
     ch: string,
     leftContext: string | null = '',
-    touchDist?: TouchKeyDistribution | null
+    touchDist?: TouchKeyDistribution | null,
+    trailingContext: string | null = ''
   ): AndroidEngineSnapshot {
     if (!this.decoder) {
       return this.buildSnapshot(false);
@@ -1160,7 +1176,9 @@ export class AndroidVoidInputEngine {
     // Typing a new letter confirms/dismisses open reselect picker
     this.reselect = null;
     const effLeft = leftContext === null ? this.lastLeftContext : leftContext;
+    const effTrailing = trailingContext === null ? this.lastTrailingContext : trailingContext;
     this.lastLeftContext = effLeft;
+    this.lastTrailingContext = effTrailing;
     const c = this.ensureClause(effLeft);
     c.shrunkFromEnglish = false;
     const effectiveDist: TouchKeyDistribution =
@@ -1186,21 +1204,35 @@ export class AndroidVoidInputEngine {
         c.tokenTouchStreams.push(stream);
         c.lastWordTouchStream = stream;
       }
-      this.redecodeClause(effLeft);
+      this.redecodeClause(effLeft, effTrailing);
       this.markZhSyllableLandedIfApplicable(c);
       return this.buildSnapshot(true);
     }
 
     const lastSeg = c.segments[c.segments.length - 1];
+    const ghostLeftContext = c.tokens.length === 0 ? effLeft : '';
+    const bypassGhostNewWord = this.decoder.shouldBypassGhostKeyForGluedAscii(
+      ch,
+      ghostLeftContext,
+      effTrailing
+    );
+    const oddZhLeft =
+      c.tokens.length === 1 && !lastSeg?.spaceBefore ? effLeft : '';
+    const bypassOddZhAfterGlued =
+      lastTok?.kind === 'word' &&
+      lastSeg?.lang === 'zh' &&
+      !/[A-Z]/.test(lastTok.raw) &&
+      this.decoder.isExactEnglishWord(
+        `${oddZhLeft.match(/([A-Za-z]+)$/)?.[1] ?? ''}${lastTok.raw}${ch}${effTrailing.match(/^([A-Za-z]+)/)?.[1] ?? ''}`.toLowerCase()
+      );
     const canHoldOddGhost =
       isLower &&
-      (!lastTok ||
-        lastTok.kind === 'space' ||
-        lastTok.kind === 'punct' ||
-        (lastTok.kind === 'word' &&
-          !/[A-Z]/.test(lastTok.raw) &&
+      (!lastTok || lastTok.kind === 'space' || lastTok.kind === 'punct'
+        ? !bypassGhostNewWord
+        : !/[A-Z]/.test(lastTok.raw) &&
           lastSeg?.lang === 'zh' &&
-          adapter.isCompleteSequence(lastTok.raw)));
+          adapter.isCompleteSequence(lastTok.raw) &&
+          !bypassOddZhAfterGlued);
 
     if (canHoldOddGhost) {
       c.ghostKey = ch;
@@ -1219,7 +1251,7 @@ export class AndroidVoidInputEngine {
       c.tokenTouchStreams.push(stream);
       c.lastWordTouchStream = stream;
     }
-    this.redecodeClause(effLeft);
+    this.redecodeClause(effLeft, effTrailing);
     this.markZhSyllableLandedIfApplicable(c);
     return this.buildSnapshot(true);
   }
@@ -1230,19 +1262,22 @@ export class AndroidVoidInputEngine {
    */
   onLettersBatch(
     items: Array<{ ch: string; touchDist?: TouchKeyDistribution | null }>,
-    leftContext: string | null = ''
+    leftContext: string | null = '',
+    trailingContext: string | null = ''
   ): AndroidEngineSnapshot {
     if (!this.decoder || items.length === 0) {
       return this.buildSnapshot(false);
     }
     const effLeft = leftContext === null ? this.lastLeftContext : leftContext;
+    const effTrailing = trailingContext === null ? this.lastTrailingContext : trailingContext;
     if (items.length === 1) {
-      return this.onLetter(items[0].ch, effLeft, items[0].touchDist);
+      return this.onLetter(items[0].ch, effLeft, items[0].touchDist, effTrailing);
     }
 
     const adapter = this.decoder.getShuangpinAdapter();
     this.reselect = null;
     this.lastLeftContext = effLeft;
+    this.lastTrailingContext = effTrailing;
     const c = this.ensureClause(effLeft);
     c.shrunkFromEnglish = false;
 
@@ -1281,15 +1316,29 @@ export class AndroidVoidInputEngine {
       }
 
       const lastSeg = c.segments[c.segments.length - 1];
+      const ghostLeftContext = c.tokens.length === 0 ? effLeft : '';
+      const bypassGhostNewWord = this.decoder.shouldBypassGhostKeyForGluedAscii(
+        ch,
+        ghostLeftContext,
+        effTrailing
+      );
+      const oddZhLeft =
+        c.tokens.length === 1 && !lastSeg?.spaceBefore ? effLeft : '';
+      const bypassOddZhAfterGlued =
+        lastTok?.kind === 'word' &&
+        (!lastSeg || lastSeg.lang === 'zh') &&
+        !/[A-Z]/.test(lastTok.raw) &&
+        this.decoder.isExactEnglishWord(
+          `${oddZhLeft.match(/([A-Za-z]+)$/)?.[1] ?? ''}${lastTok.raw}${ch}${effTrailing.match(/^([A-Za-z]+)/)?.[1] ?? ''}`.toLowerCase()
+        );
       const canHoldOddGhost =
         isLower &&
-        (!lastTok ||
-          lastTok.kind === 'space' ||
-          lastTok.kind === 'punct' ||
-          (lastTok.kind === 'word' &&
-            !/[A-Z]/.test(lastTok.raw) &&
+        (!lastTok || lastTok.kind === 'space' || lastTok.kind === 'punct'
+          ? !bypassGhostNewWord
+          : !/[A-Z]/.test(lastTok.raw) &&
             (!lastSeg || lastSeg.lang === 'zh') &&
-            adapter.isCompleteSequence(lastTok.raw)));
+            adapter.isCompleteSequence(lastTok.raw) &&
+            !bypassOddZhAfterGlued);
 
       if (canHoldOddGhost) {
         c.ghostKey = ch;
@@ -1314,7 +1363,7 @@ export class AndroidVoidInputEngine {
       return this.buildSnapshot(false);
     }
     if (needsDecode) {
-      this.redecodeClause(effLeft);
+      this.redecodeClause(effLeft, effTrailing);
       if (!c.ghostKey) {
         this.markZhSyllableLandedIfApplicable(c);
       } else {
@@ -1326,10 +1375,11 @@ export class AndroidVoidInputEngine {
     return this.buildSnapshot(true);
   }
 
-  onSpace(leftContext = ''): AndroidEngineSnapshot {
+  onSpace(leftContext = '', trailingContext = ''): AndroidEngineSnapshot {
     this.reselect = null;
     this.lastZhSyllableLandedAt = 0;
     this.lastLeftContext = leftContext;
+    this.lastTrailingContext = trailingContext;
     if (!this.clause || (this.clause.tokens.length === 0 && !this.clause.ghostKey)) {
       const normBefore = leftContext.replace(/\u00A0/g, ' ');
       if (/[\u4e00-\u9fff]$/.test(normBefore)) {
@@ -1339,7 +1389,7 @@ export class AndroidVoidInputEngine {
     }
 
     if (this.clause.ghostKey) {
-      this.flushGhostKey(leftContext);
+      this.flushGhostKey(leftContext, trailingContext);
     }
 
     // Lock in resolved spatial spelling on word boundary before starting next token!
@@ -1351,12 +1401,21 @@ export class AndroidVoidInputEngine {
 
     if (lastTok && lastTok.kind === 'space') {
       const committed = `${c.renderedText.trimEnd()} `;
-      const rec = this.recordCommittedClause(c, ' ', leftContext);
+      const cleanTail = this.sanitizeTrailingContext(trailingContext);
+      const trailingWithSpace = cleanTail
+        ? /^\s/.test(cleanTail)
+          ? cleanTail
+          : ` ${cleanTail}`
+        : '';
+      const rec = this.recordCommittedClause(c, ' ', leftContext, trailingWithSpace);
       const rescoreId =
-        rec && this.settings.openjevEnabled && this.hasOpenJevTargetsForSegments(rec.segments, true)
+        rec &&
+        this.settings.openjevEnabled &&
+        this.hasOpenJevTargetsForSegments(rec.segments, true, trailingWithSpace)
           ? rec.id
           : undefined;
       this.clause = null;
+      this.lastTrailingContext = '';
       return this.buildSnapshot(true, committed, undefined, rescoreId);
     }
 
@@ -1371,7 +1430,7 @@ export class AndroidVoidInputEngine {
       c.segments[c.segments.length - 1]?.lang === 'en'
     ) {
       c.preferEnglishAfterSpace = false;
-      this.redecodeClause(leftContext);
+      this.redecodeClause(leftContext, trailingContext);
     }
 
     const lastSeg = c.segments[c.segments.length - 1];
@@ -1388,12 +1447,21 @@ export class AndroidVoidInputEngine {
     // so Space immediately flips them to English.)
     if (lastSeg?.lang === 'zh' && !isStandaloneBilingualHomograph) {
       const committed = `${c.renderedText.trimEnd()} `;
-      const rec = this.recordCommittedClause(c, ' ', leftContext);
+      const cleanTail = this.sanitizeTrailingContext(trailingContext);
+      const trailingWithSpace = cleanTail
+        ? /^\s/.test(cleanTail)
+          ? cleanTail
+          : ` ${cleanTail}`
+        : '';
+      const rec = this.recordCommittedClause(c, ' ', leftContext, trailingWithSpace);
       const rescoreId =
-        rec && this.settings.openjevEnabled && this.hasOpenJevTargetsForSegments(rec.segments, true)
+        rec &&
+        this.settings.openjevEnabled &&
+        this.hasOpenJevTargetsForSegments(rec.segments, true, trailingWithSpace)
           ? rec.id
           : undefined;
       this.clause = null;
+      this.lastTrailingContext = '';
       this.pendingEnglishAfterSpace = true;
       return this.buildSnapshot(true, committed, undefined, rescoreId);
     }
@@ -1401,11 +1469,11 @@ export class AndroidVoidInputEngine {
     c.tokens.push({ kind: 'space', raw: ' ' });
     c.tokenTouchStreams.push(null);
     c.lastWordTouchStream = [];
-    this.redecodeClause(leftContext);
+    this.redecodeClause(leftContext, trailingContext);
     return this.buildSnapshot(true);
   }
 
-  onPunctuation(ch: string, leftContext = ''): AndroidEngineSnapshot {
+  onPunctuation(ch: string, leftContext = '', trailingContext = ''): AndroidEngineSnapshot {
     this.reselect = null;
     if (!this.decoder) {
       return this.buildSnapshot(false);
@@ -1441,14 +1509,15 @@ export class AndroidVoidInputEngine {
           isAsciiCodeBeforeClause,
         })
       ) {
-        return this.onLetter(ch, leftContext);
+        return this.onLetter(ch, leftContext, undefined, trailingContext);
       }
     }
 
     this.lastLeftContext = leftContext;
+    this.lastTrailingContext = trailingContext;
     this.lastZhSyllableLandedAt = 0;
     if (this.clause?.ghostKey) {
-      this.flushGhostKey(leftContext);
+      this.flushGhostKey(leftContext, trailingContext);
     }
 
     const isZh = this.isChineseContext(leftContext);
@@ -1467,14 +1536,19 @@ export class AndroidVoidInputEngine {
 
     if (this.clause && this.clause.renderedText.length > 0) {
       const committed = `${this.clause.renderedText.trimEnd()}${outPunct}`;
-      const rec = this.recordCommittedClause(this.clause, outPunct, leftContext);
+      const cleanTail = this.sanitizeTrailingContext(trailingContext);
+      const trailingWithPunct = cleanTail ? `${outPunct}${cleanTail}` : '';
+      const rec = this.recordCommittedClause(this.clause, outPunct, leftContext, trailingWithPunct);
       const rescoreId =
-        rec && this.settings.openjevEnabled && this.hasOpenJevTargetsForSegments(rec.segments, true)
+        rec &&
+        this.settings.openjevEnabled &&
+        this.hasOpenJevTargetsForSegments(rec.segments, true, trailingWithPunct)
           ? rec.id
           : undefined;
       this.clause = null;
       this.lastRescoreReq = null;
       this.lastLeftContext = '';
+      this.lastTrailingContext = '';
       return this.buildSnapshot(true, committed, undefined, rescoreId);
     }
 
@@ -1485,10 +1559,17 @@ export class AndroidVoidInputEngine {
     return this.buildSnapshot(false);
   }
 
-  onBackspace(isRepeat = false, nowMs = Date.now()): AndroidEngineSnapshot {
+  onBackspace(
+    isRepeat = false,
+    nowMs = Date.now(),
+    trailingContext: string | null = null
+  ): AndroidEngineSnapshot {
     this.reselect = null;
     const prevZhLandedAt = this.lastZhSyllableLandedAt;
     this.lastZhSyllableLandedAt = 0;
+    if (trailingContext !== null) {
+      this.lastTrailingContext = trailingContext;
+    }
 
     if (!this.clause) {
       return this.buildSnapshot(false);
@@ -1635,13 +1716,16 @@ export class AndroidVoidInputEngine {
       trailingContext
     );
     const rescoreId =
-      rec && this.settings.openjevEnabled && this.hasOpenJevTargetsForSegments(rec.segments, true)
+      rec &&
+      this.settings.openjevEnabled &&
+      this.hasOpenJevTargetsForSegments(rec.segments, true, trailingContext)
         ? rec.id
         : undefined;
     this.clause = null;
     this.lastRescoreReq = null;
     this.liveFixpointSession = null;
     this.lastLeftContext = '';
+    this.lastTrailingContext = '';
     return this.buildSnapshot(true, text, undefined, rescoreId);
   }
 
@@ -1666,7 +1750,7 @@ export class AndroidVoidInputEngine {
       if (
         rec &&
         this.settings.openjevEnabled &&
-        this.hasOpenJevTargetsForSegments(rec.segments, true)
+        this.hasOpenJevTargetsForSegments(rec.segments, true, trailingContext)
       ) {
         rescoreId = rec.id;
       }
@@ -1676,6 +1760,7 @@ export class AndroidVoidInputEngine {
     this.lastRescoreReq = null;
     this.liveFixpointSession = null;
     this.lastLeftContext = '';
+    this.lastTrailingContext = '';
     this.pendingEnglishAfterSpace = false;
     return this.buildSnapshot(false, undefined, undefined, rescoreId);
   }
@@ -1983,7 +2068,8 @@ export class AndroidVoidInputEngine {
     this.insertCommittedRecordInDocumentOrder(rec, { anchorIdx: firstOverlappedIdx });
 
     const rescoreId =
-      this.settings.openjevEnabled && this.hasOpenJevTargetsForSegments(rec.segments, true)
+      this.settings.openjevEnabled &&
+      this.hasOpenJevTargetsForSegments(rec.segments, true, cleanTrailing)
         ? rec.id
         : undefined;
     return this.buildSnapshot(
@@ -2005,6 +2091,7 @@ export class AndroidVoidInputEngine {
     this.lastRescoreReq = null;
     this.liveFixpointSession = null;
     this.lastLeftContext = '';
+    this.lastTrailingContext = '';
     this.pendingEnglishAfterSpace = false;
     return this.buildSnapshot(true);
   }
@@ -3634,11 +3721,38 @@ export class AndroidVoidInputEngine {
 
     const learnRaw = (opt.learnRaw || replacementSeg.raw).toLowerCase();
     const learnText = opt.learnText || replacementSeg.text;
-    if (learnRaw && learnText) {
+    const repIdx = nextSegments.indexOf(replacementSeg);
+    const leftBound =
+      opt.startSegIndex > 0
+        ? !nextSegments[opt.startSegIndex]?.spaceBefore
+          ? nextSegments[opt.startSegIndex - 1]?.text ?? ''
+          : ''
+        : !nextSegments[0]?.spaceBefore
+          ? target
+            ? (target.leftContextForClause ?? target.historyRef?.leftContext ?? '')
+            : this.lastLeftContext
+          : '';
+    const rightBound =
+      repIdx >= 0 && repIdx + 1 < nextSegments.length
+        ? !nextSegments[repIdx + 1]?.spaceBefore
+          ? nextSegments[repIdx + 1]?.text ?? ''
+          : ''
+        : target
+          ? (target.trailingContextForClause ?? target.historyRef?.trailingContext ?? '')
+          : this.lastTrailingContext;
+    const isGluedAsciiSelection =
+      /[A-Za-z]$/.test(leftBound) || /^[A-Za-z]/.test(rightBound);
+    const isGluedAsciiLearn =
+      isGluedAsciiSelection && /^[A-Za-z]+$/.test(learnText);
+    if (learnRaw && learnText && !isGluedAsciiLearn) {
       this.userLexicon.recordSelection(learnRaw, learnText);
       this.userLexiconDirty = true;
     }
-    if (opt.extraLearn?.raw && opt.extraLearn.text) {
+    if (
+      opt.extraLearn?.raw &&
+      opt.extraLearn.text &&
+      !(isGluedAsciiSelection && /^[A-Za-z]+$/.test(opt.extraLearn.text))
+    ) {
       this.userLexicon.recordSelection(
         opt.extraLearn.raw.toLowerCase(),
         opt.extraLearn.text
@@ -3688,7 +3802,7 @@ export class AndroidVoidInputEngine {
         if (
           shouldFollowUpRescore &&
           this.settings.openjevEnabled &&
-          this.hasOpenJevTargetsForSegments(nextSegments, true)
+          this.hasOpenJevTargetsForSegments(nextSegments, true, targetRec.trailingContext ?? '')
         ) {
           rescoreId = target.historyRef.id;
         }
@@ -3718,7 +3832,7 @@ export class AndroidVoidInputEngine {
         if (
           shouldFollowUpRescore &&
           this.settings.openjevEnabled &&
-          this.hasOpenJevTargetsForSegments(nextSegments, true)
+          this.hasOpenJevTargetsForSegments(nextSegments, true, targetRec.trailingContext ?? '')
         ) {
           rescoreId = promoted.id;
         }
@@ -3830,13 +3944,18 @@ export class AndroidVoidInputEngine {
   ): RescoreRequest | null {
     const c = this.clause;
     if (!c || c.segments.length === 0) return null;
+    const cleanTrailing = this.sanitizeTrailingContext(trailingContext);
+    const effectiveTrailing =
+      c.trailingSpace && cleanTrailing && !/^\s/.test(cleanTrailing)
+        ? ` ${cleanTrailing}`
+        : cleanTrailing;
     return this.buildRescoreRequestFromSegments(
       c.segments,
       leftContext,
       pageSummary,
       model,
       false,
-      trailingContext
+      effectiveTrailing
     );
   }
 
@@ -3950,6 +4069,13 @@ export class AndroidVoidInputEngine {
               : 'zh';
         seg.text = patch.newText;
         seg.lang = nextLang;
+        if (nextLang !== 'zh') {
+          seg.isOneDrop = undefined;
+          seg.canonicalRaw = undefined;
+          seg.oneDropWindow = undefined;
+          seg.isDictPhrase = undefined;
+          seg.dictPhrases = undefined;
+        }
         seg.selectedIndex = seg.alternatives.indexOf(patch.newText);
         seg.uncertain = false;
         if (patch.confidence !== undefined) {
@@ -4003,14 +4129,15 @@ export class AndroidVoidInputEngine {
 
   private applyHeuristicOffline(
     leftContext = this.lastLeftContext,
-    pageSummary = this.settings.pageSummary || 'Android'
+    pageSummary = this.settings.pageSummary || 'Android',
+    trailingContext = this.lastTrailingContext
   ): boolean {
     if (!this.clause || this.clause.segments.length === 0 || this.reselect) {
       return false;
     }
-    const req = this.buildRescoreRequest(leftContext, pageSummary);
+    const req = this.buildRescoreRequest(leftContext, pageSummary, undefined, trailingContext);
     if (!req) return false;
-    const patches = rescoreHeuristically(req);
+    const patches = rescoreHeuristically(req, { englishLexicon: this.lexicon?.english });
     if (patches.length === 0) return false;
     return this.applySegmentPatches(patches);
   }
@@ -4442,9 +4569,13 @@ export class AndroidVoidInputEngine {
     this.lastLeftContext = leftContext;
     if (trailingContext !== undefined) {
       const cleanTrailing = this.sanitizeTrailingContext(trailingContext);
+      const effectiveTrailing =
+        c.trailingSpace && cleanTrailing && !/^\s/.test(cleanTrailing)
+          ? ` ${cleanTrailing}`
+          : cleanTrailing;
       session.req = {
         ...session.req,
-        ...(cleanTrailing ? { trailingContext: cleanTrailing } : { trailingContext: undefined }),
+        ...(effectiveTrailing ? { trailingContext: effectiveTrailing } : { trailingContext: undefined }),
       };
     }
 
@@ -4488,7 +4619,8 @@ export class AndroidVoidInputEngine {
       if (session.iteration === 0) {
         this.applyHeuristicOffline(
           this.lastRescoreReq.leftContext,
-          this.lastRescoreReq.pageSummary
+          this.lastRescoreReq.pageSummary,
+          this.lastRescoreReq.trailingContext ?? this.lastTrailingContext
         );
       }
       return this.buildSnapshot(true, undefined, undefined, undefined, false);
@@ -4523,7 +4655,10 @@ export class AndroidVoidInputEngine {
       const oldRendered = rec.renderedText;
       const expectedTail = `${oldRendered}${rec.trailingSuffix}`;
       if (expectedTail && before.endsWith(expectedTail)) {
-        return this.sanitizeTrailingContext(after);
+        const cleanAfter = this.sanitizeTrailingContext(after);
+        return cleanAfter && rec.trailingSuffix
+          ? this.sanitizeTrailingContext(`${rec.trailingSuffix}${cleanAfter}`)
+          : cleanAfter;
       }
       if (oldRendered.length >= 2 || after.startsWith(rec.trailingSuffix || '')) {
         for (let split = oldRendered.length; split >= 0; split--) {
@@ -4973,7 +5108,7 @@ export class AndroidVoidInputEngine {
 
     if (!result.schemaValid && session.iteration === 0) {
       // Heuristic fallback when OpenJev failed/timed out on Pass 1
-      const heurPatches = rescoreHeuristically(req);
+      const heurPatches = rescoreHeuristically(req, { englishLexicon: this.lexicon?.english });
       if (heurPatches.length > 0) {
         const heurSegs = cloneSegments(rec.segments);
         if (this.applySegmentPatchesToList(heurSegs, heurPatches)) {
@@ -5169,25 +5304,34 @@ const rpc = {
   exportUserLexicon(): string {
     return JSON.stringify(engine.exportUserLexicon());
   },
-  onLetter(ch: string, leftContext: string | null = '', touchDistJson?: string): string {
+  onLetter(
+    ch: string,
+    leftContext: string | null = '',
+    touchDistJson?: string,
+    trailingContext: string | null = ''
+  ): string {
     const dist = touchDistJson ? (JSON.parse(touchDistJson) as TouchKeyDistribution) : null;
-    return JSON.stringify(engine.onLetter(ch, leftContext, dist));
+    return JSON.stringify(engine.onLetter(ch, leftContext, dist, trailingContext));
   },
-  onLettersBatch(batchJson: string, leftContext: string | null = ''): string {
+  onLettersBatch(
+    batchJson: string,
+    leftContext: string | null = '',
+    trailingContext: string | null = ''
+  ): string {
     const rawItems = JSON.parse(batchJson) as Array<{
       ch: string;
       touchDist?: TouchKeyDistribution | null;
     }>;
-    return JSON.stringify(engine.onLettersBatch(rawItems, leftContext));
+    return JSON.stringify(engine.onLettersBatch(rawItems, leftContext, trailingContext));
   },
-  onSpace(leftContext = ''): string {
-    return JSON.stringify(engine.onSpace(leftContext));
+  onSpace(leftContext = '', trailingContext = ''): string {
+    return JSON.stringify(engine.onSpace(leftContext, trailingContext));
   },
-  onPunctuation(ch: string, leftContext = ''): string {
-    return JSON.stringify(engine.onPunctuation(ch, leftContext));
+  onPunctuation(ch: string, leftContext = '', trailingContext = ''): string {
+    return JSON.stringify(engine.onPunctuation(ch, leftContext, trailingContext));
   },
-  onBackspace(isRepeat = false): string {
-    return JSON.stringify(engine.onBackspace(Boolean(isRepeat)));
+  onBackspace(isRepeat = false, trailingContext: string | null = null): string {
+    return JSON.stringify(engine.onBackspace(Boolean(isRepeat), Date.now(), trailingContext));
   },
   commit(preserveSpace = false, trailingContext = ''): string {
     return JSON.stringify(engine.commit(preserveSpace, trailingContext));

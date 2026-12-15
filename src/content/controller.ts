@@ -1,8 +1,9 @@
-import { rescoreHeuristically } from '../ai/heuristic-rescorer';
+import { rescoreHeuristically, setHeuristicEnglishLexicon } from '../ai/heuristic-rescorer';
 import {
   applySpanPatchesToRequest,
   cleanOptionsForSlot,
   getOpenJevTargetSlots,
+  getSlotBoundaryAsciiGlue,
   hasMeaningfulTrailingContext,
   normalizeSpanPatchItems,
 } from '../ai/openjev';
@@ -311,14 +312,24 @@ function removeOverlappingAiOverrides(
 
 export function markSingleOptionSegmentsVerified(
   segments: DecodedSegment[],
-  scheme: InputSchemeId = 'xiaohe'
+  scheme: InputSchemeId = 'xiaohe',
+  leftContext?: string,
+  trailingContext?: string
 ): boolean {
   let updated = false;
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
     if (seg.userLocked) continue;
     if (seg.lang !== 'zh' && seg.lang !== 'en') continue;
-    if (cleanOptionsForSlot(seg, scheme).length >= 2) continue;
+    const { glueLeft, glueRight } = getSlotBoundaryAsciiGlue(
+      segments,
+      leftContext,
+      trailingContext,
+      i
+    );
+    if (cleanOptionsForSlot(seg, scheme, { allowRawAscii: glueLeft || glueRight }).length >= 2) {
+      continue;
+    }
     const rightLenNow = countRightNonPunctChars(segments, i);
     const hadRightNow = rightLenNow > 0;
     const prevRightLen = seg.aiRightContextLen;
@@ -390,7 +401,9 @@ function persistSingleOptionZhOverrides(
   ranges: SegmentStreamRange[] | null,
   overrides: AiSpanOverride[],
   targetRevision: number,
-  scheme: InputSchemeId = 'xiaohe'
+  scheme: InputSchemeId = 'xiaohe',
+  leftContext?: string,
+  trailingContext?: string
 ): boolean {
   if (!ranges) return false;
   let updated = false;
@@ -399,7 +412,15 @@ function persistSingleOptionZhOverrides(
     const segRange = ranges[i];
     if (!segRange || seg.userLocked || seg.lang !== 'zh' || !seg.aiPass2Verified) continue;
     if (seg.pinnedChars && Object.keys(seg.pinnedChars).length > 0) continue;
-    if (cleanOptionsForSlot(seg, scheme).length >= 2) continue;
+    const { glueLeft, glueRight } = getSlotBoundaryAsciiGlue(
+      segments,
+      leftContext,
+      trailingContext,
+      i
+    );
+    if (cleanOptionsForSlot(seg, scheme, { allowRawAscii: glueLeft || glueRight }).length >= 2) {
+      continue;
+    }
     if (
       hasOverlappingOverrideWithRevision(
         overrides,
@@ -950,8 +971,10 @@ export class VoidInputController {
       }
     }
 
+    const initialLexicon = options.lexicon ?? createFallbackLexicon();
+    setHeuristicEnglishLexicon(initialLexicon.english);
     this.decoder = new JointDecoder(
-      options.lexicon ?? createFallbackLexicon(),
+      initialLexicon,
       this.userLexicon,
       {
         pinyinScheme: this.settings.pinyinScheme,
@@ -1333,6 +1356,7 @@ export class VoidInputController {
   }
 
   setLexicon(data: LexiconData): void {
+    setHeuristicEnglishLexicon(data.english);
     this.decoder = new JointDecoder(data, this.userLexicon, {
       pinyinScheme: this.settings.pinyinScheme,
       touchMode: this.touchMode,
@@ -4399,6 +4423,40 @@ export class VoidInputController {
     return pos.caretOffset === this.activeClause.anchorOffset + this.activeClause.renderedLength;
   }
 
+  private getClauseBlockDecodeContext(
+    clause: ActiveClause,
+    overrideBlockText?: string | null
+  ): { leftContext: string; trailingContext: string } {
+    let blockText = overrideBlockText ?? null;
+    if (blockText === null) {
+      const currentBlock = this.editorAdapter.getActiveBlock(clause.element);
+      const isInClauseBlock =
+        !clause.blockElement || (clause.blockElement ?? null) === currentBlock;
+      if (isInClauseBlock) {
+        blockText = this.getEffectiveTextAndCaret(clause.element)?.text ?? null;
+      } else {
+        blockText = this.editorAdapter.getBlockText(clause.element, clause.blockElement);
+      }
+    }
+    if (blockText === null) {
+      return { leftContext: '', trailingContext: '' };
+    }
+    const leftContext = blockText
+      .slice(Math.max(0, clause.anchorOffset - 220), clause.anchorOffset)
+      .replace(/\u00A0/g, ' ');
+    const clauseEnd = Math.min(blockText.length, clause.anchorOffset + clause.renderedLength);
+    const afterRaw = blockText
+      .slice(clauseEnd, clauseEnd + 160)
+      .replace(/\u00A0/g, ' ');
+    const nlIdx = afterRaw.indexOf('\n');
+    const rawTrailing = nlIdx >= 0 ? afterRaw.slice(0, nlIdx) : afterRaw;
+    const trailingContext =
+      clause.trailingSpace && rawTrailing && !/^\s/.test(rawTrailing)
+        ? ` ${rawTrailing}`
+        : rawTrailing;
+    return { leftContext, trailingContext };
+  }
+
   private isSegmentGluedToAsciiCodeInBlock(
     blockText: string | null,
     clauseAnchor: number,
@@ -4651,6 +4709,7 @@ export class VoidInputController {
       } else {
         effectiveTokens.push({ kind: 'word', raw: clause.ghostKey });
       }
+      const decodeCtx = this.getClauseBlockDecodeContext(clause, pos.text);
       const trial = this.decoder.decodeClause(effectiveTokens, {
         autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
         autoPunctuation: this.settings.autoPunctuation,
@@ -4658,6 +4717,8 @@ export class VoidInputController {
         preferEnglishAfterSpace: Boolean(clause.preferEnglishAfterSpace),
         preferAsciiDotSuffix: this.shouldPreferAsciiDotSuffix(clause),
         spanPriors: this.getSpanPriorsForClause(clause),
+        leftContext: decodeCtx.leftContext,
+        trailingContext: decodeCtx.trailingContext,
       });
       isAllAsciiOrRaw =
         trial.length > 0 && trial.every((s) => s.lang === 'en' || s.lang === 'raw');
@@ -4935,11 +4996,20 @@ export class VoidInputController {
       const normBefore = selInfo.text
         .slice(0, selInfo.start)
         .replace(/\u00A0/g, ' ');
+      const normAfterSel = selInfo.text
+        .slice(selInfo.end)
+        .replace(/\u00A0/g, ' ')
+        .split('\n')[0] ?? '';
       const preferEn = /[\u4e00-\u9fff] $/.test(normBefore);
       const initialBlock =
         selInfo.kind === 'contenteditable' ? selInfo.block : null;
+      const bypassGhost = this.decoder.shouldBypassGhostKeyForGluedAscii(
+        ch,
+        normBefore,
+        normAfterSel
+      );
 
-      if (!isUpperChar) {
+      if (!isUpperChar && !bypassGhost) {
         const res = this.executeSelectionReplacement(
           el,
           selInfo,
@@ -4995,7 +5065,15 @@ export class VoidInputController {
         aiOverrides: [],
         lastKeystrokeAt: this.lastKeystrokeAt,
       };
-      const { decoded, spans, finalText } = this.computeRedecodedClause(clause, false);
+      const { decoded, spans, finalText } = this.computeRedecodedClause(
+        clause,
+        false,
+        undefined,
+        {
+          leftContext: normBefore.slice(-220),
+          trailingContext: normAfterSel.slice(0, 160),
+        }
+      );
       const nextCaret = selInfo.start + finalText.length;
       const res = this.executeSelectionReplacement(
         el,
@@ -5024,6 +5102,13 @@ export class VoidInputController {
 
     // Preserve capitalization for English words (e.g. "I", "Hello", "React") while Xiaohe uses lowercase internally
     const lower = key.toLowerCase();
+    const decodeCtx = this.getClauseBlockDecodeContext(clause);
+    const ghostLeftContext = clause.tokens.length === 0 ? decodeCtx.leftContext : '';
+    const bypassGhostForGlued = this.decoder.shouldBypassGhostKeyForGluedAscii(
+      ch,
+      ghostLeftContext,
+      decodeCtx.trailingContext
+    );
 
     const isQuanpin = this.decoder.getPinyinScheme() === 'quanpin';
     if (isQuanpin) {
@@ -5062,7 +5147,11 @@ export class VoidInputController {
         return;
       }
 
-      if (!isUpperQp && (!lastTokQp || lastTokQp.kind !== 'word' || hasPriorZh)) {
+      if (
+        !isUpperQp &&
+        (!lastTokQp || lastTokQp.kind !== 'word' || hasPriorZh) &&
+        !(!hasPriorZh && bypassGhostForGlued)
+      ) {
         const { flushPrefix, nextGhostTail } = getQuanpinIndex().analyzeGhostTail(
           ch,
           (s) => this.decoder.isValidEnglishPrefix(s),
@@ -5105,7 +5194,7 @@ export class VoidInputController {
     const lastTok = clause.tokens[clause.tokens.length - 1];
     const startingNewWord = !lastTok || lastTok.kind !== 'word';
     const isUpperChar = ch >= 'A' && ch <= 'Z';
-    if (startingNewWord && !isUpperChar) {
+    if (startingNewWord && !isUpperChar && !bypassGhostForGlued) {
       if (this.rescoreTimer !== null) {
         clearTimeout(this.rescoreTimer);
         this.rescoreTimer = null;
@@ -5122,6 +5211,7 @@ export class VoidInputController {
     const lastSeg = clause.segments[clause.segments.length - 1];
     if (
       !isUpperChar &&
+      lastTok &&
       lastTok.kind === 'word' &&
       !/[A-Z]/.test(lastTok.raw) &&
       lastSeg?.lang === 'zh' &&
@@ -5139,6 +5229,8 @@ export class VoidInputController {
           preferEnglish: this.isClauseContinuingAsciiGlue(clause),
           preferEnglishAfterSpace: Boolean(clause.preferEnglishAfterSpace),
           spanPriors: this.getSpanPriorsForClause(clause),
+          leftContext: decodeCtx.leftContext,
+          trailingContext: decodeCtx.trailingContext,
         });
         const trialLast = trialSegs[trialSegs.length - 1];
         if (trialLast && trialLast.lang === 'raw' && trialLast.raw.length === 1) {
@@ -5237,6 +5329,16 @@ export class VoidInputController {
     let preferAsciiDotSuffix =
       hadGhost || shouldTryOneDropFinalize ? this.shouldPreferAsciiDotSuffix(clause) : false;
 
+    const spaceDecodeCtx =
+      hadGhost ||
+      shouldTryOneDropFinalize ||
+      (clause.preferEnglishAfterSpace &&
+        clause.tokens.length === 1 &&
+        lastTok.kind === 'word' &&
+        !this.decoder.isExactEnglishWord(lastTok.raw))
+        ? this.getClauseBlockDecodeContext(clause)
+        : null;
+
     // If a ghost key was folded in or an odd lowercase trailing word may recover via 1-drop, decode once
     let effectiveSegs =
       hadGhost || shouldTryOneDropFinalize
@@ -5247,6 +5349,8 @@ export class VoidInputController {
             preferEnglishAfterSpace: Boolean(clause.preferEnglishAfterSpace),
             preferAsciiDotSuffix,
             spanPriors,
+            leftContext: spaceDecodeCtx?.leftContext ?? '',
+            trailingContext: spaceDecodeCtx?.trailingContext ?? '',
             ...(shouldTryOneDropFinalize ? { finalizeTrailing: true } : {}),
           })
         : clause.segments;
@@ -5281,6 +5385,8 @@ export class VoidInputController {
         preferEnglishAfterSpace: false,
         preferAsciiDotSuffix,
         spanPriors,
+        leftContext: spaceDecodeCtx?.leftContext ?? '',
+        trailingContext: spaceDecodeCtx?.trailingContext ?? '',
       });
       const neutralLast = neutralSegs[neutralSegs.length - 1];
       if (neutralLast?.lang === 'zh') {
@@ -5637,6 +5743,7 @@ export class VoidInputController {
           }
         }
         trialTokens.push({ kind: 'punct', raw: key });
+        const punctDecodeCtx = this.getClauseBlockDecodeContext(activeClause);
         trialWithPunct = this.decoder.decodeClause(trialTokens, {
           autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
           autoPunctuation: this.settings.autoPunctuation,
@@ -5644,6 +5751,8 @@ export class VoidInputController {
           preferEnglishAfterSpace: trialPreferEnAfterSpace,
           preferAsciiDotSuffix: this.shouldPreferAsciiDotSuffix(activeClause),
           spanPriors: trialSpanPriors,
+          leftContext: punctDecodeCtx.leftContext,
+          trailingContext: punctDecodeCtx.trailingContext,
         });
         if (!trialWithPunct.some((s) => s.lang === 'zh')) {
           const track = activeClause.segments.some((s) => s.lang === 'zh');
@@ -5680,6 +5789,7 @@ export class VoidInputController {
         } else {
           this.flushPendingOverridesForClause(activeClause);
           const spanPriors = this.getSpanPriorsForClause(activeClause);
+          const punctFinalCtx = this.getClauseBlockDecodeContext(activeClause);
           trialSegs = this.decoder.decodeClause(activeClause.tokens, {
             autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
             autoPunctuation: this.settings.autoPunctuation,
@@ -5687,6 +5797,8 @@ export class VoidInputController {
             preferEnglishAfterSpace: false,
             preferAsciiDotSuffix: this.shouldPreferAsciiDotSuffix(activeClause),
             spanPriors,
+            leftContext: punctFinalCtx.leftContext,
+            trailingContext: punctFinalCtx.trailingContext,
             finalizeTrailing: true,
           });
         }
@@ -5748,6 +5860,15 @@ export class VoidInputController {
     const decoded = this.decoder.decodeClause(punctTokens, {
       autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
       autoPunctuation: this.settings.autoPunctuation,
+      leftContext: selInfo.text
+        .slice(Math.max(0, selInfo.start - 220), selInfo.start)
+        .replace(/\u00A0/g, ' '),
+      trailingContext: (
+        selInfo.text
+          .slice(selInfo.end, selInfo.end + 160)
+          .replace(/\u00A0/g, ' ')
+          .split('\n')[0] ?? ''
+      ),
     });
     const rendered = renderSegmentsWithSpans(decoded, this.settings.autoSpaceCjkLatin);
     const clause: ActiveClause = {
@@ -5876,6 +5997,15 @@ export class VoidInputController {
     const decoded = this.decoder.decodeClause(punctTokens, {
       autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
       autoPunctuation: this.settings.autoPunctuation,
+      leftContext: pos.text
+        .slice(Math.max(0, pos.caretOffset - 220), pos.caretOffset)
+        .replace(/\u00A0/g, ' '),
+      trailingContext: (
+        pos.text
+          .slice(pos.caretOffset, pos.caretOffset + 160)
+          .replace(/\u00A0/g, ' ')
+          .split('\n')[0] ?? ''
+      ),
     });
     const rendered = renderSegmentsWithSpans(decoded, this.settings.autoSpaceCjkLatin);
     const clause: ActiveClause = {
@@ -6356,7 +6486,8 @@ export class VoidInputController {
   private computeRedecodedClause(
     clause: ActiveClause,
     finalizeTrailing = false,
-    precomputed?: { decoded: DecodedSegment[]; spanPriors: AiSpanPrior[] }
+    precomputed?: { decoded: DecodedSegment[]; spanPriors: AiSpanPrior[] },
+    overrideDecodeCtx?: { leftContext: string; trailingContext: string }
   ): {
     decoded: DecodedSegment[];
     spans: RenderedSpan[];
@@ -6381,6 +6512,9 @@ export class VoidInputController {
     const spanPriors = canUsePrecomputed
       ? precomputed!.spanPriors
       : this.getSpanPriorsForClause(clause);
+    const decodeCtx = canUsePrecomputed
+      ? null
+      : (overrideDecodeCtx ?? this.getClauseBlockDecodeContext(clause));
     const decoded = canUsePrecomputed
       ? precomputed!.decoded
       : this.decoder.decodeClause(clause.tokens, {
@@ -6390,6 +6524,8 @@ export class VoidInputController {
           preferEnglishAfterSpace: Boolean(clause.preferEnglishAfterSpace),
           preferAsciiDotSuffix: this.shouldPreferAsciiDotSuffix(clause),
           spanPriors,
+          leftContext: decodeCtx?.leftContext ?? '',
+          trailingContext: decodeCtx?.trailingContext ?? '',
           ...(finalizeTrailing ? { finalizeTrailing: true } : {}),
         });
 
@@ -6575,13 +6711,15 @@ export class VoidInputController {
       this.lastBackendUsed === 'openjev' ||
       (this.settings.aiBackend === 'auto' && Boolean(this.settings.openjevUrl));
     const segs = clause.segments;
+    const blockCtx = this.getClauseBlockDecodeContext(clause);
+    const effTrailing = trailingContext || blockCtx.trailingContext;
     if (openjevLikelyActive) {
       const reqLike: RescoreRequest = {
         requestId: 'check',
         pageSummary: '',
         domainKind: this.hotwords.domainKind,
-        leftContext: '',
-        ...(trailingContext ? { trailingContext } : {}),
+        leftContext: blockCtx.leftContext,
+        ...(effTrailing ? { trailingContext: effTrailing } : {}),
         segments: segs.map((s) => ({
           id: s.id,
           raw: s.raw,
@@ -6590,6 +6728,7 @@ export class VoidInputController {
           uncertain: s.uncertain,
           userLocked: s.userLocked,
           lang: s.lang,
+          spaceBefore: s.spaceBefore,
           aiResolved: s.aiResolved,
           aiConfidence: s.aiConfidence,
           aiHadRightContext: s.aiHadRightContext,
@@ -6614,8 +6753,8 @@ export class VoidInputController {
           other.lang !== 'punct' &&
           other.lang !== 'raw'
       );
-      const trailingNonPunctLen = trailingContext
-        ? [...trailingContext.replace(/[^\u4e00-\u9fffA-Za-z0-9]/g, '')].length
+      const trailingNonPunctLen = effTrailing
+        ? [...effTrailing.replace(/[^\u4e00-\u9fffA-Za-z0-9]/g, '')].length
         : 0;
       const needsSlotEval = slots.some(({ seg, index }) => {
         if (!seg.aiPass2Verified) return true;
@@ -6641,7 +6780,7 @@ export class VoidInputController {
       if (needsSlotEval) return true;
       return this.decoder.buildChineseSpanCandidates(segs).length > 0;
     }
-    const hasTrailingRight = hasMeaningfulTrailingContext(trailingContext);
+    const hasTrailingRight = hasMeaningfulTrailingContext(effTrailing);
     return segs.some(
       (s) =>
         !s.userLocked &&
@@ -6684,6 +6823,7 @@ export class VoidInputController {
     if (finalizeOneDropBeforeCommit && atEnd && this.canFinalizeOneDropTrailing(clause)) {
       this.flushPendingOverridesForClause(clause);
       const spanPriors = this.getSpanPriorsForClause(clause);
+      const commitDecodeCtx = this.getClauseBlockDecodeContext(clause);
       const trialSegs = this.decoder.decodeClause(clause.tokens, {
         autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
         autoPunctuation: this.settings.autoPunctuation,
@@ -6691,6 +6831,8 @@ export class VoidInputController {
         preferEnglishAfterSpace: false,
         preferAsciiDotSuffix: this.shouldPreferAsciiDotSuffix(clause),
         spanPriors,
+        leftContext: commitDecodeCtx.leftContext,
+        trailingContext: commitDecodeCtx.trailingContext,
         finalizeTrailing: true,
       });
       const trialLast = trialSegs[trialSegs.length - 1];
@@ -7061,6 +7203,7 @@ export class VoidInputController {
       }
     }
 
+    const cleanDecodeCtx = this.getClauseBlockDecodeContext(clause);
     const decoded = this.decoder.decodeClause(clause.tokens, {
       autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
       autoPunctuation: this.settings.autoPunctuation,
@@ -7068,6 +7211,8 @@ export class VoidInputController {
       preferEnglishAfterSpace: Boolean(clause.preferEnglishAfterSpace),
       preferAsciiDotSuffix: this.shouldPreferAsciiDotSuffix(clause),
       spanPriors: userLockedPriors,
+      leftContext: cleanDecodeCtx.leftContext,
+      trailingContext: cleanDecodeCtx.trailingContext,
       finalizeTrailing: !clause.ghostKey,
     });
 
@@ -7241,6 +7386,13 @@ export class VoidInputController {
       if (seg.lang !== 'punct') {
         seg.lang = /^[\x00-\x7F]+$/.test(patch.newText) ? 'en' : 'zh';
       }
+      if (seg.lang !== 'zh') {
+        seg.isOneDrop = undefined;
+        seg.canonicalRaw = undefined;
+        seg.oneDropWindow = undefined;
+        seg.isDictPhrase = undefined;
+        seg.dictPhrases = undefined;
+      }
       seg.selectedIndex = seg.alternatives.indexOf(patch.newText);
       seg.patched = true;
       seg.aiResolved = true;
@@ -7290,13 +7442,21 @@ export class VoidInputController {
         });
       }
     }
-    markSingleOptionSegmentsVerified(nextSegments, this.settings.pinyinScheme);
+    const stabilizeCtx = this.getClauseBlockDecodeContext(clause);
+    markSingleOptionSegmentsVerified(
+      nextSegments,
+      this.settings.pinyinScheme,
+      stabilizeCtx.leftContext,
+      stabilizeCtx.trailingContext
+    );
     persistSingleOptionZhOverrides(
       nextSegments,
       convergedRanges,
       convergedOverrides,
       targetRevision,
-      this.settings.pinyinScheme
+      this.settings.pinyinScheme,
+      stabilizeCtx.leftContext,
+      stabilizeCtx.trailingContext
     );
 
     const rendered = renderSegmentsWithSpans(nextSegments, this.settings.autoSpaceCjkLatin);
@@ -7392,7 +7552,9 @@ export class VoidInputController {
 
     const leftContext =
       blockText !== null
-        ? blockText.slice(Math.max(0, clause.anchorOffset - 220), clause.anchorOffset)
+        ? blockText
+            .slice(Math.max(0, clause.anchorOffset - 220), clause.anchorOffset)
+            .replace(/\u00A0/g, ' ')
         : '';
 
     const openjevLikelyActive =
@@ -7449,8 +7611,21 @@ export class VoidInputController {
           .slice(idx + 1)
           .some((other) => other.lang !== 'punct' && other.lang !== 'raw' && other.text.trim().length > 0)
     );
+    const hasGluedRightTailSeg = Boolean(
+      !clause.trailingSpace &&
+        evalSegments.length > 0 &&
+        evalSegments[evalSegments.length - 1].lang !== 'punct' &&
+        !evalSegments[evalSegments.length - 1].userLocked &&
+        blockText !== null &&
+        /^[A-Za-z0-9_]/.test(
+          (blockText[clause.anchorOffset + clause.renderedLength] ?? '').replace(/\u00A0/g, ' ')
+        )
+    );
     let trailingContext = '';
-    if ((hasUncertainTailSlot || forceStabilizeMode) && blockText !== null) {
+    if (
+      (hasUncertainTailSlot || forceStabilizeMode || hasGluedRightTailSeg) &&
+      blockText !== null
+    ) {
       const clauseEnd = clause.anchorOffset + clause.renderedLength;
       const afterRaw = blockText
         .slice(clauseEnd, clauseEnd + 160)
@@ -7458,7 +7633,10 @@ export class VoidInputController {
       const nlIdx = afterRaw.indexOf('\n');
       const sameLineAfter = nlIdx >= 0 ? afterRaw.slice(0, nlIdx) : afterRaw;
       if (sameLineAfter.trim().length > 0) {
-        trailingContext = sameLineAfter;
+        trailingContext =
+          clause.trailingSpace && !/^\s/.test(sameLineAfter)
+            ? ` ${sameLineAfter}`
+            : sameLineAfter;
       }
     }
 
@@ -7590,7 +7768,9 @@ export class VoidInputController {
         if (clause.revision === targetRevision && this.previewSession?.clause !== clause) {
           const marked = markSingleOptionSegmentsVerified(
             clause.segments,
-            this.settings.pinyinScheme
+            this.settings.pinyinScheme,
+            leftContext,
+            trailingContext
           );
           const curRanges = computeSegmentStreamRanges(clause.tokens, clause.segments);
           const persisted = persistSingleOptionZhOverrides(
@@ -7598,7 +7778,9 @@ export class VoidInputController {
             curRanges,
             clause.aiOverrides,
             targetRevision,
-            this.settings.pinyinScheme
+            this.settings.pinyinScheme,
+            leftContext,
+            trailingContext
           );
           if (marked || persisted) {
             this.updateHighlightsForElement(clause.element);
@@ -7616,7 +7798,10 @@ export class VoidInputController {
             req.segments,
             reqSegRanges,
             res,
-            targetRevision
+            targetRevision,
+            false,
+            leftContext,
+            trailingContext
           );
         }
       }
@@ -7638,7 +7823,10 @@ export class VoidInputController {
           req.segments,
           reqSegRanges,
           res,
-          targetRevision
+          targetRevision,
+          false,
+          leftContext,
+          trailingContext
         );
       }
       return;
@@ -7733,7 +7921,9 @@ export class VoidInputController {
     reqSegRanges: SegmentStreamRange[],
     res: RescoreResponse,
     targetRevision: number,
-    skipRefresh = false
+    skipRefresh = false,
+    reqLeftContext?: string,
+    reqTrailingContext?: string
   ): void {
     const reqStream = getTokenStreamText(reqTokens);
     const curStream = getTokenStreamText(clause.tokens);
@@ -8126,7 +8316,19 @@ export class VoidInputController {
         const reqSeg = evalReqSegments[idx];
         if (!r || !reqSeg || reqSeg.userLocked || reqSeg.lang !== 'zh') continue;
         if (overlapsRejectedSpan(r.rawStart, r.rawEnd)) continue;
-        if (cleanOptionsForSlot(reqSeg, this.settings.pinyinScheme).length >= 2) continue;
+        const { glueLeft, glueRight } = getSlotBoundaryAsciiGlue(
+          evalReqSegments,
+          reqLeftContext,
+          reqTrailingContext,
+          idx
+        );
+        if (
+          cleanOptionsForSlot(reqSeg, this.settings.pinyinScheme, {
+            allowRawAscii: glueLeft || glueRight,
+          }).length >= 2
+        ) {
+          continue;
+        }
         if (!isSafeInflightRange(r.rawStart, r.rawEnd, r.raw)) continue;
         if (
           hasOverlappingOverrideWithRevision(
@@ -8373,7 +8575,9 @@ export class VoidInputController {
     }
 
     const t0 = performance.now();
-    const patches = rescoreHeuristically(req);
+    const patches = rescoreHeuristically(req, {
+      englishLexicon: this.decoder.getEnglishLexicon(),
+    });
     return {
       requestId: req.requestId,
       backendUsed: 'heuristic',
@@ -8804,6 +9008,8 @@ export class VoidInputController {
           seg.isOneDrop = undefined;
           seg.canonicalRaw = undefined;
           seg.oneDropWindow = undefined;
+          seg.isDictPhrase = undefined;
+          seg.dictPhrases = undefined;
         }
         seg.selectedIndex = seg.alternatives.indexOf(patch.newText);
         seg.patched = true;
@@ -8971,12 +9177,20 @@ export class VoidInputController {
       }
     }
 
+    const applyCtx = this.getClauseBlockDecodeContext(clause, currentBlockText);
     if (
       isOpenJev &&
       ((!spanChanged && (!spanPatches || spanPatches.length === 0)) ||
         (pass2Chained && pass2SegsAligned))
     ) {
-      if (markSingleOptionSegmentsVerified(nextSegments, this.settings.pinyinScheme)) {
+      if (
+        markSingleOptionSegmentsVerified(
+          nextSegments,
+          this.settings.pinyinScheme,
+          applyCtx.leftContext,
+          applyCtx.trailingContext
+        )
+      ) {
         metadataChanged = true;
       }
       if (
@@ -8985,7 +9199,9 @@ export class VoidInputController {
           activeRanges,
           nextOverrides,
           targetRevision,
-          this.settings.pinyinScheme
+          this.settings.pinyinScheme,
+          applyCtx.leftContext,
+          applyCtx.trailingContext
         )
       ) {
         metadataChanged = true;
@@ -9129,6 +9345,7 @@ export class VoidInputController {
       }
     }
 
+    const followUpCtx = this.getClauseBlockDecodeContext(clause);
     const neighborTargets = clause.segments.filter((seg, idx) => {
       if (changedSegIds.has(seg.id)) return false;
       if (seg.userLocked || seg.lang === 'punct' || seg.lang === 'raw') return false;
@@ -9143,7 +9360,15 @@ export class VoidInputController {
       }
       let eligible: boolean;
       if (openjevLikelyActive) {
-        const opts = cleanOptionsForSlot(seg, this.settings.pinyinScheme);
+        const { glueLeft, glueRight } = getSlotBoundaryAsciiGlue(
+          clause.segments,
+          followUpCtx.leftContext,
+          followUpCtx.trailingContext,
+          idx
+        );
+        const opts = cleanOptionsForSlot(seg, this.settings.pinyinScheme, {
+          allowRawAscii: glueLeft || glueRight,
+        });
         eligible =
           opts.length >= 2 &&
           (seg.lang === 'zh' ||
@@ -10096,12 +10321,24 @@ export class VoidInputController {
     };
     this.recordClauseInHistory(reconciledClause);
 
+    const leftProbe = blockText.slice(Math.max(0, winStart - 220), winStart).replace(/\u00A0/g, ' ');
     const trailingProbe = blockText.slice(winEnd, winEnd + 160).split('\n')[0] ?? '';
     const hasUnlockedTarget =
       this.isOpenJevLikelyActive() &&
-      (reconciledClause.segments.some(
-        (s) => !s.userLocked && s.lang === 'zh' && cleanOptionsForSlot(s, this.settings.pinyinScheme).length >= 2
-      ) ||
+      (reconciledClause.segments.some((s, sIdx) => {
+        if (s.userLocked || s.lang !== 'zh') return false;
+        const { glueLeft, glueRight } = getSlotBoundaryAsciiGlue(
+          reconciledClause.segments,
+          leftProbe,
+          trailingProbe,
+          sIdx
+        );
+        return (
+          cleanOptionsForSlot(s, this.settings.pinyinScheme, {
+            allowRawAscii: glueLeft || glueRight,
+          }).length >= 2
+        );
+      }) ||
         this.decoder.buildChineseSpanCandidates(reconciledClause.segments, undefined, {
           allowSingleDictPhrase: true,
         }).length > 0);
@@ -10405,6 +10642,7 @@ export class VoidInputController {
         aiHadRightContext: seg.aiHadRightContext,
         aiRightContextLen: seg.aiRightContextLen,
       }));
+      const adjCtx = this.getClauseBlockDecodeContext(adj, blockText);
       for (let i = 0; i < adj.segments.length; i++) {
         const seg = adj.segments[i];
         if (seg.userLocked || seg.lang === 'punct' || seg.lang === 'raw') continue;
@@ -10418,8 +10656,16 @@ export class VoidInputController {
         seg.aiConfidence = undefined;
         seg.aiHadRightContext = undefined;
         seg.aiRightContextLen = undefined;
+        const { glueLeft, glueRight } = getSlotBoundaryAsciiGlue(
+          adj.segments,
+          adjCtx.leftContext,
+          adjCtx.trailingContext,
+          i
+        );
         if (
-          cleanOptionsForSlot(seg, this.settings.pinyinScheme).length >= 2 &&
+          cleanOptionsForSlot(seg, this.settings.pinyinScheme, {
+            allowRawAscii: glueLeft || glueRight,
+          }).length >= 2 &&
           (seg.lang === 'zh' ||
             seg.uncertain ||
             isBilingualHomographRaw(seg.raw, this.settings.pinyinScheme))
@@ -10751,7 +10997,17 @@ export class VoidInputController {
             continue;
           }
           if (!ws.alternatives.includes(p.newText) || ws.text === p.newText) continue;
+          const nextWsLang: DecodedSegment['lang'] =
+            ws.lang === 'punct' ? 'punct' : /^[\x00-\x7F]+$/.test(p.newText) ? 'en' : 'zh';
           ws.text = p.newText;
+          ws.lang = nextWsLang;
+          if (nextWsLang !== 'zh') {
+            ws.isOneDrop = undefined;
+            ws.canonicalRaw = undefined;
+            ws.oneDropWindow = undefined;
+            ws.isDictPhrase = undefined;
+            ws.dictPhrases = undefined;
+          }
           ws.selectedIndex = ws.alternatives.indexOf(p.newText);
           ws.uncertain = false;
           ws.synthesizedFromDom = undefined;
@@ -11128,9 +11384,11 @@ export class VoidInputController {
 
     // 2. Automatically segment the final edited clause and extract ONLY words overlapping
     //    the user's manual modifications (plus the original pre-edit words that were replaced).
+    const learnCtx = this.getClauseBlockDecodeContext(clause);
     const { toLearn, rejected } = this.decoder.extractLearnedWordsFromEditedClause(
       clause.segments,
-      clause.initialSnapshot
+      clause.initialSnapshot,
+      learnCtx
     );
 
     const now = Date.now();

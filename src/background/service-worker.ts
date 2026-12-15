@@ -1,10 +1,50 @@
-import { rescoreHeuristically } from '../ai/heuristic-rescorer';
+import {
+  getHeuristicEnglishLexicon,
+  rescoreHeuristically,
+  setHeuristicEnglishLexicon,
+} from '../ai/heuristic-rescorer';
 import { SemanticRescorer, checkBackendHealth } from '../ai/rescorer';
+import type { LexiconData } from '../shared/types';
 import type { RuntimeMessage, RuntimeResponseMap } from '../shared/messages';
 import { loadSettings } from '../shared/storage';
 
 export const rescorer = new SemanticRescorer();
 const inFlightByClauseKey = new Map<string, AbortController>();
+
+let heuristicLexiconLoadPromise: Promise<LexiconData['english'] | undefined> | null = null;
+
+async function ensureHeuristicEnglishLexicon(): Promise<LexiconData['english'] | undefined> {
+  const existing = getHeuristicEnglishLexicon();
+  if (existing) return existing;
+  if (!heuristicLexiconLoadPromise) {
+    heuristicLexiconLoadPromise = (async () => {
+      try {
+        if (
+          typeof chrome !== 'undefined' &&
+          typeof chrome.runtime?.id === 'string' &&
+          typeof chrome.runtime?.getURL === 'function' &&
+          typeof fetch === 'function'
+        ) {
+          const lexiconUrl = chrome.runtime.getURL('data/lexicon.json');
+          if (typeof lexiconUrl === 'string' && lexiconUrl.startsWith('chrome-extension://')) {
+            const res = await fetch(lexiconUrl);
+            if (res.ok) {
+              const data = (await res.json()) as Partial<LexiconData>;
+              if (data.english) {
+                setHeuristicEnglishLexicon(data.english);
+                return data.english;
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore unavailable lexicon in non-extension test environments
+      }
+      return undefined;
+    })();
+  }
+  return heuristicLexiconLoadPromise;
+}
 
 export function clearInFlightRescores(): void {
   for (const controller of inFlightByClauseKey.values()) {
@@ -65,11 +105,24 @@ export async function handleRuntimeMessage(
         inFlightByClauseKey.set(clauseKey, controller);
       }
       try {
-        return await rescorer.rescore(
+        if (message.payload.settings?.aiBackend === 'heuristic') {
+          await ensureHeuristicEnglishLexicon();
+        }
+        const res = await rescorer.rescore(
           message.payload,
           controller?.signal,
           clauseKey ?? undefined
         );
+        if (res.backendUsed === 'heuristic' && !getHeuristicEnglishLexicon()) {
+          const englishLexicon = await ensureHeuristicEnglishLexicon();
+          if (englishLexicon) {
+            return {
+              ...res,
+              patches: rescoreHeuristically(message.payload, { englishLexicon }),
+            };
+          }
+        }
+        return res;
       } catch {
         if (controller?.signal.aborted) {
           return {
@@ -80,11 +133,12 @@ export async function handleRuntimeMessage(
             aborted: true,
           };
         }
+        const englishLexicon = await ensureHeuristicEnglishLexicon();
         return {
           requestId: message.payload.requestId,
           backendUsed: 'heuristic',
           latencyMs: 0,
-          patches: rescoreHeuristically(message.payload),
+          patches: rescoreHeuristically(message.payload, { englishLexicon }),
         };
       } finally {
         if (clauseKey && controller && inFlightByClauseKey.get(clauseKey) === controller) {

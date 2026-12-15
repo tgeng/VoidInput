@@ -8,11 +8,25 @@ import {
 } from '../shared/constants';
 import type {
   DomainKind,
+  InputSchemeId,
+  LexiconData,
   RescorePatch,
   RescoreRequest,
   RescoreSegmentInput,
-  InputSchemeId,
 } from '../shared/types';
+import { getSlotBoundaryAsciiGlue } from './openjev';
+
+let defaultHeuristicEnglishLexicon: LexiconData['english'] | undefined;
+
+export function setHeuristicEnglishLexicon(
+  lexicon: LexiconData['english'] | null | undefined
+): void {
+  defaultHeuristicEnglishLexicon = lexicon ?? undefined;
+}
+
+export function getHeuristicEnglishLexicon(): LexiconData['english'] | undefined {
+  return defaultHeuristicEnglishLexicon;
+}
 
 interface NeighborContext {
   leftJoined: string;
@@ -27,6 +41,9 @@ interface NeighborContext {
   rightHasEnglish: boolean;
   leftHasChinese: boolean;
   rightHasChinese: boolean;
+  leftGluedRaw: string;
+  rightGluedRaw: string;
+  isGluedAscii: boolean;
   domainKind: DomainKind;
   pageSummaryLower: string;
   pageSummary: string;
@@ -715,6 +732,38 @@ function buildNeighborContext(
   const atClauseEnd =
     !immediateRight || isClauseBreakToken(immediateRight);
 
+  const curSeg = req.segments[index];
+  let leftGluedRaw = '';
+  if (curSeg && curSeg.lang !== 'punct' && curSeg.spaceBefore !== true) {
+    if (index === 0) {
+      leftGluedRaw = (req.leftContext ?? '').match(/([A-Za-z]+)$/)?.[1] ?? '';
+    } else if (req.segments[index - 1]?.lang !== 'punct') {
+      leftGluedRaw = (workingTexts[index - 1] ?? '').match(/([A-Za-z]+)$/)?.[1] ?? '';
+    }
+  }
+  let rightGluedRaw = '';
+  if (curSeg && curSeg.lang !== 'punct') {
+    if (index + 1 < req.segments.length) {
+      const nextSeg = req.segments[index + 1];
+      if (nextSeg && nextSeg.spaceBefore !== true && nextSeg.lang !== 'punct') {
+        rightGluedRaw = (workingTexts[index + 1] ?? '').match(/^([A-Za-z]+)/)?.[1] ?? '';
+      }
+    } else {
+      rightGluedRaw = (req.trailingContext ?? '').match(/^([A-Za-z]+)/)?.[1] ?? '';
+    }
+  }
+  const workingSegs = req.segments.map((s, idx) => ({
+    ...s,
+    text: workingTexts[idx] ?? s.text,
+  }));
+  const boundaryGlue = getSlotBoundaryAsciiGlue(
+    workingSegs,
+    req.leftContext,
+    req.trailingContext,
+    index
+  );
+  const isGluedAscii = boundaryGlue.glueLeft || boundaryGlue.glueRight;
+
   const leftHasEnglish =
     leftSegTokens.some((t) => ASCII_WORD_RE.test(t)) || /[A-Za-z0-9]{2,}[._/'-]?$/.test(leftFromReq);
   const rightHasEnglish = rightSegTokens.some((t) => ASCII_WORD_RE.test(t));
@@ -734,6 +783,9 @@ function buildNeighborContext(
     rightHasEnglish,
     leftHasChinese,
     rightHasChinese,
+    leftGluedRaw,
+    rightGluedRaw,
+    isGluedAscii,
     domainKind: req.domainKind,
     pageSummaryLower: req.pageSummary.toLowerCase(),
     pageSummary: req.pageSummary,
@@ -759,8 +811,10 @@ function isRawEscapeHatch(
   cand: string,
   candIndex: number,
   totalAlts: number,
-  scheme: InputSchemeId
+  scheme: InputSchemeId,
+  allowRawAscii = false
 ): boolean {
+  if (allowRawAscii) return false;
   if (seg.lang !== 'zh') return false;
   const rawLower = seg.raw.toLowerCase();
   const homo = isBilingualHomographRaw(seg.raw, scheme)
@@ -780,12 +834,27 @@ function scoreBilingualCandidate(
   candIndex: number,
   ctx: NeighborContext,
   scheme: InputSchemeId,
-  adapter: ShuangpinAdapter
+  adapter: ShuangpinAdapter,
+  englishLexicon?: LexiconData['english']
 ): number {
   let score = candIndex === 0 ? 0.35 : candIndex === 1 ? 0.1 : 0;
   const rawLower = seg.raw.toLowerCase();
   const isCandEnglish = ASCII_WORD_RE.test(cand);
   const isCandChinese = CHINESE_RE.test(cand);
+  const hasStandaloneAllCapsLeft =
+    ctx.rightGluedRaw.length === 0 &&
+    cand === cand.toLowerCase() &&
+    ((ctx.leftGluedRaw.length >= 2 && /^[A-Z]+$/.test(ctx.leftGluedRaw)) ||
+      ctx.leftGluedRaw === 'I' ||
+      ctx.leftGluedRaw === 'A');
+  const hasGluedAlphaBoundary = ctx.leftGluedRaw.length > 0 || ctx.rightGluedRaw.length > 0;
+  const combinedGluedLower =
+    hasGluedAlphaBoundary && !hasStandaloneAllCapsLeft && /^[A-Za-z]+$/.test(cand)
+      ? `${ctx.leftGluedRaw.toLowerCase()}${cand.toLowerCase()}${ctx.rightGluedRaw.toLowerCase()}`
+      : '';
+  const combinedGluedEntry =
+    combinedGluedLower && englishLexicon ? englishLexicon[combinedGluedLower] : undefined;
+  const isGluedNonWord = hasGluedAlphaBoundary && isCandEnglish && !combinedGluedEntry;
   const isPureEnglishContext =
     !ctx.leftHasChinese && !ctx.rightHasChinese && (ctx.leftHasEnglish || ctx.rightHasEnglish);
 
@@ -829,8 +898,10 @@ function scoreBilingualCandidate(
         !seg.spaceBefore &&
         CHINESE_RE.test(ctx.immediateLeft.slice(-1));
       if (!gluedUnspacedAfterCjk || rule.enLeft?.test(ctx.leftJoined) || rule.enRight?.test(ctx.rightJoined) || rule.enAny?.test(combinedNeighbors)) {
-        if (ctx.leftHasEnglish) score += 1.2;
-        if (ctx.rightHasEnglish) score += 1.2;
+        if (!isGluedNonWord) {
+          if (ctx.leftHasEnglish) score += 1.2;
+          if (ctx.rightHasEnglish) score += 1.2;
+        }
       }
       if (isTechDomain) score += 0.45;
       if (hasTechSummary && summaryContainsEnglishWord(ctx.pageSummaryLower, rule.enWord.toLowerCase())) {
@@ -885,14 +956,38 @@ function scoreBilingualCandidate(
 
   // Fallback generic bilingual scoring (for segments without a bespoke rule)
   if (isCandEnglish) {
-    if (ctx.leftHasEnglish) score += 1.3;
-    if (ctx.rightHasEnglish) score += 1.3;
-    if (isTechDomain) score += 0.3;
-    if (summaryContainsEnglishWord(ctx.pageSummaryLower, cand.toLowerCase())) score += 1.0;
+    if (combinedGluedEntry && englishLexicon) {
+      const leftEntry = ctx.leftGluedRaw
+        ? englishLexicon[ctx.leftGluedRaw.toLowerCase()]
+        : undefined;
+      const rightEntry = ctx.rightGluedRaw
+        ? englishLexicon[ctx.rightGluedRaw.toLowerCase()]
+        : undefined;
+      if (!leftEntry && !rightEntry) {
+        score += 6.5 + Math.min(3.0, combinedGluedEntry[1] * 0.25);
+      } else {
+        const boundaryFreq = Math.max(leftEntry?.[1] ?? 0, rightEntry?.[1] ?? 0);
+        score +=
+          3.0 +
+          Math.min(2.5, combinedGluedEntry[1] * 0.25) -
+          Math.max(0, boundaryFreq - combinedGluedEntry[1]) * 0.32;
+      }
+    } else if (!hasGluedAlphaBoundary) {
+      if (ctx.leftHasEnglish) score += 1.3;
+      if (ctx.rightHasEnglish) score += 1.3;
+      if (isTechDomain) score += 0.3;
+      if (summaryContainsEnglishWord(ctx.pageSummaryLower, cand.toLowerCase())) score += 1.0;
+    } else if (seg.lang === 'en' && cand === seg.text && !englishLexicon) {
+      score += 1.5;
+    } else if (seg.lang === 'zh' && cand !== seg.text) {
+      score -= 3.5;
+    }
   } else if (isCandChinese) {
-    if (isPureEnglishContext) score -= 2.5;
+    if (isPureEnglishContext && !hasGluedAlphaBoundary) score -= 2.5;
     if (ctx.leftHasChinese) score += 0.7;
     if (ctx.rightHasChinese) score += 0.7;
+    const homophoneRuleBonus = scoreHomophoneCandidate(cand, candIndex, ctx) - (candIndex === 0 ? 0.35 : candIndex === 1 ? 0.1 : 0);
+    score += homophoneRuleBonus;
   }
 
   return score;
@@ -932,14 +1027,26 @@ function scoreHomophoneCandidate(
 function isBilingualCandidateSet(
   seg: RescoreSegmentInput,
   uniqueAlts: string[],
-  scheme: InputSchemeId
+  scheme: InputSchemeId,
+  ctx?: NeighborContext,
+  englishLexicon?: LexiconData['english']
 ): boolean {
   if (isBilingualHomographRaw(seg.raw, scheme)) return true;
   let hasEn = false;
   let hasZh = false;
+  const allowRawGlue = Boolean(ctx?.isGluedAscii);
   for (let idx = 0; idx < uniqueAlts.length; idx++) {
     const alt = uniqueAlts[idx];
-    if (isRawEscapeHatch(seg, alt, idx, uniqueAlts.length, scheme)) continue;
+    const isTailEscape = isRawEscapeHatch(seg, alt, idx, uniqueAlts.length, scheme, false);
+    if (isTailEscape) {
+      const altCombined =
+        allowRawGlue && ctx && /^[A-Za-z]+$/.test(alt)
+          ? `${ctx.leftGluedRaw.toLowerCase()}${alt.toLowerCase()}${ctx.rightGluedRaw.toLowerCase()}`
+          : '';
+      if (!altCombined || !englishLexicon?.[altCombined]) {
+        continue;
+      }
+    }
     if (ASCII_WORD_RE.test(alt)) hasEn = true;
     if (CHINESE_RE.test(alt)) hasZh = true;
     if (hasEn && hasZh) return true;
@@ -1031,11 +1138,15 @@ function rescoreUncertainPunctCandidate(
  * left/right neighbors, domainKind, and pageSummary while strictly respecting
  * `userLocked: true` and `segment.alternatives`.
  */
-export function rescoreHeuristically(req: RescoreRequest): RescorePatch[] {
+export function rescoreHeuristically(
+  req: RescoreRequest,
+  options?: { englishLexicon?: LexiconData['english'] }
+): RescorePatch[] {
   const segments = req.segments;
   if (!segments || segments.length === 0) return [];
   const scheme: InputSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
   const adapter = getShuangpinAdapter(scheme);
+  const englishLexicon = options?.englishLexicon ?? defaultHeuristicEnglishLexicon;
 
   const workingTexts = segments.map((s) => s.text);
 
@@ -1071,14 +1182,13 @@ export function rescoreHeuristically(req: RescoreRequest): RescorePatch[] {
         continue;
       }
 
-      const bilingual = isBilingualCandidateSet(seg, uniqueAlts, scheme);
+      const ctx = buildNeighborContext(req, workingTexts, i);
+      const bilingual = isBilingualCandidateSet(seg, uniqueAlts, scheme, ctx, englishLexicon);
       const isExplicitHomograph = isBilingualHomographRaw(seg.raw, scheme);
       if (!seg.uncertain && !isExplicitHomograph) continue;
       // Pure English casing-only ambiguities (e.g. am/AM, build/BUILD, React/react)
       // are gatekept by OpenJev Pass 2, never flipped by offline heuristic rules.
       if (!bilingual && seg.lang === 'en') continue;
-
-      const ctx = buildNeighborContext(req, workingTexts, i);
 
       let currentScore = -Infinity;
       let bestAlt = workingTexts[i];
@@ -1086,11 +1196,14 @@ export function rescoreHeuristically(req: RescoreRequest): RescorePatch[] {
 
       for (let idx = 0; idx < uniqueAlts.length; idx++) {
         const cand = uniqueAlts[idx];
-        if (isRawEscapeHatch(seg, cand, idx, uniqueAlts.length, scheme) && cand !== workingTexts[i]) {
+        if (
+          isRawEscapeHatch(seg, cand, idx, uniqueAlts.length, scheme, bilingual && ctx.isGluedAscii) &&
+          cand !== workingTexts[i]
+        ) {
           continue;
         }
         const s = bilingual
-          ? scoreBilingualCandidate(seg, cand, idx, ctx, scheme, adapter)
+          ? scoreBilingualCandidate(seg, cand, idx, ctx, scheme, adapter, englishLexicon)
           : scoreHomophoneCandidate(cand, idx, ctx);
 
         if (cand === workingTexts[i]) {

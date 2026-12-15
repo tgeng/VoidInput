@@ -8753,5 +8753,137 @@ describe('VoidInputController end-to-end integration', () => {
         expect(editor.value, `typed=${typed}`).toBe(expected);
       }
     });
+
+    it('repairs glued ASCII mid-word edits on Chrome without ghostKey trap while keeping Chinese after standalone words (v0.10.11)', () => {
+      const editor = document.getElementById('single-input') as HTMLInputElement;
+
+      // 1a. Active typing flow with Space + glued trailing edit
+      editor.value = '';
+      editor.setSelectionRange(0, 0);
+      editor.focus();
+      editor.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      typeString(editor, 'vege');
+      fireKey(editor, ' ', { code: 'Space' });
+      typeString(editor, 'false');
+      fireKey(editor, ' ', { code: 'Space' });
+      typeString(editor, 'de');
+      fireKey(editor, 'Enter');
+      expect(editor.value).toBe('这个 false 的');
+
+      // Delete "se" before " 的", leaving caret at "这个 false| -> fal| 的"
+      editor.value = '这个 fal 的';
+      editor.setSelectionRange(6, 6);
+      document.dispatchEvent(new Event('selectionchange'));
+      fireKey(editor, 's');
+      expect(controller.getActiveClause()?.ghostKey ?? '').toBe('');
+      fireKey(editor, 'e');
+      expect(editor.value).toBe('这个 false 的');
+
+      // 1b. Exact user repro: "这个值是 false 的" -> delete "se" -> retype "se" -> "这个值是 false 的"
+      fireKey(editor, 'Enter');
+      editor.value = '这个值是 false 的';
+      // Backspace x2 at end of "false" (offset 10 -> 8)
+      editor.value = '这个值是 fal 的';
+      editor.setSelectionRange(8, 8);
+      document.dispatchEvent(new Event('selectionchange'));
+      fireKey(editor, 's');
+      expect(controller.getActiveClause()?.ghostKey ?? '').toBe('');
+      fireKey(editor, 'e');
+      expect(editor.value).toBe('这个值是 false 的');
+
+      // 2. Single-letter mid-word insertion bypasses ghostKey ("fa|se" + "l" -> "false")
+      fireKey(editor, 'Enter');
+      editor.value = 'fase';
+      editor.setSelectionRange(2, 2);
+      document.dispatchEvent(new Event('selectionchange'));
+      fireKey(editor, 'l');
+      expect(controller.getActiveClause()?.ghostKey ?? '').toBe('');
+      expect(editor.value).toBe('false');
+
+      // 3. Standalone English words still hold ghostKey and type Chinese immediately after
+      for (const word of ['jev', 'false', 'in']) {
+        fireKey(editor, 'Enter');
+        editor.value = word;
+        editor.setSelectionRange(word.length, word.length);
+        document.dispatchEvent(new Event('selectionchange'));
+        fireKey(editor, 'd');
+        expect(controller.getActiveClause()?.ghostKey, `word=${word}`).toBe('d');
+        fireKey(editor, 'e');
+        expect(editor.value, `word=${word}`).toBe(`${word}的`);
+      }
+    });
+
+    it('[HIGH-2 + HIGH-3] stops leftContext leaking across spaces, preserves ghostKey before standalone ASCII (incl. Quanpin), and keeps trailingSpace in trailingContext', () => {
+      const editor = document.getElementById('single-input') as HTMLInputElement;
+
+      // 1. [HIGH-2] "fal|" -> type "se " -> type 's' MUST keep 's' in ghostKey (NOT leak 'fal' across Space!)
+      editor.value = 'fal';
+      editor.setSelectionRange(3, 3);
+      editor.focus();
+      editor.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      document.dispatchEvent(new Event('selectionchange'));
+      typeString(editor, 'se');
+      expect(editor.value).toBe('false');
+      fireKey(editor, ' ', { code: 'Space' });
+      expect(controller.getActiveClause()?.trailingSpace).toBe(true);
+      fireKey(editor, 's');
+      expect(controller.getActiveClause()?.ghostKey).toBe('s');
+      fireKey(editor, 'i');
+      expect(editor.value).toBe('false 斯');
+      fireKey(editor, 'Enter');
+
+      // 2. [HIGH-2] Typing Chinese before standalone English words preserves normal ghostKey buffering
+      for (const [before, after] of [
+        ['我们', 'React'],
+        ['你好', 'world'],
+        ['hello ', 'world'],
+      ] as const) {
+        editor.value = `${before}${after}`;
+        editor.setSelectionRange(before.length, before.length);
+        document.dispatchEvent(new Event('selectionchange'));
+        fireKey(editor, 'w');
+        expect(controller.getActiveClause()?.ghostKey, `${before}|${after}`).toBe('w');
+        fireKey(editor, 'o');
+        expect(editor.value, `${before}|${after}`).toBe(`${before}我${after}`);
+        fireKey(editor, 'Enter');
+      }
+
+      // 3. [HIGH-3] "|world" -> type "go " (trailingSpace=true) preserves leading ' ' in trailingContext for getClauseBlockDecodeContext
+      editor.value = '这个值是 world';
+      editor.setSelectionRange(5, 5);
+      document.dispatchEvent(new Event('selectionchange'));
+      typeString(editor, 'go');
+      fireKey(editor, ' ', { code: 'Space' });
+      expect(editor.value).toBe('这个值是 go world');
+      const activeClause = controller.getActiveClause();
+      expect(activeClause?.trailingSpace).toBe(true);
+      const decodeCtx = controller['getClauseBlockDecodeContext'](activeClause!);
+      expect(decodeCtx.trailingContext).toBe(' world');
+      fireKey(editor, 'Enter');
+
+      // 4. [HIGH-2] Quanpin: typing before standalone ASCII ("我们|React") and after Space ("fal|se ") preserves ghostKey
+      controller.applySettings({
+        ...DEFAULT_SETTINGS,
+        defaultActive: true,
+        pinyinScheme: 'quanpin',
+        rescoreDelayMs: 25,
+      });
+      editor.value = '我们React';
+      editor.setSelectionRange(2, 2);
+      document.dispatchEvent(new Event('selectionchange'));
+      fireKey(editor, 'z');
+      expect(controller.getActiveClause()?.ghostKey).toBe('z');
+      typeString(editor, 'hong');
+      expect(editor.value).toBe('我们中React');
+      fireKey(editor, 'Enter');
+
+      editor.value = 'fal';
+      editor.setSelectionRange(3, 3);
+      document.dispatchEvent(new Event('selectionchange'));
+      typeString(editor, 'se');
+      fireKey(editor, ' ', { code: 'Space' });
+      fireKey(editor, 's');
+      expect(controller.getActiveClause()?.ghostKey).toBe('s');
+    });
   });
 });

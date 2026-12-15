@@ -1131,6 +1131,65 @@ class JoinWithNaturalSpacePunctTests(unittest.TestCase):
             "用（OpenJev",
         )
 
+    def test_glued_ascii_boundary_spacing_v0_10_11(self) -> None:
+        # Glued left: "这个值是 fal" + ("se" / "色") + "的" -> "这个值是 false 的" vs "这个值是 fal 色的"
+        self.assertEqual(
+            OJ.join_with_natural_space("这个值是 fal", "se", "的", glue_left=True),
+            "这个值是 false 的",
+        )
+        self.assertEqual(
+            OJ.join_with_natural_space("这个值是 fal", "色", "的", glue_left=True),
+            "这个值是 fal 色的",
+        )
+        # Standalone English + Chinese: "jev" + ("的" / "de") -> "jev 的" vs "jevde"
+        self.assertEqual(
+            OJ.join_with_natural_space("jev", "的", "", glue_left=True),
+            "jev 的",
+        )
+        self.assertEqual(
+            OJ.join_with_natural_space("jev", "de", "", glue_left=True),
+            "jevde",
+        )
+        # Both-sides mid-word insertion: "fa" + "l" + "se" -> "false"
+        self.assertEqual(
+            OJ.join_with_natural_space("fa", "l", "se", glue_left=True, glue_right=True),
+            "false",
+        )
+        # Backward compatibility: default flags still join ASCII with natural space
+        self.assertEqual(
+            OJ.join_with_natural_space("hello", "world", ""),
+            "hello world",
+        )
+
+        class _TokFakeEngine(OJ.BaseOpenJevEngine):
+            def __init__(self) -> None:
+                super().__init__("fake-model", n_ctx=512)
+
+            def _tokenize(self, text: str, add_bos: bool = True) -> List[int]:
+                base = [1] if add_bos else []
+                return base + [ord(ch) for ch in text]
+
+        eng = _TokFakeEngine()
+        q = OJ.QuestionSpec(
+            options=["色", "se"],
+            prefix="这个值是 fal",
+            suffix="的",
+            glueLeft=True,
+            glueRight=False,
+        )
+        toks, _ = eng._prepare_logprob_candidates("Left: 这个值是 fal\nSentence: [seg-0] 的", ["色", "se"], q)
+        decoded = ["".join(chr(t) for t in seq[1:]) for seq in toks]
+        self.assertTrue(decoded[0].endswith("这个值是 fal 色的"))
+        self.assertTrue(decoded[1].endswith("这个值是 false 的"))
+
+        # Normal React是 / AI是 (glueLeft=False) NEVER concatenate "ReactUI" / "AIUI"
+        q_react = OJ.QuestionSpec(options=["是", "UI"], prefix="React ", suffix="", glueLeft=False, glueRight=False)
+        toks_react, _ = eng._prepare_logprob_candidates("Sentence: React [seg-0]", ["是", "UI"], q_react)
+        decoded_react = ["".join(chr(t) for t in seq[1:]) for seq in toks_react]
+        self.assertTrue(decoded_react[0].endswith("React 是"))
+        self.assertTrue(decoded_react[1].endswith("React UI"))
+        self.assertFalse(any("ReactUI" in s for s in decoded_react))
+
 
 if __name__ == "__main__":
     unittest.main()
