@@ -414,9 +414,7 @@ class VoidInputImeService :
     ) {
         if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) return
         disarmTapCatchers(clearLastTap = true)
-        currentInputConnection?.requestCursorUpdates(
-            InputConnection.CURSOR_UPDATE_IMMEDIATE or InputConnection.CURSOR_UPDATE_MONITOR
-        )
+        requestRichCursorUpdates()
 
         selectionReselectJob?.cancel()
         selectionReselectJob = serviceScope.launch {
@@ -504,6 +502,12 @@ class VoidInputImeService :
         super.onUpdateCursorAnchorInfo(cursorAnchorInfo)
         if (cursorAnchorInfo == null) return
         val mat = cursorAnchorInfo.matrix
+        val anchorSelStart = cursorAnchorInfo.selectionStart
+        val anchorSelEnd = cursorAnchorInfo.selectionEnd
+        if (anchorSelStart >= 0 && anchorSelStart == anchorSelEnd) {
+            lastCursorAnchorSelStart = anchorSelStart
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val textSize = cursorAnchorInfo.textAppearanceInfo?.textSize ?: 0f
             if (textSize > 6f) {
@@ -536,12 +540,11 @@ class VoidInputImeService :
                         cursorMeasuredLinePitchPx = pitches[pitches.size / 2]
                     }
                 }
+            } else if (anchorSelStart == 0 && anchorSelEnd == 0) {
+                cursorVisibleLineBounds = emptyList()
             }
         }
-        val anchorSelStart = cursorAnchorInfo.selectionStart
-        if (anchorSelStart >= 0 && anchorSelStart == cursorAnchorInfo.selectionEnd) {
-            lastCursorAnchorSelStart = anchorSelStart
-        }
+
         val x = cursorAnchorInfo.insertionMarkerHorizontal
         val top = cursorAnchorInfo.insertionMarkerTop
         val bottom = cursorAnchorInfo.insertionMarkerBottom
@@ -926,6 +929,11 @@ class VoidInputImeService :
         cursorScreenX = null
         cursorScreenY = null
         cursorLineHeightPx = 0f
+        cursorVisibleLineBounds = emptyList()
+        cursorEditorBoundsScreen = null
+        cursorEditorTextSizePx = 0f
+        cursorMeasuredLinePitchPx = 0f
+        cursorCharWidthScale = 0f
         lastCursorAnchorSelStart = -1
         trackpadLockedLineY = null
         lastTrackpadMoveWasHorizontal = false
@@ -2421,7 +2429,7 @@ class VoidInputImeService :
                                     sendDownUpKeyEvents(keyX)
                                 }
                             }
-                            ic?.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
+                            requestRichCursorUpdates()
                         }
                     }
                 }
@@ -2430,6 +2438,23 @@ class VoidInputImeService :
                     lastTrackpadMoveWasHorizontal = false
                     softWrapBounceRemaining = 0
                     val ic = currentInputConnection
+                    val win = ic?.let { readLiveTextWindow(it) }
+                    if (ic != null && win != null && win.hasAbsoluteOffsets && win.fullText.isNotEmpty()) {
+                        // 100% Focus-Safe vertical line jump via ic.setSelection (ZERO DPAD_UP/DPAD_DOWN ->
+                        // never triggers ViewRootImpl.focusSearch focus escape even in Chrome WebAPKs!).
+                        val targetLocal = RelativeTrackpadStepResolver.resolveVerticalOffset(
+                            fullText = win.fullText,
+                            caretOffset = win.caretOffset,
+                            dyLines = dy,
+                        )
+                        val absTarget = (win.baseOffset + targetLocal)
+                            .coerceIn(win.baseOffset, win.baseOffset + win.fullText.length)
+                        if (absTarget != win.baseOffset + win.caretOffset) {
+                            applyFocusSafeSelection(ic, absTarget)
+                        }
+                        requestRichCursorUpdates()
+                        return@launch
+                    }
                     val before = ic?.getTextBeforeCursor(800, 0)?.toString().orEmpty()
                     val after = ic?.getTextAfterCursor(800, 0)?.toString().orEmpty()
                     val inputType = currentEditorInfo?.inputType ?: 0
@@ -2501,7 +2526,7 @@ class VoidInputImeService :
                             }
                         }
                     }
-                    ic?.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
+                    requestRichCursorUpdates()
                 }
             }
         }
@@ -2779,6 +2804,35 @@ class VoidInputImeService :
                         )
                         if (!landed) {
                             landed = tryLandViaSelectGesture(ic, targetScreenX, targetScreenY)
+                        }
+                        if (!landed) {
+                            // Focus-safe relative ic.setSelection fallback when host provides zero
+                            // CursorAnchorInfo (e.g. Chrome WebAPK returning NaN): ZERO DPAD keys ->
+                            // impossible to escape focus, while still moving the caret where dragged!
+                            val liveWin = readLiveTextWindow(ic)
+                            if (liveWin != null && liveWin.hasAbsoluteOffsets && liveWin.fullText.isNotEmpty()) {
+                                val density = resources.displayMetrics.density
+                                val dxChars = ((targetWindowX - startWindowX) / (16f * density)).toInt().coerceIn(-30, 30)
+                                val dyLines = ((targetWindowY - startWindowY) / (28f * density)).toInt().coerceIn(-6, 6)
+                                var localTarget = liveWin.caretOffset
+                                if (dyLines != 0) {
+                                    localTarget = RelativeTrackpadStepResolver.resolveVerticalOffset(
+                                        fullText = liveWin.fullText,
+                                        caretOffset = localTarget,
+                                        dyLines = dyLines,
+                                    )
+                                }
+                                if (dxChars != 0) {
+                                    localTarget = (localTarget + dxChars).coerceIn(0, liveWin.fullText.length)
+                                }
+                                val absTarget = (liveWin.baseOffset + localTarget)
+                                    .coerceIn(liveWin.baseOffset, liveWin.baseOffset + liveWin.fullText.length)
+                                if (absTarget != liveWin.baseOffset + liveWin.caretOffset) {
+                                    applyFocusSafeSelection(ic, absTarget)
+                                    lastTextTapSelStart = absTarget
+                                    landed = true
+                                }
+                            }
                         }
                     }
                     // NEVER fall back to blind KEYCODE_DPAD_* / KEYCODE_MOVE_END from trackpad commit:
@@ -3195,7 +3249,7 @@ class VoidInputImeService :
 
             val prevY = curY
             applyFocusSafeSelection(ic, nextAbs)
-            ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
+            requestRichCursorUpdates()
             awaitNextCursorAnchor(42L)
 
             val newX = cursorScreenX ?: curX
@@ -3239,7 +3293,7 @@ class VoidInputImeService :
             if (targetAbs == prevAbs) break
 
             applyFocusSafeSelection(ic, targetAbs)
-            ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
+            requestRichCursorUpdates()
             awaitNextCursorAnchor(36L)
 
             val newX = cursorScreenX ?: break
@@ -3248,7 +3302,7 @@ class VoidInputImeService :
             // Prevent soft-wrap spillover onto adjacent visual line
             if (CursorMoveGuard.isVisualLineWrap(lockedLineY, newY, lineH)) {
                 applyFocusSafeSelection(ic, prevAbs)
-                ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
+                requestRichCursorUpdates()
                 awaitNextCursorAnchor(24L)
                 curAbs = prevAbs
                 break
@@ -3269,7 +3323,7 @@ class VoidInputImeService :
                 }
                 if (undoDelta != 0) {
                     applyFocusSafeSelection(ic, prevAbs)
-                    ic.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
+                    requestRichCursorUpdates()
                     awaitNextCursorAnchor(24L)
                     curAbs = prevAbs
                 }

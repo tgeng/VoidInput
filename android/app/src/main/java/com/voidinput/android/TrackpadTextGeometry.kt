@@ -302,6 +302,27 @@ internal class HostTextMetricsRecorder {
         val prevY = lastSampleY
         val prevTail = lastTailBeforeCaret
 
+        // Chrome/WebView async double-packet guard:
+        // 1) If selectionStart changed while (screenX, screenY) stayed bit-for-bit identical (< 0.75px),
+        //    the host sent the new selection with the PREVIOUS caret's coordinates (2-6ms before Blink
+        //    commits the new layout frame). Ignore this intermediate packet so prevSel/prevX stay intact
+        //    for the real coordinates that arrive milliseconds later.
+        if (prevSel >= 0 && selStart != prevSel && !prevX.isNaN() && !prevY.isNaN()) {
+            if (abs(screenX - prevX) < 0.75f && abs(screenY - prevY) < 0.75f) {
+                return
+            }
+        }
+        // 2) Conversely, Chrome also emits the NEW coordinates ~6ms BEFORE incrementing selectionStart
+        //    (selStart == prevSel && prevSel > 0 while screenX already jumped to the next glyph).
+        //    Do not overwrite lastSampleX/Y on same-offset mid-typing geometry packets, otherwise the
+        //    immediately following (selStart = prevSel + 1) packet sees dx == 0 and misses calibration.
+        if (prevSel > 0 && selStart == prevSel && !prevX.isNaN() && !prevY.isNaN()) {
+            val sameLineTol = (lineHeightPx * 0.38f).coerceAtLeast(6f)
+            if (abs(screenY - prevY) <= sameLineTol && abs(screenX - prevX) > 1.5f) {
+                return
+            }
+        }
+
         if (before != null && prevSel >= 0 && !prevX.isNaN() && !prevY.isNaN()) {
             val delta = selStart - prevSel
             if (delta in 1..6 && before.length >= delta) {
@@ -2051,6 +2072,21 @@ internal class TrackpadLiveServoController(
      */
     fun recordHostAnchor(offset: Int, windowX: Float, windowY: Float): Pair<Int, Float>? {
         if (offset < 0 || windowX.isNaN() || windowY.isNaN()) return null
+        // Chrome/WebView stale-coords double-packet guard: when selection changes (e.g. from an
+        // ic.setSelection probe), Chromium frequently emits an intermediate callback carrying the
+        // NEW offset with the PREVIOUS offset's coordinates 2-6ms before the real frame arrives,
+        // or (in frozen WebAPK states) repeats the exact same coordinates forever.
+        // Rejecting duplicate coordinates on a changed offset keeps `inFlight = true` until the
+        // genuine moved anchor arrives and prevents corrupting `probedAnchors` or `adjacentAdvance`.
+        if (lastRecordedOffset >= 0 &&
+            offset != lastRecordedOffset &&
+            !lastRecordedX.isNaN() &&
+            !lastRecordedY.isNaN() &&
+            abs(windowX - lastRecordedX) < 1.0f &&
+            abs(windowY - lastRecordedY) < 1.0f
+        ) {
+            return null
+        }
         probedAnchors[offset] = Pair(windowX, windowY)
         if (offset == lastProbedOffset) {
             inFlight = false
@@ -2125,13 +2161,14 @@ internal class TrackpadLiveServoController(
             } else {
                 anyModified = true
                 matched.sortBy { it.offset }
-                // Keep strictly monotonic predX & non-decreasing actualX for piecewise linear mapping
+                // Keep strictly monotonic predX AND strictly increasing actualX (> 1px) so duplicate
+                // or frozen host coordinates can never collapse characters between anchors to 1px slivers.
                 val anchors = ArrayList<LineAnchor>(matched.size)
                 for (a in matched) {
                     val last = anchors.lastOrNull()
                     if (last == null) {
                         anchors.add(a)
-                    } else if (a.predX > last.predX + 0.5f && a.actualX >= last.actualX - 0.5f) {
+                    } else if (a.predX > last.predX + 0.5f && a.actualX > last.actualX + 1.0f) {
                         anchors.add(a)
                     }
                 }
@@ -2183,4 +2220,107 @@ internal class TrackpadLiveServoController(
     }
 }
 
+/**
+ * Pure-Kotlin offset resolver for Focus-Safe Relative Trackpad Mode (when host `CursorAnchorInfo`
+ * is unavailable, e.g. Chrome `SameTaskWebApkActivity` returning `NaN`).
+ *
+ * Computes the next absolute/local offset strictly within `[0, fullText.length]` for horizontal
+ * (`dx`) and vertical (`dy`) steps without ever emitting `KEYCODE_DPAD_*` events that could trigger
+ * `ViewRootImpl.focusSearch()` and steal focus out of the editor.
+ */
+internal object RelativeTrackpadStepResolver {
+    private fun visualUnits(ch: Char): Int = if (ch.code > 0x7F) 2 else 1
+
+    /**
+     * Resolve a vertical step of [dyLines] (`< 0` up, `> 0` down) inside [fullText] from [caretOffset].
+     *
+     * - If the text contains hard `'\n'` line breaks in the requested direction, steps cleanly across
+     *   paragraphs preserving visual column units.
+     * - Otherwise (soft-wrapped paragraph without `'\n'`), steps by [softWrapVisualUnitsPerLine]
+     *   visual width units per visual line (default 36 units ≈ 18 CJK chars or 36 ASCII chars on mobile),
+     *   strictly clamped to `[0, fullText.length]`.
+     */
+    fun resolveVerticalOffset(
+        fullText: String,
+        caretOffset: Int,
+        dyLines: Int,
+        softWrapVisualUnitsPerLine: Int = 36,
+    ): Int {
+        if (fullText.isEmpty() || dyLines == 0) return caretOffset.coerceIn(0, fullText.length)
+        var cur = caretOffset.coerceIn(0, fullText.length)
+        val dir = if (dyLines < 0) -1 else 1
+        val steps = abs(dyLines).coerceAtMost(6)
+        val unitStride = softWrapVisualUnitsPerLine.coerceIn(16, 60)
+
+        repeat(steps) {
+            val paraStart = fullText.lastIndexOf('\n', (cur - 1).coerceAtLeast(0)).let {
+                if (cur == 0 || it < 0) 0 else it + 1
+            }
+            val paraEnd = fullText.indexOf('\n', cur).let { if (it < 0) fullText.length else it }
+            var colUnits = 0
+            for (i in paraStart until cur) {
+                colUnits += visualUnits(fullText[i])
+            }
+
+            if (dir < 0) {
+                if (colUnits >= unitStride) {
+                    // Move up one soft-wrapped visual line within the same paragraph
+                    var rem = unitStride
+                    var next = cur
+                    while (next > paraStart && rem > 0) {
+                        next--
+                        rem -= visualUnits(fullText[next])
+                    }
+                    cur = next
+                } else if (paraStart > 0) {
+                    // Move to the previous hard-newline paragraph, matching visual column
+                    val prevParaEnd = paraStart - 1
+                    val prevParaStart = fullText.lastIndexOf('\n', (prevParaEnd - 1).coerceAtLeast(0)).let {
+                        if (prevParaEnd == 0 || it < 0) 0 else it + 1
+                    }
+                    var acc = 0
+                    var next = prevParaStart
+                    while (next < prevParaEnd && acc + visualUnits(fullText[next]) <= colUnits) {
+                        acc += visualUnits(fullText[next])
+                        next++
+                    }
+                    cur = next
+                } else {
+                    cur = 0
+                }
+            } else {
+                var remainingUnitsInPara = 0
+                for (i in cur until paraEnd) {
+                    remainingUnitsInPara += visualUnits(fullText[i])
+                }
+                if (remainingUnitsInPara >= unitStride) {
+                    // Move down one soft-wrapped visual line within the same paragraph
+                    var rem = unitStride
+                    var next = cur
+                    while (next < paraEnd && rem > 0) {
+                        rem -= visualUnits(fullText[next])
+                        next++
+                    }
+                    cur = next
+                } else if (paraEnd < fullText.length) {
+                    // Move to the next hard-newline paragraph, matching visual column
+                    val nextParaStart = paraEnd + 1
+                    val nextParaEnd = fullText.indexOf('\n', nextParaStart).let {
+                        if (it < 0) fullText.length else it
+                    }
+                    var acc = 0
+                    var next = nextParaStart
+                    while (next < nextParaEnd && acc + visualUnits(fullText[next]) <= colUnits) {
+                        acc += visualUnits(fullText[next])
+                        next++
+                    }
+                    cur = next
+                } else {
+                    cur = fullText.length
+                }
+            }
+        }
+        return cur.coerceIn(0, fullText.length)
+    }
+}
 

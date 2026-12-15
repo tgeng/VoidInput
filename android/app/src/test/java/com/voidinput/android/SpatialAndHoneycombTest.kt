@@ -2004,6 +2004,93 @@ class SpatialAndHoneycombTest {
         assertEquals(TrackpadHoverMode.ON_CHAR, hoverOnLastLine.mode)
         assertFalse(hoverOnLastLine.isAtSentenceEnd)
     }
+
+    @Test
+    fun trackpadLiveServoRejectsStaleDuplicatePacketAndPreventsFrozenLineCollapse() {
+        val servo = TrackpadLiveServoController(probeIntervalMs = 50L, inFlightTimeoutMs = 115L)
+        // Initial anchor at offset 3 -> x = 200
+        assertNull(servo.recordHostAnchor(offset = 3, windowX = 200f, windowY = 300f))
+        // Send probe for offset 4
+        assertTrue(servo.shouldProbe(targetOffset = 4, nowMs = 1000L))
+        servo.markProbeSent(targetOffset = 4, nowMs = 1000L)
+
+        // Chrome Packet 1 (2ms later): sel=4 with STALE offset-3 coords (200, 300) -> MUST be ignored!
+        assertNull(servo.recordHostAnchor(offset = 4, windowX = 200f, windowY = 300f))
+        assertFalse("Stale duplicate packet must NOT record offset 4", servo.hasAnchor(4))
+        // inFlight must remain true until real coords arrive
+        assertFalse(servo.shouldProbe(targetOffset = 5, nowMs = 1060L))
+
+        // Chrome Packet 2 (4ms later): sel=4 with REAL coords (244, 300) -> learns exact 44px advance!
+        val adj = servo.recordHostAnchor(offset = 4, windowX = 244f, windowY = 300f)
+        assertEquals(Pair(3, 44f), adj)
+        assertTrue(servo.hasAnchor(4))
+        assertTrue("Real packet clears inFlight so next probe is allowed", servo.shouldProbe(targetOffset = 5, nowMs = 1060L))
+
+        // Verify applyAnchorsToLayout never collapses characters if a line has anchors
+        val text = "我们测试光标位置"
+        val baseLayout = TrackpadTextLayoutBuilder.build(
+            fullText = text,
+            caretOffset = 3,
+            hasAbsoluteOffsets = true,
+            caretWindowX = 200f,
+            caretWindowY = 300f,
+            lineHeightPx = 48f,
+            visibleLineBoundsWindow = emptyList(),
+            viewportLeft = 60f,
+            viewportRight = 800f,
+            measureCharWidth = { 40f },
+        )!!
+        val anchored = servo.applyAnchorsToLayout(baseLayout)
+        val c3 = anchored.lines[0].chars[3]
+        assertEquals(200f, c3.left, 0.5f)
+        assertEquals(244f, c3.right, 0.5f)
+    }
+
+    @Test
+    fun hostTextMetricsRecorderSurvivesChromeAsyncDoublePackets() {
+        val metrics = HostTextMetricsRecorder()
+        val paint: (String) -> Float = { 30f }
+        // Start at offset 0 -> x = 100
+        metrics.recordCaretSample(100f, 200f, 44f, 0, "", paint)
+        // Type '你' (real width 46px):
+        // Packet 1 (Chrome stale-coords): sel=1, x=100 -> must NOT poison lastObservedSelStart!
+        metrics.recordCaretSample(100f, 200f, 44f, 1, "你", paint)
+        // Packet 2 (real coords 2ms later): sel=1, x=146 -> learns 46px CJK width!
+        metrics.recordCaretSample(146f, 200f, 44f, 1, "你", paint)
+        assertEquals(46f, metrics.cjkCharWidthPx, 1.0f)
+
+        // Type '好' (real width 48px):
+        // Packet 1 (Chrome early-coords): sel=1, x=194 -> must NOT overwrite lastSampleX=146!
+        metrics.recordCaretSample(194f, 200f, 44f, 1, "你", paint)
+        // Packet 2 (matching sel=2 4ms later): sel=2, x=194 -> still sees dx = 194 - 146 = 48px (EMA 46 -> 47)!
+        metrics.recordCaretSample(194f, 200f, 44f, 2, "你好", paint)
+        assertEquals(47f, metrics.cjkCharWidthPx, 1.0f)
+    }
+
+    @Test
+    fun relativeTrackpadStepResolverStepsVerticallyAcrossNewlinesAndSoftWrapSafely() {
+        // 1. Hard newline paragraphs preserve visual column units
+        val multiPara = "第一行测试\n第二行测试内容\n第三"
+        // Caret at '测' in line 1 (offset 6 + 3 = 9 -> 3 CJK chars = 6 visual units)
+        val upToLine0 = RelativeTrackpadStepResolver.resolveVerticalOffset(multiPara, caretOffset = 9, dyLines = -1)
+        assertEquals("Up from Line 1 col 3 lands at Line 0 col 3", 3, upToLine0)
+        val downToLine2 = RelativeTrackpadStepResolver.resolveVerticalOffset(multiPara, caretOffset = 9, dyLines = 1)
+        assertEquals("Down from Line 1 col 3 clamps to end of shorter Line 2", multiPara.length, downToLine2)
+
+        // 2. Soft-wrapped paragraph without '\n' steps by visual width stride and clamps strictly
+        val soft = "你pull一下origin然后可以熟悉一下这个项目然后现在光标位置还是有问题但是在里面不对劲"
+        val upSoft = RelativeTrackpadStepResolver.resolveVerticalOffset(
+            fullText = soft,
+            caretOffset = soft.length,
+            dyLines = -1,
+            softWrapVisualUnitsPerLine = 32,
+        )
+        assertTrue("Up in soft-wrapped text must move cleanly backward within bounds", upSoft in 1 until soft.length)
+        val clampedStart = RelativeTrackpadStepResolver.resolveVerticalOffset(soft, caretOffset = 2, dyLines = -3)
+        assertEquals(0, clampedStart)
+        val clampedEnd = RelativeTrackpadStepResolver.resolveVerticalOffset(soft, caretOffset = soft.length - 2, dyLines = 3)
+        assertEquals(soft.length, clampedEnd)
+    }
 }
 
 
