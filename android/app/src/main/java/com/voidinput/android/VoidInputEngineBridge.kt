@@ -4,8 +4,12 @@ import android.content.Context
 import android.util.Log
 import com.dokar.quickjs.QuickJs
 import com.dokar.quickjs.binding.FunctionBinding
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -75,6 +79,11 @@ class VoidInputEngineBridge(private val context: Context) {
 
     private var quickJs: QuickJs? = null
     private var lastSentLeftContext: String? = null
+    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    /** Pure-Kotlin SHARK² geometric + frequency English swipe decoder (shared lexicon, 0ms cold-start block). */
+    val swipeDecoder: SwipeDecoder = SwipeDecoder()
+
     @Volatile
     var isInitialized: Boolean = false
         private set
@@ -118,6 +127,12 @@ class VoidInputEngineBridge(private val context: Context) {
 
         // 3. Initialize lexicon (Android's lexicon.json has bigramPack stripped -> ~5.6 MB smaller!)
         val lexiconJson = context.assets.open("lexicon.json").bufferedReader().use { it.readText() }
+        if (!swipeDecoder.isLoaded) {
+            backgroundScope.launch {
+                runCatching { swipeDecoder.loadFromLexiconJson(lexiconJson) }
+                    .onFailure { Log.w(TAG, "SwipeDecoder lexicon load failed", it) }
+            }
+        }
         val settingsJson = buildEngineSettingsJson(settings, pageSummary = null)
 
         val initCall = buildString(lexiconJson.length + 256) {
@@ -350,6 +365,32 @@ class VoidInputEngineBridge(private val context: Context) {
                 "VoidInputEngine.commit($preserveSpace, ${JSONObject.quote(trailingContext)})"
             )
         )
+    }
+
+    /**
+     * Register a committed English swipe word and its ranked Top-K alternatives into
+     * `committedHistory` so both whole-word Honeycomb reselect and Layer 2 OpenJev
+     * asynchronous contextual rescoring operate on the swiped word identically to typed clauses.
+     */
+    suspend fun commitSwipedEnglishWord(
+        word: String,
+        alternatives: List<String>,
+        leftContext: String,
+        trailingContext: String = "",
+    ): EngineSnapshot = withContext(jsDispatcher) {
+        lastSentLeftContext = null
+        val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
+        val altsJson = JSONArray().apply {
+            for (alt in alternatives) put(alt)
+        }.toString()
+        val raw = qjs.evaluate<String>(
+            "VoidInputEngine.commitSwipedEnglishWord(" +
+                "${JSONObject.quote(word)}, " +
+                "${JSONObject.quote(altsJson)}, " +
+                "${JSONObject.quote(leftContext)}, " +
+                "${JSONObject.quote(trailingContext)})"
+        )
+        parseSnapshot(raw)
     }
 
     suspend fun clearComposingKeepHistory(trailingContext: String = ""): EngineSnapshot =

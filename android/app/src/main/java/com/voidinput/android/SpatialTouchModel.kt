@@ -62,6 +62,22 @@ class SpatialTouchModel {
         keyGeometries.clear()
     }
 
+    /** Thread-safe snapshot of current key rectangles for swipe path decoding. */
+    fun getKeyGeometriesSnapshot(): Map<String, KeyGeometry> = HashMap(keyGeometries)
+
+    /** Mean width (px) of registered alphabetic keys, used to scale swipe activation thresholds. */
+    fun getAverageKeyWidth(): Float {
+        var sum = 0f
+        var count = 0
+        for ((k, g) in keyGeometries) {
+            if (k.length == 1 && k[0] in 'a'..'z' && g.width > 1f) {
+                sum += g.width
+                count++
+            }
+        }
+        return if (count > 0) sum / count else 96f
+    }
+
     fun loadPersonalOffsets(compactJson: String?, splitJson: String?) {
         parseStatsInto(compactJson, compactStats)
         parseStatsInto(splitJson, splitStats)

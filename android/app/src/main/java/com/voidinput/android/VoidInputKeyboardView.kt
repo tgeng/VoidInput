@@ -56,6 +56,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
@@ -75,6 +76,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 private val XIAOHE_HINTS = mapOf(
@@ -106,6 +108,11 @@ interface KeyboardCallbacks {
         padX: Float,
         padY: Float,
         isSplit: Boolean,
+    )
+    fun onSwipeWord(
+        points: List<SwipePoint>,
+        isSplit: Boolean,
+        uppercase: Boolean,
     )
     fun onSymbol(ch: String)
     fun onSpace()
@@ -1174,6 +1181,10 @@ fun VoidInputKeyboardView(
     var alphaPadRootPos by remember { mutableStateOf(Offset.Zero) }
     var shiftBoundsRoot by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
     var backspaceBoundsRoot by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
+    var swipeTrail by remember { mutableStateOf<List<SwipePoint>>(emptyList()) }
+    var swipeVisualActive by remember { mutableStateOf(false) }
+    val latestShiftOnce by rememberUpdatedState(state.shiftOnce)
+    val latestMode by rememberUpdatedState(state.mode)
 
     val navBarBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val columnModifier = if (isFloating) {
@@ -1208,68 +1219,155 @@ fun VoidInputKeyboardView(
                         .onGloballyPositioned { coords ->
                             alphaPadRootPos = coords.positionInRoot()
                         }
-                        .pointerInput(isSplit, state.shiftOnce) {
+                        .pointerInput(isSplit) {
                             awaitEachGesture {
-                                while (true) {
-                                    val event = awaitPointerEvent()
-                                    for (change in event.changes) {
-                                        val localPos = change.position
-                                        val rootX = alphaPadRootPos.x + localPos.x
-                                        val rootY = alphaPadRootPos.y + localPos.y
+                                var swipePointerId: PointerId? = null
+                                val rawSwipePoints = ArrayList<SwipePoint>(64)
+                                val swipeVisitedKeys = HashSet<String>(12)
+                                var swipeTotalTravel = 0f
+                                var swipeCancelledByMultiTouch = false
+                                var isSwiping = false
+                                val avgKeyW = spatialModel.getAverageKeyWidth().coerceAtLeast(48f)
 
-                                        // Do not hijack touches targeting Shift or Backspace edge buttons
-                                        val inShift = shiftBoundsRoot?.contains(Offset(rootX, rootY)) == true
-                                        val inBs = backspaceBoundsRoot?.contains(Offset(rootX, rootY)) == true
-                                        if (change.changedToDownIgnoreConsumed()) {
-                                            if (inShift || inBs) continue
-                                            val nearest = spatialModel.findNearestKey(localPos.x, localPos.y, isSplit)
-                                            if (nearest != null) {
-                                                activePointerKeys[change.id] = nearest
-                                                change.consume()
-                                            }
-                                        } else if (change.changedToUpIgnoreConsumed()) {
-                                            val wasTracked = activePointerKeys.remove(change.id) != null
-                                            if (wasTracked) {
-                                                change.consume()
-                                                val dist = spatialModel.classifyTouch(
-                                                    x = localPos.x,
-                                                    y = localPos.y,
-                                                    isSplit = isSplit,
-                                                    uppercase = state.shiftOnce,
-                                                )
-                                                val primary = dist.firstOrNull()?.key
-                                                if (primary != null) {
-                                                    spatialModel.recordKeyTap(primary)
-                                                    tapHaptic()
-                                                    callbacks.onSpatialLetter(
-                                                        primaryKey = primary,
-                                                        distribution = dist,
-                                                        padX = localPos.x,
-                                                        padY = localPos.y,
-                                                        isSplit = isSplit,
-                                                    )
-                                                }
-                                            }
-                                        } else if (change.pressed) {
-                                            if (activePointerKeys.containsKey(change.id)) {
+                                try {
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        for (change in event.changes) {
+                                            val localPos = change.position
+                                            val rootX = alphaPadRootPos.x + localPos.x
+                                            val rootY = alphaPadRootPos.y + localPos.y
+
+                                            // Do not hijack touches targeting Shift or Backspace edge buttons
+                                            val inShift = shiftBoundsRoot?.contains(Offset(rootX, rootY)) == true
+                                            val inBs = backspaceBoundsRoot?.contains(Offset(rootX, rootY)) == true
+                                            if (change.changedToDownIgnoreConsumed()) {
+                                                if (inShift || inBs) continue
                                                 val nearest = spatialModel.findNearestKey(localPos.x, localPos.y, isSplit)
                                                 if (nearest != null) {
                                                     activePointerKeys[change.id] = nearest
+                                                    change.consume()
+                                                    if (activePointerKeys.size == 1 &&
+                                                        swipePointerId == null &&
+                                                        !swipeCancelledByMultiTouch &&
+                                                        latestMode != ActivationMode.BYPASSED
+                                                    ) {
+                                                        swipePointerId = change.id
+                                                        rawSwipePoints.clear()
+                                                        rawSwipePoints.add(
+                                                            SwipePoint(localPos.x, localPos.y, SystemClock.uptimeMillis())
+                                                        )
+                                                        swipeVisitedKeys.clear()
+                                                        swipeVisitedKeys.add(nearest)
+                                                        swipeTotalTravel = 0f
+                                                        isSwiping = false
+                                                    } else {
+                                                        // 2nd finger touched down (fast 2-thumb roll-over typing):
+                                                        // immediately abort swipe so Xiaohe typing has zero misfires!
+                                                        swipeCancelledByMultiTouch = true
+                                                        isSwiping = false
+                                                        swipeVisualActive = false
+                                                        swipeTrail = emptyList()
+                                                        rawSwipePoints.clear()
+                                                    }
                                                 }
+                                            } else if (change.changedToUpIgnoreConsumed()) {
+                                                val wasTracked = activePointerKeys.remove(change.id) != null
+                                                if (wasTracked) {
+                                                    change.consume()
+                                                    if (isSwiping && change.id == swipePointerId && !swipeCancelledByMultiTouch) {
+                                                        rawSwipePoints.add(
+                                                            SwipePoint(localPos.x, localPos.y, SystemClock.uptimeMillis())
+                                                        )
+                                                        val trailSnapshot = rawSwipePoints.toList()
+                                                        isSwiping = false
+                                                        swipeVisualActive = false
+                                                        swipeTrail = emptyList()
+                                                        rawSwipePoints.clear()
+                                                        tapHaptic()
+                                                        callbacks.onSwipeWord(
+                                                            points = trailSnapshot,
+                                                            isSplit = isSplit,
+                                                            uppercase = latestShiftOnce,
+                                                        )
+                                                    } else {
+                                                        val dist = spatialModel.classifyTouch(
+                                                            x = localPos.x,
+                                                            y = localPos.y,
+                                                            isSplit = isSplit,
+                                                            uppercase = latestShiftOnce,
+                                                        )
+                                                        val primary = dist.firstOrNull()?.key
+                                                        if (primary != null) {
+                                                            spatialModel.recordKeyTap(primary)
+                                                            tapHaptic()
+                                                            callbacks.onSpatialLetter(
+                                                                primaryKey = primary,
+                                                                distribution = dist,
+                                                                padX = localPos.x,
+                                                                padY = localPos.y,
+                                                                isSplit = isSplit,
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            } else if (change.pressed) {
+                                                if (activePointerKeys.containsKey(change.id)) {
+                                                    val nearest = spatialModel.findNearestKey(localPos.x, localPos.y, isSplit)
+                                                    if (nearest != null) {
+                                                        activePointerKeys[change.id] = nearest
+                                                    }
+                                                    if (change.id == swipePointerId &&
+                                                        !swipeCancelledByMultiTouch &&
+                                                        activePointerKeys.size == 1 &&
+                                                        latestMode != ActivationMode.BYPASSED
+                                                    ) {
+                                                        val prev = rawSwipePoints.lastOrNull()
+                                                        val segDist = if (prev != null) {
+                                                            hypot(localPos.x - prev.x, localPos.y - prev.y)
+                                                        } else {
+                                                            0f
+                                                        }
+                                                        if (prev == null || segDist >= 5f) {
+                                                            swipeTotalTravel += segDist
+                                                            if (rawSwipePoints.size < 200) {
+                                                                rawSwipePoints.add(
+                                                                    SwipePoint(localPos.x, localPos.y, SystemClock.uptimeMillis())
+                                                                )
+                                                            }
+                                                            if (nearest != null) {
+                                                                swipeVisitedKeys.add(nearest)
+                                                            }
+                                                            if (!isSwiping &&
+                                                                ((swipeVisitedKeys.size >= 2 && swipeTotalTravel >= avgKeyW * 0.75f) ||
+                                                                    swipeTotalTravel >= avgKeyW * 1.15f)
+                                                            ) {
+                                                                isSwiping = true
+                                                                swipeVisualActive = true
+                                                            }
+                                                            if (isSwiping) {
+                                                                change.consume()
+                                                                swipeTrail = rawSwipePoints.toList()
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                activePointerKeys.remove(change.id)
                                             }
-                                        } else {
-                                            activePointerKeys.remove(change.id)
+                                        }
+                                        if (event.changes.none { it.pressed }) {
+                                            break
                                         }
                                     }
-                                    if (event.changes.none { it.pressed }) {
-                                        activePointerKeys.clear()
-                                        break
-                                    }
+                                } finally {
+                                    activePointerKeys.clear()
+                                    swipeVisualActive = false
+                                    swipeTrail = emptyList()
                                 }
                             }
                         }
                 ) {
-                    val pressedSet = activePointerKeys.values.toSet()
+                    val pressedSet = if (swipeVisualActive) emptySet() else activePointerKeys.values.toSet()
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(5.dp),
@@ -1385,6 +1483,14 @@ fun VoidInputKeyboardView(
                                 },
                             )
                         }
+                    }
+                    if (swipeTrail.size >= 2) {
+                        SwipeTrailCanvas(
+                            points = swipeTrail,
+                            originOffset = Offset.Zero,
+                            accentColor = palette.accentBg,
+                            modifier = Modifier.matchParentSize(),
+                        )
                     }
                 }
             } else {
@@ -3239,6 +3345,10 @@ private fun SplitHalfKeyboardContent(
     var halfPadRootPos by remember { mutableStateOf(Offset.Zero) }
     val activePointerKeys = remember { mutableStateMapOf<PointerId, String>() }
     var edgeButtonBoundsRoot by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
+    var splitSwipeTrail by remember { mutableStateOf<List<SwipePoint>>(emptyList()) }
+    var splitSwipeVisualActive by remember { mutableStateOf(false) }
+    val latestShiftOnce by rememberUpdatedState(state.shiftOnce)
+    val latestMode by rememberUpdatedState(state.mode)
 
     Box(modifier = Modifier.fillMaxWidth()) {
     Column(
@@ -3255,64 +3365,149 @@ private fun SplitHalfKeyboardContent(
                     .onGloballyPositioned { coords ->
                         halfPadRootPos = coords.positionInRoot()
                     }
-                    .pointerInput(isLeftHalf, state.shiftOnce) {
+                    .pointerInput(isLeftHalf) {
                         awaitEachGesture {
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                for (change in event.changes) {
-                                    val rootX = halfPadRootPos.x + change.position.x
-                                    val rootY = halfPadRootPos.y + change.position.y
-                                    val inEdgeBtn = edgeButtonBoundsRoot?.contains(Offset(rootX, rootY)) == true
-                                    if (change.changedToDownIgnoreConsumed()) {
-                                        if (inEdgeBtn) continue
-                                        val nearest = spatialModel.findNearestKey(rootX, rootY, isSplit = true)
-                                        if (nearest != null) {
-                                            activePointerKeys[change.id] = nearest
-                                            change.consume()
-                                        }
-                                    } else if (change.changedToUpIgnoreConsumed()) {
-                                        val wasTracked = activePointerKeys.remove(change.id) != null
-                                        if (wasTracked) {
-                                            change.consume()
-                                            val dist = spatialModel.classifyTouch(
-                                                x = rootX,
-                                                y = rootY,
-                                                isSplit = true,
-                                                uppercase = state.shiftOnce,
-                                            )
-                                            val primary = dist.firstOrNull()?.key
-                                            if (primary != null) {
-                                                spatialModel.recordKeyTap(primary)
-                                                tapHaptic()
-                                                callbacks.onSpatialLetter(
-                                                    primaryKey = primary,
-                                                    distribution = dist,
-                                                    padX = rootX,
-                                                    padY = rootY,
-                                                    isSplit = true,
-                                                )
-                                            }
-                                        }
-                                    } else if (change.pressed) {
-                                        if (activePointerKeys.containsKey(change.id)) {
+                            var swipePointerId: PointerId? = null
+                            val rawSwipePoints = ArrayList<SwipePoint>(64)
+                            val swipeVisitedKeys = HashSet<String>(12)
+                            var swipeTotalTravel = 0f
+                            var swipeCancelledByMultiTouch = false
+                            var isSwiping = false
+                            val avgKeyW = spatialModel.getAverageKeyWidth().coerceAtLeast(48f)
+
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    for (change in event.changes) {
+                                        val rootX = halfPadRootPos.x + change.position.x
+                                        val rootY = halfPadRootPos.y + change.position.y
+                                        val inEdgeBtn = edgeButtonBoundsRoot?.contains(Offset(rootX, rootY)) == true
+                                        if (change.changedToDownIgnoreConsumed()) {
+                                            if (inEdgeBtn) continue
                                             val nearest = spatialModel.findNearestKey(rootX, rootY, isSplit = true)
                                             if (nearest != null) {
                                                 activePointerKeys[change.id] = nearest
+                                                change.consume()
+                                                if (activePointerKeys.size == 1 &&
+                                                    swipePointerId == null &&
+                                                    !swipeCancelledByMultiTouch &&
+                                                    latestMode != ActivationMode.BYPASSED
+                                                ) {
+                                                    swipePointerId = change.id
+                                                    rawSwipePoints.clear()
+                                                    rawSwipePoints.add(
+                                                        SwipePoint(rootX, rootY, SystemClock.uptimeMillis())
+                                                    )
+                                                    swipeVisitedKeys.clear()
+                                                    swipeVisitedKeys.add(nearest)
+                                                    swipeTotalTravel = 0f
+                                                    isSwiping = false
+                                                } else {
+                                                    swipeCancelledByMultiTouch = true
+                                                    isSwiping = false
+                                                    splitSwipeVisualActive = false
+                                                    splitSwipeTrail = emptyList()
+                                                    rawSwipePoints.clear()
+                                                }
                                             }
+                                        } else if (change.changedToUpIgnoreConsumed()) {
+                                            val wasTracked = activePointerKeys.remove(change.id) != null
+                                            if (wasTracked) {
+                                                change.consume()
+                                                if (isSwiping && change.id == swipePointerId && !swipeCancelledByMultiTouch) {
+                                                    rawSwipePoints.add(
+                                                        SwipePoint(rootX, rootY, SystemClock.uptimeMillis())
+                                                    )
+                                                    val trailSnapshot = rawSwipePoints.toList()
+                                                    isSwiping = false
+                                                    splitSwipeVisualActive = false
+                                                    splitSwipeTrail = emptyList()
+                                                    rawSwipePoints.clear()
+                                                    tapHaptic()
+                                                    callbacks.onSwipeWord(
+                                                        points = trailSnapshot,
+                                                        isSplit = true,
+                                                        uppercase = latestShiftOnce,
+                                                    )
+                                                } else {
+                                                    val dist = spatialModel.classifyTouch(
+                                                        x = rootX,
+                                                        y = rootY,
+                                                        isSplit = true,
+                                                        uppercase = latestShiftOnce,
+                                                    )
+                                                    val primary = dist.firstOrNull()?.key
+                                                    if (primary != null) {
+                                                        spatialModel.recordKeyTap(primary)
+                                                        tapHaptic()
+                                                        callbacks.onSpatialLetter(
+                                                            primaryKey = primary,
+                                                            distribution = dist,
+                                                            padX = rootX,
+                                                            padY = rootY,
+                                                            isSplit = true,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        } else if (change.pressed) {
+                                            if (activePointerKeys.containsKey(change.id)) {
+                                                val nearest = spatialModel.findNearestKey(rootX, rootY, isSplit = true)
+                                                if (nearest != null) {
+                                                    activePointerKeys[change.id] = nearest
+                                                }
+                                                if (change.id == swipePointerId &&
+                                                    !swipeCancelledByMultiTouch &&
+                                                    activePointerKeys.size == 1 &&
+                                                    latestMode != ActivationMode.BYPASSED
+                                                ) {
+                                                    val prev = rawSwipePoints.lastOrNull()
+                                                    val segDist = if (prev != null) {
+                                                        hypot(rootX - prev.x, rootY - prev.y)
+                                                    } else {
+                                                        0f
+                                                    }
+                                                    if (prev == null || segDist >= 5f) {
+                                                        swipeTotalTravel += segDist
+                                                        if (rawSwipePoints.size < 200) {
+                                                            rawSwipePoints.add(
+                                                                SwipePoint(rootX, rootY, SystemClock.uptimeMillis())
+                                                            )
+                                                        }
+                                                        if (nearest != null) {
+                                                            swipeVisitedKeys.add(nearest)
+                                                        }
+                                                        if (!isSwiping &&
+                                                            ((swipeVisitedKeys.size >= 2 && swipeTotalTravel >= avgKeyW * 0.75f) ||
+                                                                swipeTotalTravel >= avgKeyW * 1.15f)
+                                                        ) {
+                                                            isSwiping = true
+                                                            splitSwipeVisualActive = true
+                                                        }
+                                                        if (isSwiping) {
+                                                            change.consume()
+                                                            splitSwipeTrail = rawSwipePoints.toList()
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            activePointerKeys.remove(change.id)
                                         }
-                                    } else {
-                                        activePointerKeys.remove(change.id)
+                                    }
+                                    if (event.changes.none { it.pressed }) {
+                                        break
                                     }
                                 }
-                                if (event.changes.none { it.pressed }) {
-                                    activePointerKeys.clear()
-                                    break
-                                }
+                            } finally {
+                                activePointerKeys.clear()
+                                splitSwipeVisualActive = false
+                                splitSwipeTrail = emptyList()
                             }
                         }
                     },
             ) {
-                val pressedSet = activePointerKeys.values.toSet()
+                val pressedSet = if (splitSwipeVisualActive) emptySet() else activePointerKeys.values.toSet()
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(rowGap),
@@ -3419,6 +3614,14 @@ private fun SplitHalfKeyboardContent(
                             )
                         }
                     }
+                }
+                if (splitSwipeTrail.size >= 2) {
+                    SwipeTrailCanvas(
+                        points = splitSwipeTrail,
+                        originOffset = halfPadRootPos,
+                        accentColor = palette.accentBg,
+                        modifier = Modifier.matchParentSize(),
+                    )
                 }
             }
         } else {
@@ -3709,5 +3912,57 @@ private fun SplitHalfKeyboardContent(
         },
         modifier = Modifier.matchParentSize(),
     )
+    }
+}
+
+/**
+ * Glowing, tapered glide-typing ribbon drawn over the alpha keypad surface.
+ * Displays the latest ~28 trajectory points with a translucent outer aura, vibrant core,
+ * and crisp inner highlight that dissolves smoothly behind the finger.
+ */
+@Composable
+private fun SwipeTrailCanvas(
+    points: List<SwipePoint>,
+    originOffset: Offset,
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    if (points.size < 2) return
+    val visible = if (points.size > 30) points.subList(points.size - 30, points.size) else points
+    Canvas(modifier = modifier) {
+        val count = visible.size
+        if (count < 2) return@Canvas
+        val maxGlowPx = 15.dp.toPx()
+        val maxCorePx = 6.5.dp.toPx()
+        val maxInnerPx = 2.2.dp.toPx()
+
+        for (i in 1 until count) {
+            val t = i.toFloat() / (count - 1).toFloat()
+            val alphaCurve = t * t
+            val p0 = Offset(visible[i - 1].x - originOffset.x, visible[i - 1].y - originOffset.y)
+            val p1 = Offset(visible[i].x - originOffset.x, visible[i].y - originOffset.y)
+
+            drawLine(
+                color = accentColor.copy(alpha = 0.24f * alphaCurve),
+                start = p0,
+                end = p1,
+                strokeWidth = (2.dp.toPx() + maxGlowPx * t),
+                cap = StrokeCap.Round,
+            )
+            drawLine(
+                color = accentColor.copy(alpha = 0.78f * alphaCurve),
+                start = p0,
+                end = p1,
+                strokeWidth = (1.2.dp.toPx() + maxCorePx * t),
+                cap = StrokeCap.Round,
+            )
+            drawLine(
+                color = Color.White.copy(alpha = 0.58f * alphaCurve),
+                start = p0,
+                end = p1,
+                strokeWidth = (0.5.dp.toPx() + maxInnerPx * t),
+                cap = StrokeCap.Round,
+            )
+        }
     }
 }

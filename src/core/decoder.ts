@@ -8247,7 +8247,8 @@ export class JointDecoder {
     const rawEnKind: 'en' | 'raw' =
       exactEn || (seg.lang === 'en' && rawLower === seg.text.toLowerCase()) ? 'en' : 'raw';
     const rawDetail = rawEnKind === 'raw' ? '原文' : undefined;
-    const preferLocalEnAlts = seg.lang === 'en' && (seg.raw.length >= 4 || /[A-Z]/.test(seg.raw));
+    const preferLocalEnAlts =
+      seg.lang === 'en' && (Boolean(seg.isSwiped) || seg.raw.length >= 4 || /[A-Z]/.test(seg.raw));
     const pushDirectLocalEnAlts = (): void => {
       if (seg.raw && seg.raw !== seg.text) {
         pushUpper(seg.raw, rawEnKind, rawDetail);
@@ -8269,6 +8270,9 @@ export class JointDecoder {
       }
     };
     const pushSuggestedEnAlts = (): void => {
+      // Swiped English words already carry ranked geometric swipe alternatives; only pad with
+      // edit-distance suggestions when the swipe decoder returned very few candidates.
+      if (seg.isSwiped && upperFromCenter.length >= 5) return;
       if (/^[a-z]{2,20}$/.test(rawLower)) {
         for (const s of this.spellChecker.suggest(rawLower, 1)) {
           pushUpper(s.word, 'en');
@@ -8359,6 +8363,7 @@ export class JointDecoder {
     }
 
     const canDecodeXiaohe =
+      !seg.isSwiped &&
       this.adapter.isCodeString(rawLower) &&
       rawLower.length >= 2 &&
       rawLower.length % 2 === 0 &&

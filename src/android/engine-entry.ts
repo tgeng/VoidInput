@@ -1730,6 +1730,87 @@ export class AndroidVoidInputEngine {
   }
 
   /**
+   * Record an Android glide/swipe-decoded English word into `committedHistory` so:
+   * 1. Double-tapping or spacebar-trackpad framing ANY letter of the word opens Honeycomb
+   *    with all ranked swipe alternatives for whole-word replacement (`userLocked`).
+   * 2. Layer 2 OpenJev can asynchronously rescore the Top-K swipe candidates using surrounding context.
+   */
+  commitSwipedEnglishWord(
+    word: string,
+    alternatives: string[],
+    leftContext = '',
+    trailingContext = ''
+  ): AndroidEngineSnapshot {
+    this.lastZhSyllableLandedAt = 0;
+    this.reselect = null;
+    this.clause = null;
+    this.lastRescoreReq = null;
+    this.liveFixpointSession = null;
+    this.pendingEnglishAfterSpace = false;
+
+    const cleanWord = (word ?? '').trim();
+    if (!cleanWord) {
+      return this.buildSnapshot(false);
+    }
+
+    const dedupAlts: string[] = [cleanWord];
+    const seen = new Set<string>([cleanWord]);
+    for (const alt of alternatives ?? []) {
+      const a = (alt ?? '').trim();
+      if (!a || seen.has(a)) continue;
+      seen.add(a);
+      dedupAlts.push(a);
+      if (dedupAlts.length >= 12) break;
+    }
+
+    const seg: DecodedSegment = {
+      id: 'seg-0',
+      raw: cleanWord.toLowerCase(),
+      text: cleanWord,
+      lang: 'en',
+      alternatives: dedupAlts,
+      selectedIndex: 0,
+      confidence: dedupAlts.length > 1 ? 0.62 : 0.99,
+      uncertain: dedupAlts.length > 1,
+      userLocked: false,
+      spaceBefore: false,
+      isSwiped: true,
+    };
+
+    const synthClause: ActiveAndroidClause = {
+      tokens: [{ kind: 'word', raw: cleanWord }],
+      tokenTouchStreams: [null],
+      lastWordTouchStream: [],
+      ghostKey: '',
+      ghostTouchDist: null,
+      segments: [seg],
+      spans: [{ segmentId: 'seg-0', index: 0, start: 0, end: cleanWord.length, prefixSpaceLen: 0 }],
+      renderedText: cleanWord,
+      trailingSpace: false,
+      preferEnglishAfterSpace: false,
+      revision: 1,
+      lockedChoices: new Map(),
+      aiOverrides: [],
+      userLockedOverrides: [],
+    };
+
+    const snappedLeft = snapPrefixForKvCache(leftContext, 240, 120);
+    this.lastLeftContext = snappedLeft;
+    this.lastTrailingContext = this.sanitizeTrailingContext(trailingContext);
+    const rec = this.recordCommittedClause(synthClause, '', snappedLeft, trailingContext);
+    const rescoreId =
+      rec &&
+      this.settings.openjevEnabled &&
+      dedupAlts.length > 1 &&
+      this.hasOpenJevTargetsForSegments(rec.segments, true, trailingContext)
+        ? rec.id
+        : undefined;
+    this.lastLeftContext = '';
+    this.lastTrailingContext = '';
+    return this.buildSnapshot(true, cleanWord, undefined, rescoreId);
+  }
+
+  /**
    * Finish the active composing clause in engine memory while retaining its exact
    * decoded segments inside committedHistory (used when user taps outside composing
    * onto already-committed text).
@@ -3905,6 +3986,7 @@ export class AndroidVoidInputEngine {
       isOneDrop: s.isOneDrop,
       canonicalRaw: s.canonicalRaw,
       syllables: s.syllables,
+      ...(s.isSwiped ? { isSwiped: true } : {}),
     }));
 
     const spanCandidates = this.decoder
@@ -5335,6 +5417,27 @@ const rpc = {
   },
   commit(preserveSpace = false, trailingContext = ''): string {
     return JSON.stringify(engine.commit(preserveSpace, trailingContext));
+  },
+  commitSwipedEnglishWord(
+    word: string,
+    alternativesJson?: string | null,
+    leftContext = '',
+    trailingContext = ''
+  ): string {
+    let alts: string[] = [];
+    if (alternativesJson && alternativesJson !== 'null') {
+      try {
+        const parsed = JSON.parse(alternativesJson);
+        if (Array.isArray(parsed)) {
+          alts = parsed.filter((x): x is string => typeof x === 'string');
+        }
+      } catch {
+        alts = [];
+      }
+    }
+    return JSON.stringify(
+      engine.commitSwipedEnglishWord(word, alts, leftContext ?? '', trailingContext ?? '')
+    );
   },
   clearComposingKeepHistory(trailingContext = ''): string {
     return JSON.stringify(engine.clearComposingKeepHistory(trailingContext));

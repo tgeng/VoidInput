@@ -212,6 +212,8 @@ export interface DecodedSegment {
   syllables?: string[];
   /** Top-N non-slicing 1-drop window candidates attached to the 1-drop segment */
   oneDropWindow?: OneDropWindowInfo;
+  /** True when this English word was committed via Android glide/swipe typing */
+  isSwiped?: boolean;
 }
 
 export interface RescoreSegmentInput {
@@ -233,6 +235,7 @@ export interface RescoreSegmentInput {
   isOneDrop?: boolean;
   canonicalRaw?: string;
   syllables?: string[];
+  isSwiped?: boolean;
 }
 
 export interface SpanSegmentBreakdownItem {

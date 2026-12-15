@@ -412,13 +412,13 @@ class VoidInputImeService :
         overrideAnchorX: Float? = null,
         overrideAnchorY: Float? = null,
     ) {
-        if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) return
+        if (uiState.mode == ActivationMode.BYPASSED || !engine.isInitialized) return
         disarmTapCatchers(clearLastTap = true)
         requestRichCursorUpdates()
 
         selectionReselectJob?.cancel()
         selectionReselectJob = serviceScope.launch {
-            if (!isActive || uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) {
+            if (!isActive || uiState.mode == ActivationMode.BYPASSED || !engine.isInitialized) {
                 return@launch
             }
             val inActiveComposing = knownCandidatesStart >= 0 &&
@@ -816,7 +816,7 @@ class VoidInputImeService :
         }
 
         val action = SelectionTapGuard.classifySelectionChange(
-            modeActive = uiState.mode == ActivationMode.ACTIVE,
+            modeActive = uiState.mode != ActivationMode.BYPASSED,
             engineReady = engine.isInitialized,
             isApplyingEngineEdit = isApplyingEngineEdit,
             oldSelStart = oldSelStart,
@@ -1808,7 +1808,7 @@ class VoidInputImeService :
                             val liveDisplayed = uiState.composingText + uiState.ghostKey
                             val canApply = OpenJevRescoreGuards.shouldApplyCommittedRescoreToIc(
                                 isActive = isActive,
-                                modeActive = uiState.mode == ActivationMode.ACTIVE,
+                                modeActive = uiState.mode != ActivationMode.BYPASSED,
                                 reselectActive = uiState.reselectActive,
                                 sameIc = (currentInputConnection === ic),
                                 expectedDisplayed = curDisplayed,
@@ -1835,7 +1835,7 @@ class VoidInputImeService :
                             val liveDisplayed = uiState.composingText + uiState.ghostKey
                             val canApply = OpenJevRescoreGuards.shouldApplyCommittedRescoreToIc(
                                 isActive = isActive,
-                                modeActive = uiState.mode == ActivationMode.ACTIVE,
+                                modeActive = uiState.mode != ActivationMode.BYPASSED,
                                 reselectActive = uiState.reselectActive,
                                 sameIc = (currentInputConnection === ic),
                                 expectedDisplayed = curDisplayed,
@@ -2034,6 +2034,102 @@ class VoidInputImeService :
             recentWordTaps.add(RecordedSpatialTap(padX, padY, isSplit))
             pendingLetters.addLast(PendingSpatialLetter(primaryKey, distribution))
             startPendingLettersDrain()
+        }
+
+        override fun onSwipeWord(
+            points: List<SwipePoint>,
+            isSplit: Boolean,
+            uppercase: Boolean,
+        ) {
+            if (uiState.mode == ActivationMode.BYPASSED) return
+            disarmTapCatchers(clearLastTap = true)
+            dismissReselectUiIfNeeded()
+            midSentenceReconcileJob?.cancel()
+            midSentencePreBefore = null
+            rescoreJob?.cancel()
+            if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
+                OpenJevLocalEngine.cancelLiveInFlight()
+            }
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
+            if (uiState.shiftOnce) {
+                uiState = uiState.copy(shiftOnce = false)
+            }
+            flushSpatialCalibration()
+
+            val keyGeoms = spatialModel.getKeyGeometriesSnapshot()
+            if (keyGeoms.isEmpty() || !engine.swipeDecoder.isLoaded) return
+
+            // Pure-Kotlin SHARK² decode (< 5ms): forced English regardless of 忘/EN mode
+            val candidates = engine.swipeDecoder.decode(
+                rawPoints = points,
+                keyGeometries = keyGeoms,
+                isSplit = isSplit,
+                uppercase = uppercase,
+                maxCandidates = 12,
+            )
+            if (candidates.isEmpty()) return
+            val topWord = candidates[0].word
+            val altWords = candidates.map { it.word }
+
+            serviceScope.launch {
+                flushPendingLettersBeforeControl()
+                commitActiveClauseAndEnqueueRescore()
+                val ic = currentInputConnection ?: return@launch
+
+                val textBeforeShort = try {
+                    ic.getTextBeforeCursor(8, 0)?.toString().orEmpty()
+                } catch (_: Throwable) {
+                    ""
+                }
+                val prependSpace = SwipeSpacingHelper.shouldPrependSpace(
+                    textBefore = textBeforeShort,
+                    autoSpaceCjkLatin = settings.autoSpaceCjkLatin,
+                )
+                val commitStr = if (prependSpace) " $topWord" else topWord
+
+                isApplyingEngineEdit = true
+                lastInternalEditAtMs = SystemClock.uptimeMillis()
+                try {
+                    ic.commitText(commitStr, 1)
+                } finally {
+                    lastInternalEditAtMs = SystemClock.uptimeMillis()
+                    isApplyingEngineEdit = false
+                }
+                cachedClauseLeftContext = null
+
+                if (engine.isInitialized) {
+                    val rawBeforeFull = try {
+                        ic.getTextBeforeCursor(720, 0)?.toString().orEmpty()
+                    } catch (_: Throwable) {
+                        ""
+                    }
+                    val leftBeforeWord = if (rawBeforeFull.endsWith(topWord)) {
+                        rawBeforeFull.dropLast(topWord.length)
+                    } else {
+                        rawBeforeFull
+                    }
+                    val stableLeft = kvPrefixTracker.stabilize(
+                        raw = leftBeforeWord,
+                        composing = "",
+                        maxChars = 240,
+                        strideChars = 120,
+                    )
+                    val trailingCtx = getSameLineAfterContext(ic)
+                    val snap = engine.commitSwipedEnglishWord(
+                        word = topWord,
+                        alternatives = altWords,
+                        leftContext = stableLeft,
+                        trailingContext = trailingCtx,
+                    )
+                    if (isOpenJevActive()) {
+                        enqueueCommittedRescore(
+                            snap.committedRescoreId,
+                            snap.extraCommittedRescoreIds,
+                            prioritize = true,
+                        )
+                    }
+                }
+            }
         }
 
         override fun onSymbol(ch: String) {

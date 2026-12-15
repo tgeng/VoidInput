@@ -204,13 +204,14 @@ export function cleanOptionsForSlot(
   options?: { allowRawAscii?: boolean }
 ): string[] {
   const allowRawAscii = Boolean(options?.allowRawAscii);
-  // Explicit user uppercase locks the segment to English and preserves exact user capitalization.
-  if (seg.lang === 'en' && /[A-Z]/.test(seg.raw)) {
+  // Explicit user uppercase locks typed English segments to exact capitalization;
+  // swiped English words (even Shift-capitalized ones) still allow Layer 2 to compare all swipe candidates.
+  if (seg.lang === 'en' && !seg.isSwiped && /[A-Z]/.test(seg.raw)) {
     return seg.text ? [seg.text] : [];
   }
   const seen = new Set<string>();
   const rawLower = seg.raw.toLowerCase();
-  const isHomograph = isBilingualHomographRaw(seg.raw, scheme);
+  const isHomograph = !seg.isSwiped && isBilingualHomographRaw(seg.raw, scheme);
   const homo = isHomograph ? getBilingualHomographForScheme(seg.raw, scheme) : undefined;
   const hasCjkOptions = seg.alternatives.some((a) => CJK_RE.test(a));
   const hasUppercaseCanonicalHomograph = Boolean(
@@ -222,7 +223,10 @@ export function cleanOptionsForSlot(
   const deduped: string[] = [];
 
   const isExactTypedEnglish =
-    seg.lang === 'en' && rawLower.length > 0 && rawLower === seg.text.toLowerCase();
+    !seg.isSwiped &&
+    seg.lang === 'en' &&
+    rawLower.length > 0 &&
+    rawLower === seg.text.toLowerCase();
 
   for (let i = 0; i < seg.alternatives.length; i++) {
     const alt = seg.alternatives[i];
