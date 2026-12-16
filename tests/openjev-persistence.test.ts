@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import lexiconJson from '../src/data/lexicon.generated.json';
 import {
+  applyPatchesToRequestInMemory,
   buildOpenJevRequest,
   buildOpenJevSpanRequest,
   cleanOptionsForSlot,
@@ -21,13 +22,18 @@ import {
 } from '../src/content/controller';
 import { resetStatisticalBigramScales, setStatisticalBigramScales } from '../src/core/bigram';
 import { JointDecoder, renderSegmentsWithSpans, type ClauseToken } from '../src/core/decoder';
-import { DEFAULT_SETTINGS } from '../src/shared/constants';
+import {
+  DEFAULT_SETTINGS,
+  SENTENCE_STOP_RE,
+  countSameSentenceTrailingChars,
+} from '../src/shared/constants';
 import type {
   AiSpanPrior,
   DecodedSegment,
   LexiconData,
   RescoreRequest,
   RescoreResponse,
+  RescoreSegmentInput,
 } from '../src/shared/types';
 
 const lexicon = lexiconJson as unknown as LexiconData;
@@ -3351,7 +3357,7 @@ describe('Scraped English casing protection, OpenJev Pass 2 gatekeeping & aiOver
       expect(controller.getActiveClause()!.segments[2].spaceBefore).toBe(false);
     });
 
-    it('serializes OpenJev requests in controller queue reading fresh leftContext at dispatch time, and triggers 1 bounded cross-clause retry', async () => {
+    it('serializes OpenJev requests in controller queue reading fresh leftContext at dispatch time, converges partial right context, and stops once well-anchored (>= 5 chars)', async () => {
       document.body.innerHTML = `<textarea id="q-area"></textarea>`;
       const area = document.getElementById('q-area') as HTMLTextAreaElement;
       const recorded: Array<{ clauseId?: string; leftContext: string; trailingContext?: string }> = [];
@@ -3441,15 +3447,35 @@ describe('Scraped English casing protection, OpenJev Pass 2 gatekeeping & aiOver
       expect(recorded.some((r) => r.clauseId === recorded[0].clauseId && r.trailingContext?.includes('很多'))).toBe(true);
       expect(area.value).toBe('指出 很多 ');
 
-      // Confirm 1-shot retry guard: further clauses do NOT re-retry Clause 1
+      // Partial right context ("很多", len=2 < 5) is not yet well-anchored, so growing to "很多 我们"
+      // (len=4 < 5) and "很多 我们 今天" (len=6 >= 5) converges Clause 1 to settled, after which
+      // additional clauses do NOT re-retry Clause 1.
       const countBeforeC3 = recorded.length;
       typeString(area, 'womf ');
-      await waitFor(() => recorded.length > countBeforeC3);
+      await waitFor(() =>
+        recorded
+          .slice(countBeforeC3)
+          .some((r) => r.clauseId === recorded[0].clauseId && (r.trailingContext?.includes('我们') ?? false))
+      );
       await new Promise((r) => setTimeout(r, 40));
-      const c1RetriesAfter = recorded
-        .slice(countBeforeC3)
+
+      const countBeforeC4 = recorded.length;
+      typeString(area, 'jbtm ');
+      await waitFor(() =>
+        recorded
+          .slice(countBeforeC4)
+          .some((r) => r.clauseId === recorded[0].clauseId && (r.trailingContext?.includes('今天') ?? false))
+      );
+      await new Promise((r) => setTimeout(r, 40));
+
+      const countAfterAnchored = recorded.length;
+      typeString(area, 'kdui ');
+      await waitFor(() => recorded.length > countAfterAnchored);
+      await new Promise((r) => setTimeout(r, 40));
+      const c1RetriesAfterAnchored = recorded
+        .slice(countAfterAnchored)
         .filter((r) => r.clauseId === recorded[0].clauseId);
-      expect(c1RetriesAfter.length).toBe(0);
+      expect(c1RetriesAfterAnchored.length).toBe(0);
     });
 
     it('drains newly enqueued jobs after clearRescoreJobQueue() while an old-epoch job is still settling', async () => {
@@ -4500,6 +4526,391 @@ describe('Scraped English casing protection, OpenJev Pass 2 gatekeeping & aiOver
       } finally {
         chController.destroy();
         input.remove();
+      }
+    });
+
+    it('retries high-confidence 0-right-context Chinese clauses ("MiB 左" -> "MiB 做") when trailing buffer/Ctrl+Space/comma context arrives, including non-final clause segments', async () => {
+      // 1a. Non-final segment: use a 2-char following segment ('的话', len=2) with aiRightContextLen=2
+      //     so WITHOUT external tailChars it IS settled (toBe(true)), proving tailChars un-freezes it!
+      const nonFinalLeftSeg: RescoreSegmentInput = {
+        id: 'seg-1',
+        raw: 'zo',
+        text: '左',
+        alternatives: ['作', '做', '坐', '左'],
+        uncertain: false,
+        userLocked: false,
+        lang: 'zh',
+        aiResolved: true,
+        aiPass2Verified: true,
+        aiConfidence: 0.99,
+        aiHadRightContext: true,
+        aiRightContextLen: 2,
+      };
+      const nonFinalClauseSegs: RescoreSegmentInput[] = [
+        { id: 'seg-0', raw: 'MiB', text: 'MiB', alternatives: ['MiB'], uncertain: false, userLocked: false, lang: 'en' },
+        nonFinalLeftSeg,
+        { id: 'seg-2', raw: 'dehx', text: '的话', alternatives: ['的话'], uncertain: false, userLocked: false, lang: 'zh' },
+      ];
+      expect(isSettledAiSegment(nonFinalLeftSeg, 1, 3, nonFinalClauseSegs, 'xiaohe', 0)).toBe(true);
+      expect(
+        getOpenJevTargetSlots(
+          makeReq(nonFinalClauseSegs, { trailingContext: ' buffer 还不够吗？' }),
+          true
+        ).map((s) => s.seg.id)
+      ).toEqual(['seg-1']);
+      expect(
+        isSettledAiSegment(nonFinalLeftSeg, 1, 3, nonFinalClauseSegs, 'xiaohe', 9)
+      ).toBe(false);
+      expect(
+        isSettledAiSegment(
+          { ...nonFinalLeftSeg, aiRightContextLen: 11 },
+          1,
+          3,
+          nonFinalClauseSegs,
+          'xiaohe',
+          9
+        )
+      ).toBe(true);
+
+      // 1b. Sentence boundary & batching safeguards:
+      // - Bare ASCII '.' inside filenames/decimals must not match SENTENCE_STOP_RE, while '。'/'. ' do
+      expect(SENTENCE_STOP_RE.test('foo.ts')).toBe(false);
+      expect(SENTENCE_STOP_RE.test('1.5')).toBe(false);
+      expect(SENTENCE_STOP_RE.test('done.')).toBe(true);
+      expect(SENTENCE_STOP_RE.test('done. Next')).toBe(true);
+      expect(countSameSentenceTrailingChars('。下一句很长很长')).toBe(0);
+      expect(countSameSentenceTrailingChars(' buffer 还不够吗？下一句很长')).toBe(10);
+
+      // - applyPatchesToRequestInMemory must NOT overwrite aiRightContextLen on unevaluated Batch 2+ slots
+      const untouchedSlot: RescoreSegmentInput = {
+        id: 'seg-16',
+        raw: 'zo',
+        text: '左',
+        alternatives: ['做', '左'],
+        uncertain: false,
+        userLocked: false,
+        lang: 'zh',
+        aiResolved: true,
+        aiPass2Verified: true,
+        aiConfidence: 0.95,
+        aiHadRightContext: true,
+        aiRightContextLen: 1,
+      };
+      const batchReq = makeReq(
+        [
+          { id: 'seg-0', raw: 'womf', text: '我们', alternatives: ['我们', '沃们'], uncertain: false, userLocked: false, lang: 'zh' },
+          untouchedSlot,
+        ],
+        { trailingContext: ' buffer 还不够吗？' }
+      );
+      const batch1Applied = applyPatchesToRequestInMemory(
+        batchReq,
+        [{ segmentId: 'seg-0', newText: '我们', confidence: 0.99 }],
+        []
+      );
+      expect(batch1Applied.nextReq.segments[1].aiRightContextLen).toBe(1);
+
+      // 2. E2E Chrome cases: pause after zo <Space>, Ctrl+Space around English "buffer ", and comma "MiB 左，"
+      const runMixedCase = async (mode: 'spaced' | 'ctrl-space' | 'comma') => {
+        const ta = document.createElement('textarea');
+        document.body.appendChild(ta);
+        const reqs: RescoreRequest[] = [];
+        const c = new VoidInputController({
+          doc: document,
+          lexicon,
+          idlePatchWindowMs: 5,
+          stabilizeDelayMs: 30,
+          settings: {
+            defaultActive: true,
+            pinyinScheme: 'xiaohe',
+            aiBackend: 'openjev',
+            openjevUrl: 'http://127.0.0.1:8765',
+            rescoreDelayMs: 10,
+          },
+          rescoreTransport: async (req) => {
+            reqs.push(req);
+            const zoSeg = req.segments.find((s) => s.raw === 'zo');
+            const jiSeg = req.segments.find((s) => s.raw === 'ji');
+            const patches: RescoreResponse['patches'] = [];
+            const confirmations: NonNullable<RescoreResponse['confirmations']> = [];
+            if (zoSeg) {
+              if (req.trailingContext && req.trailingContext.includes('buffer')) {
+                if (zoSeg.text !== '做') {
+                  patches.push({
+                    segmentId: zoSeg.id,
+                    newText: '做',
+                    reason: 'openjev-direct-readout',
+                    confidence: 0.99,
+                  });
+                } else {
+                  confirmations.push({ segmentId: zoSeg.id, text: '做', confidence: 0.99 });
+                }
+              } else if (zoSeg.text !== '左') {
+                patches.push({
+                  segmentId: zoSeg.id,
+                  newText: '左',
+                  reason: 'openjev-direct-readout',
+                  confidence: 0.99,
+                });
+              }
+            }
+            if (jiSeg) {
+              const hasFullTail = Boolean(req.trailingContext?.includes('还不够吗'));
+              const conf = hasFullTail ? 0.998 : 0.684;
+              if (jiSeg.text !== '几') {
+                patches.push({ segmentId: jiSeg.id, newText: '几', confidence: conf });
+              } else {
+                confirmations.push({ segmentId: jiSeg.id, text: '几', confidence: conf });
+              }
+            }
+            return {
+              requestId: req.requestId,
+              backendUsed: 'openjev',
+              latencyMs: 5,
+              patches,
+              confirmations,
+            };
+          },
+        });
+        await c.init();
+        try {
+          ta.focus();
+          ta.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+          typeString(ta, 'vijtuhgjjtji');
+          fireKey(ta, ' ', { code: 'Space' });
+          typeString(ta, 'MiB');
+          fireKey(ta, ' ', { code: 'Space' });
+          if (mode === 'comma') {
+            typeString(ta, 'zo,');
+            await waitFor(() => ta.value === '直觉上感觉几 MiB 左，');
+            fireKey(ta, ' ', { code: 'Space', ctrlKey: true });
+            for (const ch of ' buffer ') {
+              ta.value += ch;
+              ta.setSelectionRange(ta.value.length, ta.value.length);
+            }
+            fireKey(ta, ' ', { code: 'Space', ctrlKey: true });
+          } else {
+            typeString(ta, 'zo');
+            fireKey(ta, ' ', { code: 'Space' });
+            await waitFor(() => ta.value === '直觉上感觉几 MiB 左 ');
+            if (mode === 'ctrl-space') {
+              fireKey(ta, ' ', { code: 'Space', ctrlKey: true });
+              // Simulate raw ASCII typing while VoidInput is toggled OFF
+              for (const ch of 'buffer ') {
+                ta.value += ch;
+                ta.setSelectionRange(ta.value.length, ta.value.length);
+              }
+              fireKey(ta, ' ', { code: 'Space', ctrlKey: true });
+            } else {
+              typeString(ta, 'buffer');
+              fireKey(ta, ' ', { code: 'Space' });
+              await waitFor(() => ta.value === '直觉上感觉几 MiB 做 buffer ');
+            }
+          }
+          typeString(ta, 'hdbugzma?');
+          const expected =
+            mode === 'comma'
+              ? '直觉上感觉几 MiB 做， buffer 还不够吗？'
+              : '直觉上感觉几 MiB 做 buffer 还不够吗？';
+          await waitFor(() => ta.value === expected);
+          await new Promise((r) => setTimeout(r, 40));
+          expect(ta.value).toBe(expected);
+
+          // Clause 1 ('几') also converged from 0.684 (uncertain) to 0.998 (settled)!
+          const c1 = c.getTrackedClauses(ta).find((cl) => cl.renderedText.includes('直觉'));
+          const jiFinal = c1?.segments.find((s) => s.raw === 'ji');
+          expect(jiFinal?.text).toBe('几');
+          expect(jiFinal?.aiConfidence).toBeGreaterThanOrEqual(0.99);
+          expect(jiFinal?.uncertain).toBe(false);
+
+          // Further sentence after '？' must not re-retry Clause 1/2
+          const beforeNextSentence = reqs.length;
+          typeString(ta, 'womf ');
+          await waitFor(() => reqs.length > beforeNextSentence);
+          await new Promise((r) => setTimeout(r, 40));
+          const leaked = reqs
+            .slice(beforeNextSentence)
+            .filter((r) => r.segments.some((s) => s.raw === 'zo' || s.raw === 'ji'));
+          expect(leaked.length).toBe(0);
+        } finally {
+          c.destroy();
+          ta.remove();
+        }
+      };
+
+      await runMixedCase('spaced');
+      await runMixedCase('ctrl-space');
+      await runMixedCase('comma');
+    });
+
+    it('propagates depth-2 fixes across 4 clauses, handles mid-line inserts and bare decimals/dots, and terminates on 2-cycle ping-pong without heuristic poisoning', async () => {
+      // Part A: True 4-clause Depth-2 cascade (C4 -> C3 -> C2 -> C0 where C0 is wellAnchored & 3 clauses left of C3)
+      const ta = document.createElement('textarea');
+      document.body.appendChild(ta);
+      const reqs: RescoreRequest[] = [];
+      let simulateHeuristicOnce = false;
+      const hopController = new VoidInputController({
+        doc: document,
+        lexicon,
+        idlePatchWindowMs: 5,
+        stabilizeDelayMs: 30,
+        settings: {
+          defaultActive: true,
+          pinyinScheme: 'xiaohe',
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          rescoreDelayMs: 10,
+        },
+        rescoreTransport: async (req) => {
+          reqs.push(req);
+          const zoSeg = req.segments.find((s) => s.raw === 'zo');
+          const midSeg = req.segments.find((s) => s.raw === 'vuxi');
+          const c1Seg = req.segments.find((s) => s.raw === 'jbtm');
+          const jiSeg = req.segments.find((s) => s.raw === 'ji');
+          if (simulateHeuristicOnce && midSeg && req.trailingContext?.includes('做')) {
+            simulateHeuristicOnce = false;
+            return { requestId: req.requestId, backendUsed: 'heuristic', latencyMs: 5, patches: [] };
+          }
+          const patches: RescoreResponse['patches'] = [];
+          const confirmations: NonNullable<RescoreResponse['confirmations']> = [];
+          if (zoSeg) {
+            const next = req.trailingContext?.includes('buffer') ? '做' : '左';
+            if (zoSeg.text !== next) {
+              patches.push({ segmentId: zoSeg.id, newText: next, confidence: 0.99 });
+            } else {
+              confirmations.push({ segmentId: zoSeg.id, text: next, confidence: 0.99 });
+            }
+          }
+          if (midSeg) {
+            // Hop 1: C2 ('主席' -> '注视') triggered once C3 flips '左' -> '做'
+            const target = req.trailingContext?.includes('做') ? '注视' : '主席';
+            if (midSeg.text !== target) {
+              patches.push({ segmentId: midSeg.id, newText: target, confidence: 0.95 });
+            } else {
+              confirmations.push({ segmentId: midSeg.id, text: target, confidence: 0.95 });
+            }
+          }
+          if (c1Seg) {
+            confirmations.push({ segmentId: c1Seg.id, text: c1Seg.text, confidence: 0.96 });
+          }
+          if (jiSeg) {
+            // Hop 2 ONLY: C0 (3 clauses left of C3, wellAnchored at >= 5 right chars) flips ONLY once C2 becomes '注视'
+            const target = req.trailingContext?.includes('注视') ? '几' : '机';
+            if (jiSeg.text !== target) {
+              patches.push({ segmentId: jiSeg.id, newText: target, confidence: 0.96 });
+            } else {
+              confirmations.push({ segmentId: jiSeg.id, text: target, confidence: 0.96 });
+            }
+          }
+          return {
+            requestId: req.requestId,
+            backendUsed: 'openjev',
+            latencyMs: 5,
+            patches,
+            confirmations,
+          };
+        },
+      });
+      await hopController.init();
+      try {
+        ta.focus();
+        ta.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+        typeString(ta, 'ji ');
+        typeString(ta, 'jbtm ');
+        typeString(ta, 'vuxi ');
+        typeString(ta, 'zo ');
+        await waitFor(() => ta.value === '机 今天 主席 左 ');
+        // Settle C0 ('机') with >= 5 same-sentence right chars (' 今天 主席 左')
+        await new Promise((r) => setTimeout(r, 60));
+        const c0 = hopController.getTrackedClauses(ta).find((c) => c.segments[0]?.raw === 'ji')!;
+        expect((c0.segments[0].aiRightContextLen ?? 0) >= 5 || c0.lastCrossClauseRetryTailChars! >= 5).toBe(true);
+
+        typeString(ta, 'buffer ');
+        typeString(ta, 'hdbugzma?');
+        await waitFor(() => ta.value === '几 今天 注视 做 buffer 还不够吗？');
+        await new Promise((r) => setTimeout(r, 60));
+        const settledCalls = reqs.length;
+        await new Promise((r) => setTimeout(r, 80));
+        expect(reqs.length).toBe(settledCalls);
+
+        // Part B: Bare decimal '1.5 ' + mid-line insertion before '，请帮我检查一下' still retries '左' -> '做'
+        const ta2 = document.createElement('textarea');
+        document.body.appendChild(ta2);
+        try {
+          ta2.value = '，请帮我检查一下';
+          ta2.focus();
+          ta2.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+          ta2.setSelectionRange(0, 0);
+          typeString(ta2, '1.5 ');
+          typeString(ta2, 'zo');
+          fireKey(ta2, ' ', { code: 'Space' });
+          await waitFor(() => ta2.value.startsWith('1.5 左'));
+          await new Promise((r) => setTimeout(r, 50));
+          // Mid-line insertion of 'buffer ' directly after '1.5 左 ' invalidates stale right-prefix anchor!
+          const insertPos = ta2.value.indexOf('，请帮我检查一下');
+          ta2.setSelectionRange(insertPos, insertPos);
+          fireKey(ta2, ' ', { code: 'Space', ctrlKey: true });
+          ta2.value = ta2.value.slice(0, insertPos) + 'buffer ' + ta2.value.slice(insertPos);
+          ta2.setSelectionRange(insertPos + 7, insertPos + 7);
+          fireKey(ta2, ' ', { code: 'Space', ctrlKey: true });
+          typeString(ta2, 'hdbugzma?');
+          await waitFor(() => ta2.value.includes('1.5 做 ') && ta2.value.includes('还不够吗？'));
+        } finally {
+          ta2.remove();
+        }
+      } finally {
+        hopController.destroy();
+        ta.remove();
+      }
+
+      // Part C: True adversarial 2-cycle ('MiB 左' <-> '是/时') terminates cleanly under MAX_CROSS_CLAUSE_PROPAGATION_DEPTH + seenPropagationSigs
+      const cycleTa = document.createElement('textarea');
+      document.body.appendChild(cycleTa);
+      const cycleReqs: RescoreRequest[] = [];
+      const cycleController = new VoidInputController({
+        doc: document,
+        lexicon,
+        idlePatchWindowMs: 5,
+        settings: {
+          defaultActive: true,
+          pinyinScheme: 'xiaohe',
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          rescoreDelayMs: 10,
+        },
+        rescoreTransport: async (req) => {
+          cycleReqs.push(req);
+          const zoSeg = req.segments.find((s) => s.raw === 'zo');
+          const uiSeg = req.segments.find((s) => s.raw === 'ui');
+          const patches: RescoreResponse['patches'] = [];
+          if (zoSeg) {
+            const want = req.trailingContext?.includes('时') ? '做' : '左';
+            if (zoSeg.text !== want) patches.push({ segmentId: zoSeg.id, newText: want, confidence: 0.95 });
+          }
+          if (uiSeg) {
+            const want = req.leftContext.includes('左') ? '时' : '是';
+            if (uiSeg.text !== want) patches.push({ segmentId: uiSeg.id, newText: want, confidence: 0.95 });
+          }
+          return { requestId: req.requestId, backendUsed: 'openjev', latencyMs: 5, patches };
+        },
+      });
+      await cycleController.init();
+      try {
+        cycleTa.focus();
+        cycleTa.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+        typeString(cycleTa, 'MiB ');
+        typeString(cycleTa, 'zo ');
+        typeString(cycleTa, 'ui.');
+        await waitFor(() => cycleReqs.length >= 2);
+        await new Promise((r) => setTimeout(r, 120));
+        const afterSettle = cycleReqs.length;
+        await new Promise((r) => setTimeout(r, 120));
+        expect(cycleReqs.length).toBe(afterSettle);
+        expect(afterSettle).toBeLessThanOrEqual(12);
+      } finally {
+        cycleController.destroy();
+        cycleTa.remove();
       }
     });
   });

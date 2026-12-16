@@ -33,13 +33,18 @@ import {
   CHINESE_PUNCTUATION_MAP,
   DEFAULT_SETTINGS,
   KNOWN_FILE_EXTENSIONS,
+  SENTENCE_STOP_RE,
   STORAGE_KEY_SETTINGS,
   ZH_TO_ASCII_PUNCTUATION_MAP,
+  countNonPunctChars,
+  countRightContextChars,
   countRightNonPunctChars,
+  countSameSentenceTrailingChars,
   isBilingualHomographRaw,
   isCasingOnlyEnSegment,
   isSettledAiSegment,
   isTrailingAsciiCodeClauseBoundary,
+  sliceTrailingSameSentence,
 } from '../shared/constants';
 import { getQuanpinIndex } from '../core/quanpin';
 import type { DebugLogSnapshot, RuntimeMessage, TabImeStateSnapshot } from '../shared/messages';
@@ -140,10 +145,64 @@ export interface ActiveClause {
   shrunkFromEnglish?: boolean;
   /** Timestamp of the most recent keystroke targeting this specific clause */
   lastKeystrokeAt: number;
-  /** Guard ensuring bounded retroactive right-context retry runs at most once per clause */
-  retriedWithRightContext?: boolean;
+  /** Max same-sentence trailing non-punct chars already dispatched for cross-clause retry */
+  lastCrossClauseRetryTailChars?: number;
+  /** Coalesced pending same-sentence trailing char count awaiting retry dispatch timer */
+  pendingCrossClauseRetryTailChars?: number;
+  /** Normalized immediate trailing prefix from last cross-clause retry (detects mid-line inserts) */
+  lastCrossClauseRetryTailPrefix?: string;
+  /** Number of retroactive cross-clause right-context retries dispatched for this clause */
+  crossClauseRetryCount?: number;
+  /** Last evaluated (left, renderedText, trailing) context signature for fixed-point convergence */
+  lastEvaluatedContextSig?: string;
+  /** Distinct context signatures already evaluated along cross-clause propagation chains */
+  seenPropagationSigs?: Set<string>;
   /** True while a newly committed clause is awaiting its initial commit rescore timer */
   commitRescorePending?: boolean;
+}
+
+const MAX_CROSS_CLAUSE_RIGHT_SCAN = 6;
+const MAX_CROSS_CLAUSE_RIGHT_WINDOW_CHARS = 160;
+const MAX_CROSS_CLAUSE_RIGHT_RETRIES = 6;
+const MAX_CROSS_CLAUSE_PROPAGATION_DEPTH = 2;
+
+function buildEvalContextSig(
+  leftContext: string,
+  renderedText: string,
+  trailingContext: string
+): string {
+  const normTrailing = trailingContext.trim().length > 0 ? trailingContext : '';
+  return `${leftContext}\0${renderedText}\0${normTrailing}`;
+}
+
+function recordEvaluatedContextSig(
+  clause: ActiveClause,
+  leftContext: string,
+  renderedText: string,
+  trailingContext: string,
+  propagationDepth = 0
+): void {
+  const sig = buildEvalContextSig(leftContext, renderedText, trailingContext);
+  clause.lastEvaluatedContextSig = sig;
+  if (propagationDepth > 0) {
+    if (!clause.seenPropagationSigs) {
+      clause.seenPropagationSigs = new Set<string>();
+    }
+    clause.seenPropagationSigs.add(sig);
+  }
+}
+
+function resetClauseFixedPointState(clause: ActiveClause): void {
+  clause.lastCrossClauseRetryTailChars = undefined;
+  clause.pendingCrossClauseRetryTailChars = undefined;
+  clause.lastCrossClauseRetryTailPrefix = undefined;
+  clause.crossClauseRetryCount = undefined;
+  clause.lastEvaluatedContextSig = undefined;
+  clause.seenPropagationSigs?.clear();
+}
+
+function normalizeTailPrefix(trailing?: string): string {
+  return sliceTrailingSameSentence(trailing).replace(/\s+/g, '').slice(0, 12);
 }
 
 interface SegmentStreamRange {
@@ -330,7 +389,8 @@ export function markSingleOptionSegmentsVerified(
     if (cleanOptionsForSlot(seg, scheme, { allowRawAscii: glueLeft || glueRight }).length >= 2) {
       continue;
     }
-    const rightLenNow = countRightNonPunctChars(segments, i);
+    const tailChars = countSameSentenceTrailingChars(trailingContext);
+    const rightLenNow = countRightContextChars(segments, i, tailChars);
     const hadRightNow = rightLenNow > 0;
     const prevRightLen = seg.aiRightContextLen;
     if (
@@ -905,8 +965,9 @@ export class VoidInputController {
       res?: RescoreResponse;
       pass2Chained?: boolean;
       allowFollowUp?: boolean;
+      evalLeftContext?: string;
       evalTrailingContext?: string;
-      isCrossClausePropagation?: boolean;
+      propagationDepth?: number;
     }
   >();
   private lastBackendUsed?: string;
@@ -916,7 +977,6 @@ export class VoidInputController {
   private pendingMouseClickPopup: { element: HTMLElement; expiresAt: number } | null = null;
   private readonly autoFlippedDotClauses = new WeakSet<ActiveClause>();
   private readonly crossClausePunctRetried = new WeakSet<ActiveClause>();
-  private readonly crossClauseRightRetried = new WeakSet<ActiveClause>();
   private readonly serializeOpenJevQueueOpt: boolean;
   private readonly stabilizeDelayMsOpt?: number;
   private stabilizeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -926,7 +986,7 @@ export class VoidInputController {
   private rescoreQueueEpoch = 0;
   private readonly deferredCrossClauseRetries = new Map<
     ActiveClause,
-    { baseRev: number; tailRaw: string }
+    { baseRev: number; tailRaw: string; maxIterations?: number }
   >();
   private readonly rescoreJobQueue: Array<{
     clause: ActiveClause;
@@ -935,7 +995,8 @@ export class VoidInputController {
     allowFollowUp: boolean;
     stabilizeCleanBase?: boolean;
     forceStabilizeMode?: boolean;
-    isCrossClausePropagation?: boolean;
+    propagationDepth?: number;
+    maxIterations?: number;
   }> = [];
   private lastEditorMeta: { tag: string; isContentEditable: boolean } | null = null;
   private readonly debugEvents: string[] = [];
@@ -2101,6 +2162,7 @@ export class VoidInputController {
 
   private pruneTrackedClause(clause: ActiveClause): void {
     clause.revision += 1;
+    resetClauseFixedPointState(clause);
     this.pendingPatches.delete(clause);
     this.pendingLearningClauses.delete(clause);
     clause.learningDirty = false;
@@ -4817,68 +4879,126 @@ export class VoidInputController {
         break;
       }
 
-      if (isPunctTail) continue;
-      if (scannedNonPunct >= 2) break;
+      const contentSegs = c1.segments.some(
+        (s) => s.lang !== 'punct' && s.lang !== 'raw' && s.text.trim().length > 0
+      );
+      if (!contentSegs) {
+        if (SENTENCE_STOP_RE.test(c1.renderedText)) break;
+        continue;
+      }
+      if (SENTENCE_STOP_RE.test(c1.renderedText)) break;
       const gapText = blockText !== null ? blockText.slice(c1End, laterClause.anchorOffset) : '';
-      if (gapText.includes('\n')) break;
+      if (SENTENCE_STOP_RE.test(gapText)) break;
+      if (laterClause.anchorOffset - c1End > MAX_CROSS_CLAUSE_RIGHT_WINDOW_CHARS) break;
+      if (scannedNonPunct >= MAX_CROSS_CLAUSE_RIGHT_SCAN) break;
       scannedNonPunct++;
-
-      if (c1.retriedWithRightContext || this.crossClauseRightRetried.has(c1)) continue;
-      const hasRetryableSeg = c1.segments.some((s) => {
-        if (s.userLocked || s.lang === 'punct' || s.lang === 'raw') return false;
-        const hasChoice =
-          s.alternatives.length > 1 ||
-          (s.lang === 'zh' &&
-            cleanOptionsForSlot(s, scheme).length >= 2);
-        if (!hasChoice && this.decoder.buildChineseSpanCandidates(c1.segments).length === 0) {
-          return false;
-        }
-        const isHomograph = isBilingualHomographRaw(s.raw, scheme);
-        const relevantLang =
-          s.lang === 'zh' || isHomograph || s.uncertain;
-        if (!relevantLang) return false;
-        return (
-          s.uncertain === true ||
-          s.aiPass2Verified !== true ||
-          (isHomograph && s.aiHadRightContext === false)
-        );
-      });
-      if (!hasRetryableSeg) continue;
 
       const tailRaw =
         blockText !== null
           ? blockText
-              .slice(c1End, c1End + 160)
+              .slice(c1End, c1End + MAX_CROSS_CLAUSE_RIGHT_WINDOW_CHARS)
               .replace(/\u00A0/g, ' ')
               .split('\n')[0] ?? ''
           : laterClause.renderedText;
-      const trimmedTail = tailRaw.trim();
-      if (trimmedTail.length < 2) continue;
+      if (!hasMeaningfulTrailingContext(tailRaw)) continue;
+      const tailChars = countSameSentenceTrailingChars(tailRaw);
+      const curTailNorm = sliceTrailingSameSentence(tailRaw).replace(/\s+/g, '');
+      const curTailPrefix = curTailNorm.slice(0, 12);
+      const prevPrefix = c1.lastCrossClauseRetryTailPrefix;
+      const midLineInserted = Boolean(
+        prevPrefix && !(curTailNorm.startsWith(prevPrefix) || prevPrefix.startsWith(curTailNorm))
+      );
+      if (midLineInserted) {
+        resetClauseFixedPointState(c1);
+        for (const s of c1.segments) {
+          if (s.userLocked || s.lang === 'punct' || s.lang === 'raw') continue;
+          s.aiHadRightContext = false;
+          s.aiRightContextLen = undefined;
+        }
+      } else if (
+        c1.lastCrossClauseRetryTailChars !== undefined &&
+        tailChars < c1.lastCrossClauseRetryTailChars
+      ) {
+        c1.lastCrossClauseRetryTailChars = tailChars;
+        c1.pendingCrossClauseRetryTailChars = undefined;
+      }
 
-      c1.retriedWithRightContext = true;
-      this.crossClauseRightRetried.add(c1);
+      const retryCount = c1.crossClauseRetryCount ?? 0;
+      const prevScheduledTail = Math.max(
+        c1.lastCrossClauseRetryTailChars ?? 0,
+        c1.pendingCrossClauseRetryTailChars ?? 0
+      );
+      if (
+        retryCount >= MAX_CROSS_CLAUSE_RIGHT_RETRIES ||
+        (!midLineInserted && tailChars <= prevScheduledTail)
+      ) {
+        continue;
+      }
+
+      const hasSpanCands = this.decoder.buildChineseSpanCandidates(c1.segments).length > 0;
+      const hasRetryableSeg = c1.segments.some((s, idx) => {
+        if (s.userLocked || s.lang === 'punct' || s.lang === 'raw') return false;
+        const hasChoice =
+          s.alternatives.length > 1 ||
+          (s.lang === 'zh' && cleanOptionsForSlot(s, scheme).length >= 2);
+        if (!hasChoice && !hasSpanCands) {
+          return false;
+        }
+        const isHomograph = isBilingualHomographRaw(s.raw, scheme);
+        const relevantLang = s.lang === 'zh' || isHomograph || s.uncertain;
+        if (!relevantLang) return false;
+        return !isSettledAiSegment(s, idx, c1.segments.length, c1.segments, scheme, tailChars);
+      });
+      if (!hasRetryableSeg) continue;
+
       const baseRev = c1.revision;
-      if (this.rescoreJobQueue.some((j) => j.clause === c1)) {
-        // Queued job for c1 will read fresh DOM trailingContext at dispatch time.
+      const queuedIdx = this.rescoreJobQueue.findIndex((j) => j.clause === c1);
+      if (queuedIdx >= 0) {
+        // Queued job for c1 will read fresh DOM trailingContext at dispatch time without consuming retry budget.
+        this.rescoreJobQueue[queuedIdx].maxIterations = Math.max(
+          this.rescoreJobQueue[queuedIdx].maxIterations ?? 1,
+          3
+        );
+        c1.lastCrossClauseRetryTailChars = tailChars;
+        c1.pendingCrossClauseRetryTailChars = undefined;
+        c1.lastCrossClauseRetryTailPrefix = curTailPrefix;
         continue;
       }
       if (this.rescoreQueueCurrentClause === c1) {
         // Wait until the currently in-flight job finishes writing c1.segments before bumping revision.
-        this.deferredCrossClauseRetries.set(c1, { baseRev, tailRaw });
+        this.deferredCrossClauseRetries.set(c1, { baseRev, tailRaw, maxIterations: 3 });
         continue;
       }
-      setTimeout(() => {
+      c1.pendingCrossClauseRetryTailChars = tailChars;
+      const timer = setTimeout(() => {
+        this.followUpTimers.delete(timer);
+        if (c1.pendingCrossClauseRetryTailChars === tailChars) {
+          c1.pendingCrossClauseRetryTailChars = undefined;
+        }
         if (!this.mounted || c1.revision !== baseRev) return;
-        if (this.rescoreJobQueue.some((j) => j.clause === c1)) return;
-        if (this.rescoreQueueCurrentClause === c1) {
-          this.deferredCrossClauseRetries.set(c1, { baseRev, tailRaw });
+        if (this.pendingPatches.has(c1) || this.rescoreQueueCurrentClause === c1) {
+          this.deferredCrossClauseRetries.set(c1, { baseRev, tailRaw, maxIterations: 3 });
+          return;
+        }
+        const innerQueuedIdx = this.rescoreJobQueue.findIndex((j) => j.clause === c1);
+        if (innerQueuedIdx >= 0) {
+          this.rescoreJobQueue[innerQueuedIdx].maxIterations = Math.max(
+            this.rescoreJobQueue[innerQueuedIdx].maxIterations ?? 1,
+            3
+          );
+          c1.lastCrossClauseRetryTailChars = tailChars;
+          c1.lastCrossClauseRetryTailPrefix = curTailPrefix;
           return;
         }
         if (!this.clauseHasLayer2Targets(c1, tailRaw)) return;
-        const hasSpanCands = this.decoder.buildChineseSpanCandidates(c1.segments).length > 0;
+        c1.lastCrossClauseRetryTailChars = tailChars;
+        c1.lastCrossClauseRetryTailPrefix = curTailPrefix;
+        c1.crossClauseRetryCount = (c1.crossClauseRetryCount ?? 0) + 1;
+        const latestHasSpanCands = this.decoder.buildChineseSpanCandidates(c1.segments).length > 0;
         const nextRev = ++c1.revision;
-        this.enqueueLayer2Rescore(c1, nextRev, !hasSpanCands, false);
+        this.enqueueLayer2Rescore(c1, nextRev, !latestHasSpanCands, false, false, false, 0, 3);
       }, Math.min(20, this.settings.rescoreDelayMs));
+      this.followUpTimers.add(timer);
     }
   }
 
@@ -5496,12 +5616,22 @@ export class VoidInputController {
     // Render visible trailing space immediately in ONE single atomic DOM write (e.g. "I ", "a ", "i think ")
     clause.trailingSpace = true;
 
-    this.redecodeAndRenderClause(
+    const renderedOk = this.redecodeAndRenderClause(
       clause,
       false,
       decodedMatchesFinalize ? { decoded: effectiveSegs, spanPriors } : undefined
     );
     this.applyPendingPatchesIfAny(true);
+    const hasSettledTrailingWord = clause.segments.some(
+      (s) =>
+        s.lang !== 'punct' &&
+        s.lang !== 'raw' &&
+        s.text.trim().length > 0 &&
+        !(isBilingualHomographRaw(s.raw, this.settings.pinyinScheme) && s.uncertain)
+    );
+    if (renderedOk && this.activeClause === clause && hasSettledTrailingWord) {
+      this.maybeRetryPrecedingUncertainClauses(clause, false);
+    }
     this.scheduleLayer2Rescore(clause, 40);
   }
 
@@ -6753,21 +6883,28 @@ export class VoidInputController {
           other.lang !== 'punct' &&
           other.lang !== 'raw'
       );
-      const trailingNonPunctLen = effTrailing
-        ? [...effTrailing.replace(/[^\u4e00-\u9fffA-Za-z0-9]/g, '')].length
-        : 0;
+      const trailingNonPunctLen = countSameSentenceTrailingChars(effTrailing);
       const needsSlotEval = slots.some(({ seg, index }) => {
         if (!seg.aiPass2Verified) return true;
-        const hasFollowingContent = segs
-          .slice(index + 1)
-          .some((other) => other.lang !== 'punct' && other.lang !== 'raw' && other.text.trim().length > 0);
-        const curRightLen =
-          countRightNonPunctChars(segs, index) + (hasFollowingContent ? 0 : trailingNonPunctLen);
+        const curRightLen = countRightContextChars(segs, index, trailingNonPunctLen);
         const prevRightLen = seg.aiRightContextLen;
-        if (prevRightLen !== undefined) {
-          if (curRightLen > prevRightLen) return true;
-        } else {
-          if (!seg.aiHadRightContext && curRightLen > 0) return true;
+        if (
+          !isSettledAiSegment(
+            seg,
+            index,
+            segs.length,
+            segs,
+            this.settings.pinyinScheme,
+            trailingNonPunctLen
+          )
+        ) {
+          if (prevRightLen !== undefined) {
+            if (curRightLen > prevRightLen || (prevRightLen >= 2 && curRightLen < 2)) {
+              return true;
+            }
+          } else if (!seg.aiHadRightContext && curRightLen > 0) {
+            return true;
+          }
         }
         if (
           (seg.uncertain || (seg.aiConfidence ?? 0) < AI_SETTLED_CONFIDENCE_THRESHOLD) &&
@@ -7012,7 +7149,8 @@ export class VoidInputController {
     allowFollowUp = true,
     stabilizeCleanBase = false,
     forceStabilizeMode = false,
-    isCrossClausePropagation = false
+    propagationDepth = 0,
+    maxIterations?: number
   ): void {
     if (!this.mounted) return;
     if (!this.serializeOpenJevQueueOpt || !this.isOpenJevLikelyActive()) {
@@ -7023,7 +7161,8 @@ export class VoidInputController {
         allowFollowUp,
         stabilizeCleanBase,
         forceStabilizeMode,
-        isCrossClausePropagation
+        propagationDepth,
+        maxIterations
       );
       return;
     }
@@ -7035,10 +7174,15 @@ export class VoidInputController {
       allowFollowUp,
       stabilizeCleanBase,
       forceStabilizeMode,
-      isCrossClausePropagation,
+      propagationDepth,
+      ...(maxIterations !== undefined ? { maxIterations } : {}),
     };
     const existingIdx = this.rescoreJobQueue.findIndex((item) => item.clause === clause);
     if (existingIdx >= 0) {
+      const prevMaxIter = this.rescoreJobQueue[existingIdx].maxIterations;
+      if (prevMaxIter !== undefined && (nextJob.maxIterations ?? 1) < prevMaxIter) {
+        nextJob.maxIterations = prevMaxIter;
+      }
       this.rescoreJobQueue[existingIdx] = nextJob;
     } else {
       if (this.rescoreJobQueue.length >= this.maxControllerRescoreQueueSize) {
@@ -7074,7 +7218,8 @@ export class VoidInputController {
             job.allowFollowUp,
             Boolean(job.stabilizeCleanBase),
             Boolean(job.forceStabilizeMode),
-            Boolean(job.isCrossClausePropagation)
+            job.propagationDepth ?? 0,
+            job.maxIterations
           );
         } catch {
           // Keep serialized queue flowing on unexpected transport error
@@ -7082,22 +7227,7 @@ export class VoidInputController {
           if (this.rescoreQueueCurrentClause === job.clause) {
             this.rescoreQueueCurrentClause = null;
           }
-          const deferred = this.deferredCrossClauseRetries.get(job.clause);
-          if (deferred) {
-            this.deferredCrossClauseRetries.delete(job.clause);
-            if (
-              this.mounted &&
-              this.isClauseTracked(job.clause) &&
-              job.clause.revision === deferred.baseRev &&
-              !this.rescoreJobQueue.some((j) => j.clause === job.clause) &&
-              this.clauseHasLayer2Targets(job.clause, deferred.tailRaw)
-            ) {
-              const hasSpanCands =
-                this.decoder.buildChineseSpanCandidates(job.clause.segments).length > 0;
-              const nextRev = ++job.clause.revision;
-              this.enqueueLayer2Rescore(job.clause, nextRev, !hasSpanCands, false);
-            }
-          }
+          this.triggerDeferredCrossClauseRetry(job.clause);
         }
       }
     } finally {
@@ -7106,6 +7236,46 @@ export class VoidInputController {
         void this.drainRescoreJobQueue();
       }
     }
+  }
+
+  private triggerDeferredCrossClauseRetry(clause: ActiveClause): void {
+    const deferred = this.deferredCrossClauseRetries.get(clause);
+    if (!deferred) return;
+    if (this.pendingPatches.has(clause) || this.rescoreQueueCurrentClause === clause) {
+      return;
+    }
+    this.deferredCrossClauseRetries.delete(clause);
+    if (
+      !this.mounted ||
+      !this.isClauseTracked(clause) ||
+      clause.revision !== deferred.baseRev ||
+      this.rescoreJobQueue.some((j) => j.clause === clause)
+    ) {
+      return;
+    }
+    const liveTrailing = this.getClauseBlockDecodeContext(clause).trailingContext;
+    const effTailRaw = liveTrailing.trim().length > 0 ? liveTrailing : deferred.tailRaw;
+    if (!this.clauseHasLayer2Targets(clause, effTailRaw)) {
+      return;
+    }
+    const retryCount = clause.crossClauseRetryCount ?? 0;
+    if (retryCount >= MAX_CROSS_CLAUSE_RIGHT_RETRIES) return;
+    clause.lastCrossClauseRetryTailChars = countSameSentenceTrailingChars(effTailRaw);
+    clause.lastCrossClauseRetryTailPrefix = normalizeTailPrefix(effTailRaw);
+    clause.pendingCrossClauseRetryTailChars = undefined;
+    clause.crossClauseRetryCount = retryCount + 1;
+    const hasSpanCands = this.decoder.buildChineseSpanCandidates(clause.segments).length > 0;
+    const nextRev = ++clause.revision;
+    this.enqueueLayer2Rescore(
+      clause,
+      nextRev,
+      !hasSpanCands,
+      false,
+      false,
+      false,
+      0,
+      deferred.maxIterations ?? 3
+    );
   }
 
   private scheduleLayer2Rescore(clause: ActiveClause, overrideDelayMs?: number): void {
@@ -7267,7 +7437,10 @@ export class VoidInputController {
     cleanBase: { segments: DecodedSegment[]; spans: RenderedSpan[] },
     res: RescoreResponse,
     targetRevision: number,
-    minConfidence: number
+    minConfidence: number,
+    evalLeftContext = '',
+    evalTrailingContext = '',
+    propagationDepth = 0
   ): void {
     if (!this.mounted || !this.isClauseTracked(clause)) return;
     if (clause.revision !== targetRevision) return;
@@ -7414,13 +7587,14 @@ export class VoidInputController {
       seg.uncertain = seg.uncertain && conf.confidence < AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD;
     }
 
-    // 4. Refresh right-context metadata and rebuild clean aiOverrides
+    // 4. Refresh right-context metadata using request-time context and rebuild clean aiOverrides
+    const cleanRightExtra = countSameSentenceTrailingChars(evalTrailingContext);
     const convergedOverrides: AiSpanOverride[] = [];
     const convergedRanges = computeSegmentStreamRanges(clause.tokens, nextSegments);
     for (let i = 0; i < nextSegments.length; i++) {
       const seg = nextSegments[i];
       if (!seg.aiResolved) continue;
-      const rightLen = countRightNonPunctChars(nextSegments, i);
+      const rightLen = countRightContextChars(nextSegments, i, cleanRightExtra);
       seg.aiHadRightContext = rightLen > 0;
       seg.aiRightContextLen = rightLen;
       const r = convergedRanges?.[i];
@@ -7442,12 +7616,11 @@ export class VoidInputController {
         });
       }
     }
-    const stabilizeCtx = this.getClauseBlockDecodeContext(clause);
     markSingleOptionSegmentsVerified(
       nextSegments,
       this.settings.pinyinScheme,
-      stabilizeCtx.leftContext,
-      stabilizeCtx.trailingContext
+      evalLeftContext,
+      evalTrailingContext
     );
     persistSingleOptionZhOverrides(
       nextSegments,
@@ -7455,8 +7628,8 @@ export class VoidInputController {
       convergedOverrides,
       targetRevision,
       this.settings.pinyinScheme,
-      stabilizeCtx.leftContext,
-      stabilizeCtx.trailingContext
+      evalLeftContext,
+      evalTrailingContext
     );
 
     const rendered = renderSegmentsWithSpans(nextSegments, this.settings.autoSpaceCjkLatin);
@@ -7470,6 +7643,13 @@ export class VoidInputController {
       clause.stabilizedAtRevision = clause.revision;
       clause.hadIntermediateAiRescore = false;
       clause.lastAiRescoreRawLen = getTokenStreamText(clause.tokens).length;
+      recordEvaluatedContextSig(
+        clause,
+        evalLeftContext,
+        clause.renderedText,
+        evalTrailingContext,
+        propagationDepth
+      );
       this.updateHighlightsForElement(clause.element);
       return;
     }
@@ -7506,6 +7686,13 @@ export class VoidInputController {
       clause.stabilizedAtRevision = clause.revision;
       clause.hadIntermediateAiRescore = false;
       clause.lastAiRescoreRawLen = getTokenStreamText(clause.tokens).length;
+      recordEvaluatedContextSig(
+        clause,
+        evalLeftContext,
+        clause.renderedText,
+        evalTrailingContext,
+        propagationDepth
+      );
     }
   }
 
@@ -7516,7 +7703,8 @@ export class VoidInputController {
     allowFollowUp = true,
     stabilizeCleanBase = false,
     forceStabilizeMode = false,
-    isCrossClausePropagation = false
+    propagationDepth = 0,
+    maxIterations?: number
   ): Promise<void> {
     if (!this.mounted || clause.revision !== targetRevision) return;
     if (!this.isClauseTracked(clause) || this.isGoogleDocsBlocked(clause.element)) return;
@@ -7565,7 +7753,7 @@ export class VoidInputController {
     if (
       !stabilizeCleanBase &&
       !forceStabilizeMode &&
-      !isCrossClausePropagation &&
+      propagationDepth === 0 &&
       !skipSpanResegment &&
       blockText !== null &&
       clause === this.activeClause &&
@@ -7597,48 +7785,11 @@ export class VoidInputController {
       clause.aiOverrides.length === 0;
     const useStabilizeMode = Boolean(cleanBase || isAlreadyCleanBase || forceStabilizeMode);
 
-    const hasUncertainTailSlot = evalSegments.some(
-      (s, idx) =>
-        !s.userLocked &&
-        (s.uncertain ||
-          (s.lang === 'punct' && s.aiResolved === true && s.aiHadRightContext === false) ||
-          (isBilingualHomographRaw(s.raw, this.settings.pinyinScheme) &&
-            s.aiHadRightContext !== true) ||
-          (Boolean(clause.retriedWithRightContext) &&
-            s.alternatives.length > 1 &&
-            (s.aiHadRightContext !== true || !s.aiPass2Verified))) &&
-        !evalSegments
-          .slice(idx + 1)
-          .some((other) => other.lang !== 'punct' && other.lang !== 'raw' && other.text.trim().length > 0)
-    );
-    const hasGluedRightTailSeg = Boolean(
-      !clause.trailingSpace &&
-        evalSegments.length > 0 &&
-        evalSegments[evalSegments.length - 1].lang !== 'punct' &&
-        !evalSegments[evalSegments.length - 1].userLocked &&
-        blockText !== null &&
-        /^[A-Za-z0-9_]/.test(
-          (blockText[clause.anchorOffset + clause.renderedLength] ?? '').replace(/\u00A0/g, ' ')
-        )
-    );
-    let trailingContext = '';
-    if (
-      (hasUncertainTailSlot || forceStabilizeMode || hasGluedRightTailSeg) &&
+    const rawTrailing =
       blockText !== null
-    ) {
-      const clauseEnd = clause.anchorOffset + clause.renderedLength;
-      const afterRaw = blockText
-        .slice(clauseEnd, clauseEnd + 160)
-        .replace(/\u00A0/g, ' ');
-      const nlIdx = afterRaw.indexOf('\n');
-      const sameLineAfter = nlIdx >= 0 ? afterRaw.slice(0, nlIdx) : afterRaw;
-      if (sameLineAfter.trim().length > 0) {
-        trailingContext =
-          clause.trailingSpace && !/^\s/.test(sameLineAfter)
-            ? ` ${sameLineAfter}`
-            : sameLineAfter;
-      }
-    }
+        ? this.getClauseBlockDecodeContext(clause, blockText).trailingContext
+        : '';
+    const trailingContext = rawTrailing.trim().length > 0 ? rawTrailing : '';
 
     const spanCandidates = cleanBase
       ? cleanBase.spanCandidates
@@ -7710,6 +7861,7 @@ export class VoidInputController {
       ...(spanCandidates && spanCandidates.length > 0 ? { spanCandidates } : {}),
       ...(skipSpanResegment ? { skipSpanResegment: true } : {}),
       ...(useStabilizeMode ? { stabilizeMode: true } : {}),
+      ...(maxIterations !== undefined && !useStabilizeMode ? { maxIterations } : {}),
       settings: {
         aiBackend: this.settings.aiBackend,
         openjevUrl: this.settings.openjevUrl,
@@ -7737,7 +7889,16 @@ export class VoidInputController {
     // OpenJev rescorer actually executed a stabilize convergence pass (res.stabilized === true).
     if (cleanBase) {
       if (res.backendUsed === 'openjev' && res.stabilized === true && clause.revision === targetRevision) {
-        this.applyStabilizedCleanBaseResponse(clause, cleanBase, res, targetRevision, minConfidence);
+        this.applyStabilizedCleanBaseResponse(
+          clause,
+          cleanBase,
+          res,
+          targetRevision,
+          minConfidence,
+          leftContext,
+          trailingContext,
+          propagationDepth
+        );
       }
       return;
     }
@@ -7785,6 +7946,13 @@ export class VoidInputController {
           if (marked || persisted) {
             this.updateHighlightsForElement(clause.element);
           }
+          recordEvaluatedContextSig(
+            clause,
+            leftContext,
+            clause.renderedText,
+            trailingContext,
+            propagationDepth
+          );
           maybeScheduleSlowTypingStabilize();
         } else if (
           clause.revision > targetRevision &&
@@ -7856,8 +8024,9 @@ export class VoidInputController {
           reqSegments: req.segments,
           reqSegRanges,
           res,
+          evalLeftContext: leftContext,
           evalTrailingContext: trailingContext,
-          isCrossClausePropagation,
+          propagationDepth,
         }
       );
       maybeScheduleSlowTypingStabilize();
@@ -7886,8 +8055,9 @@ export class VoidInputController {
           reqSegments: req.segments,
           reqSegRanges,
           res,
+          evalLeftContext: leftContext,
           evalTrailingContext: trailingContext,
-          isCrossClausePropagation,
+          propagationDepth,
         }
       );
       maybeScheduleSlowTypingStabilize();
@@ -7907,8 +8077,9 @@ export class VoidInputController {
         res,
         pass2Chained: Boolean(res.pass2Chained),
         allowFollowUp,
+        evalLeftContext: leftContext,
         evalTrailingContext: trailingContext,
-        isCrossClausePropagation,
+        propagationDepth,
       });
       this.scheduleIdlePatchFlush(waitMs <= 2 ? 0 : waitMs + 10);
     }
@@ -8455,8 +8626,9 @@ export class VoidInputController {
     res?: RescoreResponse;
     pass2Chained?: boolean;
     allowFollowUp?: boolean;
+    evalLeftContext?: string;
     evalTrailingContext?: string;
-    isCrossClausePropagation?: boolean;
+    propagationDepth?: number;
   }): void {
     const existingPending = this.pendingPatches.get(entry.clause);
     if (
@@ -8601,8 +8773,9 @@ export class VoidInputController {
     res?: RescoreResponse;
     pass2Chained?: boolean;
     allowFollowUp?: boolean;
+    evalLeftContext?: string;
     evalTrailingContext?: string;
-    isCrossClausePropagation?: boolean;
+    propagationDepth?: number;
   }): void {
     if (this.previewSession?.clause === item.clause) return;
     if (item.clause.revision === item.revision) {
@@ -8623,11 +8796,13 @@ export class VoidInputController {
               reqSegments: item.reqSegments,
               reqSegRanges: item.reqSegRanges ?? null,
               res: item.res,
+              evalLeftContext: item.evalLeftContext,
               evalTrailingContext: item.evalTrailingContext,
-              isCrossClausePropagation: item.isCrossClausePropagation,
+              propagationDepth: item.propagationDepth,
             }
           : undefined
       );
+      this.triggerDeferredCrossClauseRetry(item.clause);
     } else if (
       item.clause.revision > item.revision &&
       this.activeClause === item.clause &&
@@ -8683,8 +8858,9 @@ export class VoidInputController {
       reqSegments: RescoreRequest['segments'];
       reqSegRanges: SegmentStreamRange[] | null;
       res: RescoreResponse;
+      evalLeftContext?: string;
       evalTrailingContext?: string;
-      isCrossClausePropagation?: boolean;
+      propagationDepth?: number;
     }
   ): void {
     if (this.previewSession?.clause === clause) return;
@@ -8708,7 +8884,7 @@ export class VoidInputController {
         ...(pendingMeta ?? {}),
         pass2Chained,
         allowFollowUp,
-        isCrossClausePropagation: pendingMeta?.isCrossClausePropagation,
+        propagationDepth: pendingMeta?.propagationDepth,
       });
       this.scheduleIdlePatchFlush(1);
       return;
@@ -8754,6 +8930,20 @@ export class VoidInputController {
     let appliedSpanCount = 0;
     let metadataChanged = false;
     const isOpenJev = backendUsed === 'openjev';
+    const extraTrailingLen = (() => {
+      if (pendingMeta && pendingMeta.evalTrailingContext !== undefined) {
+        return countSameSentenceTrailingChars(pendingMeta.evalTrailingContext);
+      }
+      if (currentBlockText !== null) {
+        const clauseEndNow = clause.anchorOffset + clause.renderedLength;
+        const tailLine =
+          currentBlockText
+            .slice(clauseEndNow, clauseEndNow + MAX_CROSS_CLAUSE_RIGHT_WINDOW_CHARS)
+            .split('\n')[0] ?? '';
+        return countSameSentenceTrailingChars(tailLine);
+      }
+      return 0;
+    })();
 
     // 1. Apply Pass-1 cross-boundary N-Best span patches in reverse index order
     if (spanPatches && spanPatches.length > 0) {
@@ -8866,7 +9056,7 @@ export class VoidInputController {
           }
         }
 
-        const outerRightLen = countRightNonPunctChars(nextSegments, sp.endSegIndex);
+        const outerRightLen = countRightContextChars(nextSegments, sp.endSegIndex, extraTrailingLen);
         if (spanStartOffset !== undefined && spanEndOffset !== undefined) {
           nextOverrides = removeOverlappingAiOverrides(
             nextOverrides,
@@ -8934,7 +9124,8 @@ export class VoidInputController {
       : preSpanRanges;
     const spaceTokensToSuppress: ClauseToken[] = [];
 
-    // 2. Apply single-segment patches
+    // 2. Apply single-segment patches (and treat same-text OpenJev patches as confirmations so rightContextLen advances)
+    const sameTextConfirmations: RescoreConfirmation[] = [];
     if (pass2SegsAligned) {
       for (const patch of patches) {
         const segIdx = nextSegments.findIndex((s) => s.id === patch.segmentId);
@@ -8942,7 +9133,16 @@ export class VoidInputController {
         if (!seg || seg.userLocked) continue; // NEVER overwrite user-locked words!
         if (seg.pinnedChars && Object.keys(seg.pinnedChars).length > 0) continue;
         if (!seg.alternatives.includes(patch.newText)) continue; // 0% hallucination guard
-        if (seg.text === patch.newText) continue;
+        if (seg.text === patch.newText) {
+          if (isOpenJev && patch.confidence !== undefined) {
+            sameTextConfirmations.push({
+              segmentId: patch.segmentId,
+              text: patch.newText,
+              confidence: patch.confidence,
+            });
+          }
+          continue;
+        }
         const curSegSpan = spanChanged
           ? renderSegmentsWithSpans(nextSegments, this.settings.autoSpaceCjkLatin).spans[segIdx]
           : clause.spans[segIdx];
@@ -8979,25 +9179,7 @@ export class VoidInputController {
           continue;
         }
 
-        const innerRightLen = countRightNonPunctChars(nextSegments, segIdx);
-        let extraTrailingLen = 0;
-        if (
-          !nextSegments
-            .slice(segIdx + 1)
-            .some((s) => s.lang !== 'punct' && s.lang !== 'raw' && s.text.trim().length > 0)
-        ) {
-          if (pendingMeta && pendingMeta.evalTrailingContext !== undefined) {
-            extraTrailingLen = [
-              ...pendingMeta.evalTrailingContext.replace(/[^\u4e00-\u9fffA-Za-z0-9]/g, ''),
-            ].length;
-          } else if (currentBlockText !== null) {
-            const clauseEndNow = clause.anchorOffset + clause.renderedLength;
-            const tailLine =
-              currentBlockText.slice(clauseEndNow, clauseEndNow + 160).split('\n')[0] ?? '';
-            extraTrailingLen = [...tailLine.replace(/[^\u4e00-\u9fffA-Za-z0-9]/g, '')].length;
-          }
-        }
-        const rightContextLen = innerRightLen + extraTrailingLen;
+        const rightContextLen = countRightContextChars(nextSegments, segIdx, extraTrailingLen);
         const hadRightContext = rightContextLen > 0;
         const prevLang = seg.lang;
         const nextLang: DecodedSegment['lang'] =
@@ -9088,9 +9270,18 @@ export class VoidInputController {
       }
     }
 
-    // 3. Record Pass-2 confirmations (even when patches.length === 0 and spanPatches.length === 0!)
-    if (pass2SegsAligned && confirmations && confirmations.length > 0) {
-      for (const conf of confirmations) {
+    // 3. Record Pass-2 confirmations (including same-text OpenJev patches)
+    const allConfirmations =
+      sameTextConfirmations.length === 0
+        ? confirmations
+        : [
+            ...(confirmations ?? []),
+            ...sameTextConfirmations.filter(
+              (sc) => !(confirmations ?? []).some((c) => c.segmentId === sc.segmentId)
+            ),
+          ];
+    if (pass2SegsAligned && allConfirmations && allConfirmations.length > 0) {
+      for (const conf of allConfirmations) {
         const segIdx = nextSegments.findIndex((s) => s.id === conf.segmentId);
         const seg = segIdx >= 0 ? nextSegments[segIdx] : undefined;
         if (!seg || seg.userLocked) continue;
@@ -9117,25 +9308,7 @@ export class VoidInputController {
           continue;
         }
 
-        const innerRightLen = countRightNonPunctChars(nextSegments, segIdx);
-        let extraTrailingLen = 0;
-        if (
-          !nextSegments
-            .slice(segIdx + 1)
-            .some((s) => s.lang !== 'punct' && s.lang !== 'raw' && s.text.trim().length > 0)
-        ) {
-          if (pendingMeta && pendingMeta.evalTrailingContext !== undefined) {
-            extraTrailingLen = [
-              ...pendingMeta.evalTrailingContext.replace(/[^\u4e00-\u9fffA-Za-z0-9]/g, ''),
-            ].length;
-          } else if (currentBlockText !== null) {
-            const clauseEndNow = clause.anchorOffset + clause.renderedLength;
-            const tailLine =
-              currentBlockText.slice(clauseEndNow, clauseEndNow + 160).split('\n')[0] ?? '';
-            extraTrailingLen = [...tailLine.replace(/[^\u4e00-\u9fffA-Za-z0-9]/g, '')].length;
-          }
-        }
-        const rightContextLen = innerRightLen + extraTrailingLen;
+        const rightContextLen = countRightContextChars(nextSegments, segIdx, extraTrailingLen);
         const hadRightContext = rightContextLen > 0;
         const keepHomographUncertain =
           !hadRightContext && isBilingualHomographRaw(seg.raw, this.settings.pinyinScheme);
@@ -9178,6 +9351,8 @@ export class VoidInputController {
     }
 
     const applyCtx = this.getClauseBlockDecodeContext(clause, currentBlockText);
+    const applyLeft = pendingMeta?.evalLeftContext ?? applyCtx.leftContext;
+    const applyTrailing = pendingMeta?.evalTrailingContext ?? applyCtx.trailingContext;
     if (
       isOpenJev &&
       ((!spanChanged && (!spanPatches || spanPatches.length === 0)) ||
@@ -9187,8 +9362,8 @@ export class VoidInputController {
         markSingleOptionSegmentsVerified(
           nextSegments,
           this.settings.pinyinScheme,
-          applyCtx.leftContext,
-          applyCtx.trailingContext
+          applyLeft,
+          applyTrailing
         )
       ) {
         metadataChanged = true;
@@ -9200,8 +9375,8 @@ export class VoidInputController {
           nextOverrides,
           targetRevision,
           this.settings.pinyinScheme,
-          applyCtx.leftContext,
-          applyCtx.trailingContext
+          applyLeft,
+          applyTrailing
         )
       ) {
         metadataChanged = true;
@@ -9213,6 +9388,15 @@ export class VoidInputController {
         clause.segments = nextSegments;
         clause.aiOverrides = nextOverrides;
         this.updateHighlightsForElement(clause.element);
+      }
+      if (isOpenJev && pendingMeta && clause.revision === targetRevision) {
+        recordEvaluatedContextSig(
+          clause,
+          applyLeft,
+          clause.renderedText,
+          applyTrailing,
+          pendingMeta.propagationDepth ?? 0
+        );
       }
       return;
     }
@@ -9255,6 +9439,15 @@ export class VoidInputController {
         tok.suppressSpace = true;
       }
       clause.aiOverrides = nextOverrides;
+      if (isOpenJev && pendingMeta) {
+        recordEvaluatedContextSig(
+          clause,
+          applyLeft,
+          finalText,
+          applyTrailing,
+          pendingMeta.propagationDepth ?? 0
+        );
+      }
       if (
         flippedTrailingAsciiToFullwidth &&
         isInClauseBlock &&
@@ -9287,6 +9480,12 @@ export class VoidInputController {
     // fix any remaining single-segment homophones (e.g. 为 -> 微 => 微任务里)!
     if (ok && spanChanged && (triggerPass2 || !pass2SegsAligned)) {
       clause.revision += 1;
+      const deferredRetry = this.deferredCrossClauseRetries.get(clause);
+      let polishMaxIterations: number | undefined;
+      if (deferredRetry && deferredRetry.baseRev === targetRevision) {
+        this.deferredCrossClauseRetries.delete(clause);
+        polishMaxIterations = deferredRetry.maxIterations ?? 3;
+      }
       const pass2Rev = clause.revision;
       const timer = setTimeout(() => {
         this.followUpTimers.delete(timer);
@@ -9298,7 +9497,8 @@ export class VoidInputController {
             true,
             false,
             Boolean(pendingMeta?.res?.stabilized),
-            Boolean(pendingMeta?.isCrossClausePropagation)
+            pendingMeta?.propagationDepth ?? 0,
+            polishMaxIterations
           );
         }
       }, 30);
@@ -9313,13 +9513,17 @@ export class VoidInputController {
       this.scheduleBoundedFollowUpPass2(clause, new Set(pass2PatchedIds));
     }
 
+    const nextPropDepth = (pendingMeta?.propagationDepth ?? 0) + 1;
     if (
       ok &&
       (pass2PatchedIds.length > 0 || spanChanged) &&
-      !pendingMeta?.isCrossClausePropagation &&
+      nextPropDepth <= MAX_CROSS_CLAUSE_PROPAGATION_DEPTH &&
       clause !== this.activeClause
     ) {
-      this.propagateAdjacentSentenceClauses(clause, { fromUserEdit: false });
+      this.propagateAdjacentSentenceClauses(clause, {
+        fromUserEdit: false,
+        propagationDepth: nextPropDepth,
+      });
     }
   }
 
@@ -9424,7 +9628,12 @@ export class VoidInputController {
     if (forceFromUserEdit) {
       clause.stabilizedAtRevision = undefined;
     }
+    const prevClauseRev = clause.revision;
     clause.revision += 1;
+    const deferredRetry = this.deferredCrossClauseRetries.get(clause);
+    if (deferredRetry && deferredRetry.baseRev === prevClauseRev) {
+      deferredRetry.baseRev = clause.revision;
+    }
     clause.followUpGen = (clause.followUpGen ?? 0) + 1;
     const followUpRev = clause.revision;
     const followUpGen = clause.followUpGen;
@@ -10525,9 +10734,13 @@ export class VoidInputController {
 
   private propagateAdjacentSentenceClauses(
     sourceClause: ActiveClause,
-    options: { fromUserEdit: boolean }
+    options: { fromUserEdit: boolean; propagationDepth?: number }
   ): number {
     if (!this.mounted || !this.isOpenJevLikelyActive()) return 0;
+    const propDepth = options.propagationDepth ?? 1;
+    if (options.fromUserEdit) {
+      resetClauseFixedPointState(sourceClause);
+    }
     const host = sourceClause.element;
     const hist = this.clauseHistory.get(host);
     if (!hist || hist.length === 0) return 0;
@@ -10558,7 +10771,6 @@ export class VoidInputController {
     const srcIdx = sameBlockSynced.indexOf(sourceClause);
     if (srcIdx < 0) return 0;
 
-    const SENTENCE_STOP_RE = /[.。!！?？\n]/;
     const targets: ActiveClause[] = [];
 
     const scanSide = (dir: -1 | 1): void => {
@@ -10623,13 +10835,13 @@ export class VoidInputController {
         if (hasActiveTimer || queuedIdx >= 0 || isCurrentInQueue) {
           continue;
         }
-        if (
-          adj.retriedWithRightContext ||
-          this.crossClauseRightRetried.has(adj) ||
-          this.deferredCrossClauseRetries.has(adj)
-        ) {
+        const preCtx = this.getClauseBlockDecodeContext(adj, blockText);
+        const preSig = buildEvalContextSig(preCtx.leftContext, adj.renderedText, preCtx.trailingContext);
+        if (adj.lastEvaluatedContextSig === preSig || adj.seenPropagationSigs?.has(preSig)) {
           continue;
         }
+      } else {
+        resetClauseFixedPointState(adj);
       }
 
       const ranges = computeSegmentStreamRanges(adj.tokens, adj.segments);
@@ -10711,16 +10923,11 @@ export class VoidInputController {
           allowFollowUp: false,
           stabilizeCleanBase: false,
           forceStabilizeMode: true,
-          isCrossClausePropagation: true,
+          propagationDepth: propDepth,
         };
         adj.stabilizedAtRevision = undefined;
         scheduled += 1;
         continue;
-      }
-
-      if (!options.fromUserEdit && adj.anchorOffset < sourceClause.anchorOffset) {
-        adj.retriedWithRightContext = true;
-        this.crossClauseRightRetried.add(adj);
       }
 
       if (adj === this.activeClause && this.rescoreTimer !== null) {
@@ -10752,7 +10959,7 @@ export class VoidInputController {
             false,
             false,
             true,
-            true
+            propDepth
           );
         }, Math.max(5, waitMs));
         this.followUpTimers.add(timer);

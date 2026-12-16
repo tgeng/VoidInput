@@ -4,7 +4,10 @@ import {
   AI_HYSTERESIS_MIN_CONFIDENCE,
   CHINESE_PUNCTUATION_MAP,
   ZH_TO_ASCII_PUNCTUATION_MAP,
+  countNonPunctChars,
+  countRightContextChars,
   countRightNonPunctChars,
+  countSameSentenceTrailingChars,
   getBilingualHomographForScheme,
   isBilingualHomographRaw,
   isSettledAiSegment,
@@ -345,15 +348,9 @@ function normalizeTrailingContext(trailing?: string): string {
   return hasLeadingSpace ? ` ${collapsed}` : collapsed;
 }
 
-function trailingNonPunctCharCount(trailing?: string): number {
-  if (!trailing) return 0;
-  const cleaned = trailing.replace(/[^\u4e00-\u9fffA-Za-z0-9]/g, '');
-  return [...cleaned].length;
-}
-
 export function hasMeaningfulTrailingContext(trailing?: string): boolean {
   if (!trailing) return false;
-  return CJK_RE.test(trailing) || trailingNonPunctCharCount(trailing) >= 2;
+  return CJK_RE.test(trailing) || countNonPunctChars(trailing) >= 2;
 }
 
 export interface OpenJevTargetSlot {
@@ -397,7 +394,7 @@ export function getOpenJevTargetSlots(
     priority: number;
   }> = [];
 
-  const tailChars = trailingNonPunctCharCount(req.trailingContext);
+  const tailChars = countSameSentenceTrailingChars(req.trailingContext);
   const hasTrailingRight = hasMeaningfulTrailingContext(req.trailingContext);
 
   for (let i = 0; i < req.segments.length; i++) {
@@ -419,8 +416,7 @@ export function getOpenJevTargetSlots(
     const hasFollowingContentSeg = req.segments
       .slice(i + 1)
       .some((s) => s.lang !== 'punct' && s.lang !== 'raw' && s.text.trim().length > 0);
-    const currentRightChars =
-      countRightNonPunctChars(req.segments, i) + (hasFollowingContentSeg ? 0 : tailChars);
+    const currentRightChars = countRightContextChars(req.segments, i, tailChars);
     const canRetryPunctWithRight =
       seg.lang === 'punct' &&
       seg.aiResolved === true &&
@@ -432,20 +428,13 @@ export function getOpenJevTargetSlots(
     const isHomograph = isBilingualHomographRaw(seg.raw, scheme);
 
     if (!ignoreSettled) {
-      const settledViaTrailing =
+      const unanchoredTrailingHomograph =
+        isHomograph &&
         !hasFollowingContentSeg &&
-        tailChars >= 2 &&
-        !seg.uncertain &&
-        seg.aiPass2Verified === true &&
-        (seg.aiConfidence ?? 0) >= 0.85 &&
-        seg.aiHadRightContext === true &&
-        (!isHomograph ||
-          ((seg.aiRightContextLen ?? 0) >= 5 && (seg.aiConfidence ?? 0) >= 0.90)) &&
-        (seg.aiRightContextLen ?? tailChars) >= 2 &&
-        currentRightChars <= (seg.aiRightContextLen ?? currentRightChars);
+        ((seg.aiRightContextLen ?? 0) < 5 || (seg.aiConfidence ?? 0) < 0.90);
       if (
-        settledViaTrailing ||
-        isSettledAiSegment(seg, i, req.segments.length, req.segments, scheme)
+        !unanchoredTrailingHomograph &&
+        isSettledAiSegment(seg, i, req.segments.length, req.segments, scheme, tailChars)
       ) {
         continue;
       }
@@ -459,7 +448,7 @@ export function getOpenJevTargetSlots(
       (seg.lang === 'zh' || isHomograph) &&
       options.some((o) => CJK_RE.test(o));
     const isRevisableAiWithRightContext =
-      Boolean(seg.aiResolved) && (i < req.segments.length - 1 || (!hasFollowingContentSeg && tailChars > 0));
+      Boolean(seg.aiResolved) && currentRightChars > 0;
 
     if (
       isUncertain ||
@@ -810,12 +799,8 @@ export function parseOpenJevResponseDetailed(
       continue;
     }
 
-    const tailChars = trailingNonPunctCharCount(req.trailingContext);
-    const hasFollowingContentSeg = req.segments
-      .slice(segIndex + 1)
-      .some((s) => s.lang !== 'punct' && s.lang !== 'raw' && s.text.trim().length > 0);
-    const currentRightChars =
-      countRightNonPunctChars(req.segments, segIndex) + (hasFollowingContentSeg ? 0 : tailChars);
+    const tailChars = countSameSentenceTrailingChars(req.trailingContext);
+    const currentRightChars = countRightContextChars(req.segments, segIndex, tailChars);
     const prevRightChars =
       seg.aiRightContextLen ?? (seg.aiHadRightContext ? currentRightChars : 0);
     const hasRightGrowth =
@@ -1458,6 +1443,7 @@ export function applyPatchesToRequestInMemory(
   }
 
   const changedIndices = new Set<number>();
+  const evaluatedIndices = new Set<number>();
   for (const patch of patches) {
     const idx = segIndexById.get(patch.segmentId);
     if (idx === undefined) continue;
@@ -1482,6 +1468,7 @@ export function applyPatchesToRequestInMemory(
     if (patch.confidence !== undefined) {
       seg.aiConfidence = patch.confidence;
     }
+    evaluatedIndices.add(idx);
   }
 
   if (confirmations) {
@@ -1493,17 +1480,15 @@ export function applyPatchesToRequestInMemory(
       seg.aiResolved = true;
       seg.aiPass2Verified = true;
       seg.aiConfidence = conf.confidence;
+      evaluatedIndices.add(idx);
     }
   }
 
-  const tailChars = trailingNonPunctCharCount(req.trailingContext);
-  for (let i = 0; i < nextSegments.length; i++) {
+  const tailChars = countSameSentenceTrailingChars(req.trailingContext);
+  for (const i of evaluatedIndices) {
     const seg = nextSegments[i];
-    if (!seg.aiResolved) continue;
-    const hasFollowing = nextSegments
-      .slice(i + 1)
-      .some((s) => s.lang !== 'punct' && s.lang !== 'raw' && s.text.trim().length > 0);
-    const rightChars = countRightNonPunctChars(nextSegments, i) + (hasFollowing ? 0 : tailChars);
+    if (!seg || !seg.aiResolved) continue;
+    const rightChars = countRightContextChars(nextSegments, i, tailChars);
     seg.aiHadRightContext = rightChars > 0;
     seg.aiRightContextLen = rightChars;
   }

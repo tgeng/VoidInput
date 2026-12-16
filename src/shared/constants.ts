@@ -137,6 +137,7 @@ export const AI_SETTLED_CONFIDENCE_THRESHOLD = 0.85;
 export const AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD = 0.75;
 export const AI_HYSTERESIS_MIN_CONFIDENCE = 0.65;
 export const AI_HYSTERESIS_MARGIN = 0.12;
+export const SENTENCE_STOP_RE = /(?:\.(?=\s|$)|[。!！?？\n])/;
 
 export interface AiSettledCheckableSegment {
   raw?: string;
@@ -146,6 +147,31 @@ export interface AiSettledCheckableSegment {
   aiConfidence?: number;
   aiHadRightContext?: boolean;
   aiRightContextLen?: number;
+}
+
+/**
+ * Truncate trailing context before the first sentence boundary so characters in
+ * subsequent sentences never inflate the current sentence's right-context count.
+ */
+export function sliceTrailingSameSentence(trailing?: string): string {
+  if (!trailing) return '';
+  const m = SENTENCE_STOP_RE.exec(trailing);
+  return m ? trailing.slice(0, m.index) : trailing;
+}
+
+/**
+ * Count non-punctuation alphanumeric/CJK characters in a context snippet.
+ */
+export function countNonPunctChars(text?: string): number {
+  if (!text) return 0;
+  return [...text.replace(/[^\u4e00-\u9fffA-Za-z0-9]/g, '')].length;
+}
+
+/**
+ * Count non-punctuation characters in the same sentence portion of external trailing text.
+ */
+export function countSameSentenceTrailingChars(trailing?: string): number {
+  return countNonPunctChars(sliceTrailingSameSentence(trailing));
 }
 
 /**
@@ -167,38 +193,52 @@ export function countRightNonPunctChars(
 }
 
 /**
+ * Count total non-punctuation right-hand context characters for `segIndex`, combining
+ * subsequent segments within the clause with external trailing right context.
+ */
+export function countRightContextChars(
+  segments: ReadonlyArray<{ lang: SegmentLang; text: string }>,
+  segIndex: number,
+  trailingNonPunctChars = 0
+): number {
+  return countRightNonPunctChars(segments, segIndex) + Math.max(0, trailingNonPunctChars);
+}
+
+/**
  * A segment is settled once Pass-2 OpenJev evaluated it at >= 0.85 confidence with
  * at least 2 non-punct right-hand characters and the right-hand context has not grown
- * since that evaluation.
+ * since that evaluation (unless well-anchored with >= 5 right chars at >= 0.90 confidence).
  */
 export function isSettledAiSegment(
   seg: AiSettledCheckableSegment,
   segIndex: number,
   totalSegments: number,
   segments?: ReadonlyArray<{ lang: SegmentLang; text: string }>,
-  scheme: InputSchemeId = 'xiaohe'
+  scheme: InputSchemeId = 'xiaohe',
+  trailingNonPunctChars = 0
 ): boolean {
+  const effectiveTrailing = Math.max(0, trailingNonPunctChars);
   if (seg.userLocked) return false;
+  if (seg.uncertain) return false;
   if (seg.aiPass2Verified !== true) return false;
   if ((seg.aiConfidence ?? 0) < AI_SETTLED_CONFIDENCE_THRESHOLD) return false;
   if (seg.aiHadRightContext !== true) return false;
-  if (segIndex >= totalSegments - 1) return false;
+  if (segIndex >= totalSegments - 1 && effectiveTrailing === 0) return false;
 
   const isHomograph = seg.raw ? isBilingualHomographRaw(seg.raw, scheme) : false;
   const prevRightLen = seg.aiRightContextLen;
   if (prevRightLen === undefined) {
     if (isHomograph) return false;
     if (segments) {
-      return countRightNonPunctChars(segments, segIndex) >= 2;
+      return countRightContextChars(segments, segIndex, effectiveTrailing) >= 2;
     }
     return true;
   }
   if (prevRightLen < 2) return false;
   if (segments) {
-    const currentRightChars = countRightNonPunctChars(segments, segIndex);
+    const currentRightChars = countRightContextChars(segments, segIndex, effectiveTrailing);
     if (currentRightChars < 2) return false;
     const wellAnchored =
-      !seg.uncertain &&
       seg.aiHadRightContext === true &&
       (seg.aiConfidence ?? 0) >= 0.90 &&
       prevRightLen >= 5;
