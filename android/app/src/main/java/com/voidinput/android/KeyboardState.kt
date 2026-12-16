@@ -42,6 +42,7 @@ enum class ShuangpinSchemeOption(
     val shortName: String,
     val usesSemicolon: Boolean = false,
 ) {
+    QUANPIN("quanpin", "全拼", "全拼"),
     XIAOHE("xiaohe", "小鹤双拼", "小鹤"),
     ZRM("zrm", "自然码", "自然"),
     MICROSOFT("microsoft", "微软双拼", "微软", usesSemicolon = true),
@@ -49,6 +50,9 @@ enum class ShuangpinSchemeOption(
     ABC("abc", "智能ABC", "ABC"),
     ZIGUANG("ziguang", "紫光双拼", "紫光", usesSemicolon = true),
     JIAJIA("jiajia", "拼音加加", "加加");
+
+    val isQuanpin: Boolean
+        get() = this == QUANPIN
 
     companion object {
         fun fromId(raw: String?): ShuangpinSchemeOption =
@@ -94,6 +98,18 @@ data class KeyboardUiState(
     val trackpadCatcherY: Float? = null,
     val cursorCatcherX: Float? = null,
     val cursorCatcherY: Float? = null,
+    val cursorCatcherLabel: String = "",
+    val cursorCatcherLineHeightPx: Float = 0f,
+    /** True when the host editor does not supply valid CursorAnchorInfo caret coordinates (e.g. Antigravity WebView/PWA). */
+    val fallbackCandidateMode: Boolean = false,
+    val fallbackStripActive: Boolean = false,
+    val fallbackStripCenterText: String = "",
+    val fallbackStripOptions: List<ReselectCandidateUi> = emptyList(),
+    val fallbackWholeSpanEnIndex: Int? = null,
+    val fallbackWholeSpanEnText: String? = null,
+    val fallbackWholeSpanAltEnIndex: Int? = null,
+    val fallbackWholeSpanAltEnText: String? = null,
+    val fallbackStripGeneration: Int = 0,
     val enterAction: EnterAction = EnterAction.NEWLINE,
     val showXiaoheHints: Boolean = true,
     val schemeShortName: String = "小鹤",
@@ -104,6 +120,7 @@ data class KeyboardUiState(
     val splitFloatingKeyboard: Boolean = true,
     val floatingCompactLayout: FloatingKeyboardLayout = FloatingKeyboardLayout.DEFAULT_COMPACT,
     val floatingSplitLayout: FloatingKeyboardLayout = FloatingKeyboardLayout.DEFAULT_SPLIT,
+    val dockedSplitLayout: DockedSplitLayout = DockedSplitLayout.DEFAULT,
     val isManipulatingFloatingKeyboard: Boolean = false,
     val engineReady: Boolean = false,
     val openjevConnected: Boolean = false,

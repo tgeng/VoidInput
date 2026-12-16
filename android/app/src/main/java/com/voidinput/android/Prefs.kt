@@ -65,6 +65,42 @@ data class FloatingKeyboardLayout(
     }
 }
 
+/**
+ * Persisted layout sizing for large-screen docked (non-floating) split keyboard mode:
+ * - `heightScale`: vertical key-height multiplier (`0.72f..1.35f`, default `1.0f`)
+ * - `centerGapDp`: center split gap in dp (`16f..340f`, default `44f`); wider gap narrows each half
+ *   for effortless thumb reach on unfolded foldables/tablets, narrower gap widens keys.
+ */
+data class DockedSplitLayout(
+    val heightScale: Float = 1.0f,
+    val centerGapDp: Float = 44f,
+) {
+    fun clamped(): DockedSplitLayout = copy(
+        heightScale = heightScale.coerceIn(MIN_HEIGHT_SCALE, MAX_HEIGHT_SCALE),
+        centerGapDp = centerGapDp.coerceIn(MIN_CENTER_GAP_DP, MAX_CENTER_GAP_DP),
+    )
+
+    /**
+     * Dynamically clamp [centerGapDp] against the current screen width so each split half
+     * always retains at least ~140dp of usable key width across fold/unfold and rotation.
+     */
+    fun resolveCenterGapDp(screenWidthDp: Int): Float {
+        val dynamicMax = (screenWidthDp.toFloat() - MIN_COMBINED_HALVES_DP)
+            .coerceAtLeast(MIN_CENTER_GAP_DP)
+            .coerceAtMost(MAX_CENTER_GAP_DP)
+        return centerGapDp.coerceIn(MIN_CENTER_GAP_DP, dynamicMax)
+    }
+
+    companion object {
+        const val MIN_HEIGHT_SCALE = 0.72f
+        const val MAX_HEIGHT_SCALE = 1.35f
+        const val MIN_CENTER_GAP_DP = 16f
+        const val MAX_CENTER_GAP_DP = 340f
+        const val MIN_COMBINED_HALVES_DP = 296f
+        val DEFAULT = DockedSplitLayout(heightScale = 1.0f, centerGapDp = 44f)
+    }
+}
+
 data class VoidInputAndroidSettings(
     val showXiaoheHints: Boolean = true,
     val splitMode: SplitKeyboardMode = SplitKeyboardMode.AUTO,
@@ -177,6 +213,22 @@ class VoidInputPrefs(context: Context) {
             .apply()
     }
 
+    fun loadDockedSplitLayout(): DockedSplitLayout {
+        val raw = DockedSplitLayout(
+            heightScale = prefs.getFloat("${KEY_DOCKED_SPLIT_PREFIX}h", DockedSplitLayout.DEFAULT.heightScale),
+            centerGapDp = prefs.getFloat("${KEY_DOCKED_SPLIT_PREFIX}gap", DockedSplitLayout.DEFAULT.centerGapDp),
+        )
+        return raw.clamped()
+    }
+
+    fun saveDockedSplitLayout(layout: DockedSplitLayout) {
+        val clamped = layout.clamped()
+        prefs.edit()
+            .putFloat("${KEY_DOCKED_SPLIT_PREFIX}h", clamped.heightScale)
+            .putFloat("${KEY_DOCKED_SPLIT_PREFIX}gap", clamped.centerGapDp)
+            .apply()
+    }
+
     fun isAppActive(packageName: String?): Boolean {
         if (packageName.isNullOrBlank()) return true
         return prefs.getBoolean("$APP_STATE_PREFIX$packageName", true)
@@ -222,6 +274,7 @@ class VoidInputPrefs(context: Context) {
         private const val KEY_SPLIT_FLOATING_KEYBOARD = "split_floating_keyboard"
         private const val KEY_FLOAT_COMPACT_PREFIX = "float_compact_"
         private const val KEY_FLOAT_SPLIT_PREFIX = "float_split_v2_"
+        private const val KEY_DOCKED_SPLIT_PREFIX = "docked_split_v1_"
         private const val KEY_HAPTIC = "haptic_enabled"
         private const val KEY_AUTO_PUNCT = "auto_punctuation"
         private const val KEY_AUTO_SPACE = "auto_space_cjk_latin"

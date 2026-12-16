@@ -10,6 +10,7 @@ import {
   scoreChineseTrigram,
 } from './bigram';
 import type { ShuangpinAdapter } from './shuangpin';
+import { getQuanpinIndex, type QuanpinIndex } from './quanpin';
 import { preserveUserCasing } from '../shared/constants';
 import type { DecodedSegment, LexiconData } from '../shared/types';
 
@@ -201,6 +202,155 @@ function generateChineseSpatialHypotheses(
   }
 
   return beam;
+}
+
+/**
+ * Generate plausible Quanpin (full-pinyin) Chinese raw keystroke hypotheses by substituting
+ * 1 or 2 spatially ambiguous touch taps within the active window and checking syllable
+ * segmentability + lexicon phrase/char/bigram priors.
+ */
+function generateQuanpinSpatialHypotheses(
+  dists: TouchKeyDistribution[],
+  lexicon: LexiconData,
+  quanpin: QuanpinIndex,
+  initialLeftZh = ''
+): SpatialHypothesis[] {
+  const len = dists.length;
+  if (len < 2) return [];
+
+  // Keep long continuous Quanpin runs bounded to an active 14-char window for <1ms latency
+  if (len > 18) {
+    const windowStart = len - 14;
+    const prefixRaw = dists
+      .slice(0, windowStart)
+      .map((d) => (d[0]?.key ?? '').toLowerCase())
+      .join('');
+    const subHyps = generateQuanpinSpatialHypotheses(
+      dists.slice(windowStart),
+      lexicon,
+      quanpin,
+      ''
+    );
+    return subHyps.map((h) => ({
+      raw: prefixRaw + h.raw,
+      spatialLogProb: h.spatialLogProb,
+      priorBonus: h.priorBonus,
+    }));
+  }
+
+  const nearestLower = dists.map((d) => (d[0]?.key ?? '').toLowerCase()).join('');
+  if (!/^[a-z']+$/.test(nearestLower)) return [];
+
+  const results = new Map<string, SpatialHypothesis>();
+  const initLast = initialLeftZh ? initialLeftZh.slice(-1) : '';
+
+  const considerQuanpin = (cand: string, spatialLp: number) => {
+    if (!quanpin.canSegmentFull(cand)) return;
+    const seg = quanpin.segmentQuick(cand);
+    if (!seg || seg.canons.length === 0) return;
+
+    const fullCanon = seg.canons.join('');
+    let prior = 0;
+    const fullPhrase = lexicon.phrases[fullCanon]?.[0];
+    if (fullPhrase) {
+      prior = 7.5 * seg.canons.length + fullPhrase[1] * 1.1;
+    } else {
+      let prevCh = initLast;
+      let i = 0;
+      while (i < seg.canons.length) {
+        if (i + 1 < seg.canons.length) {
+          const p2 = lexicon.phrases[seg.canons[i] + seg.canons[i + 1]]?.[0];
+          if (p2) {
+            prior += 10.0 + p2[1] * 0.9;
+            if (prevCh) prior += scoreChineseBigram(prevCh, p2[0]) * 1.0;
+            prevCh = [...p2[0]].slice(-1)[0] ?? '';
+            i += 2;
+            continue;
+          }
+        }
+        const c1 = lexicon.chars[seg.canons[i]]?.[0];
+        if (c1) {
+          prior += 1.8 + c1[1] * 0.55;
+          if (prevCh) prior += scoreChineseBigram(prevCh, c1[0]) * 0.9;
+          prevCh = c1[0];
+        } else {
+          prior -= 3.0;
+        }
+        i += 1;
+      }
+    }
+    // Slight penalty for accidental single-letter vowel syllables ('a', 'e', 'o')
+    for (const s of seg.syllables) {
+      if (s.length === 1) prior -= 1.8;
+    }
+
+    const existing = results.get(cand);
+    if (!existing || spatialLp > existing.spatialLogProb) {
+      results.set(cand, {
+        raw: cand,
+        spatialLogProb: spatialLp,
+        priorBonus: prior,
+      });
+    }
+  };
+
+  considerQuanpin(nearestLower, 0);
+
+  const altPositions: Array<{ idx: number; alts: TouchKeyCandidate[] }> = [];
+  for (let i = 0; i < len; i++) {
+    if (nearestLower[i] === "'") continue;
+    const alts = dists[i]
+      .slice(1)
+      .filter((c) => c.logProb >= -3.4 && /^[a-zA-Z]$/.test(c.key));
+    if (alts.length > 0) {
+      altPositions.push({ idx: i, alts: alts.slice(0, 3) });
+    }
+  }
+
+  // 1-position spatial substitutions (e.g. "nihap" -> "nihao", "womrn" -> "women", "zhpngguo" -> "zhongguo")
+  for (const pos of altPositions) {
+    for (const alt of pos.alts) {
+      const cand =
+        nearestLower.slice(0, pos.idx) +
+        alt.key.toLowerCase() +
+        nearestLower.slice(pos.idx + 1);
+      considerQuanpin(cand, alt.logProb);
+    }
+  }
+
+  // 2-position spatial substitutions (top 6 most ambiguous taps)
+  const topAmbiguous = [...altPositions]
+    .sort((a, b) => b.alts[0].logProb - a.alts[0].logProb)
+    .slice(0, 6);
+  for (let i = 0; i < topAmbiguous.length; i++) {
+    for (let j = i + 1; j < topAmbiguous.length; j++) {
+      const p1 = topAmbiguous[i];
+      const p2 = topAmbiguous[j];
+      const first = p1.idx < p2.idx ? p1 : p2;
+      const second = p1.idx < p2.idx ? p2 : p1;
+      for (const a1 of first.alts.slice(0, 2)) {
+        for (const a2 of second.alts.slice(0, 2)) {
+          const lp = a1.logProb + a2.logProb;
+          if (lp < -4.2) continue;
+          const cand =
+            nearestLower.slice(0, first.idx) +
+            a1.key.toLowerCase() +
+            nearestLower.slice(first.idx + 1, second.idx) +
+            a2.key.toLowerCase() +
+            nearestLower.slice(second.idx + 1);
+          considerQuanpin(cand, lp);
+        }
+      }
+    }
+  }
+
+  return Array.from(results.values())
+    .sort(
+      (a, b) =>
+        b.spatialLogProb * SPATIAL_LAMBDA + b.priorBonus -
+        (a.spatialLogProb * SPATIAL_LAMBDA + a.priorBonus)
+    )
+    .slice(0, 6);
 }
 
 /**
@@ -415,7 +565,8 @@ function scoreDecodedSegments(
     rightRaw: string;
     blockedRight: boolean;
     isSpatialSlip?: boolean;
-  }
+  },
+  quanpin: QuanpinIndex | null = null
 ): number {
   let score = 0;
   let prevZhText = initialLeftZh ? initialLeftZh.slice(-2) : '';
@@ -485,9 +636,9 @@ function scoreDecodedSegments(
         prevZhIsGlued &&
         !seg.spaceBefore &&
         !combinedEntry &&
-        seg.raw.length === 2 &&
         seg.raw === lowerRaw &&
-        !SHORT_GLUED_EN_ACRONYMS.has(lowerRaw);
+        ((seg.raw.length === 2 && !SHORT_GLUED_EN_ACRONYMS.has(lowerRaw)) ||
+          (seg.raw.length === 3 && (!entry || entry[1] < 8.0)));
       if (isGluedShortNonAcronymEn) {
         // A lowercase 2-letter non-acronym English token glued directly onto Chinese with NO space
         // (e.g. "能看懂ms" / "是ms") is almost certainly a spatial slip or transient live prefix,
@@ -545,8 +696,11 @@ function scoreDecodedSegments(
     // Chinese segment
     const charLen = [...seg.text].length;
     const rawLower = (seg.isOneDrop && seg.canonicalRaw ? seg.canonicalRaw : seg.raw).toLowerCase();
-    const canonRaw =
-      charLen >= 2
+    const canonRaw = quanpin
+      ? (quanpin.canonicalizeSequenceForText(rawLower, seg.text, lexicon) ??
+        quanpin.segmentQuick(rawLower)?.canons.join('') ??
+        rawLower)
+      : charLen >= 2
         ? (adapter.toCanonicalSequence(rawLower) ?? rawLower)
         : (adapter.toCanonicalPair(rawLower) ?? rawLower);
     if (charLen >= 2) {
@@ -555,7 +709,11 @@ function scoreDecodedSegments(
       const freq = matched ? matched[1] : 4.5;
       // Multi-char phrases strongly dominate broken 1-char / 1+2 coincidences (e.g. 输入法 vs 术+突发)
       const longPhraseBonus = charLen >= 3 ? (charLen - 2) * 5.0 : 0;
-      score += 7.5 * charLen + longPhraseBonus + freq * 1.1 + seg.confidence * 2.5;
+      const quanpinCoverageBonus =
+        quanpin && rawLower.length > charLen * 2
+          ? Math.min(6.0, (rawLower.length - charLen * 2) * 0.9)
+          : 0;
+      score += 7.5 * charLen + longPhraseBonus + quanpinCoverageBonus + freq * 1.1 + seg.confidence * 2.5;
     } else {
       const charList = lexicon.chars[canonRaw];
       const matched = charList?.find(([c]) => c === seg.text);
@@ -615,6 +773,8 @@ export function decodeClauseWithSpatialModel(
     touchMode: options.touchMode ?? true,
   };
   const adapter = decoder.getShuangpinAdapter();
+  const isQuanpin = decoder.getPinyinScheme() === 'quanpin';
+  const quanpin = isQuanpin ? getQuanpinIndex() : null;
   const baseSegments = decoder.decodeClause(tokens, effectiveOptions);
   if (tokens.length === 0) {
     return { segments: baseSegments };
@@ -643,7 +803,15 @@ export function decodeClauseWithSpatialModel(
   // 12 keys or around the first illegal Xiaohe pair) so an old border tap 25 keys ago never forces
   // 5x redundant full-sentence re-decodes on every subsequent clean keystroke!
   let hasAnyAmbiguity = false;
-  if (normDists.length > 16) {
+  if (isQuanpin && normDists.length > 18) {
+    const winStart = normDists.length - 14;
+    for (let i = winStart; i < normDists.length; i++) {
+      if (normDists[i].length > 1 && normDists[i][1].logProb >= -3.4) {
+        hasAnyAmbiguity = true;
+        break;
+      }
+    }
+  } else if (!isQuanpin && normDists.length > 16) {
     const rawLower = targetTok.raw.toLowerCase();
     let firstIllegal = -1;
     for (let i = 0; i + 1 < rawLower.length; i += 2) {
@@ -697,14 +865,22 @@ export function decodeClauseWithSpatialModel(
     const targetStartsUpper = targetTok.raw.length > 0 && targetTok.raw[0] >= 'A' && targetTok.raw[0] <= 'Z';
     const firstUpperIdx = targetTok.raw.search(/[A-Z]/);
 
-    // 1. Whole-token Chinese Shuangpin spatial beam (NEVER run when token contains explicit uppercase!)
+    // 1. Whole-token Chinese spatial search (NEVER run when token contains explicit uppercase!)
     if (!targetHasUpper) {
-      for (const h of generateChineseSpatialHypotheses(
-        normDists,
-        lexicon,
-        adapter,
-        lastWordIdx === 0 ? initialLeftZh : ''
-      ).slice(0, 5)) {
+      const zhHyps = isQuanpin && quanpin
+        ? generateQuanpinSpatialHypotheses(
+            normDists,
+            lexicon,
+            quanpin,
+            lastWordIdx === 0 ? initialLeftZh : ''
+          )
+        : generateChineseSpatialHypotheses(
+            normDists,
+            lexicon,
+            adapter,
+            lastWordIdx === 0 ? initialLeftZh : ''
+          );
+      for (const h of zhHyps.slice(0, 5)) {
         if (!candidateMap.has(h.raw) || h.spatialLogProb > candidateMap.get(h.raw)!.spatialLogProb) {
           candidateMap.set(h.raw, h);
         }
@@ -718,25 +894,33 @@ export function decodeClauseWithSpatialModel(
       }
     }
 
-    // 3. Mixed Chinese-prefix + English-suffix spatial split (e.g. "womdysreavt" -> "我们用 React")
+    // 3. Mixed Chinese-prefix + English-suffix spatial split (e.g. "womdysreavt" / "womenyongreavt" -> "我们用 React")
     // Never run when token starts with uppercase; when uppercase appears mid-token, Chinese prefix
     // must end strictly at or before the first uppercase character.
     const isExactLongEnWord =
       targetTok.raw.length >= 5 && lexicon.english[targetTok.raw.toLowerCase()] !== undefined;
     if (!targetStartsUpper && normDists.length >= 6 && !isExactLongEnWord) {
-      const minSplit = Math.max(2, normDists.length - 16);
-      const startSplit = minSplit % 2 === 0 ? minSplit : minSplit + 1;
+      const minSplit = Math.max(2, normDists.length - (isQuanpin ? 14 : 16));
+      const startSplit = isQuanpin ? minSplit : minSplit % 2 === 0 ? minSplit : minSplit + 1;
+      const splitStep = isQuanpin ? 1 : 2;
       const maxSplit =
         firstUpperIdx > 0 ? Math.min(normDists.length - 2, firstUpperIdx) : normDists.length - 2;
-      for (let split = startSplit; split <= maxSplit; split += 2) {
+      for (let split = startSplit; split <= maxSplit; split += splitStep) {
         const enSuffix = generateEnglishSpatialHypotheses(normDists.slice(split), lexicon);
         if (enSuffix.length === 0) continue;
-        const zhPrefix = generateChineseSpatialHypotheses(
-          normDists.slice(0, split),
-          lexicon,
-          adapter,
-          lastWordIdx === 0 ? initialLeftZh : ''
-        );
+        const zhPrefix = isQuanpin && quanpin
+          ? generateQuanpinSpatialHypotheses(
+              normDists.slice(0, split),
+              lexicon,
+              quanpin,
+              lastWordIdx === 0 ? initialLeftZh : ''
+            )
+          : generateChineseSpatialHypotheses(
+              normDists.slice(0, split),
+              lexicon,
+              adapter,
+              lastWordIdx === 0 ? initialLeftZh : ''
+            );
         if (zhPrefix.length === 0) continue;
         const bestZh = zhPrefix[0];
         const bestEn = enSuffix[0];
@@ -823,7 +1007,7 @@ export function decodeClauseWithSpatialModel(
       rightRaw: trailingRawGlue,
       blockedRight,
       isSpatialSlip,
-    });
+    }, quanpin);
     const trailingSeg = segs[segs.length - 1];
     const spatialLambda = trailingSeg?.lang === 'en' ? 2.4 : SPATIAL_LAMBDA;
     const jointScore = lmScore + spatialLambda * hyp.spatialLogProb;

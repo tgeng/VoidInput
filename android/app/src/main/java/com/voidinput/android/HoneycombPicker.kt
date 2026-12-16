@@ -17,8 +17,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -32,7 +35,9 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -393,6 +398,8 @@ object HoneycombLayoutEngine {
         viewportHeight: Float,
         baseRadiusPx: Float,
         page: Int = 0,
+        excludeCandidateIndices: Set<Int> = emptySet(),
+        excludeEnglishHexCells: Boolean = false,
     ): List<HoneycombCell> {
         // Belt-and-suspenders deduplication by display label so no duplicate char ever appears
         val centerLabel = centerText.trim()
@@ -401,12 +408,21 @@ object HoneycombLayoutEngine {
             seenLabels.add(centerLabel)
         }
         val allSurrounding = ArrayList<ReselectCandidateUi>(candidates.size)
+        val filteredOutFallback = ArrayList<ReselectCandidateUi>(4)
         for (cand in candidates) {
             if (cand.isCurrent) continue
             val lbl = cand.text.trim()
             if (lbl.isEmpty() || !seenLabels.add(lbl)) continue
+            val isEnHex = cand.kind == "en" || cand.kind == "raw"
+            if (cand.index in excludeCandidateIndices || (excludeEnglishHexCells && isEnHex)) {
+                filteredOutFallback.add(cand)
+                continue
+            }
             allSurrounding.add(cand)
             if (allSurrounding.size >= MAX_TOTAL_SURROUNDING) break
+        }
+        if (allSurrounding.isEmpty() && filteredOutFallback.isNotEmpty()) {
+            allSurrounding.addAll(filteredOutFallback)
         }
 
         // Group candidates by semantic groupId (e.g. "zh:yi", "zh:fa", "en"), highest-weight group first
@@ -798,6 +814,45 @@ object HoneycombLayoutEngine {
         }
         return best
     }
+
+    /**
+     * Unified hit-test across BOTH the flanking action pills (`整词 EN → ...`) and the Honeycomb
+     * hex tiles, returning the hovered candidate index (or `null` when over center / empty space).
+     */
+    fun hitTestCandidate(
+        x: Float,
+        y: Float,
+        cells: List<HoneycombCell>,
+        pillTargets: List<HoneycombPillTarget> = emptyList(),
+        pillSlopPx: Float = 8f,
+    ): Int? {
+        for (pill in pillTargets) {
+            if (pill.contains(x, y, pillSlopPx)) {
+                return pill.candidateIndex
+            }
+        }
+        return hitTest(x, y, cells)
+            ?.takeUnless { it.isCenter }
+            ?.candidateIndex
+    }
+}
+
+/**
+ * Interactive action pill bounds (in Honeycomb overlay-local coordinates) for flanking buttons such
+ * as `整词 EN → <word>` so virtual trackpad steering and drag-release can hover & select them.
+ */
+data class HoneycombPillTarget(
+    val candidateIndex: Int,
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+) {
+    val centerX: Float get() = (left + right) * 0.5f
+    val centerY: Float get() = (top + bottom) * 0.5f
+
+    fun contains(x: Float, y: Float, slopPx: Float = 0f): Boolean =
+        x >= left - slopPx && x <= right + slopPx && y >= top - slopPx && y <= bottom + slopPx
 }
 
 internal data class HoneycombJoystickBounds(
@@ -817,8 +872,9 @@ internal data class HoneycombJoystickBounds(
  * Pure-Kotlin virtual trackpad mapper for Spacebar-steered Honeycomb selection:
  * - Dynamically scales directional gain based on available finger travel from the Spacebar
  *   touchdown point to each screen edge (e.g. boosted downward gain right above the bottom bezel
- *   and lateral gain on split keyboards) so EVERY tile is reachable without hitting the screen edge.
- * - Clamps virtual cursor cleanly to the Honeycomb bounding box so reversing direction is instant.
+ *   and lateral gain on split keyboards) so EVERY tile and flanking pill button is reachable
+ *   without hitting the screen edge.
+ * - Clamps virtual cursor cleanly to the Honeycomb + pill bounding box so reversing direction is instant.
  * - Computes smooth screen-edge auto-glide velocity when holding a finger against any screen edge.
  */
 internal object HoneycombJoystickMapper {
@@ -829,6 +885,7 @@ internal object HoneycombJoystickMapper {
         screenWidthPx: Float,
         screenHeightPx: Float,
         density: Float,
+        pillTargets: List<HoneycombPillTarget> = emptyList(),
     ): HoneycombJoystickBounds? {
         val center = cells.firstOrNull { it.isCenter } ?: return null
         var minX = center.centerX
@@ -840,6 +897,16 @@ internal object HoneycombJoystickMapper {
             if (c.centerX > maxX) maxX = c.centerX
             if (c.centerY < minY) minY = c.centerY
             if (c.centerY > maxY) maxY = c.centerY
+        }
+        for (p in pillTargets) {
+            val safeLeft = p.left.coerceIn(0f, screenWidthPx)
+            val safeRight = p.right.coerceIn(0f, screenWidthPx)
+            val safeTop = p.top.coerceIn(0f, screenHeightPx)
+            val safeBottom = p.bottom.coerceIn(0f, screenHeightPx)
+            if (safeLeft < minX) minX = safeLeft
+            if (safeRight > maxX) maxX = safeRight
+            if (safeTop < minY) minY = safeTop
+            if (safeBottom > maxY) maxY = safeBottom
         }
         val maxLeft = (center.centerX - minX).coerceAtLeast(1f)
         val maxRight = (maxX - center.centerX).coerceAtLeast(1f)
@@ -952,6 +1019,7 @@ fun HoneycombRadialOverlay(
     onTapCandidate: (Int) -> Unit,
     onDragReleaseCandidate: (Int?) -> Unit,
     onDismiss: () -> Unit,
+    onPillTargetsChanged: (List<HoneycombPillTarget>) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val dark = isSystemInDarkTheme()
@@ -981,11 +1049,39 @@ fun HoneycombRadialOverlay(
     val currentOnTap by rememberUpdatedState(onTapCandidate)
     val currentOnDragRelease by rememberUpdatedState(onDragReleaseCandidate)
     val currentOnDismiss by rememberUpdatedState(onDismiss)
+    val currentOnPillTargetsChanged by rememberUpdatedState(onPillTargetsChanged)
 
     var overlayWidthPx by remember { mutableIntStateOf(0) }
     var overlayHeightPx by remember { mutableIntStateOf(0) }
+    var overlayRootPos by remember { mutableStateOf(Offset.Zero) }
     var pillWidthPx by remember { mutableIntStateOf(0) }
     var pillHeightPx by remember { mutableIntStateOf(0) }
+    var primaryPillTarget by remember { mutableStateOf<HoneycombPillTarget?>(null) }
+    var altPillTarget by remember { mutableStateOf<HoneycombPillTarget?>(null) }
+
+    val pillSlopPx = with(density) { 6.dp.toPx() }
+    val showWholeSpanPill = wholeSpanEnIndex != null && !wholeSpanEnText.isNullOrBlank() && cells.isNotEmpty()
+    val showAltPill = showWholeSpanPill &&
+        wholeSpanAltEnIndex != null &&
+        !wholeSpanAltEnText.isNullOrBlank() &&
+        wholeSpanAltEnText != wholeSpanEnText
+
+    val activePillTargets = remember(showWholeSpanPill, showAltPill, primaryPillTarget, altPillTarget) {
+        buildList {
+            if (showWholeSpanPill) primaryPillTarget?.let { add(it) }
+            if (showAltPill) altPillTarget?.let { add(it) }
+        }
+    }
+    val currentPillTargets by rememberUpdatedState(activePillTargets)
+
+    LaunchedEffect(activePillTargets) {
+        currentOnPillTargetsChanged(activePillTargets)
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            currentOnPillTargetsChanged(emptyList())
+        }
+    }
 
     val hasMultipleSectors = remember(cells) {
         cells.filterNot { it.isCenter }.map { it.groupId }.distinct().size >= 2
@@ -997,6 +1093,7 @@ fun HoneycombRadialOverlay(
             .onGloballyPositioned { coords ->
                 overlayWidthPx = coords.size.width
                 overlayHeightPx = coords.size.height
+                overlayRootPos = coords.positionInRoot()
             }
             .pointerInput(Unit) {
                 awaitPointerEventScope {
@@ -1006,10 +1103,13 @@ fun HoneycombRadialOverlay(
                             ?: continue
                         down.consume()
 
-                        var currentHover = HoneycombLayoutEngine
-                            .hitTest(down.position.x, down.position.y, currentCells)
-                            ?.takeUnless { it.isCenter }
-                            ?.candidateIndex
+                        var currentHover = HoneycombLayoutEngine.hitTestCandidate(
+                            x = down.position.x,
+                            y = down.position.y,
+                            cells = currentCells,
+                            pillTargets = currentPillTargets,
+                            pillSlopPx = pillSlopPx,
+                        )
                         if (currentHover != null) {
                             currentOnHover(currentHover)
                         }
@@ -1025,10 +1125,13 @@ fun HoneycombRadialOverlay(
 
                             if (!change.pressed) {
                                 change.consume()
-                                val finalHit = HoneycombLayoutEngine
-                                    .hitTest(pos.x, pos.y, currentCells)
-                                    ?.takeUnless { it.isCenter }
-                                    ?.candidateIndex
+                                val finalHit = HoneycombLayoutEngine.hitTestCandidate(
+                                    x = pos.x,
+                                    y = pos.y,
+                                    cells = currentCells,
+                                    pillTargets = currentPillTargets,
+                                    pillSlopPx = pillSlopPx,
+                                )
                                 val chosen = finalHit ?: if (moved) currentHover else null
                                 if (chosen != null) {
                                     if (moved) {
@@ -1042,10 +1145,13 @@ fun HoneycombRadialOverlay(
                                 break
                             }
 
-                            val hit = HoneycombLayoutEngine
-                                .hitTest(pos.x, pos.y, currentCells)
-                                ?.takeUnless { it.isCenter }
-                                ?.candidateIndex
+                            val hit = HoneycombLayoutEngine.hitTestCandidate(
+                                x = pos.x,
+                                y = pos.y,
+                                cells = currentCells,
+                                pillTargets = currentPillTargets,
+                                pillSlopPx = pillSlopPx,
+                            )
                             if (hit != currentHover) {
                                 currentHover = hit
                                 currentOnHover(hit)
@@ -1123,33 +1229,6 @@ fun HoneycombRadialOverlay(
                     style = Stroke(width = strokeW),
                 )
             }
-
-            // Pass 3: Sleek compact virtual mouse pointer dot during Spacebar joystick steering
-            if (steerPointerX != null && steerPointerY != null) {
-                val pt = Offset(steerPointerX, steerPointerY)
-                drawCircle(
-                    color = accentBorder.copy(alpha = 0.20f),
-                    radius = 8.5f * density.density,
-                    center = pt,
-                )
-                drawCircle(
-                    color = accentBorder.copy(alpha = 0.72f),
-                    radius = 5.3f * density.density,
-                    center = pt,
-                    style = Stroke(width = 0.9f * density.density),
-                )
-                drawCircle(
-                    color = Color.White.copy(alpha = 0.94f),
-                    radius = 4.6f * density.density,
-                    center = pt,
-                    style = Stroke(width = 1.5f * density.density),
-                )
-                drawCircle(
-                    color = accentBorder,
-                    radius = 2.1f * density.density,
-                    center = pt,
-                )
-            }
         }
 
         // Crisp centered labels for each hexagon
@@ -1199,8 +1278,8 @@ fun HoneycombRadialOverlay(
 
         // 1-Tap Whole-Span English Conversion Pill (`EN 整词 → <word>`):
         // Anchored cleanly above (or below) the Honeycomb cluster so switching an entire
-        // space-delimited Chinese span to English takes ONE tap instead of character-by-character!
-        if (wholeSpanEnIndex != null && !wholeSpanEnText.isNullOrBlank() && cells.isNotEmpty()) {
+        // space-delimited Chinese span to English takes ONE tap OR mouse glide-and-release!
+        if (showWholeSpanPill && wholeSpanEnIndex != null && !wholeSpanEnText.isNullOrBlank()) {
             val minY = cells.minOf { it.centerY - it.radius }
             val maxY = cells.maxOf { it.centerY + it.radius }
             val avgX = (cells.minOf { it.centerX } + cells.maxOf { it.centerX }) / 2f
@@ -1225,6 +1304,8 @@ fun HoneycombRadialOverlay(
             val pillX = (avgX - estPillW / 2f).coerceIn(marginPx, maxX).roundToInt()
 
             val pillShape = RoundedCornerShape(999.dp)
+            val isPrimaryHovered = hoveredCandidateIndex == wholeSpanEnIndex
+            val isAltHovered = showAltPill && hoveredCandidateIndex == wholeSpanAltEnIndex
             Row(
                 modifier = Modifier
                     .offset { IntOffset(pillX, pillY) }
@@ -1237,10 +1318,26 @@ fun HoneycombRadialOverlay(
             ) {
                 Row(
                     modifier = Modifier
-                        .shadow(4.dp, pillShape)
+                        .onGloballyPositioned { coords ->
+                            val b = coords.boundsInRoot()
+                            val ox = overlayRootPos.x
+                            val oy = overlayRootPos.y
+                            primaryPillTarget = HoneycombPillTarget(
+                                candidateIndex = wholeSpanEnIndex,
+                                left = b.left - ox,
+                                top = b.top - oy,
+                                right = b.right - ox,
+                                bottom = b.bottom - oy,
+                            )
+                        }
+                        .shadow(if (isPrimaryHovered) 7.dp else 4.dp, pillShape)
                         .clip(pillShape)
-                        .background(pillSurface)
-                        .border(1.2.dp, accentBorder.copy(alpha = 0.85f), pillShape)
+                        .background(if (isPrimaryHovered) hoverFill else pillSurface)
+                        .border(
+                            width = if (isPrimaryHovered) 1.8.dp else 1.2.dp,
+                            color = if (isPrimaryHovered) Color.White.copy(alpha = 0.92f) else accentBorder.copy(alpha = 0.85f),
+                            shape = pillShape,
+                        )
                         .clickable { currentOnTap(wholeSpanEnIndex) }
                         .padding(horizontal = 12.dp, vertical = 7.dp),
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -1248,14 +1345,14 @@ fun HoneycombRadialOverlay(
                 ) {
                     Text(
                         text = "整词 EN",
-                        color = accentBorder,
+                        color = if (isPrimaryHovered) Color.White else accentBorder,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                     )
                     Text(
                         text = "→ $wholeSpanEnText",
-                        color = textPrimary,
+                        color = if (isPrimaryHovered) Color.White else textPrimary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -1263,31 +1360,72 @@ fun HoneycombRadialOverlay(
                     )
                 }
 
-                if (
-                    wholeSpanAltEnIndex != null &&
-                    !wholeSpanAltEnText.isNullOrBlank() &&
-                    wholeSpanAltEnText != wholeSpanEnText
-                ) {
+                if (showAltPill && wholeSpanAltEnIndex != null && !wholeSpanAltEnText.isNullOrBlank()) {
                     Box(
                         modifier = Modifier
-                            .shadow(3.dp, pillShape)
+                            .onGloballyPositioned { coords ->
+                                val b = coords.boundsInRoot()
+                                val ox = overlayRootPos.x
+                                val oy = overlayRootPos.y
+                                altPillTarget = HoneycombPillTarget(
+                                    candidateIndex = wholeSpanAltEnIndex,
+                                    left = b.left - ox,
+                                    top = b.top - oy,
+                                    right = b.right - ox,
+                                    bottom = b.bottom - oy,
+                                )
+                            }
+                            .shadow(if (isAltHovered) 6.dp else 3.dp, pillShape)
                             .clip(pillShape)
-                            .background(pillAltSurface)
-                            .border(1.dp, gridLineColor, pillShape)
+                            .background(if (isAltHovered) hoverFill else pillAltSurface)
+                            .border(
+                                width = if (isAltHovered) 1.8.dp else 1.dp,
+                                color = if (isAltHovered) Color.White.copy(alpha = 0.92f) else gridLineColor,
+                                shape = pillShape,
+                            )
                             .clickable { currentOnTap(wholeSpanAltEnIndex) }
                             .padding(horizontal = 10.dp, vertical = 7.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             text = wholeSpanAltEnText,
-                            color = textSecondary,
+                            color = if (isAltHovered) Color.White else textSecondary,
                             fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Medium,
+                            fontWeight = if (isAltHovered) FontWeight.SemiBold else FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
+            }
+        }
+
+        // Top-most Pass: Virtual mouse pointer dot rendered ABOVE both hex tiles and flanking pills!
+        if (steerPointerX != null && steerPointerY != null) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val pt = Offset(steerPointerX, steerPointerY)
+                drawCircle(
+                    color = accentBorder.copy(alpha = 0.22f),
+                    radius = 8.5f * density.density,
+                    center = pt,
+                )
+                drawCircle(
+                    color = accentBorder.copy(alpha = 0.78f),
+                    radius = 5.3f * density.density,
+                    center = pt,
+                    style = Stroke(width = 0.9f * density.density),
+                )
+                drawCircle(
+                    color = Color.White.copy(alpha = 0.96f),
+                    radius = 4.6f * density.density,
+                    center = pt,
+                    style = Stroke(width = 1.5f * density.density),
+                )
+                drawCircle(
+                    color = accentBorder,
+                    radius = 2.1f * density.density,
+                    center = pt,
+                )
             }
         }
     }

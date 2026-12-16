@@ -846,6 +846,40 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
       expect(typedLabels).not.toContain(forbiddenHang);
     }
 
+    // 1c. Synthesized DOM text inside an unambiguous phrase ("看起来好像还行") MUST ALSO
+    //     never leak unrelated `hang`/`heng` chars (`航/杭/横/衡/恒/哼`) into Honeycomb,
+    //     and NBSP (`\u00A0`) in committed leftContext must still hit Pass 1 cleanly!
+    engine.reset();
+    const synthXing = engine.openReselectForCommittedText('does it work? 看起来好像还', '行');
+    expect(synthXing.reselectActive).toBe(true);
+    expect(synthXing.reselectCenterText).toBe('行');
+    const synthLabels = synthXing.reselectOptions.map((o) => o.text);
+    expect(synthLabels.some((t) => ['星', '兴', '性', '形', '型', '醒'].includes(t))).toBe(true);
+    for (const forbidden of ['航', '杭', '横', '夯', '亢', '衡', '恒', '沆', '珩', '亨', '哼', '颃']) {
+      expect(synthLabels).not.toContain(forbidden);
+    }
+
+    // NBSP leftContext resilience on Pass 1 committedHistory lookup
+    engine.reset();
+    let lastSnap = engine.onLetter('v', 'does it work? ');
+    for (const ch of 'dyhbuxk') {
+      lastSnap = engine.onLetter(ch, 'does it work? ');
+    }
+    const typedStr = lastSnap.composingText;
+    const xingPos = typedStr.indexOf('行');
+    expect(xingPos).toBeGreaterThanOrEqual(0);
+    engine.clearComposingKeepHistory();
+    const openedNbsp = engine.openReselectForCommittedText(
+      `does it work?\u00A0${typedStr.slice(0, xingPos)}`,
+      typedStr.slice(xingPos)
+    );
+    expect(openedNbsp.reselectActive).toBe(true);
+    expect(openedNbsp.reselectCenterText).toBe('行');
+    expect(openedNbsp.wholeSpanEnText).toBe('vdyhbuxk');
+    for (const forbidden of ['航', '杭', '横', '衡', '恒']) {
+      expect(openedNbsp.reselectOptions.map((o) => o.text)).not.toContain(forbidden);
+    }
+
     // 2. Broadened OpenJev on Android MUST send unlocked Chinese homophones even when Layer 1 marks them confident
     for (const ch of 'xmdjdjvkkl') {
       engine.onLetter(ch);
@@ -2103,6 +2137,40 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     ).pop()!;
     expect(punctQCursor.glueRight).toBeUndefined();
     expect(punctQCursor.suffix).toBe('，world');
+  });
+
+  it('peekFallbackCandidates & selectFallbackCandidate work non-modally for mid-clause and end-of-word committed text without shifting caret', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, null, { inputScheme: 'xiaohe' });
+
+    for (const ch of 'dakauibuuitdcjrfle') {
+      engine.onLetter(ch, '1000');
+    }
+    const comm = engine.commit(false, '');
+    expect(comm.commitText).toBe('打卡是不是太残忍了');
+
+    // 1. Mid-clause Look-Right-First (`1000|打卡...`) -> non-modal peek does NOT open modal reselect
+    const peekMid = engine.peekFallbackCandidates('1000', '打卡是不是太残忍了');
+    expect(peekMid.active).toBe(true);
+    expect(peekMid.centerText).toBe('打');
+    expect(peekMid.wholeSpanEnText).toBe('dakauibuuitdcjrfle');
+    expect(peekMid.options.some((o) => o.text === '大' && o.kind === 'zh')).toBe(true);
+    expect(engine.onLetter('a', '1000').reselectActive).toBe(false);
+    engine.onBackspace();
+
+    // 2. End-of-word left fallback (`1000打卡是不是太残忍了|`) -> selects `了` and emits deleteBefore=1, deleteAfter=0
+    const peekEnd = engine.peekFallbackCandidates('1000打卡是不是太残忍了', '');
+    expect(peekEnd.active).toBe(true);
+    expect(peekEnd.centerText).toBe('了');
+    const leAlt = peekEnd.options.find((o) => o.text === '乐' && o.kind === 'zh');
+    expect(leAlt).toBeDefined();
+
+    const applied = engine.selectFallbackCandidate(leAlt!.index);
+    expect(applied.handled).toBe(true);
+    expect(applied.reselectActive).toBe(false);
+    expect(applied.committedEdit?.deleteBefore).toBe(1);
+    expect(applied.committedEdit?.deleteAfter).toBe(0);
+    expect(applied.committedEdit?.insertText).toBe('乐');
   });
 });
 

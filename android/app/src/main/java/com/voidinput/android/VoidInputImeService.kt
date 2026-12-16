@@ -98,6 +98,8 @@ class VoidInputImeService :
     private var trackpadLayoutJob: Job? = null
     private var trackpadLandJob: Job? = null
     private var letterDrainJob: Job? = null
+    private var fallbackStripJob: Job? = null
+    private var cursorCoordsMissingProbeJob: Job? = null
 
     /** Coalesced UI-thread letter queue so rapid bursts decode in 1 batch instead of trickling 1-by-1 */
     private val pendingLetters = ArrayDeque<PendingSpatialLetter>()
@@ -148,6 +150,7 @@ class VoidInputImeService :
     /** Closed-loop live caret servo for 0.0px multi-line alignment during Spacebar trackpad drag */
     private val trackpadServo = TrackpadLiveServoController()
     private var lastInputFieldKey: String? = null
+    private var lastInputPackageName: String? = null
 
     /** Active trackpad visual-line lock so horizontal sliding never wraps to adjacent lines */
     private var trackpadLockedLineY: Float? = null
@@ -161,6 +164,8 @@ class VoidInputImeService :
     private var lastResolvedRaw: String? = null
     /** Track last applied uncertain underline spans so openReselect avoids redundant setComposingText */
     private var lastAppliedUncertainRanges: List<IntRange> = emptyList()
+    /** 450ms settle timer for complete extendable Quanpin ghost tails (e.g. `ni` -> `你`). */
+    private var quanpinGhostSettleJob: Job? = null
 
     private var uiState by mutableStateOf(KeyboardUiState())
 
@@ -187,11 +192,13 @@ class VoidInputImeService :
             showXiaoheHints = settings.showXiaoheHints,
             schemeShortName = initialScheme.shortName,
             usesSemicolon = initialScheme.usesSemicolon,
+            keyHints = if (initialScheme.isQuanpin) emptyMap() else uiState.keyHints,
             splitMode = settings.splitMode,
             floatingKeyboard = settings.floatingKeyboard,
             splitFloatingKeyboard = settings.splitFloatingKeyboard,
             floatingCompactLayout = prefs.loadFloatingLayout(isSplit = false),
             floatingSplitLayout = prefs.loadFloatingLayout(isSplit = true),
+            dockedSplitLayout = prefs.loadDockedSplitLayout(),
         )
 
         engine = VoidInputEngineBridge(this)
@@ -202,7 +209,12 @@ class VoidInputImeService :
                 engineReady = true,
                 schemeShortName = meta?.shortName ?: uiState.schemeShortName,
                 usesSemicolon = meta?.usesSemicolon ?: uiState.usesSemicolon,
-                keyHints = meta?.keyHints?.takeIf { it.isNotEmpty() } ?: uiState.keyHints,
+                keyHints = when {
+                    meta == null -> uiState.keyHints
+                    meta.id == ShuangpinSchemeOption.QUANPIN.id -> emptyMap()
+                    meta.keyHints.isNotEmpty() -> meta.keyHints
+                    else -> uiState.keyHints
+                },
             )
             refreshOpenJevHealth()
         }
@@ -285,20 +297,24 @@ class VoidInputImeService :
         }
 
         val density = resources.displayMetrics.density
-        val halfCatcherW = (38f * density).toInt()
-        val halfCatcherH = (22f * density).toInt()
         val trackpadCatcherRadiusPx = (36f * density).toInt()
 
         fun buildCursorCatcherRect(maxBottomPx: Int): Rect? {
             if (uiState.reselectActive) return null
-            val cx = uiState.cursorCatcherX?.toInt() ?: return null
-            val cy = uiState.cursorCatcherY?.toInt() ?: return null
-            if (cy >= maxBottomPx - (8f * density).toInt()) return null
-            val left = (cx - halfCatcherW).coerceIn(0, decorWidth)
-            val right = (cx + halfCatcherW).coerceIn(left, decorWidth)
-            val top = (cy - halfCatcherH).coerceIn(0, maxBottomPx)
-            val bottom = (cy + halfCatcherH).coerceIn(top, maxBottomPx)
-            return if (right > left && bottom > top) Rect(left, top, right, bottom) else null
+            val cx = uiState.cursorCatcherX ?: return null
+            val cy = uiState.cursorCatcherY ?: return null
+            val label = uiState.cursorCatcherLabel
+            if (label.isBlank()) return null
+            val bounds = CursorReselectPillLayout.compute(
+                caretX = cx,
+                caretY = cy,
+                lineHeightPx = uiState.cursorCatcherLineHeightPx,
+                label = label,
+                rootWidthPx = decorWidth.toFloat(),
+                maxBottomPx = maxBottomPx.toFloat(),
+                density = density,
+            ) ?: return null
+            return Rect(bounds.touchLeft, bounds.touchTop, bounds.touchRight, bounds.touchBottom)
         }
 
         fun buildTrackpadCatcherRect(): Rect? {
@@ -373,7 +389,8 @@ class VoidInputImeService :
             uiState.trackpadCatcherX != null ||
             uiState.trackpadCatcherY != null ||
             uiState.cursorCatcherX != null ||
-            uiState.cursorCatcherY != null
+            uiState.cursorCatcherY != null ||
+            uiState.cursorCatcherLabel.isNotEmpty()
         if (changed) {
             uiState = uiState.copy(
                 postTrackpadArmed = false,
@@ -381,24 +398,168 @@ class VoidInputImeService :
                 trackpadCatcherY = null,
                 cursorCatcherX = null,
                 cursorCatcherY = null,
+                cursorCatcherLabel = "",
+                cursorCatcherLineHeightPx = 0f,
             )
             window?.window?.decorView?.requestLayout()
         }
     }
 
+    private fun hasValidCursorCoordinates(): Boolean {
+        val (cx, cy) = resolveCursorAnchorInImeWindow()
+        return cx != null && cy != null && cursorLineHeightPx > 4f
+    }
+
+    private fun clearFallbackStripUi(keepMode: Boolean = true) {
+        fallbackStripJob?.cancel()
+        fallbackStripJob = null
+        val nextMode = if (keepMode) uiState.fallbackCandidateMode else false
+        if (uiState.fallbackStripActive ||
+            uiState.fallbackStripOptions.isNotEmpty() ||
+            uiState.fallbackCandidateMode != nextMode
+        ) {
+            uiState = uiState.copy(
+                fallbackCandidateMode = nextMode,
+                fallbackStripActive = false,
+                fallbackStripCenterText = "",
+                fallbackStripOptions = emptyList(),
+                fallbackWholeSpanEnIndex = null,
+                fallbackWholeSpanEnText = null,
+                fallbackWholeSpanAltEnIndex = null,
+                fallbackWholeSpanAltEnText = null,
+            )
+            window?.window?.decorView?.requestLayout()
+        }
+    }
+
+    private fun scheduleCursorCoordsMissingProbe(delayMs: Long = 260L) {
+        cursorCoordsMissingProbeJob?.cancel()
+        cursorCoordsMissingProbeJob = serviceScope.launch {
+            delay(delayMs)
+            if (!isActive || uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) return@launch
+            if (!hasValidCursorCoordinates()) {
+                if (!uiState.fallbackCandidateMode) {
+                    uiState = uiState.copy(fallbackCandidateMode = true)
+                }
+                scheduleFallbackStripRefresh(delayMs = 0L)
+            }
+        }
+    }
+
+    private fun scheduleFallbackStripRefresh(delayMs: Long = 75L) {
+        fallbackStripJob?.cancel()
+        if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized || uiState.reselectActive) {
+            return
+        }
+        fallbackStripJob = serviceScope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            if (!isActive || uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized || uiState.reselectActive) {
+                return@launch
+            }
+            if (hasValidCursorCoordinates()) {
+                clearFallbackStripUi(keepMode = false)
+                return@launch
+            }
+            if (!uiState.fallbackCandidateMode) {
+                uiState = uiState.copy(fallbackCandidateMode = true)
+            }
+            val ic = currentInputConnection
+            val before = try {
+                ic?.getTextBeforeCursor(120, 0)?.toString().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            val after = try {
+                ic?.getTextAfterCursor(120, 0)?.toString().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            val res = engine.peekFallbackCandidates(before, after, null)
+            if (!isActive || hasValidCursorCoordinates() || uiState.reselectActive) return@launch
+            if (res.active && res.options.size > 1) {
+                val changed = !uiState.fallbackStripActive ||
+                    uiState.fallbackStripCenterText != res.centerText ||
+                    uiState.fallbackStripOptions != res.options
+                uiState = uiState.copy(
+                    fallbackCandidateMode = true,
+                    fallbackStripActive = true,
+                    fallbackStripCenterText = res.centerText,
+                    fallbackStripOptions = res.options,
+                    fallbackWholeSpanEnIndex = res.wholeSpanEnIndex,
+                    fallbackWholeSpanEnText = res.wholeSpanEnText,
+                    fallbackWholeSpanAltEnIndex = res.wholeSpanAltEnIndex,
+                    fallbackWholeSpanAltEnText = res.wholeSpanAltEnText,
+                    fallbackStripGeneration = if (changed) uiState.fallbackStripGeneration + 1 else uiState.fallbackStripGeneration,
+                )
+            } else if (uiState.fallbackStripActive || uiState.fallbackStripOptions.isNotEmpty()) {
+                uiState = uiState.copy(
+                    fallbackStripActive = false,
+                    fallbackStripCenterText = "",
+                    fallbackStripOptions = emptyList(),
+                    fallbackWholeSpanEnIndex = null,
+                    fallbackWholeSpanEnText = null,
+                    fallbackWholeSpanAltEnIndex = null,
+                    fallbackWholeSpanAltEnText = null,
+                )
+            }
+        }
+    }
+
     private fun armCursorCatcher(durationMs: Long) {
         cursorCatcherDisarmJob?.cancel()
+        val ic = currentInputConnection
+        val before = try {
+            ic?.getTextBeforeCursor(32, 0)?.toString().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        val after = try {
+            ic?.getTextAfterCursor(32, 0)?.toString().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        val target = CursorReselectPillLayout.resolveTarget(before, after)
+        if (target == null) {
+            pendingCursorCatcherForTap = false
+            if (uiState.cursorCatcherX != null || uiState.cursorCatcherY != null || uiState.cursorCatcherLabel.isNotEmpty()) {
+                uiState = uiState.copy(
+                    cursorCatcherX = null,
+                    cursorCatcherY = null,
+                    cursorCatcherLabel = "",
+                    cursorCatcherLineHeightPx = 0f,
+                )
+                window?.window?.decorView?.requestLayout()
+            }
+            return
+        }
+
         pendingCursorCatcherForTap = true
         val (cx, cy) = resolveCursorAnchorInImeWindow()
+        val lineH = if (cursorLineHeightPx > 0f) cursorLineHeightPx else cursorMeasuredLinePitchPx
         if (cx != null && cy != null) {
-            uiState = uiState.copy(cursorCatcherX = cx, cursorCatcherY = cy)
+            uiState = uiState.copy(
+                cursorCatcherX = cx,
+                cursorCatcherY = cy,
+                cursorCatcherLabel = target.label,
+                cursorCatcherLineHeightPx = lineH,
+            )
             window?.window?.decorView?.requestLayout()
+        } else if (uiState.cursorCatcherLabel != target.label) {
+            uiState = uiState.copy(
+                cursorCatcherLabel = target.label,
+                cursorCatcherLineHeightPx = lineH,
+            )
         }
         cursorCatcherDisarmJob = serviceScope.launch {
             delay(durationMs)
             pendingCursorCatcherForTap = false
-            if (uiState.cursorCatcherX != null || uiState.cursorCatcherY != null) {
-                uiState = uiState.copy(cursorCatcherX = null, cursorCatcherY = null)
+            if (uiState.cursorCatcherX != null || uiState.cursorCatcherY != null || uiState.cursorCatcherLabel.isNotEmpty()) {
+                uiState = uiState.copy(
+                    cursorCatcherX = null,
+                    cursorCatcherY = null,
+                    cursorCatcherLabel = "",
+                    cursorCatcherLineHeightPx = 0f,
+                )
                 window?.window?.decorView?.requestLayout()
             }
         }
@@ -477,11 +638,41 @@ class VoidInputImeService :
                 )
             }
 
-            val before = ic.getTextBeforeCursor(120, 0)?.toString().orEmpty()
-            val after = ic.getTextAfterCursor(120, 0)?.toString().orEmpty()
+            var before = ic.getTextBeforeCursor(120, 0)?.toString().orEmpty()
+            var after = ic.getTextAfterCursor(120, 0)?.toString().orEmpty()
+            if (allowEndFallback &&
+                !CursorReselectPillLayout.isEditableWordChar(after.firstOrNull()) &&
+                CursorReselectPillLayout.isEditableWordChar(before.lastOrNull())
+            ) {
+                val movedChar = before.last()
+                isApplyingEngineEdit = true
+                lastInternalEditAtMs = SystemClock.uptimeMillis()
+                try {
+                    val ext = try {
+                        ic.getExtractedText(ExtractedTextRequest(), 0)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    val curSel = when {
+                        ext != null && ext.selectionStart > 0 -> ext.selectionStart
+                        knownSelStart > 0 -> knownSelStart
+                        else -> -1
+                    }
+                    if (curSel > 0) {
+                        ic.setSelection(curSel - 1, curSel - 1)
+                    } else {
+                        sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_LEFT)
+                    }
+                } finally {
+                    lastInternalEditAtMs = SystemClock.uptimeMillis()
+                    isApplyingEngineEdit = false
+                }
+                before = before.dropLast(1)
+                after = "$movedChar$after"
+            }
             val snap = engine.openReselectForCommittedText(
                 textBefore = before,
-                textAfter = if (allowEndFallback && after.isEmpty()) " " else after,
+                textAfter = after,
             )
             honeycombFollowsCursor = snap.reselectActive
             if (snap.reselectActive) {
@@ -554,11 +745,19 @@ class VoidInputImeService :
             val boundsPts = floatArrayOf(x, top, x, bottom)
             mat?.mapPoints(pts)
             mat?.mapPoints(boundsPts)
-            cursorScreenX = pts[0]
-            cursorScreenY = pts[1]
             val mappedLineH = kotlin.math.abs(boundsPts[3] - boundsPts[1])
+            // Reject degenerate zero-height markers (e.g. (0, 0, 0) from WebView/Chrome when
+            // caret geometry is unavailable) so coordinate-less fallback stays active reliably!
             if (mappedLineH > 4f) {
+                cursorScreenX = pts[0]
+                cursorScreenY = pts[1]
                 cursorLineHeightPx = mappedLineH
+                if (hasValidCursorCoordinates() && (uiState.fallbackCandidateMode || uiState.fallbackStripActive)) {
+                    cursorCoordsMissingProbeJob?.cancel()
+                    clearFallbackStripUi(keepMode = false)
+                }
+            } else {
+                return
             }
             if (prevY != null && cursorVisibleLineBounds.size < 2 && cursorLineHeightPx > 8f) {
                 val dy = kotlin.math.abs(pts[1] - prevY)
@@ -695,14 +894,29 @@ class VoidInputImeService :
                 uiState = uiState.copy(liveCursorX = liveCx, liveCursorY = liveCy)
             }
 
-            // Refresh armed 48x40dp cursor double-tap catcher with fresh post-Tap-1 coordinates
+            // Refresh armed cursor-anchored `⬡` Honeycomb pill with fresh post-Tap-1 coordinates
             if (pendingCursorCatcherForTap && !uiState.reselectActive) {
                 val (cx, cy) = resolveCursorAnchorInImeWindow()
+                val lineH = if (cursorLineHeightPx > 0f) cursorLineHeightPx else cursorMeasuredLinePitchPx
                 if (cx != null && cy != null &&
-                    (uiState.cursorCatcherX != cx || uiState.cursorCatcherY != cy)
+                    (uiState.cursorCatcherX != cx || uiState.cursorCatcherY != cy || uiState.cursorCatcherLineHeightPx != lineH)
                 ) {
-                    uiState = uiState.copy(cursorCatcherX = cx, cursorCatcherY = cy)
-                    window?.window?.decorView?.requestLayout()
+                    val existingLabel = uiState.cursorCatcherLabel
+                    val resolvedLabel = existingLabel.ifBlank {
+                        val ic = currentInputConnection
+                        val b = try { ic?.getTextBeforeCursor(32, 0)?.toString().orEmpty() } catch (_: Throwable) { "" }
+                        val a = try { ic?.getTextAfterCursor(32, 0)?.toString().orEmpty() } catch (_: Throwable) { "" }
+                        CursorReselectPillLayout.resolveTarget(b, a)?.label.orEmpty()
+                    }
+                    if (resolvedLabel.isNotEmpty()) {
+                        uiState = uiState.copy(
+                            cursorCatcherX = cx,
+                            cursorCatcherY = cy,
+                            cursorCatcherLabel = resolvedLabel,
+                            cursorCatcherLineHeightPx = lineH,
+                        )
+                        window?.window?.decorView?.requestLayout()
+                    }
                 }
             }
 
@@ -844,11 +1058,23 @@ class VoidInputImeService :
         }
 
         when (action) {
-            SelectionTapAction.IGNORE -> return
+            SelectionTapAction.IGNORE -> {
+                if (!hasValidCursorCoordinates() &&
+                    uiState.mode == ActivationMode.ACTIVE &&
+                    !uiState.reselectActive &&
+                    newSelStart >= 0 &&
+                    newSelStart == newSelEnd
+                ) {
+                    scheduleFallbackStripRefresh(delayMs = if (uiState.fallbackCandidateMode) 55L else 150L)
+                }
+                return
+            }
             SelectionTapAction.SINGLE_TAP -> {
-                // Single tap ONLY moves the cursor natively — NEVER pops up Honeycomb accidentally!
-                // Arm a compact 48x40dp cursor catcher for 500ms so Tap 2 opens Honeycomb instantaneously
-                // with full hold-and-drag release-to-select support!
+                // Single tap ONLY moves the cursor natively — NEVER pops up Honeycomb or system word selection!
+                // Float a compact non-obstructing `⬡` micro-pill cleanly above the caret for 3.5s so tapping
+                // (or press-and-dragging) it opens Honeycomb inside our IME window with 0% host UI conflict!
+                // When the host editor does not supply CursorAnchorInfo coordinates (e.g. Antigravity),
+                // automatically populate the non-modal horizontal fallback candidate bar instead.
                 lastTextTapSelStart = newSelStart
                 lastTextTapAtMs = now
                 lastTapCandidatesStart = candidatesStart
@@ -857,7 +1083,10 @@ class VoidInputImeService :
                     dismissReselectUiIfNeeded()
                 }
                 requestRichCursorUpdates()
-                armCursorCatcher(durationMs = 500L)
+                armCursorCatcher(durationMs = 3500L)
+                if (!hasValidCursorCoordinates() && uiState.mode == ActivationMode.ACTIVE) {
+                    scheduleFallbackStripRefresh(delayMs = if (uiState.fallbackCandidateMode) 55L else 150L)
+                }
             }
             SelectionTapAction.DOUBLE_TAP_COLLAPSED -> {
                 // Fallback when Tap 2 landed outside the catcher (or no CursorAnchorInfo):
@@ -915,11 +1144,16 @@ class VoidInputImeService :
         pendingCommittedRescoreIds.clear()
         letterDrainJob?.cancel()
         pendingLetters.clear()
+        fallbackStripJob?.cancel()
+        cursorCoordsMissingProbeJob?.cancel()
         cachedClauseLeftContext = null
         disarmTapCatchers(clearLastTap = true)
         honeycombFollowsCursor = false
+        val pkgName = attribute?.packageName
+        val sameAppAsLast = lastInputPackageName != null && pkgName == lastInputPackageName
+        lastInputPackageName = pkgName
         currentEditorInfo = attribute
-        currentPackageName = attribute?.packageName
+        currentPackageName = pkgName
         val fieldKey = "${attribute?.packageName}:${attribute?.fieldId}:${attribute?.inputType}"
         if (!restarting || fieldKey != lastInputFieldKey) {
             hostTextMetrics.reset()
@@ -945,6 +1179,7 @@ class VoidInputImeService :
         lastAppliedUncertainRanges = emptyList()
 
         requestRichCursorUpdates()
+        scheduleCursorCoordsMissingProbe(delayMs = 260L)
 
         settings = prefs.loadSettings()
 
@@ -989,24 +1224,37 @@ class VoidInputImeService :
             showXiaoheHints = settings.showXiaoheHints,
             schemeShortName = schemeOpt.shortName,
             usesSemicolon = schemeOpt.usesSemicolon,
+            keyHints = if (schemeOpt.isQuanpin) emptyMap() else uiState.keyHints,
             splitMode = settings.splitMode,
             floatingKeyboard = settings.floatingKeyboard,
             splitFloatingKeyboard = settings.splitFloatingKeyboard,
             floatingCompactLayout = prefs.loadFloatingLayout(isSplit = false),
             floatingSplitLayout = prefs.loadFloatingLayout(isSplit = true),
+            dockedSplitLayout = prefs.loadDockedSplitLayout(),
             isManipulatingFloatingKeyboard = false,
         )
 
         serviceScope.launch {
             if (engine.isInitialized) {
                 engine.updateSettings(settings, currentPackageName ?: "Android")
-                engine.reset()
+                if (sameAppAsLast) {
+                    // Preserve committedHistory within the same app so exact typed raw syllables
+                    // (e.g. `xk` = xing, never falling back to `hang`), userLocked pins, and
+                    // swiped word alternatives survive Google Search / Chrome input restarts!
+                    engine.clearComposingKeepHistory()
+                } else {
+                    engine.reset()
+                }
                 val meta = engine.getSchemeMeta(settings.inputScheme)
                 if (meta != null) {
                     uiState = uiState.copy(
                         schemeShortName = meta.shortName,
                         usesSemicolon = meta.usesSemicolon,
-                        keyHints = meta.keyHints.takeIf { it.isNotEmpty() } ?: uiState.keyHints,
+                        keyHints = if (meta.id == ShuangpinSchemeOption.QUANPIN.id) {
+                            emptyMap()
+                        } else {
+                            meta.keyHints.takeIf { it.isNotEmpty() } ?: uiState.keyHints
+                        },
                     )
                 }
             }
@@ -1024,6 +1272,7 @@ class VoidInputImeService :
         reloadSettingsIfChanged()
         warmUpLocalModelIfReady()
         requestRichCursorUpdates()
+        scheduleCursorCoordsMissingProbe(delayMs = 260L)
         window?.window?.decorView?.requestLayout()
     }
 
@@ -1055,11 +1304,14 @@ class VoidInputImeService :
      */
     private fun clearTransientOverlaysForWindowChange() {
         rescoreJob?.cancel()
+        quanpinGhostSettleJob?.cancel()
         selectionReselectJob?.cancel()
         trackpadLayoutJob?.cancel()
         trackpadLandJob?.cancel()
         letterDrainJob?.cancel()
         pendingLetters.clear()
+        fallbackStripJob?.cancel()
+        cursorCoordsMissingProbeJob?.cancel()
         cachedClauseLeftContext = null
         disarmTapCatchers(clearLastTap = true)
         honeycombFollowsCursor = false
@@ -1133,6 +1385,7 @@ class VoidInputImeService :
             showXiaoheHints = settings.showXiaoheHints,
             schemeShortName = schemeOpt.shortName,
             usesSemicolon = schemeOpt.usesSemicolon,
+            keyHints = if (schemeOpt.isQuanpin) emptyMap() else uiState.keyHints,
             splitMode = settings.splitMode,
             floatingKeyboard = settings.floatingKeyboard,
             splitFloatingKeyboard = settings.splitFloatingKeyboard,
@@ -1150,7 +1403,11 @@ class VoidInputImeService :
                     uiState = uiState.copy(
                         schemeShortName = meta.shortName,
                         usesSemicolon = meta.usesSemicolon,
-                        keyHints = meta.keyHints.takeIf { it.isNotEmpty() } ?: uiState.keyHints,
+                        keyHints = if (meta.id == ShuangpinSchemeOption.QUANPIN.id) {
+                            emptyMap()
+                        } else {
+                            meta.keyHints.takeIf { it.isNotEmpty() } ?: uiState.keyHints
+                        },
                     )
                 }
             }
@@ -1172,6 +1429,7 @@ class VoidInputImeService :
     override fun onFinishInput() {
         super.onFinishInput()
         rescoreJob?.cancel()
+        quanpinGhostSettleJob?.cancel()
         midSentenceReconcileJob?.cancel()
         midSentencePreBefore = null
         committedRescoreJob?.cancel()
@@ -1179,6 +1437,8 @@ class VoidInputImeService :
         selectionReselectJob?.cancel()
         letterDrainJob?.cancel()
         pendingLetters.clear()
+        fallbackStripJob?.cancel()
+        cursorCoordsMissingProbeJob?.cancel()
         cachedClauseLeftContext = null
         disarmTapCatchers(clearLastTap = true)
         honeycombFollowsCursor = false
@@ -1203,7 +1463,9 @@ class VoidInputImeService :
         flushSpatialCalibration()
         serviceScope.launch {
             if (engine.isInitialized) {
-                engine.reset()
+                // Keep committedHistory across transient IME disconnects; onStartInput() calls
+                // engine.reset() whenever the user switches to a different app.
+                engine.clearComposingKeepHistory()
             }
         }
         uiState = uiState.copy(
@@ -1228,12 +1490,23 @@ class VoidInputImeService :
             trackpadCatcherY = null,
             cursorCatcherX = null,
             cursorCatcherY = null,
+            cursorCatcherLabel = "",
+            cursorCatcherLineHeightPx = 0f,
+            fallbackCandidateMode = false,
+            fallbackStripActive = false,
+            fallbackStripCenterText = "",
+            fallbackStripOptions = emptyList(),
+            fallbackWholeSpanEnIndex = null,
+            fallbackWholeSpanEnText = null,
+            fallbackWholeSpanAltEnIndex = null,
+            fallbackWholeSpanAltEnText = null,
         )
     }
 
     override fun onDestroy() {
         prefs.unregisterChangeListener(prefsChangeListener)
         rescoreJob?.cancel()
+        quanpinGhostSettleJob?.cancel()
         midSentenceReconcileJob?.cancel()
         midSentencePreBefore = null
         committedRescoreJob?.cancel()
@@ -1638,6 +1911,43 @@ class VoidInputImeService :
             window?.window?.decorView?.requestLayout()
         }
 
+        // In coordinate-less fallback mode (e.g. Antigravity), keep the passive top candidate bar
+        // live-synced with the current cursor/composing word without blocking typing!
+        if (snap.reselectActive) {
+            clearFallbackStripUi(keepMode = true)
+        } else if (uiState.fallbackCandidateMode && !hasValidCursorCoordinates() && uiState.mode == ActivationMode.ACTIVE) {
+            scheduleFallbackStripRefresh(delayMs = 90L)
+        }
+
+        // Quanpin auto-settle: when an extendable complete syllable (e.g. `ni`, `gu`) sits in
+        // `ghostKey` and the user pauses for 450ms, settle it into composing Chinese automatically.
+        quanpinGhostSettleJob?.cancel()
+        if (settings.inputScheme == ShuangpinSchemeOption.QUANPIN.id &&
+            snap.ghostKey.isNotEmpty() &&
+            !snap.reselectActive &&
+            uiState.mode == ActivationMode.ACTIVE
+        ) {
+            quanpinGhostSettleJob = serviceScope.launch {
+                delay(450L)
+                if (!isActive ||
+                    settings.inputScheme != ShuangpinSchemeOption.QUANPIN.id ||
+                    uiState.ghostKey.isEmpty() ||
+                    uiState.reselectActive ||
+                    pendingLetters.isNotEmpty() ||
+                    !engine.isInitialized
+                ) {
+                    return@launch
+                }
+                val settled = engine.settleQuanpinGhostKey(
+                    leftContext = getCachedOrLiveLeftContext(),
+                    trailingContext = getSameLineAfterContext(currentInputConnection),
+                )
+                if (settled.handled) {
+                    applySnapshotToInputConnection(settled)
+                }
+            }
+        }
+
         if (snap.userLexiconDirty) {
             serviceScope.launch {
                 val exported = engine.exportUserLexiconJson()
@@ -2017,6 +2327,7 @@ class VoidInputImeService :
             midSentencePreBefore = null
             // Cancel live OpenJev IMMEDIATELY on UI thread (0ms) so llama.cpp stops competing with typing!
             rescoreJob?.cancel()
+            quanpinGhostSettleJob?.cancel()
             if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
                 OpenJevLocalEngine.cancelLiveInFlight()
             }
@@ -2047,6 +2358,7 @@ class VoidInputImeService :
             midSentenceReconcileJob?.cancel()
             midSentencePreBefore = null
             rescoreJob?.cancel()
+            quanpinGhostSettleJob?.cancel()
             if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
                 OpenJevLocalEngine.cancelLiveInFlight()
             }
@@ -2138,6 +2450,7 @@ class VoidInputImeService :
             midSentenceReconcileJob?.cancel()
             midSentencePreBefore = null
             rescoreJob?.cancel()
+            quanpinGhostSettleJob?.cancel()
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             flushSpatialCalibration()
             if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) {
@@ -2169,6 +2482,7 @@ class VoidInputImeService :
             midSentenceReconcileJob?.cancel()
             midSentencePreBefore = null
             rescoreJob?.cancel()
+            quanpinGhostSettleJob?.cancel()
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             flushSpatialCalibration()
             if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) {
@@ -2193,6 +2507,7 @@ class VoidInputImeService :
             disarmTapCatchers(clearLastTap = true)
             dismissReselectUiIfNeeded()
             rescoreJob?.cancel()
+            quanpinGhostSettleJob?.cancel()
             if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
                 OpenJevLocalEngine.cancelLiveInFlight()
             }
@@ -2270,6 +2585,7 @@ class VoidInputImeService :
             midSentenceReconcileJob?.cancel()
             midSentencePreBefore = null
             rescoreJob?.cancel()
+            quanpinGhostSettleJob?.cancel()
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             flushSpatialCalibration()
             val ic = currentInputConnection ?: return
@@ -2438,6 +2754,20 @@ class VoidInputImeService :
             }
         }
 
+        override fun onSelectFallbackCandidate(index: Int) {
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
+            if (!engine.isInitialized) return
+            serviceScope.launch {
+                val snap = engine.selectFallbackCandidate(index)
+                if (snap.handled) {
+                    applySnapshotToInputConnection(snap, immediateRescore = true)
+                    if (uiState.fallbackCandidateMode && !hasValidCursorCoordinates()) {
+                        scheduleFallbackStripRefresh(delayMs = 45L)
+                    }
+                }
+            }
+        }
+
         override fun onCloseReselect() {
             onCancelPreview()
         }
@@ -2481,12 +2811,22 @@ class VoidInputImeService :
                             } else {
                                 ""
                             }
-                            // Strictly stay on the current paragraph line (never wrap across '\n'!)
-                            CursorMoveGuard.clampHorizontalSteps(
-                                dx = clampedRequested,
-                                charsBefore = CursorMoveGuard.charsBeforeOnCurrentLine(beforeText),
-                                charsAfter = CursorMoveGuard.charsAfterOnCurrentLine(afterText),
-                            )
+                            if (uiState.fallbackCandidateMode) {
+                                // Gboard-style direct cursor sliding: allow gliding smoothly across '\n'
+                                // while still strictly clamping within actual available text (0% focus escape).
+                                CursorMoveGuard.clampHorizontalSteps(
+                                    dx = clampedRequested,
+                                    charsBefore = beforeText.length,
+                                    charsAfter = afterText.length,
+                                )
+                            } else {
+                                // Strictly stay on the current paragraph line (never wrap across '\n'!)
+                                CursorMoveGuard.clampHorizontalSteps(
+                                    dx = clampedRequested,
+                                    charsBefore = CursorMoveGuard.charsBeforeOnCurrentLine(beforeText),
+                                    charsAfter = CursorMoveGuard.charsAfterOnCurrentLine(afterText),
+                                )
+                            }
                         } else {
                             clampedRequested
                         }
@@ -2526,6 +2866,9 @@ class VoidInputImeService :
                                 }
                             }
                             requestRichCursorUpdates()
+                            if (uiState.fallbackCandidateMode && !hasValidCursorCoordinates()) {
+                                scheduleFallbackStripRefresh(delayMs = 45L)
+                            }
                         }
                     }
                 }
@@ -2549,6 +2892,9 @@ class VoidInputImeService :
                             applyFocusSafeSelection(ic, absTarget)
                         }
                         requestRichCursorUpdates()
+                        if (uiState.fallbackCandidateMode && !hasValidCursorCoordinates()) {
+                            scheduleFallbackStripRefresh(delayMs = 45L)
+                        }
                         return@launch
                     }
                     val before = ic?.getTextBeforeCursor(800, 0)?.toString().orEmpty()
@@ -2623,6 +2969,9 @@ class VoidInputImeService :
                         }
                     }
                     requestRichCursorUpdates()
+                    if (uiState.fallbackCandidateMode && !hasValidCursorCoordinates()) {
+                        scheduleFallbackStripRefresh(delayMs = 45L)
+                    }
                 }
             }
         }
@@ -2687,6 +3036,19 @@ class VoidInputImeService :
             }
             if (commitToPrefs) {
                 prefs.saveFloatingLayout(isSplit, clamped)
+            }
+        }
+
+        override fun onDockedSplitLayoutChanged(
+            layout: DockedSplitLayout,
+            commitToPrefs: Boolean,
+        ) {
+            val clamped = layout.clamped()
+            if (uiState.dockedSplitLayout != clamped) {
+                uiState = uiState.copy(dockedSplitLayout = clamped)
+            }
+            if (commitToPrefs) {
+                prefs.saveDockedSplitLayout(clamped)
             }
         }
 
@@ -3578,8 +3940,17 @@ internal object SelectionTapGuard {
         if (!modeActive || !engineReady || isApplyingEngineEdit) return SelectionTapAction.IGNORE
         if (newSelStart < 0 || newSelEnd < newSelStart) return SelectionTapAction.IGNORE
         if (oldSelStart < 0 || (nowMs - inputStartedAtMs) < START_INPUT_GRACE_MS) return SelectionTapAction.IGNORE
-        if (oldSelStart != oldSelEnd) return SelectionTapAction.IGNORE
         if ((nowMs - lastInternalEditAtMs) < INTERNAL_EDIT_ECHO_WINDOW_MS) return SelectionTapAction.IGNORE
+
+        // Collapsing an existing system selection back to a single caret: treat as SINGLE_TAP
+        // so the non-obstructing `⬡` micro-pill immediately appears right above the newly tapped word!
+        if (oldSelStart != oldSelEnd) {
+            return if (newSelStart == newSelEnd) {
+                SelectionTapAction.SINGLE_TAP
+            } else {
+                SelectionTapAction.IGNORE
+            }
+        }
 
         // Case 1: Host EditText turned a fast double-tap into native word selection right around lastTapSelStart
         if (newSelEnd > newSelStart) {

@@ -10,11 +10,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -33,7 +36,9 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -64,11 +69,13 @@ import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -127,6 +134,7 @@ interface KeyboardCallbacks {
     fun onConfirmPreview()
     fun onCancelPreview()
     fun onSelectCandidate(index: Int)
+    fun onSelectFallbackCandidate(index: Int) {}
     fun onCloseReselect()
     fun onMoveCursor(delta: Int)
     fun onMoveCursor2D(dx: Int, dy: Int)
@@ -135,6 +143,7 @@ interface KeyboardCallbacks {
     fun onToggleFloatingKeyboard(isSplit: Boolean)
     fun onFloatingBoundsChanged(rects: List<AndroidRect>)
     fun onFloatingLayoutChanged(isSplit: Boolean, layout: FloatingKeyboardLayout, commitToPrefs: Boolean)
+    fun onDockedSplitLayoutChanged(layout: DockedSplitLayout, commitToPrefs: Boolean) {}
     fun onFloatingManipulationChanged(active: Boolean)
     fun onTrackpadStateChanged(active: Boolean, releaseRootX: Float? = null, releaseRootY: Float? = null)
     fun onTrackpadHoverTargetChanged(targetOffset: Int, hasAbsoluteOffsets: Boolean) {}
@@ -261,12 +270,17 @@ fun VoidInputImeRootView(
     val floatingPosY = (topSafePx + freeY * activeFloatingLayout.offsetYFraction)
         .coerceIn(topSafePx, (bottomSafePx - floatingCardHeightPx).coerceAtLeast(topSafePx))
 
+    var honeycombPillTargets by remember { mutableStateOf<List<HoneycombPillTarget>>(emptyList()) }
     var honeycombPage by remember { mutableIntStateOf(0) }
     LaunchedEffect(state.reselectActive, state.reselectCenterText, state.reselectOptions.size) {
         if (!state.reselectActive) {
             honeycombPage = 0
+            honeycombPillTargets = emptyList()
         } else {
             honeycombPage = 0
+            if (state.wholeSpanEnIndex == null || state.wholeSpanEnText.isNullOrBlank()) {
+                honeycombPillTargets = emptyList()
+            }
         }
     }
 
@@ -274,6 +288,10 @@ fun VoidInputImeRootView(
         state.reselectActive,
         state.reselectCenterText,
         state.reselectOptions,
+        state.wholeSpanEnIndex,
+        state.wholeSpanEnText,
+        state.wholeSpanAltEnIndex,
+        state.wholeSpanAltEnText,
         state.honeycombAnchorX,
         state.honeycombAnchorY,
         isFloatingActive,
@@ -304,6 +322,20 @@ fun VoidInputImeRootView(
             val anchorX = state.honeycombAnchorX ?: defaultAnchorX
             val anchorY = state.honeycombAnchorY ?: defaultAnchorY
 
+            val hasWholeSpanPill = state.wholeSpanEnIndex != null && !state.wholeSpanEnText.isNullOrBlank()
+            val isCjkCenter = state.reselectCenterText.any { it in '\u4e00'..'\u9fff' }
+            val pillIndices = buildSet {
+                if (hasWholeSpanPill) {
+                    state.wholeSpanEnIndex?.let { add(it) }
+                    if (state.wholeSpanAltEnIndex != null &&
+                        !state.wholeSpanAltEnText.isNullOrBlank() &&
+                        state.wholeSpanAltEnText != state.wholeSpanEnText
+                    ) {
+                        add(state.wholeSpanAltEnIndex)
+                    }
+                }
+            }
+
             HoneycombLayoutEngine.buildCells(
                 centerText = state.reselectCenterText,
                 candidates = state.reselectOptions,
@@ -313,6 +345,8 @@ fun VoidInputImeRootView(
                 viewportHeight = overlayHeightPx,
                 baseRadiusPx = hexRadiusPx,
                 page = honeycombPage,
+                excludeCandidateIndices = pillIndices,
+                excludeEnglishHexCells = hasWholeSpanPill && isCjkCenter,
             )
         }
     }
@@ -581,6 +615,9 @@ fun VoidInputImeRootView(
                 onDismiss = {
                     callbacks.onCancelPreview()
                 },
+                onPillTargetsChanged = { targets ->
+                    honeycombPillTargets = targets
+                },
                 modifier = overlayModifier,
             )
         }
@@ -610,6 +647,7 @@ fun VoidInputImeRootView(
                     topSafePx = topSafePx,
                     bottomSafePx = bottomSafePx,
                     honeycombCells = honeycombCells,
+                    honeycombPillTargets = honeycombPillTargets,
                     trackpadActive = isTrackpadActive,
                     onTrackpadPointerChanged = onTrackpadPointerChanged,
                     onSteerPointerChanged = { steerPointerPos = it },
@@ -681,6 +719,7 @@ fun VoidInputImeRootView(
                             floatingHeightScale = activeFloatingLayout.heightScale,
                             floatingWidthFraction = activeFloatingLayout.widthFraction,
                             honeycombCells = honeycombCells,
+                            honeycombPillTargets = honeycombPillTargets,
                             rootWidthPx = rootWidthPx,
                             rootHeightPx = rootHeightPx,
                             trackpadActive = isTrackpadActive,
@@ -960,6 +999,7 @@ fun VoidInputImeRootView(
                         floatingHeightScale = 1f,
                         floatingWidthFraction = 1f,
                         honeycombCells = honeycombCells,
+                        honeycombPillTargets = honeycombPillTargets,
                         rootWidthPx = rootWidthPx,
                         rootHeightPx = rootHeightPx,
                         trackpadActive = isTrackpadActive,
@@ -982,61 +1022,95 @@ fun VoidInputImeRootView(
                 renderHoneycombOverlay(overlayModifier)
             }
 
-            // Compact 48x40dp Double-Tap & Post-Trackpad Cursor Catcher:
-            // Armed briefly (500ms after Tap 1 on text, or 620ms after Spacebar trackpad release)
-            // directly over the cursor so Tap 2 opens Honeycomb IMMEDIATELY on ACTION_DOWN and tracks
-            // that same continuous finger for live hold-and-drag release-to-select!
+            // Cursor-Anchored Floating `⬡` Honeycomb Micro-Pill:
+            // Floats cleanly ABOVE the text line (or flips below near the top status bar) for 3.5s
+            // after any single tap in text, completely isolated from Android's host EditText/WebView
+            // so tapping or press-and-dragging it opens Honeycomb with 0% system editing UI conflict!
             var catcherGestureActive by remember { mutableStateOf(false) }
             var catcherOriginX by remember { mutableFloatStateOf(0f) }
             var catcherOriginY by remember { mutableFloatStateOf(0f) }
+            var catcherWidthPx by remember { mutableFloatStateOf(0f) }
+            var catcherHeightPx by remember { mutableFloatStateOf(0f) }
             val latestHoneycombCells by rememberUpdatedState(honeycombCells)
+            val latestHoneycombPillTargets by rememberUpdatedState(honeycombPillTargets)
             val latestCatcherX by rememberUpdatedState(state.cursorCatcherX)
             val latestCatcherY by rememberUpdatedState(state.cursorCatcherY)
-            val catcherHalfWPx = with(density) { 38.dp.toPx() }
-            val catcherHalfHPx = with(density) { 22.dp.toPx() }
+            val latestCatcherLabel by rememberUpdatedState(state.cursorCatcherLabel)
+            val latestCatcherLineH by rememberUpdatedState(state.cursorCatcherLineHeightPx)
             val catcherDragPx = with(density) { 14.dp.toPx() }
+            val isDarkPill = isSystemInDarkTheme()
 
-            val showCatcher = catcherGestureActive ||
-                (!state.reselectActive && state.cursorCatcherX != null && state.cursorCatcherY != null)
+            val maxCatcherBottom = if (isFloatingActive) {
+                rootHeightPx
+            } else {
+                (rootHeightPx - keyboardHeightPx).coerceAtLeast(0f)
+            }
+            val livePillBounds = if (
+                !state.reselectActive &&
+                state.cursorCatcherX != null &&
+                state.cursorCatcherY != null &&
+                state.cursorCatcherLabel.isNotBlank() &&
+                rootWidthPx > 0f &&
+                maxCatcherBottom > 0f
+            ) {
+                CursorReselectPillLayout.compute(
+                    caretX = state.cursorCatcherX,
+                    caretY = state.cursorCatcherY,
+                    lineHeightPx = state.cursorCatcherLineHeightPx,
+                    label = state.cursorCatcherLabel,
+                    rootWidthPx = rootWidthPx,
+                    maxBottomPx = maxCatcherBottom,
+                    density = density.density,
+                )
+            } else {
+                null
+            }
+
+            val showCatcher = catcherGestureActive || livePillBounds != null
             if (showCatcher) {
-                val maxCatcherBottom = if (isFloatingActive) rootHeightPx else (rootHeightPx - keyboardHeightPx).coerceAtLeast(0f)
-                val liveOriginX = if (catcherGestureActive) {
-                    catcherOriginX
-                } else {
-                    ((state.cursorCatcherX ?: 0f) - catcherHalfWPx).coerceIn(0f, (rootWidthPx - catcherHalfWPx * 2f).coerceAtLeast(0f))
-                }
-                val liveOriginY = if (catcherGestureActive) {
-                    catcherOriginY
-                } else {
-                    ((state.cursorCatcherY ?: 0f) - catcherHalfHPx).coerceIn(0f, (maxCatcherBottom - catcherHalfHPx * 2f).coerceAtLeast(0f))
-                }
+                val pillOriginX = if (catcherGestureActive) catcherOriginX else (livePillBounds?.left ?: 0f)
+                val pillOriginY = if (catcherGestureActive) catcherOriginY else (livePillBounds?.top ?: 0f)
+                val pillW = if (catcherGestureActive) catcherWidthPx else (livePillBounds?.width ?: 0f)
+                val pillH = if (catcherGestureActive) catcherHeightPx else (livePillBounds?.height ?: 0f)
+                val pillLabel = state.cursorCatcherLabel.ifBlank { "改字" }
 
                 Box(
                     modifier = Modifier
-                        .offset { IntOffset(liveOriginX.roundToInt(), liveOriginY.roundToInt()) }
-                        .width(76.dp)
-                        .height(44.dp)
+                        .offset { IntOffset(pillOriginX.roundToInt(), pillOriginY.roundToInt()) }
+                        .width(with(density) { pillW.toDp() })
+                        .height(with(density) { pillH.toDp() })
                         .pointerInput(Unit) {
                             awaitEachGesture {
                                 val down = awaitPointerEvent().changes.firstOrNull { it.changedToDownIgnoreConsumed() }
                                     ?: return@awaitEachGesture
                                 down.consume()
-                                val anchorX = latestCatcherX ?: (liveOriginX + catcherHalfWPx)
-                                val anchorY = latestCatcherY ?: (liveOriginY + catcherHalfHPx)
-                                val lockedOrigX = (anchorX - catcherHalfWPx).coerceIn(0f, (rootWidthPx - catcherHalfWPx * 2f).coerceAtLeast(0f))
-                                val lockedOrigY = (anchorY - catcherHalfHPx).coerceIn(0f, (maxCatcherBottom - catcherHalfHPx * 2f).coerceAtLeast(0f))
+                                val anchorX = latestCatcherX ?: (pillOriginX + pillW * 0.5f)
+                                val anchorY = latestCatcherY ?: (pillOriginY + pillH * 0.5f)
+                                val lockedBounds = CursorReselectPillLayout.compute(
+                                    caretX = anchorX,
+                                    caretY = anchorY,
+                                    lineHeightPx = latestCatcherLineH,
+                                    label = latestCatcherLabel.ifBlank { "改字" },
+                                    rootWidthPx = rootWidthPx,
+                                    maxBottomPx = maxCatcherBottom,
+                                    density = density.density,
+                                )
+                                val lockedOrigX = lockedBounds?.left ?: pillOriginX
+                                val lockedOrigY = lockedBounds?.top ?: pillOriginY
                                 catcherOriginX = lockedOrigX
                                 catcherOriginY = lockedOrigY
+                                catcherWidthPx = lockedBounds?.width ?: pillW
+                                catcherHeightPx = lockedBounds?.height ?: pillH
                                 catcherGestureActive = true
 
                                 if (hapticEnabled) {
                                     view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                                 }
-                                val tapWindowX = lockedOrigX + down.position.x
-                                val tapWindowY = lockedOrigY + down.position.y
+                                // Pass tapX/tapY = null so Honeycomb always targets the exact caret
+                                // character previewed on the pill rather than the elevated pill Y!
                                 callbacks.onOpenHoneycombFromCatcher(
-                                    tapX = tapWindowX,
-                                    tapY = tapWindowY,
+                                    tapX = null,
+                                    tapY = null,
                                     caretAnchorX = anchorX,
                                     caretAnchorY = anchorY,
                                 )
@@ -1065,17 +1139,20 @@ fun VoidInputImeRootView(
                                                     callbacks.onCancelPreview()
                                                 }
                                             }
-                                            // If quick Tap 2 without dragging: keep Honeycomb OPEN in tap-to-pick mode!
+                                            // If quick tap without dragging: keep Honeycomb OPEN in tap-to-pick mode!
                                             break
                                         }
 
                                         if (dragged) {
                                             val rootX = lockedOrigX + pos.x
                                             val rootY = lockedOrigY + pos.y
-                                            val hit = HoneycombLayoutEngine
-                                                .hitTest(rootX, rootY, latestHoneycombCells)
-                                                ?.takeUnless { it.isCenter }
-                                                ?.candidateIndex
+                                            val hit = HoneycombLayoutEngine.hitTestCandidate(
+                                                x = rootX,
+                                                y = rootY,
+                                                cells = latestHoneycombCells,
+                                                pillTargets = latestHoneycombPillTargets,
+                                                pillSlopPx = with(density) { 6.dp.toPx() },
+                                            )
                                             if (hit != currentHover) {
                                                 currentHover = hit
                                                 hoverTickHaptic()
@@ -1088,8 +1165,46 @@ fun VoidInputImeRootView(
                                     catcherGestureActive = false
                                 }
                             }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (!catcherGestureActive && livePillBounds != null) {
+                        val pillShape = RoundedCornerShape(15.dp)
+                        val pillBg = if (isDarkPill) Color(0xEB1B2332) else Color(0xF5FFFFFF)
+                        val pillBorder = palette.accentBg.copy(alpha = if (isDarkPill) 0.62f else 0.52f)
+                        Surface(
+                            modifier = Modifier.fillMaxSize(),
+                            shape = pillShape,
+                            color = pillBg,
+                            border = BorderStroke(1.dp, pillBorder),
+                            shadowElevation = 6.dp,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 8.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "⬡",
+                                    color = palette.accentBg,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = pillLabel,
+                                    color = palette.keyText,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
-                )
+                    }
+                }
             }
 
             // Two-State Free-Gliding Mouse Cursor (自由滑动鼠标式光标):
@@ -1134,6 +1249,7 @@ fun VoidInputKeyboardView(
     floatingHeightScale: Float = 1f,
     floatingWidthFraction: Float = 1f,
     honeycombCells: List<HoneycombCell> = emptyList(),
+    honeycombPillTargets: List<HoneycombPillTarget> = emptyList(),
     rootWidthPx: Float = 0f,
     rootHeightPx: Float = 0f,
     trackpadActive: Boolean = false,
@@ -1145,29 +1261,35 @@ fun VoidInputKeyboardView(
     val view = LocalView.current
 
     val isSplit = resolveIsSplitKeyboard(state.splitMode, config)
+    val isDockedSplit = isSplit && !isFloating
+    val dockedSplitLayout = state.dockedSplitLayout
     val baseKeyHeight = if (isSplit) 44.dp else 50.dp
-    val keyHeight = if (isFloating) {
-        (baseKeyHeight * floatingHeightScale).coerceIn(30.dp, 58.dp)
-    } else {
-        baseKeyHeight
+    val keyHeight = when {
+        isFloating -> (baseKeyHeight * floatingHeightScale).coerceIn(30.dp, 58.dp)
+        isDockedSplit -> (baseKeyHeight * dockedSplitLayout.heightScale).coerceIn(32.dp, 60.dp)
+        else -> baseKeyHeight
     }
-    val centerGap = when {
-        !isSplit -> 0.dp
-        isFloating -> (36.dp * floatingWidthFraction).coerceIn(14.dp, 48.dp)
-        else -> 44.dp
+    val effectiveCenterGapDp = when {
+        !isSplit -> 0f
+        isFloating -> (36f * floatingWidthFraction).coerceIn(14f, 48f)
+        else -> dockedSplitLayout.resolveCenterGapDp(config.screenWidthDp)
     }
+    val centerGap = effectiveCenterGapDp.dp
+    val density = LocalDensity.current
+    var dockedResizePanelOpen by remember(isDockedSplit) { mutableStateOf(false) }
+    var dockedResizeDragging by remember(isDockedSplit) { mutableStateOf(false) }
+    val latestDockedLayout by rememberUpdatedState(dockedSplitLayout)
+    val latestScreenWidthDp by rememberUpdatedState(config.screenWidthDp)
 
-    // Clear stale key geometry when switching between Compact/Split, floating scale, or 9/10-key Row 2
-    LaunchedEffect(
-        isSplit,
-        isFloating,
-        floatingWidthFraction,
-        floatingHeightScale,
-        config.screenWidthDp,
-        state.usesSemicolon,
-        state.mode,
-    ) {
-        spatialModel.clearGeometries()
+    // Remove optional ';' key geometry when switching away from semicolon-using Shuangpin schemes.
+    // Never wipe all 26 a..z geometries in LaunchedEffect: Compose runs LaunchedEffect AFTER
+    // onGloballyPositioned, so clearing all keys when layout bounds didn't change (e.g. toggling
+    // 忘/EN) leaves keyGeometries empty until a relayout! Each a..z key overwrites itself in-place.
+    val showSemicolonKeyNow = state.usesSemicolon && state.mode == ActivationMode.ACTIVE
+    LaunchedEffect(showSemicolonKeyNow) {
+        if (!showSemicolonKeyNow) {
+            spatialModel.removeKeyGeometry(";")
+        }
     }
 
     fun tapHaptic() {
@@ -1209,8 +1331,47 @@ fun VoidInputKeyboardView(
         Box(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = columnModifier,
-            verticalArrangement = Arrangement.spacedBy(if (isFloating && floatingHeightScale < 0.82f) 3.dp else 5.dp),
+            verticalArrangement = Arrangement.spacedBy(
+                if ((isFloating && floatingHeightScale < 0.82f) || (isDockedSplit && dockedSplitLayout.heightScale < 0.84f)) {
+                    3.dp
+                } else {
+                    5.dp
+                }
+            ),
         ) {
+            if (isDockedSplit && dockedResizePanelOpen) {
+                DockedSplitResizeToolbar(
+                    layout = dockedSplitLayout,
+                    effectiveCenterGapDp = effectiveCenterGapDp,
+                    screenWidthDp = config.screenWidthDp,
+                    palette = palette,
+                    hapticEnabled = hapticEnabled,
+                    onLayoutChanged = { next, commit ->
+                        callbacks.onDockedSplitLayoutChanged(next, commit)
+                    },
+                    onDone = {
+                        tapHaptic()
+                        dockedResizePanelOpen = false
+                    },
+                )
+            }
+            if (state.fallbackStripActive &&
+                state.fallbackStripOptions.size > 1 &&
+                !state.reselectActive &&
+                state.mode == ActivationMode.ACTIVE
+            ) {
+                FallbackCandidateStrip(
+                    options = state.fallbackStripOptions,
+                    centerText = state.fallbackStripCenterText,
+                    wholeSpanEnIndex = state.fallbackWholeSpanEnIndex,
+                    wholeSpanAltEnIndex = state.fallbackWholeSpanAltEnIndex,
+                    generation = state.fallbackStripGeneration,
+                    palette = palette,
+                    hapticEnabled = hapticEnabled,
+                    onSelect = { idx -> callbacks.onSelectFallbackCandidate(idx) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
             if (state.layer == KeyboardLayer.ALPHA) {
                 // Unified Multi-Touch Spatial Keypad Surface (handles pure (x, y) coords for all 26 keys!)
                 Box(
@@ -1619,54 +1780,74 @@ fun VoidInputKeyboardView(
 
                 val spaceLabel = when {
                     state.ghostKey.isNotEmpty() -> "忘筌 · ${state.ghostKey}"
+                    state.mode == ActivationMode.ACTIVE && state.fallbackCandidateMode -> "忘筌 · 滑动移光标"
                     state.mode == ActivationMode.ACTIVE -> "忘筌 · 长按触控板"
                     state.mode == ActivationMode.BYPASSED -> "🔒 EN"
                     else -> "Space"
                 }
-                SpaceCursorSliderKey(
-                    label = spaceLabel,
-                    height = keyHeight,
-                    palette = palette,
-                    modifier = Modifier.weight(if (isSplit) 4.8f else 4.2f),
-                    rootWidthPx = rootWidthPx,
-                    rootHeightPx = rootHeightPx,
-                    reselectActive = state.reselectActive,
-                    honeycombCells = honeycombCells,
-                    onSteerPointerChanged = onSteerPointerChanged,
-                    onHoneycombHoverCandidate = { idx ->
-                        callbacks.onPreviewCandidate(idx)
-                    },
-                    onHoneycombSelectCandidate = { idx ->
-                        if (hapticEnabled) {
-                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        }
-                        callbacks.onSelectCandidate(idx)
-                    },
-                    onHoneycombCancel = {
-                        callbacks.onCancelPreview()
-                    },
-                    onTrackpadPointerChanged = onTrackpadPointerChanged,
-                    onTap = {
-                        tapHaptic()
-                        callbacks.onSpace()
-                    },
-                    onTrackpadActivateHaptic = {
-                        if (hapticEnabled) {
-                            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                        }
-                    },
-                    onHoverTickHaptic = {
-                        if (hapticEnabled) {
-                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        }
-                    },
-                    onCursorMove2D = { dx, dy ->
-                        if (hapticEnabled) {
-                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        }
-                        callbacks.onMoveCursor2D(dx, dy)
-                    },
-                )
+                val compactSpaceLabel = when {
+                    state.ghostKey.isNotEmpty() -> state.ghostKey
+                    state.mode == ActivationMode.ACTIVE -> "忘筌"
+                    state.mode == ActivationMode.BYPASSED -> "🔒 EN"
+                    else -> "Space"
+                }
+                val renderSpaceSlider: @Composable (String, Modifier) -> Unit = { lbl, mod ->
+                    SpaceCursorSliderKey(
+                        label = lbl,
+                        height = keyHeight,
+                        palette = palette,
+                        modifier = mod,
+                        rootWidthPx = rootWidthPx,
+                        rootHeightPx = rootHeightPx,
+                        reselectActive = state.reselectActive,
+                        directCursorSlideMode = state.fallbackCandidateMode,
+                        honeycombCells = honeycombCells,
+                        honeycombPillTargets = honeycombPillTargets,
+                        onSteerPointerChanged = onSteerPointerChanged,
+                        onHoneycombHoverCandidate = { idx ->
+                            callbacks.onPreviewCandidate(idx)
+                        },
+                        onHoneycombSelectCandidate = { idx ->
+                            if (hapticEnabled) {
+                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            }
+                            callbacks.onSelectCandidate(idx)
+                        },
+                        onHoneycombCancel = {
+                            callbacks.onCancelPreview()
+                        },
+                        onTrackpadPointerChanged = onTrackpadPointerChanged,
+                        onTap = {
+                            tapHaptic()
+                            callbacks.onSpace()
+                        },
+                        onTrackpadActivateHaptic = {
+                            if (hapticEnabled) {
+                                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            }
+                        },
+                        onHoverTickHaptic = {
+                            if (hapticEnabled) {
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
+                        },
+                        onCursorMove2D = { dx, dy ->
+                            if (hapticEnabled) {
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
+                            callbacks.onMoveCursor2D(dx, dy)
+                        },
+                    )
+                }
+
+                if (isSplit) {
+                    val splitSpaceLabel = if (effectiveCenterGapDp >= 120f) compactSpaceLabel else spaceLabel
+                    renderSpaceSlider(splitSpaceLabel, Modifier.weight(2.4f))
+                    Spacer(modifier = Modifier.width(centerGap))
+                    renderSpaceSlider(compactSpaceLabel, Modifier.weight(2.4f))
+                } else {
+                    renderSpaceSlider(spaceLabel, Modifier.weight(4.2f))
+                }
 
                 FuncKey(
                     label = when {
@@ -1764,6 +1945,99 @@ fun VoidInputKeyboardView(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
+                        if (isDockedSplit) {
+                            val heightPct = (dockedSplitLayout.heightScale * 100f).roundToInt()
+                            val resizePillLabel = when {
+                                dockedResizeDragging -> "⇕ ${heightPct}% · 距${effectiveCenterGapDp.roundToInt()}"
+                                dockedResizePanelOpen -> "⇕ 完成"
+                                else -> "⇕ 大小"
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(
+                                        if (dockedResizePanelOpen || dockedResizeDragging) {
+                                            palette.accentBg.copy(alpha = 0.22f)
+                                        } else {
+                                            palette.chipBg
+                                        }
+                                    )
+                                    .border(
+                                        width = if (dockedResizePanelOpen || dockedResizeDragging) 1.dp else 0.5.dp,
+                                        color = if (dockedResizePanelOpen || dockedResizeDragging) {
+                                            palette.accentBg.copy(alpha = 0.72f)
+                                        } else {
+                                            palette.hintText.copy(alpha = 0.22f)
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                    )
+                                    .pointerInput(Unit) {
+                                        val touchSlopPx = viewConfiguration.touchSlop
+                                        awaitEachGesture {
+                                            val down = awaitFirstDown(requireUnconsumed = false)
+                                            var draft = latestDockedLayout
+                                            var dragging = false
+                                            var accumX = 0f
+                                            var accumY = 0f
+                                            while (true) {
+                                                val event = awaitPointerEvent()
+                                                val change = event.changes.firstOrNull { it.id == down.id }
+                                                    ?: event.changes.firstOrNull()
+                                                    ?: break
+                                                if (!change.pressed) {
+                                                    if (dragging) {
+                                                        dockedResizeDragging = false
+                                                        callbacks.onDockedSplitLayoutChanged(draft, true)
+                                                    } else {
+                                                        tapHaptic()
+                                                        dockedResizePanelOpen = !dockedResizePanelOpen
+                                                    }
+                                                    break
+                                                }
+                                                val delta = change.position - change.previousPosition
+                                                accumX += delta.x
+                                                accumY += delta.y
+                                                if (!dragging && hypot(accumX.toDouble(), accumY.toDouble()) > touchSlopPx) {
+                                                    dragging = true
+                                                    dockedResizeDragging = true
+                                                    draft = latestDockedLayout.copy(
+                                                        centerGapDp = latestDockedLayout.resolveCenterGapDp(latestScreenWidthDp)
+                                                    )
+                                                }
+                                                if (dragging && delta != Offset.Zero) {
+                                                    change.consume()
+                                                    val dh = -delta.y / with(density) { 210.dp.toPx() }
+                                                    val dGapDp = -(delta.x / density.density) * 1.15f
+                                                    val dynamicMaxGap = (latestScreenWidthDp.toFloat() - DockedSplitLayout.MIN_COMBINED_HALVES_DP)
+                                                        .coerceAtLeast(DockedSplitLayout.MIN_CENTER_GAP_DP)
+                                                        .coerceAtMost(DockedSplitLayout.MAX_CENTER_GAP_DP)
+                                                    draft = draft.copy(
+                                                        heightScale = (draft.heightScale + dh).coerceIn(
+                                                            DockedSplitLayout.MIN_HEIGHT_SCALE,
+                                                            DockedSplitLayout.MAX_HEIGHT_SCALE,
+                                                        ),
+                                                        centerGapDp = (draft.centerGapDp + dGapDp).coerceIn(
+                                                            DockedSplitLayout.MIN_CENTER_GAP_DP,
+                                                            dynamicMaxGap,
+                                                        ),
+                                                    ).clamped()
+                                                    callbacks.onDockedSplitLayoutChanged(draft, false)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = resizePillLabel,
+                                    color = if (dockedResizePanelOpen || dockedResizeDragging) palette.accentBg else palette.hintText,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(10.dp))
@@ -1815,6 +2089,7 @@ fun VoidInputKeyboardView(
             reselectActive = state.reselectActive,
             trackpadActive = trackpadActive,
             honeycombCells = honeycombCells,
+            honeycombPillTargets = honeycombPillTargets,
             rootWidthPx = rootWidthPx,
             rootHeightPx = rootHeightPx,
             palette = palette,
@@ -1839,6 +2114,237 @@ fun VoidInputKeyboardView(
             modifier = Modifier.matchParentSize(),
         )
         }
+    }
+}
+
+/**
+ * Compact inline resize toolbar shown at the top of large-screen docked (non-floating) split mode
+ * only while the user is actively adjusting size. Supports BOTH direct vertical drag anywhere on
+ * the bar AND one-tap precision stepping for key height & split half width (center gap).
+ */
+@Composable
+private fun DockedSplitResizeToolbar(
+    layout: DockedSplitLayout,
+    effectiveCenterGapDp: Float,
+    screenWidthDp: Int,
+    palette: KeyboardPalette,
+    hapticEnabled: Boolean,
+    onLayoutChanged: (DockedSplitLayout, Boolean) -> Unit,
+    onDone: () -> Unit,
+) {
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val latestLayout by rememberUpdatedState(layout)
+    val latestScreenWidthDp by rememberUpdatedState(screenWidthDp)
+
+    fun tick() {
+        if (hapticEnabled) {
+            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        }
+    }
+
+    val dynamicMaxGap = (screenWidthDp.toFloat() - DockedSplitLayout.MIN_COMBINED_HALVES_DP)
+        .coerceAtLeast(DockedSplitLayout.MIN_CENTER_GAP_DP)
+        .coerceAtMost(DockedSplitLayout.MAX_CENTER_GAP_DP)
+    val heightPct = (layout.heightScale * 100f).roundToInt()
+    val widthPct = (((screenWidthDp.toFloat() - effectiveCenterGapDp) / screenWidthDp.coerceAtLeast(1).toFloat()) * 100f)
+        .roundToInt()
+        .coerceIn(40, 99)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(36.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.barBg)
+            .border(
+                width = 1.dp,
+                color = palette.accentBg.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(10.dp),
+            )
+            .pointerInput(Unit) {
+                var draft = latestLayout
+                detectDragGestures(
+                    onDragStart = {
+                        draft = latestLayout.copy(
+                            centerGapDp = latestLayout.resolveCenterGapDp(latestScreenWidthDp)
+                        )
+                    },
+                    onDrag = { change, dragAmount ->
+                        change.consume()
+                        val dh = -dragAmount.y / with(density) { 210.dp.toPx() }
+                        draft = draft.copy(
+                            heightScale = (draft.heightScale + dh).coerceIn(
+                                DockedSplitLayout.MIN_HEIGHT_SCALE,
+                                DockedSplitLayout.MAX_HEIGHT_SCALE,
+                            )
+                        ).clamped()
+                        onLayoutChanged(draft, false)
+                    },
+                    onDragEnd = { onLayoutChanged(draft, true) },
+                    onDragCancel = { onLayoutChanged(draft, true) },
+                )
+            }
+            .padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        // Height controls: 高 − 100% +
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = "高",
+                color = palette.hintText,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            ResizeStepChip(
+                label = "−",
+                enabled = layout.heightScale > DockedSplitLayout.MIN_HEIGHT_SCALE + 0.005f,
+                palette = palette,
+                onClick = {
+                    tick()
+                    onLayoutChanged(
+                        layout.copy(heightScale = layout.heightScale - 0.06f).clamped(),
+                        true,
+                    )
+                },
+            )
+            Text(
+                text = "${heightPct}%",
+                color = palette.keyText,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.width(34.dp),
+                textAlign = TextAlign.Center,
+            )
+            ResizeStepChip(
+                label = "+",
+                enabled = layout.heightScale < DockedSplitLayout.MAX_HEIGHT_SCALE - 0.005f,
+                palette = palette,
+                onClick = {
+                    tick()
+                    onLayoutChanged(
+                        layout.copy(heightScale = layout.heightScale + 0.06f).clamped(),
+                        true,
+                    )
+                },
+            )
+        }
+
+        // Width / split-gap controls: 宽 − 92% +
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = "宽",
+                color = palette.hintText,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            ResizeStepChip(
+                label = "−",
+                enabled = effectiveCenterGapDp < dynamicMaxGap - 1f,
+                palette = palette,
+                onClick = {
+                    tick()
+                    val nextGap = (effectiveCenterGapDp + 24f).coerceIn(
+                        DockedSplitLayout.MIN_CENTER_GAP_DP,
+                        dynamicMaxGap,
+                    )
+                    onLayoutChanged(layout.copy(centerGapDp = nextGap).clamped(), true)
+                },
+            )
+            Text(
+                text = "${widthPct}%",
+                color = palette.keyText,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.width(34.dp),
+                textAlign = TextAlign.Center,
+            )
+            ResizeStepChip(
+                label = "+",
+                enabled = effectiveCenterGapDp > DockedSplitLayout.MIN_CENTER_GAP_DP + 1f,
+                palette = palette,
+                onClick = {
+                    tick()
+                    val nextGap = (effectiveCenterGapDp - 24f).coerceIn(
+                        DockedSplitLayout.MIN_CENTER_GAP_DP,
+                        dynamicMaxGap,
+                    )
+                    onLayoutChanged(layout.copy(centerGapDp = nextGap).clamped(), true)
+                },
+            )
+        }
+
+        // Reset + Done
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(palette.chipBg)
+                    .clickable {
+                        tick()
+                        onLayoutChanged(DockedSplitLayout.DEFAULT, true)
+                    }
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "重置",
+                    color = palette.keyText,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(palette.accentBg)
+                    .clickable(onClick = onDone)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "完成",
+                    color = palette.accentText,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ResizeStepChip(
+    label: String,
+    enabled: Boolean,
+    palette: KeyboardPalette,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .width(26.dp)
+            .height(24.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (enabled) palette.chipBg else palette.chipBg.copy(alpha = 0.45f))
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = if (enabled) palette.keyText else palette.hintText.copy(alpha = 0.45f),
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+        )
     }
 }
 
@@ -1930,9 +2436,15 @@ private fun SpatialLetterKey(
             }
             .clip(RoundedCornerShape(7.dp))
             .background(if (pressed) palette.keyPressedBg else palette.keyBg)
-            .padding(vertical = 2.dp),
+            .padding(vertical = if (height < 42.dp) 1.dp else 2.dp),
         contentAlignment = Alignment.Center,
     ) {
+        val letterSp = when {
+            height < 36.dp -> 15.sp
+            height < 42.dp -> 17.sp
+            else -> 19.sp
+        }
+        val hintSp = if (height < 38.dp) 8.sp else 9.sp
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
@@ -1940,14 +2452,16 @@ private fun SpatialLetterKey(
             Text(
                 text = letter,
                 color = palette.keyText,
-                fontSize = 19.sp,
+                fontSize = letterSp,
+                lineHeight = (letterSp.value + 1f).sp,
                 fontWeight = if (pressed) FontWeight.SemiBold else FontWeight.Normal,
             )
             if (hint != null) {
                 Text(
                     text = hint,
                     color = palette.hintText,
-                    fontSize = 9.sp,
+                    fontSize = hintSp,
+                    lineHeight = (hintSp.value + 1f).sp,
                     maxLines = 1,
                 )
             }
@@ -2251,6 +2765,7 @@ private fun HoneycombFullKeyboardTrackpadOverlay(
     reselectActive: Boolean,
     trackpadActive: Boolean,
     honeycombCells: List<HoneycombCell>,
+    honeycombPillTargets: List<HoneycombPillTarget> = emptyList(),
     rootWidthPx: Float,
     rootHeightPx: Float,
     palette: KeyboardPalette,
@@ -2275,6 +2790,8 @@ private fun HoneycombFullKeyboardTrackpadOverlay(
     val latestRootW by rememberUpdatedState(rootWidthPx)
     val latestRootH by rememberUpdatedState(rootHeightPx)
     val latestHoneycombCells by rememberUpdatedState(honeycombCells)
+    val latestHoneycombPillTargets by rememberUpdatedState(honeycombPillTargets)
+    val pillSlopPx = with(density) { 6.dp.toPx() }
     val latestOnSteerPointer by rememberUpdatedState(onSteerPointerChanged)
     val latestOnHoneycombHover by rememberUpdatedState(onHoneycombHoverCandidate)
     val latestOnHoneycombSelect by rememberUpdatedState(onHoneycombSelectCandidate)
@@ -2317,6 +2834,7 @@ private fun HoneycombFullKeyboardTrackpadOverlay(
                         screenWidthPx = latestRootW.coerceAtLeast(320f),
                         screenHeightPx = latestRootH.coerceAtLeast(480f),
                         density = density.density,
+                        pillTargets = latestHoneycombPillTargets,
                     ) ?: return@awaitEachGesture
 
                     steeringActive = true
@@ -2330,10 +2848,13 @@ private fun HoneycombFullKeyboardTrackpadOverlay(
                     latestOnActivateHaptic()
 
                     fun updateSteerHit(px: Float, py: Float) {
-                        val hit = HoneycombLayoutEngine
-                            .hitTest(px, py, latestHoneycombCells)
-                            ?.takeUnless { it.isCenter }
-                            ?.candidateIndex
+                        val hit = HoneycombLayoutEngine.hitTestCandidate(
+                            x = px,
+                            y = py,
+                            cells = latestHoneycombCells,
+                            pillTargets = latestHoneycombPillTargets,
+                            pillSlopPx = pillSlopPx,
+                        )
                         if (hit != hoveredIdx) {
                             hoveredIdx = hit
                             latestOnHoverTickHaptic()
@@ -2398,10 +2919,13 @@ private fun HoneycombFullKeyboardTrackpadOverlay(
                                     currentY = steerY,
                                     density = density.density,
                                 )
-                                val finalHit = HoneycombLayoutEngine
-                                    .hitTest(stableX, stableY, latestHoneycombCells)
-                                    ?.takeUnless { it.isCenter }
-                                    ?.candidateIndex
+                                val finalHit = HoneycombLayoutEngine.hitTestCandidate(
+                                    x = stableX,
+                                    y = stableY,
+                                    cells = latestHoneycombCells,
+                                    pillTargets = latestHoneycombPillTargets,
+                                    pillSlopPx = pillSlopPx,
+                                )
                                 val chosen = finalHit ?: if (steerMoved) hoveredIdx else null
                                 latestOnSteerPointer(null)
                                 if (chosen != null) {
@@ -2485,7 +3009,9 @@ private fun SpaceCursorSliderKey(
     rootWidthPx: Float = 0f,
     rootHeightPx: Float = 0f,
     reselectActive: Boolean = false,
+    directCursorSlideMode: Boolean = false,
     honeycombCells: List<HoneycombCell> = emptyList(),
+    honeycombPillTargets: List<HoneycombPillTarget> = emptyList(),
     onSteerPointerChanged: (Offset?) -> Unit = {},
     onHoneycombHoverCandidate: (Int?) -> Unit = {},
     onHoneycombSelectCandidate: (Int) -> Unit = {},
@@ -2494,12 +3020,14 @@ private fun SpaceCursorSliderKey(
     onTap: () -> Unit,
     onTrackpadActivateHaptic: () -> Unit,
     onHoverTickHaptic: () -> Unit = {},
-    @Suppress("UNUSED_PARAMETER") onCursorMove2D: (dx: Int, dy: Int) -> Unit = { _, _ -> },
+    onCursorMove2D: (dx: Int, dy: Int) -> Unit = { _, _ -> },
 ) {
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val accelRefPx = with(density) { 14.dp.toPx() }
     val dragActivatePx = with(density) { 10.dp.toPx() }
+    val directStepXPx = with(density) { 14.dp.toPx() }
+    val directStepYPx = with(density) { 28.dp.toPx() }
     val horizEdgeZonePx = with(density) { 44.dp.toPx() }
     val topEdgeMinPx = with(density) { 48.dp.toPx() }
     val bottomEdgeMinPx = with(density) { 56.dp.toPx() }
@@ -2514,7 +3042,11 @@ private fun SpaceCursorSliderKey(
     val latestRootW by rememberUpdatedState(rootWidthPx)
     val latestRootH by rememberUpdatedState(rootHeightPx)
     val latestReselectActive by rememberUpdatedState(reselectActive)
+    val latestDirectCursorSlideMode by rememberUpdatedState(directCursorSlideMode)
+    val latestOnCursorMove2D by rememberUpdatedState(onCursorMove2D)
     val latestHoneycombCells by rememberUpdatedState(honeycombCells)
+    val latestHoneycombPillTargets by rememberUpdatedState(honeycombPillTargets)
+    val pillSlopPx = with(density) { 6.dp.toPx() }
     val latestOnSteerPointer by rememberUpdatedState(onSteerPointerChanged)
     val latestOnHoneycombHover by rememberUpdatedState(onHoneycombHoverCandidate)
     val latestOnHoneycombSelect by rememberUpdatedState(onHoneycombSelectCandidate)
@@ -2562,6 +3094,7 @@ private fun SpaceCursorSliderKey(
                             screenWidthPx = latestRootW.coerceAtLeast(320f),
                             screenHeightPx = latestRootH.coerceAtLeast(480f),
                             density = density.density,
+                            pillTargets = latestHoneycombPillTargets,
                         )
                     } else {
                         null
@@ -2579,10 +3112,13 @@ private fun SpaceCursorSliderKey(
                         latestOnActivateHaptic()
 
                         fun updateSteerHit(px: Float, py: Float) {
-                            val hit = HoneycombLayoutEngine
-                                .hitTest(px, py, latestHoneycombCells)
-                                ?.takeUnless { it.isCenter }
-                                ?.candidateIndex
+                            val hit = HoneycombLayoutEngine.hitTestCandidate(
+                                x = px,
+                                y = py,
+                                cells = latestHoneycombCells,
+                                pillTargets = latestHoneycombPillTargets,
+                                pillSlopPx = pillSlopPx,
+                            )
                             if (hit != hoveredIdx) {
                                 hoveredIdx = hit
                                 latestOnHoverTickHaptic()
@@ -2647,10 +3183,13 @@ private fun SpaceCursorSliderKey(
                                         currentY = steerY,
                                         density = density.density,
                                     )
-                                    val finalHit = HoneycombLayoutEngine
-                                        .hitTest(stableX, stableY, latestHoneycombCells)
-                                        ?.takeUnless { it.isCenter }
-                                        ?.candidateIndex
+                                    val finalHit = HoneycombLayoutEngine.hitTestCandidate(
+                                        x = stableX,
+                                        y = stableY,
+                                        cells = latestHoneycombCells,
+                                        pillTargets = latestHoneycombPillTargets,
+                                        pillSlopPx = pillSlopPx,
+                                    )
                                     val chosen = finalHit ?: if (steerMoved) hoveredIdx else null
                                     latestOnSteerPointer(null)
                                     if (chosen != null) {
@@ -2690,6 +3229,104 @@ private fun SpaceCursorSliderKey(
                                 latestOnHoneycombCancel()
                             }
                             honeycombSteerActive = false
+                        }
+                        return@awaitEachGesture
+                    }
+
+                    // MODE 1.5: Coordinate-less Gboard-Style Direct 2D Cursor Sliding (Horizontal + Vertical Cross-Line)
+                    if (latestDirectCursorSlideMode) {
+                        var inDirectSlide = false
+                        val directAccum = DirectCursorSlideAccumulator(
+                            stepXPx = directStepXPx,
+                            stepYPx = directStepYPx,
+                        )
+                        val directHoldJob = scope.launch {
+                            delay(200)
+                            if (!inDirectSlide) {
+                                inDirectSlide = true
+                                trackpadActive = true
+                                latestOnActivateHaptic()
+                            }
+                        }
+                        val directEdgeRepeatJob = scope.launch {
+                            while (true) {
+                                delay(95)
+                                if (!inDirectSlide) continue
+                                val rw = latestRootW
+                                val rh = latestRootH
+                                if (rw <= 0f || rh <= 0f) continue
+                                val sb = spaceBoundsRoot
+                                val topEdgeY = if (sb.top > 0f) {
+                                    maxOf(topEdgeMinPx, sb.top - upReachAboveSpacePx)
+                                } else {
+                                    topEdgeMinPx
+                                }
+                                val bottomEdgeY = if (sb.bottom > 0f) {
+                                    minOf(rh - bottomEdgeMinPx, sb.bottom + belowSpaceTriggerPx)
+                                } else {
+                                    rh - bottomEdgeMinPx
+                                }
+                                val edgeDx = when {
+                                    curFingerRoot.x < horizEdgeZonePx -> -1
+                                    curFingerRoot.x > rw - horizEdgeZonePx -> 1
+                                    else -> 0
+                                }
+                                val edgeDy = when {
+                                    curFingerRoot.y < topEdgeY -> -1
+                                    curFingerRoot.y > bottomEdgeY -> 1
+                                    else -> 0
+                                }
+                                if (edgeDx != 0 || edgeDy != 0) {
+                                    latestOnCursorMove2D(edgeDx, edgeDy)
+                                }
+                            }
+                        }
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (change.changedToUpIgnoreConsumed()) {
+                                    directHoldJob.cancel()
+                                    change.consume()
+                                    if (!inDirectSlide) {
+                                        latestOnTap()
+                                    }
+                                    break
+                                }
+                                if (!change.pressed) {
+                                    directHoldJob.cancel()
+                                    break
+                                }
+                                val pos = change.position
+                                curFingerRoot = Offset(
+                                    spaceBoundsRoot.left + pos.x,
+                                    spaceBoundsRoot.top + pos.y,
+                                )
+                                if (!inDirectSlide) {
+                                    val distFromDown = (pos - down.position).getDistance()
+                                    if (distFromDown >= dragActivatePx) {
+                                        directHoldJob.cancel()
+                                        inDirectSlide = true
+                                        trackpadActive = true
+                                        lastPos = pos
+                                        directAccum.reset()
+                                        latestOnActivateHaptic()
+                                    }
+                                } else {
+                                    val dxPx = pos.x - lastPos.x
+                                    val dyPx = pos.y - lastPos.y
+                                    lastPos = pos
+                                    val (stepX, stepY) = directAccum.accumulate(dxPx, dyPx)
+                                    if (stepX != 0 || stepY != 0) {
+                                        latestOnCursorMove2D(stepX, stepY)
+                                    }
+                                }
+                                change.consume()
+                            }
+                        } finally {
+                            directHoldJob.cancel()
+                            directEdgeRepeatJob.cancel()
+                            trackpadActive = false
                         }
                         return@awaitEachGesture
                     }
@@ -2821,6 +3458,7 @@ private fun SpaceCursorSliderKey(
         Text(
             text = when {
                 honeycombSteerActive || reselectActive -> "⊹ 滑动选字 · 松手确认"
+                trackpadActive && directCursorSlideMode -> "⊹ 滑动移光标 · 支持上下跨行"
                 trackpadActive -> "⊹ 自由滑鼠 · 停在字上松手改字"
                 else -> label
             },
@@ -2857,6 +3495,7 @@ private fun IpadSplitFloatingKeyboard(
     topSafePx: Float,
     bottomSafePx: Float,
     honeycombCells: List<HoneycombCell>,
+    honeycombPillTargets: List<HoneycombPillTarget> = emptyList(),
     trackpadActive: Boolean,
     onTrackpadPointerChanged: (Boolean, Offset?, Offset) -> Unit,
     onSteerPointerChanged: (Offset?) -> Unit,
@@ -2897,27 +3536,38 @@ private fun IpadSplitFloatingKeyboard(
 
     var leftBoundsRect by remember { mutableStateOf<AndroidRect?>(null) }
     var rightBoundsRect by remember { mutableStateOf<AndroidRect?>(null) }
+    var fallbackStripBoundsRect by remember { mutableStateOf<AndroidRect?>(null) }
 
     fun publishBounds() {
         val list = buildList {
             leftBoundsRect?.takeIf { !it.isEmpty }?.let { add(it) }
             rightBoundsRect?.takeIf { !it.isEmpty }?.let { add(it) }
+            fallbackStripBoundsRect?.takeIf { !it.isEmpty }?.let { add(it) }
         }
         if (list.isNotEmpty()) {
             callbacks.onFloatingBoundsChanged(list)
         }
     }
 
-    // Clear stale key geometries whenever split half dimensions or active scheme rows change
+    val showSplitFallbackStrip = state.fallbackStripActive &&
+        state.fallbackStripOptions.size > 1 &&
+        !state.reselectActive &&
+        state.mode == ActivationMode.ACTIVE
+    LaunchedEffect(showSplitFallbackStrip) {
+        if (!showSplitFallbackStrip && fallbackStripBoundsRect != null) {
+            fallbackStripBoundsRect = null
+            publishBounds()
+        }
+    }
+
+    // Remove optional ';' key geometry when switching away from semicolon-using Shuangpin schemes.
+    // Each a..z key updates its own geometry in-place via onGloballyPositioned without risking
+    // wiping all 26 keys after layout.
     val showSemicolonKey = state.usesSemicolon && state.mode == ActivationMode.ACTIVE
-    LaunchedEffect(
-        clampedLayout.widthFraction,
-        clampedLayout.heightScale,
-        clampedLayout.offsetXFraction,
-        clampedLayout.offsetYFraction,
-        showSemicolonKey,
-    ) {
-        spatialModel.clearGeometries()
+    LaunchedEffect(showSemicolonKey) {
+        if (!showSemicolonKey) {
+            spatialModel.removeKeyGeometry(";")
+        }
     }
 
     val latestLayout by rememberUpdatedState(clampedLayout)
@@ -2935,6 +3585,45 @@ private fun IpadSplitFloatingKeyboard(
     )
 
     val halfWidthDp = with(density) { halfWidthPx.toDp() }
+
+    if (showSplitFallbackStrip) {
+        val stripWidthPx = (rootWidthPx - with(density) { 24.dp.toPx() })
+            .coerceAtMost(with(density) { 460.dp.toPx() })
+            .coerceAtLeast(with(density) { 240.dp.toPx() })
+        val stripLeftPx = ((rootWidthPx - stripWidthPx) * 0.5f).coerceAtLeast(0f)
+        val stripTopPx = (posY - with(density) { 46.dp.toPx() }).coerceAtLeast(topSafePx)
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = palette.barBg,
+            shadowElevation = 8.dp,
+            border = BorderStroke(1.dp, palette.accentBg.copy(alpha = 0.35f)),
+            modifier = Modifier
+                .offset { IntOffset(stripLeftPx.roundToInt(), stripTopPx.roundToInt()) }
+                .width(with(density) { stripWidthPx.toDp() })
+                .onGloballyPositioned { coords ->
+                    val b = coords.boundsInRoot()
+                    fallbackStripBoundsRect = AndroidRect(
+                        b.left.roundToInt(),
+                        b.top.roundToInt(),
+                        b.right.roundToInt(),
+                        b.bottom.roundToInt(),
+                    )
+                    publishBounds()
+                },
+        ) {
+            FallbackCandidateStrip(
+                options = state.fallbackStripOptions,
+                centerText = state.fallbackStripCenterText,
+                wholeSpanEnIndex = state.fallbackWholeSpanEnIndex,
+                wholeSpanAltEnIndex = state.fallbackWholeSpanAltEnIndex,
+                generation = state.fallbackStripGeneration,
+                palette = palette,
+                hapticEnabled = hapticEnabled,
+                onSelect = { idx -> callbacks.onSelectFallbackCandidate(idx) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
 
     // === LEFT FLOATING HALF ===
     Surface(
@@ -2971,6 +3660,7 @@ private fun IpadSplitFloatingKeyboard(
                 palette = palette,
                 hapticEnabled = hapticEnabled,
                 honeycombCells = honeycombCells,
+                honeycombPillTargets = honeycombPillTargets,
                 rootWidthPx = rootWidthPx,
                 rootHeightPx = rootHeightPx,
                 trackpadActive = trackpadActive,
@@ -3155,6 +3845,7 @@ private fun IpadSplitFloatingKeyboard(
                 palette = palette,
                 hapticEnabled = hapticEnabled,
                 honeycombCells = honeycombCells,
+                honeycombPillTargets = honeycombPillTargets,
                 rootWidthPx = rootWidthPx,
                 rootHeightPx = rootHeightPx,
                 trackpadActive = trackpadActive,
@@ -3325,6 +4016,7 @@ private fun SplitHalfKeyboardContent(
     palette: KeyboardPalette,
     hapticEnabled: Boolean,
     honeycombCells: List<HoneycombCell>,
+    honeycombPillTargets: List<HoneycombPillTarget> = emptyList(),
     rootWidthPx: Float,
     rootHeightPx: Float,
     trackpadActive: Boolean,
@@ -3772,7 +4464,9 @@ private fun SplitHalfKeyboardContent(
                     rootWidthPx = rootWidthPx,
                     rootHeightPx = rootHeightPx,
                     reselectActive = state.reselectActive,
+                    directCursorSlideMode = state.fallbackCandidateMode,
                     honeycombCells = honeycombCells,
+                    honeycombPillTargets = honeycombPillTargets,
                     onSteerPointerChanged = onSteerPointerChanged,
                     onHoneycombHoverCandidate = { idx ->
                         callbacks.onPreviewCandidate(idx)
@@ -3817,7 +4511,9 @@ private fun SplitHalfKeyboardContent(
                     rootWidthPx = rootWidthPx,
                     rootHeightPx = rootHeightPx,
                     reselectActive = state.reselectActive,
+                    directCursorSlideMode = state.fallbackCandidateMode,
                     honeycombCells = honeycombCells,
+                    honeycombPillTargets = honeycombPillTargets,
                     onSteerPointerChanged = onSteerPointerChanged,
                     onHoneycombHoverCandidate = { idx ->
                         callbacks.onPreviewCandidate(idx)
@@ -3889,6 +4585,7 @@ private fun SplitHalfKeyboardContent(
         reselectActive = state.reselectActive,
         trackpadActive = trackpadActive,
         honeycombCells = honeycombCells,
+        honeycombPillTargets = honeycombPillTargets,
         rootWidthPx = rootWidthPx,
         rootHeightPx = rootHeightPx,
         palette = palette,
@@ -3963,6 +4660,149 @@ private fun SwipeTrailCanvas(
                 strokeWidth = (0.5.dp.toPx() + maxInnerPx * t),
                 cap = StrokeCap.Round,
             )
+        }
+    }
+}
+
+/**
+ * Traditional Centered Horizontal Candidate Strip shown ONLY when the host editor does not supply
+ * CursorAnchorInfo caret coordinates (e.g. Antigravity WebView/PWA):
+ * - **Center**: current selected character/word, auto-centered in the viewport on every cursor move.
+ * - **Left of center**: English candidates (rank-1 EN immediately left of center; swipe right for more).
+ * - **Right of center**: Chinese candidates (rank-1 ZH immediately right of center; swipe left for more).
+ */
+@Composable
+private fun FallbackCandidateStrip(
+    options: List<ReselectCandidateUi>,
+    centerText: String,
+    wholeSpanEnIndex: Int?,
+    wholeSpanAltEnIndex: Int?,
+    generation: Int,
+    palette: KeyboardPalette,
+    hapticEnabled: Boolean,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val partition = remember(options, centerText, wholeSpanEnIndex, wholeSpanAltEnIndex) {
+        FallbackCandidateStripModel.build(
+            options = options,
+            centerText = centerText,
+            wholeSpanEnIndex = wholeSpanEnIndex,
+            wholeSpanAltEnIndex = wholeSpanAltEnIndex,
+        )
+    } ?: return
+
+    val scrollState = rememberScrollState()
+    var centerMidInRowPx by remember(generation) { mutableFloatStateOf(-1f) }
+
+    BoxWithConstraints(
+        modifier = modifier
+            .height(40.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.barBg)
+            .border(0.5.dp, palette.hintText.copy(alpha = 0.16f), RoundedCornerShape(10.dp)),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        val viewportWidthPx = with(density) { maxWidth.toPx() }
+        val halfPadDp = (maxWidth * 0.5f - 28.dp).coerceAtLeast(16.dp)
+
+        LaunchedEffect(generation, centerMidInRowPx, viewportWidthPx, scrollState.maxValue) {
+            if (centerMidInRowPx > 0f && viewportWidthPx > 0f) {
+                val targetScroll = (centerMidInRowPx - viewportWidthPx * 0.5f)
+                    .roundToInt()
+                    .coerceIn(0, scrollState.maxValue)
+                scrollState.scrollTo(targetScroll)
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .horizontalScroll(scrollState),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Spacer(modifier = Modifier.width(halfPadDp))
+
+            partition.items.forEachIndexed { listIdx, item ->
+                val isCenter = item.side == FallbackStripSide.CENTER_CURRENT
+                val isLeftEn = item.side == FallbackStripSide.LEFT_EN
+                val opt = item.candidate
+
+                // Subtle vertical hairline divider separating Left EN | Center | Right ZH
+                if (listIdx == partition.centerIndex && partition.centerIndex > 0) {
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(16.dp)
+                            .background(palette.hintText.copy(alpha = 0.24f)),
+                    )
+                }
+
+                val chipBg = when {
+                    isCenter -> palette.accentBg
+                    isLeftEn -> palette.chipBg
+                    else -> palette.keyBg
+                }
+                val chipBorder = when {
+                    isCenter -> BorderStroke(1.dp, palette.accentBg)
+                    isLeftEn -> BorderStroke(0.75.dp, palette.hintText.copy(alpha = 0.34f))
+                    else -> BorderStroke(0.5.dp, palette.hintText.copy(alpha = 0.20f))
+                }
+                val chipFg = if (isCenter) palette.accentText else palette.keyText
+
+                val chipModifier = Modifier
+                    .height(30.dp)
+                    .widthIn(min = if (isLeftEn) 44.dp else 36.dp)
+                    .then(
+                        if (isCenter) {
+                            Modifier.onGloballyPositioned { coords ->
+                                centerMidInRowPx = coords.positionInParent().x + coords.size.width * 0.5f
+                            }
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .clip(RoundedCornerShape(15.dp))
+                    .background(chipBg)
+                    .border(chipBorder, RoundedCornerShape(15.dp))
+                    .clickable {
+                        if (hapticEnabled) {
+                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        }
+                        if (!isCenter) {
+                            onSelect(opt.index)
+                        }
+                    }
+                    .padding(horizontal = if (isLeftEn) 10.dp else 11.dp)
+
+                Box(
+                    modifier = chipModifier,
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = opt.text,
+                        color = chipFg,
+                        fontSize = if (isLeftEn) 12.5.sp else 14.5.sp,
+                        fontWeight = if (isCenter) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                if (listIdx == partition.centerIndex && listIdx < partition.items.lastIndex) {
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(16.dp)
+                            .background(palette.hintText.copy(alpha = 0.24f)),
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.width(halfPadDp))
         }
     }
 }

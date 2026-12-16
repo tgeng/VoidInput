@@ -58,6 +58,10 @@ class SpatialTouchModel {
         keyGeometries[geometry.key.lowercase()] = geometry
     }
 
+    fun removeKeyGeometry(key: String) {
+        keyGeometries.remove(key.lowercase())
+    }
+
     fun clearGeometries() {
         keyGeometries.clear()
     }

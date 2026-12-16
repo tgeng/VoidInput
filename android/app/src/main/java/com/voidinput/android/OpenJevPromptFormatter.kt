@@ -12,7 +12,11 @@ import kotlin.math.round
 object OpenJevPromptFormatter {
     private val HALFWIDTH_SPACED_RIGHT_PUNCT = setOf(',', '.', '?', '!', ':', ';', ')')
     internal const val MAX_LOCAL_OPTIONS = 8
+    internal const val MAX_FOCUSED_SPAN_OPTIONS = 12
     internal const val LOCAL_SUFFIX_MAX_UNITS = 16
+    internal const val MIN_QUESTIONS_FOR_TRIAGE = 4
+    internal const val MIN_SLOT_SUSPICION = 7.2
+    internal const val MIN_SPAN_SUSPICION = 8.5
 
     data class ParsedChoiceQuestion(
         val id: String,
@@ -24,6 +28,21 @@ object OpenJevPromptFormatter {
         val suffixHadSpace: Boolean,
         val glueLeft: Boolean = false,
         val glueRight: Boolean = false,
+        val current: String = "",
+        val rawSuffix: String = suffix,
+        val fullOptions: List<String> = options,
+        val isHighPriority: Boolean = false,
+    )
+
+    data class AuditSpanInput(
+        val fullPrompt: String,
+        val spanStartBytes: IntArray,
+        val spanEndBytes: IntArray,
+    )
+
+    data class TriagedPlan(
+        val toScore: List<ParsedChoiceQuestion>,
+        val skippedHealthy: List<ParsedChoiceQuestion>,
     )
 
     data class ParsedSystemOneRequest(
@@ -278,6 +297,7 @@ object OpenJevPromptFormatter {
             val suffixHadSpace = rawSuffix.isNotEmpty() && rawSuffix.first().isWhitespace()
             val glueLeft = qObj.optBoolean("glueLeft", false)
             val glueRight = qObj.optBoolean("glueRight", false)
+            val isHighPriority = qObj.optBoolean("uncertain", false)
 
             parsedQuestions.add(
                 ParsedChoiceQuestion(
@@ -290,6 +310,10 @@ object OpenJevPromptFormatter {
                     suffixHadSpace = suffixHadSpace,
                     glueLeft = glueLeft,
                     glueRight = glueRight,
+                    current = currentText,
+                    rawSuffix = rawSuffix.trimStart(),
+                    fullOptions = rawOptions,
+                    isHighPriority = isHighPriority,
                 )
             )
             originalIds.add(qid)
@@ -335,6 +359,239 @@ object OpenJevPromptFormatter {
             }
         }
         return sharedPrefix to tails
+    }
+
+    /**
+     * Apply an explicit option budget cap while always keeping `question.current` inside the list.
+     * Used in Stage 2 so focused suspicious spans receive Top-12 options instead of Top-8.
+     */
+    fun withOptionBudget(question: ParsedChoiceQuestion, maxOptions: Int): ParsedChoiceQuestion {
+        val source = if (question.fullOptions.isNotEmpty()) question.fullOptions else question.options
+        if (source.size <= maxOptions) {
+            return if (question.options === source) question else question.copy(options = source)
+        }
+        val pruned = ArrayList<String>(maxOptions)
+        for (i in 0 until maxOptions) {
+            pruned.add(source[i])
+        }
+        if (question.current.isNotEmpty() && !pruned.contains(question.current) && source.contains(question.current)) {
+            pruned[maxOptions - 1] = question.current
+        }
+        return question.copy(options = pruned)
+    }
+
+    /**
+     * Build a single full-sentence prompt and exact UTF-8 byte ranges `[startByte, endByte)` for
+     * every question in `parsed` so native `nativeAuditSpans` can score all tokens in ONE pass.
+     */
+    fun buildAuditInput(parsed: ParsedSystemOneRequest): AuditSpanInput? {
+        if (parsed.questions.isEmpty()) return null
+        // Pick the longest reconstructed full sentence among questions carrying `current`
+        var bestSentence = ""
+        for (q in parsed.questions) {
+            if (q.current.isEmpty()) continue
+            val candidate = joinWithNaturalSpace(
+                prefix = q.prefix,
+                option = q.current,
+                suffix = q.rawSuffix,
+                suffixHadSpace = q.suffixHadSpace,
+                prefixHadSpace = q.prefixHadSpace,
+                glueLeft = q.glueLeft,
+                glueRight = q.glueRight,
+            )
+            if (candidate.length > bestSentence.length) {
+                bestSentence = candidate
+            }
+        }
+        if (bestSentence.isEmpty()) return null
+
+        val fullPrompt = parsed.sharedHeader + bestSentence
+        val fullBytes = fullPrompt.toByteArray(Charsets.UTF_8)
+        val starts = IntArray(parsed.questions.size) { -1 }
+        val ends = IntArray(parsed.questions.size) { -1 }
+        var alignedCount = 0
+
+        for (i in parsed.questions.indices) {
+            val q = parsed.questions[i]
+            if (q.current.isEmpty()) continue
+            val curBytes = q.current.toByteArray(Charsets.UTF_8)
+            if (curBytes.isEmpty()) continue
+            val prefixPlusCur = parsed.sharedHeader + joinWithNaturalSpace(
+                prefix = q.prefix,
+                option = q.current,
+                suffix = "",
+                suffixHadSpace = false,
+                prefixHadSpace = q.prefixHadSpace,
+                glueLeft = q.glueLeft,
+                glueRight = false,
+            )
+            val endByte = prefixPlusCur.toByteArray(Charsets.UTF_8).size
+            val startByte = endByte - curBytes.size
+            if (startByte >= 0 && endByte <= fullBytes.size) {
+                var matches = true
+                for (b in curBytes.indices) {
+                    if (fullBytes[startByte + b] != curBytes[b]) {
+                        matches = false
+                        break
+                    }
+                }
+                if (matches) {
+                    starts[i] = startByte
+                    ends[i] = endByte
+                    alignedCount++
+                }
+            }
+        }
+        if (alignedCount == 0) return null
+        return AuditSpanInput(fullPrompt, starts, ends)
+    }
+
+    private fun parseSegmentRange(qid: String): IntRange? {
+        return when {
+            qid.startsWith("seg-") -> {
+                val idx = qid.removePrefix("seg-").toIntOrNull() ?: return null
+                idx..idx
+            }
+            qid.startsWith("span:") -> {
+                val body = qid.removePrefix("span:")
+                val parts = body.split("..")
+                if (parts.size != 2) return null
+                val s = parts[0].toIntOrNull() ?: return null
+                val e = parts[1].toIntOrNull() ?: return null
+                if (e < s) return null
+                s..e
+            }
+            qid.startsWith("joint:") -> {
+                val parts = qid.removePrefix("joint:").split(":")
+                if (parts.size != 2) return null
+                val s = parts[0].toIntOrNull() ?: return null
+                val e = parts[1].toIntOrNull() ?: return null
+                if (e < s) s..s else s..e
+            }
+            else -> null
+        }
+    }
+
+    /**
+     * Stage-2 Focused Triage Policy:
+     * Uses Stage-1 per-span surprisal (`own_max + 0.50 * next_token`) to focus deep candidate scoring
+     * ONLY on high-suspicion & uncertain/homograph spots, cutting mobile compute by 3x-5x while
+     * upgrading suspicious spans from Top-8 to Top-12 options!
+     */
+    fun selectTriagedQuestions(
+        parsed: ParsedSystemOneRequest,
+        suspicions: DoubleArray,
+        isCommitted: Boolean,
+    ): TriagedPlan {
+        val questions = parsed.questions
+        if (questions.size < MIN_QUESTIONS_FOR_TRIAGE || suspicions.size != questions.size) {
+            val upgraded = questions.map { q ->
+                if (q.id.startsWith("span:")) withOptionBudget(q, MAX_FOCUSED_SPAN_OPTIONS) else q
+            }
+            return TriagedPlan(toScore = upgraded, skippedHealthy = emptyList())
+        }
+
+        val maxSlots = if (isCommitted) 4 else 3
+        val maxSpans = 2
+        val maxTotal = if (isCommitted) 6 else 5
+        val keptIndices = LinkedHashSet<Int>(maxTotal)
+        val flaggedSegIndices = HashSet<Int>()
+
+        fun markKept(idx: Int) {
+            keptIndices.add(idx)
+            parseSegmentRange(questions[idx].id)?.let { range ->
+                for (segIdx in range) flaggedSegIndices.add(segIdx)
+            }
+        }
+
+        // Effective suspicion = Stage-1 surprisal + modest prior bonus for uncertain/bilingual slots,
+        // ensuring healthy early `uncertain` segments (low surprisal) NEVER crowd out real late errors!
+        val effectiveScores = DoubleArray(questions.size) { i ->
+            val q = questions[i]
+            val hasBilingualOpt = q.options.any { opt -> opt.any { isCjkChar(it) } } &&
+                q.options.any { opt -> opt.any { isAsciiWordChar(it) } && opt.none { isCjkChar(it) } }
+            var bonus = 0.0
+            if (q.isHighPriority) bonus += 1.5
+            if (hasBilingualOpt) bonus += 2.0
+            suspicions[i] + bonus
+        }
+
+        // 1. Always keep coupled joint questions (`joint:*`) and unaligned spans (`suspicion >= 99`)
+        for (i in questions.indices) {
+            if (questions[i].id.startsWith("joint:") || suspicions[i] >= 99.0) {
+                markKept(i)
+            }
+        }
+
+        // 2. Rank single-segment slots (`seg-*`) by Stage-1 effective suspicion descending
+        val hasAnySlot = questions.any { !it.id.startsWith("span:") && !it.id.startsWith("joint:") }
+        val slotIndices = questions.indices
+            .filter { i -> !keptIndices.contains(i) && !questions[i].id.startsWith("span:") && !questions[i].id.startsWith("joint:") }
+            .sortedByDescending { effectiveScores[it] }
+
+        var keptSlots = keptIndices.count { !questions[it].id.startsWith("span:") && !questions[it].id.startsWith("joint:") }
+        for (idx in slotIndices) {
+            if (keptSlots >= maxSlots || keptIndices.size >= maxTotal) break
+            // Always guarantee at least 2 slots survive so subtle homophones never get 100% skipped
+            if (effectiveScores[idx] >= MIN_SLOT_SUSPICION || keptSlots < 2) {
+                markKept(idx)
+                keptSlots++
+            }
+        }
+
+        // 3. Rank span questions (`span:*`) by suspicion descending, prioritizing spans overlapping flagged slots.
+        // In span-only requests (`buildOpenJevSpanRequest`), grant full `maxSlots` budget instead of capping at 2.
+        val effectiveMaxSpans = if (hasAnySlot) maxSpans else maxSlots
+        val spanIndices = questions.indices
+            .filter { i -> !keptIndices.contains(i) && questions[i].id.startsWith("span:") }
+            .sortedWith(
+                compareByDescending<Int> { i ->
+                    val range = parseSegmentRange(questions[i].id)
+                    if (range != null && range.any { it in flaggedSegIndices }) 1 else 0
+                }.thenByDescending { effectiveScores[it] }
+            )
+
+        var keptSpans = keptIndices.count { questions[it].id.startsWith("span:") }
+        for (idx in spanIndices) {
+            if (keptSpans >= effectiveMaxSpans || keptIndices.size >= maxTotal) break
+            val range = parseSegmentRange(questions[idx].id)
+            val overlapsFlagged = range != null && range.any { it in flaggedSegIndices }
+            if (overlapsFlagged || effectiveScores[idx] >= MIN_SPAN_SUSPICION || (!hasAnySlot && keptSpans < 2)) {
+                markKept(idx)
+                keptSpans++
+            }
+        }
+
+        // Preserve prefix-sorted order among kept questions for optimal KV cache reuse in Stage 2,
+        // and boost focused spans to Top-12 options!
+        val toScore = ArrayList<ParsedChoiceQuestion>(keptIndices.size)
+        val skippedHealthy = ArrayList<ParsedChoiceQuestion>(questions.size - keptIndices.size)
+        for (i in questions.indices) {
+            val q = questions[i]
+            if (keptIndices.contains(i)) {
+                toScore.add(
+                    if (q.id.startsWith("span:")) withOptionBudget(q, MAX_FOCUSED_SPAN_OPTIONS) else q
+                )
+            } else {
+                skippedHealthy.add(q)
+            }
+        }
+
+        return TriagedPlan(toScore = toScore, skippedHealthy = skippedHealthy)
+    }
+
+    /**
+     * Emit a high-confidence confirmation for a healthy slot skipped by Stage-1 surprisal audit,
+     * allowing the engine to mark it `aiPass2Verified` without redundant re-scoring.
+     */
+    fun buildHealthyConfirmation(question: ParsedChoiceQuestion): ChoiceResult? {
+        val cur = question.current
+        if (cur.isEmpty() || !question.options.contains(cur)) return null
+        return ChoiceResult(
+            answer = cur,
+            confidence = 0.92,
+            probabilities = linkedMapOf(cur to 0.92),
+        )
     }
 
     private fun round4(value: Double): Double = round(value * 10000.0) / 10000.0

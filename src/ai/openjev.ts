@@ -90,6 +90,8 @@ export interface OpenJevChoiceQuestion {
   glueRight?: boolean;
   /** Currently selected text from Layer 1 */
   current?: string;
+  /** True when Layer 1 marked this slot/span as uncertain, bilingual homograph, raw typo, or 1-drop */
+  uncertain?: boolean;
 }
 
 export function getSlotBoundaryAsciiGlue(
@@ -624,6 +626,11 @@ export function buildOpenJevRequestForSlots(
       combinedSuffix.length > 0 &&
       /^[A-Za-z0-9_]/.test(combinedSuffix[0]);
 
+    const scheme: InputSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
+    const isPrioritySlot = Boolean(
+      seg.uncertain || seg.lang === 'raw' || seg.isOneDrop || isBilingualHomographRaw(seg.raw, scheme)
+    );
+
     questions[seg.id] = {
       type: 'choice',
       instructions: `Pick the most natural Chinese/English option for [${seg.id}] in this input sentence.`,
@@ -633,6 +640,7 @@ export function buildOpenJevRequestForSlots(
       ...(glueLeft ? { glueLeft: true } : {}),
       ...(glueRight ? { glueRight: true } : {}),
       current: seg.text,
+      ...(isPrioritySlot ? { uncertain: true } : {}),
     };
   }
 
@@ -1051,6 +1059,7 @@ export function buildOpenJevSpanRequest(
     }
     if (opts.length < 2) continue;
 
+    const isPrioritySpan = Boolean(sp.isOneDropSpan || (sp.typoAlternatives && sp.typoAlternatives.length > 0));
     questions[sp.spanId] = {
       type: 'choice',
       instructions: `Pick the most natural Chinese phrase/segmentation for [${sp.spanId}] in this input sentence.`,
@@ -1060,6 +1069,7 @@ export function buildOpenJevSpanRequest(
       ...(glueLeft ? { glueLeft: true } : {}),
       ...(glueRight ? { glueRight: true } : {}),
       current: sp.currentText,
+      ...(isPrioritySpan ? { uncertain: true } : {}),
     };
   }
 
@@ -1350,8 +1360,11 @@ export function applySpanPatchesToRequest(
     const rawItems: SpanSegmentBreakdownItem[] = validBreakdown
       ? sp.newSegments!
       : [{ raw: origRaw, text: sp.newText }];
-    const usesSemicolon = getShuangpinAdapter(req.settings?.pinyinScheme ?? 'xiaohe').usesSemicolon;
-    const items = normalizeSpanPatchItems(rawItems, usesSemicolon);
+    const isQuanpin = req.settings?.pinyinScheme === 'quanpin';
+    const usesSemicolon = isQuanpin
+      ? false
+      : getShuangpinAdapter(req.settings?.pinyinScheme ?? 'xiaohe').usesSemicolon;
+    const items = isQuanpin ? rawItems : normalizeSpanPatchItems(rawItems, usesSemicolon);
     if (items.length !== rawItems.length) {
       hasUnenrichedReplacement = true;
     }

@@ -988,6 +988,7 @@ export class VoidInputController {
     ActiveClause,
     { baseRev: number; tailRaw: string; maxIterations?: number }
   >();
+  private readonly pendingPass2PolishRev = new WeakMap<ActiveClause, number>();
   private readonly rescoreJobQueue: Array<{
     clause: ActiveClause;
     targetRevision: number;
@@ -2172,6 +2173,7 @@ export class VoidInputController {
       }
     }
     this.deferredCrossClauseRetries.delete(clause);
+    this.pendingPass2PolishRev.delete(clause);
   }
 
   private buildPreSelectionClausePlan(
@@ -4994,7 +4996,16 @@ export class VoidInputController {
         c1.lastCrossClauseRetryTailChars = tailChars;
         c1.lastCrossClauseRetryTailPrefix = curTailPrefix;
         c1.crossClauseRetryCount = (c1.crossClauseRetryCount ?? 0) + 1;
-        const latestHasSpanCands = this.decoder.buildChineseSpanCandidates(c1.segments).length > 0;
+        // If Pass-1 just re-segmented `c1` and its 30ms Pass-2 per-slot polish is still pending on
+        // `baseRev`, preserve `skipSpanResegment = true` so right-context retry finishes Pass-2 polish
+        // with the new trailing text instead of clobbering it back into a redundant Pass-1 span pass.
+        const awaitingPass2Polish = this.pendingPass2PolishRev.get(c1) === baseRev;
+        if (awaitingPass2Polish) {
+          this.pendingPass2PolishRev.delete(c1);
+        }
+        const latestHasSpanCands = awaitingPass2Polish
+          ? false
+          : this.decoder.buildChineseSpanCandidates(c1.segments).length > 0;
         const nextRev = ++c1.revision;
         this.enqueueLayer2Rescore(c1, nextRev, !latestHasSpanCands, false, false, false, 0, 3);
       }, Math.min(20, this.settings.rescoreDelayMs));
@@ -7245,6 +7256,7 @@ export class VoidInputController {
       return;
     }
     this.deferredCrossClauseRetries.delete(clause);
+    this.pendingPass2PolishRev.delete(clause);
     if (
       !this.mounted ||
       !this.isClauseTracked(clause) ||
@@ -9484,11 +9496,16 @@ export class VoidInputController {
       let polishMaxIterations: number | undefined;
       if (deferredRetry && deferredRetry.baseRev === targetRevision) {
         this.deferredCrossClauseRetries.delete(clause);
+    this.pendingPass2PolishRev.delete(clause);
         polishMaxIterations = deferredRetry.maxIterations ?? 3;
       }
       const pass2Rev = clause.revision;
+      this.pendingPass2PolishRev.set(clause, pass2Rev);
       const timer = setTimeout(() => {
         this.followUpTimers.delete(timer);
+        if (this.pendingPass2PolishRev.get(clause) === pass2Rev) {
+          this.pendingPass2PolishRev.delete(clause);
+        }
         if (this.mounted && clause.revision === pass2Rev) {
           this.enqueueLayer2Rescore(
             clause,

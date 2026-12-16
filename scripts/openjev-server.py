@@ -105,6 +105,7 @@ if BaseModel is not None and Field is not None:
         current: Optional[str] = None
         glueLeft: bool = False
         glueRight: bool = False
+        uncertain: bool = False
 
     class SystemOneRequest(BaseModel):
         model: str = "openjev-local"
@@ -126,6 +127,7 @@ else:
         current: Optional[str] = None
         glueLeft: bool = False
         glueRight: bool = False
+        uncertain: bool = False
 
     @dataclass
     class SystemOneRequest:  # type: ignore[no-redef]
@@ -223,6 +225,12 @@ class BaseOpenJevEngine:
     """Shared System One direct-readout protocol logic across inference backends."""
 
     backend_name: str = "base"
+    MIN_QUESTIONS_FOR_TRIAGE: int = 4
+    MIN_SLOT_SUSPICION: float = 7.2
+    MIN_SPAN_SUSPICION: float = 8.5
+    MAX_TRIAGE_SLOTS: int = 4
+    MAX_TRIAGE_SPANS: int = 2
+    MAX_TRIAGE_TOTAL: int = 6
 
     def __init__(
         self,
@@ -230,11 +238,13 @@ class BaseOpenJevEngine:
         default_mode: str = "logprob",
         temperature: float = 1.0,
         n_ctx: int = 1024,
+        triage_enabled: bool = True,
     ) -> None:
         self.model_name = model_name
         self.default_mode = default_mode
         self.temperature = temperature
         self.n_ctx = n_ctx
+        self.triage_enabled = triage_enabled
         self.lock = threading.Lock()
         self.letter_token_ids: Dict[str, int] = {}
         self.yes_token_id: int = 0
@@ -444,6 +454,202 @@ class BaseOpenJevEngine:
             "probabilities": {"Yes": round(float(probs[0]), 4), "No": round(float(probs[1]), 4)},
         }
 
+    @staticmethod
+    def _parse_seg_range(qid: str) -> Optional[range]:
+        if qid.startswith("seg-"):
+            try:
+                idx = int(qid[4:])
+                return range(idx, idx + 1)
+            except ValueError:
+                return None
+        if qid.startswith("span:"):
+            parts = qid[5:].split("..")
+            if len(parts) == 2:
+                try:
+                    s, e = int(parts[0]), int(parts[1])
+                    if e >= s:
+                        return range(s, e + 1)
+                except ValueError:
+                    return None
+        if qid.startswith("joint:"):
+            parts = qid[6:].split(":")
+            if len(parts) == 2:
+                try:
+                    s, e = int(parts[0]), int(parts[1])
+                    return range(s, s + 1) if e < s else range(s, e + 1)
+                except ValueError:
+                    return None
+        return None
+
+    def _build_audit_prompt_and_spans(
+        self,
+        state: str,
+        choice_items: List[tuple[int, str, QuestionSpec]],
+    ) -> Optional[tuple[str, List[tuple[int, int]]]]:
+        """Assemble canonical full sentence prompt + exact char ranges for each choice item."""
+        header = self._build_shared_context_prefix(state)
+        best_sentence = ""
+        for _, _, q in choice_items:
+            cur = q.current or ""
+            if not cur:
+                continue
+            raw_prefix = q.prefix or ""
+            raw_suffix = q.suffix or ""
+            cand = join_with_natural_space(
+                raw_prefix.rstrip(),
+                cur,
+                raw_suffix.lstrip(),
+                suffix_had_space=bool(raw_suffix) and raw_suffix[0].isspace(),
+                prefix_had_space=bool(raw_prefix) and raw_prefix[-1].isspace(),
+                glue_left=bool(getattr(q, "glueLeft", False)),
+                glue_right=bool(getattr(q, "glueRight", False)),
+            )
+            if len(cand) > len(best_sentence):
+                best_sentence = cand
+        if not best_sentence:
+            return None
+
+        full_prompt = f"{header}{best_sentence}"
+        header_len = len(header)
+        char_spans: List[tuple[int, int]] = []
+        aligned = 0
+        for _, _, q in choice_items:
+            cur = q.current or ""
+            if not cur:
+                char_spans.append((-1, -1))
+                continue
+            raw_prefix = q.prefix or ""
+            prefix_plus_cur = join_with_natural_space(
+                raw_prefix.rstrip(),
+                cur,
+                "",
+                suffix_had_space=False,
+                prefix_had_space=bool(raw_prefix) and raw_prefix[-1].isspace(),
+                glue_left=bool(getattr(q, "glueLeft", False)),
+                glue_right=False,
+            )
+            end_in_sent = len(prefix_plus_cur)
+            start_in_sent = end_in_sent - len(cur)
+            if (
+                start_in_sent >= 0
+                and end_in_sent <= len(best_sentence)
+                and best_sentence[start_in_sent:end_in_sent] == cur
+            ):
+                char_spans.append((header_len + start_in_sent, header_len + end_in_sent))
+                aligned += 1
+            else:
+                char_spans.append((-1, -1))
+
+        if aligned == 0:
+            return None
+        return full_prompt, char_spans
+
+    def _audit_spans_surprisal(
+        self,
+        full_prompt: str,
+        span_char_ranges: List[tuple[int, int]],
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Optional[List[float]]:
+        """Single-pass full-sentence per-span surprisal (`own_max + 0.50 * next_token`)."""
+        return None
+
+    def _select_triaged_choice_indices(
+        self,
+        choice_items: List[tuple[int, str, QuestionSpec]],
+        suspicions: List[float],
+    ) -> tuple[set[int], List[tuple[int, str, QuestionSpec]]]:
+        """Select high-suspicion + uncertain/coupled choice items for Stage-2 deep logprob scoring."""
+        n = len(choice_items)
+        if n < self.MIN_QUESTIONS_FOR_TRIAGE or len(suspicions) != n:
+            return set(range(n)), []
+
+        kept: set[int] = set()
+        flagged_segs: set[int] = set()
+
+        def mark_kept(idx: int) -> None:
+            kept.add(idx)
+            seg_range = self._parse_seg_range(choice_items[idx][1])
+            if seg_range is not None:
+                flagged_segs.update(seg_range)
+
+        # Compute effective priority score: Stage-1 surprisal + modest prior bonus for uncertain/bilingual slots
+        # so healthy early `uncertain` segments (e.g. surprisal=2.8) NEVER crowd out real late errors!
+        effective_scores: List[float] = []
+        for i, (_, _, q) in enumerate(choice_items):
+            has_bilingual_opt = any(CJK_RE.search(o) for o in q.options) and any(
+                ASCII_WORD_RE.search(o) and not CJK_RE.search(o) for o in q.options
+            )
+            bonus = 0.0
+            if bool(getattr(q, "uncertain", False)):
+                bonus += 1.5
+            if has_bilingual_opt:
+                bonus += 2.0
+            effective_scores.append(suspicions[i] + bonus)
+
+        # 1. Always preserve coupled joint questions (`joint:*`) and unaligned spans (`suspicion >= 99`)
+        for i, (_, qid, _) in enumerate(choice_items):
+            if qid.startswith("joint:") or suspicions[i] >= 99.0:
+                mark_kept(i)
+
+        # 2. Rank single-segment slots by Stage-1 effective suspicion descending
+        has_any_slot = any(
+            not qid.startswith("span:") and not qid.startswith("joint:")
+            for _, qid, _ in choice_items
+        )
+        slot_indices = [
+            i
+            for i, (_, qid, _) in enumerate(choice_items)
+            if i not in kept and not qid.startswith("span:") and not qid.startswith("joint:")
+        ]
+        slot_indices.sort(key=lambda i: effective_scores[i], reverse=True)
+
+        kept_slots = sum(
+            1
+            for i in kept
+            if not choice_items[i][1].startswith("span:")
+            and not choice_items[i][1].startswith("joint:")
+        )
+        for i in slot_indices:
+            if kept_slots >= self.MAX_TRIAGE_SLOTS or len(kept) >= self.MAX_TRIAGE_TOTAL:
+                break
+            if effective_scores[i] >= self.MIN_SLOT_SUSPICION or kept_slots < 2:
+                mark_kept(i)
+                kept_slots += 1
+
+        # 3. Rank multi-segment spans, prioritizing spans overlapping flagged slots.
+        # In span-only requests (`buildOpenJevSpanRequest`), grant full slot budget instead of capping at 2.
+        effective_max_spans = self.MAX_TRIAGE_SPANS if has_any_slot else self.MAX_TRIAGE_SLOTS
+        span_indices = [
+            i
+            for i, (_, qid, _) in enumerate(choice_items)
+            if i not in kept and qid.startswith("span:")
+        ]
+        span_indices.sort(
+            key=lambda i: (
+                1
+                if (
+                    (sr := self._parse_seg_range(choice_items[i][1])) is not None
+                    and any(s in flagged_segs for s in sr)
+                )
+                else 0,
+                effective_scores[i],
+            ),
+            reverse=True,
+        )
+
+        kept_spans = sum(1 for i in kept if choice_items[i][1].startswith("span:"))
+        for i in span_indices:
+            if kept_spans >= effective_max_spans or len(kept) >= self.MAX_TRIAGE_TOTAL:
+                break
+            sr = self._parse_seg_range(choice_items[i][1])
+            overlaps_flagged = sr is not None and any(s in flagged_segs for s in sr)
+            if overlaps_flagged or effective_scores[i] >= self.MIN_SPAN_SUSPICION or (not has_any_slot and kept_spans < 2):
+                mark_kept(i)
+                kept_spans += 1
+
+        skipped = [choice_items[i] for i in range(n) if i not in kept]
+        return kept, skipped
+
     def evaluate(
         self,
         req: SystemOneRequest,
@@ -460,13 +666,7 @@ class BaseOpenJevEngine:
             other_items: List[tuple[str, QuestionSpec]] = []
 
             if mode == "logprob":
-                choice_count = sum(
-                    1
-                    for _, q in items
-                    if q.type == "choice"
-                    and len(q.options) > 1
-                    and not (q.prefix is None and q.suffix is None)
-                )
+                choice_items: List[tuple[int, str, QuestionSpec]] = []
                 for orig_idx, (qid, q) in enumerate(items):
                     self._check_cancelled(cancel_event)
                     if (
@@ -474,14 +674,48 @@ class BaseOpenJevEngine:
                         and len(q.options) > 1
                         and not (q.prefix is None and q.suffix is None)
                     ):
-                        if choice_count >= 2:
-                            toks, lcp = self._prepare_logprob_candidates(req.state, list(q.options), q)
-                            prefix_key = tuple(toks[0][:lcp]) if lcp > 0 and toks else ()
-                            logprob_batch.append((prefix_key, orig_idx, qid, q, (toks, lcp)))
-                        else:
-                            logprob_batch.append(((), orig_idx, qid, q, None))
+                        choice_items.append((orig_idx, qid, q))
                     else:
                         other_items.append((qid, q))
+
+                # Stage-1 Single-Pass Surprisal Audit + Stage-2 Focused Triage
+                active_choice_items = choice_items
+                if self.triage_enabled and len(choice_items) >= self.MIN_QUESTIONS_FOR_TRIAGE:
+                    audit_in = self._build_audit_prompt_and_spans(req.state, choice_items)
+                    if audit_in is not None:
+                        full_prompt, char_spans = audit_in
+                        suspicions = self._audit_spans_surprisal(
+                            full_prompt,
+                            char_spans,
+                            cancel_event=cancel_event,
+                        )
+                        if suspicions is not None and len(suspicions) == len(choice_items):
+                            kept_indices, skipped_healthy = self._select_triaged_choice_indices(
+                                choice_items,
+                                suspicions,
+                            )
+                            active_choice_items = [
+                                choice_items[i] for i in range(len(choice_items)) if i in kept_indices
+                            ]
+                            for _, qid, q in skipped_healthy:
+                                cur = q.current or ""
+                                if cur and cur in q.options:
+                                    results_by_qid[qid] = {
+                                        "type": "choice",
+                                        "answer": cur,
+                                        "confidence": 0.92,
+                                        "probabilities": {cur: 0.92},
+                                    }
+
+                choice_count = len(active_choice_items)
+                for orig_idx, qid, q in active_choice_items:
+                    self._check_cancelled(cancel_event)
+                    if choice_count >= 2:
+                        toks, lcp = self._prepare_logprob_candidates(req.state, list(q.options), q)
+                        prefix_key = tuple(toks[0][:lcp]) if lcp > 0 and toks else ()
+                        logprob_batch.append((prefix_key, orig_idx, qid, q, (toks, lcp)))
+                    else:
+                        logprob_batch.append(((), orig_idx, qid, q, None))
                 if len(logprob_batch) >= 2:
                     logprob_batch.sort(key=lambda item: (item[0], item[1]))
             else:
@@ -531,6 +765,7 @@ class OpenJevEngine(BaseOpenJevEngine):
         n_threads: int = 1,
         n_ctx: int = 1024,
         n_gpu_layers: int = -1,
+        triage_enabled: bool = True,
     ) -> None:
         if np is None:
             raise RuntimeError("numpy is required for the llama-cpp backend.")
@@ -541,6 +776,7 @@ class OpenJevEngine(BaseOpenJevEngine):
             default_mode=default_mode,
             temperature=temperature,
             n_ctx=n_ctx,
+            triage_enabled=triage_enabled,
         )
         self.model_path = model_path
         self.llm = Llama(
@@ -693,6 +929,123 @@ class OpenJevEngine(BaseOpenJevEngine):
         self._cached_tokens = list(kv_tokens)
         return self._format_choice_result(options, raw_scores, temperature)
 
+    def _audit_spans_surprisal(
+        self,
+        full_prompt: str,
+        span_char_ranges: List[tuple[int, int]],
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Optional[List[float]]:
+        """Single-pass llama.cpp full-sentence surprisal audit that also warms KV cache for Stage 2."""
+        self._check_cancelled(cancel_event)
+        tokens = self._tokenize(full_prompt, add_bos=True)
+        max_tokens = max(128, self.n_ctx - 8)
+        if len(tokens) < 2 or len(tokens) > max_tokens:
+            return None
+
+        # Map each token to raw UTF-8 byte offsets via detokenize([tid])
+        prompt_bytes = full_prompt.encode("utf-8")
+        tok_byte_ranges: List[tuple[int, int]] = []
+        cursor = 0
+        for idx, tid in enumerate(tokens):
+            if idx == 0:
+                piece = self.llm.detokenize([tid])
+                if piece and prompt_bytes.startswith(piece):
+                    tok_byte_ranges.append((0, len(piece)))
+                    cursor = len(piece)
+                else:
+                    tok_byte_ranges.append((0, 0))
+            else:
+                piece = self.llm.detokenize([tid])
+                plen = len(piece)
+                tok_byte_ranges.append((cursor, cursor + plen))
+                cursor += plen
+
+        # Convert char spans to UTF-8 byte spans
+        span_byte_ranges: List[tuple[int, int]] = []
+        min_valid_byte = len(prompt_bytes)
+        for s_ch, e_ch in span_char_ranges:
+            if s_ch < 0 or e_ch <= s_ch or e_ch > len(full_prompt):
+                span_byte_ranges.append((-1, -1))
+            else:
+                sb = len(full_prompt[:s_ch].encode("utf-8"))
+                eb = len(full_prompt[:e_ch].encode("utf-8"))
+                span_byte_ranges.append((sb, eb))
+                if sb < min_valid_byte:
+                    min_valid_byte = sb
+
+        first_span_tok = len(tokens)
+        for i in range(1, len(tokens)):
+            ts, te = tok_byte_ranges[i]
+            if te > ts and te > min_valid_byte:
+                first_span_tok = i
+                break
+        if first_span_tok >= len(tokens):
+            return None
+
+        eval_start = max(0, first_span_tok - 1)
+        keep = 0
+        if self._cached_tokens:
+            max_match = min(len(self._cached_tokens), eval_start)
+            while keep < max_match and self._cached_tokens[keep] == tokens[keep]:
+                keep += 1
+
+        self._cached_tokens = []
+        if keep > 0 and self.llm._ctx.kv_cache_seq_rm(0, keep, -1) is not False:
+            self.llm.n_tokens = keep
+            self._eval_llama_tokens(tokens[keep:])
+        else:
+            keep = 0
+            self.llm.reset()
+            self._eval_llama_tokens(tokens)
+        self._cached_tokens = list(tokens)
+        self._check_cancelled(cancel_event)
+
+        # Compute vectorized surprisal for positions [keep + 1 .. len(tokens) - 1]
+        n = len(tokens)
+        begin = max(1, keep + 1)
+        rows = self.llm.scores[begin - 1 : n - 1].astype(np.float64, copy=False)
+        targets = np.asarray(tokens[begin:n], dtype=np.int64)
+        max_vals = np.max(rows, axis=1, keepdims=True)
+        lse = max_vals[:, 0] + np.log(np.sum(np.exp(rows - max_vals), axis=1))
+        chosen = rows[np.arange(len(targets)), targets]
+        surp_vals = -(chosen - lse)
+
+        surp_by_tok = [0.0] * n
+        for offset, val in enumerate(surp_vals.tolist()):
+            surp_by_tok[begin + offset] = float(val)
+
+        suspicions: List[float] = []
+        for sb, eb in span_byte_ranges:
+            if sb < 0 or eb <= sb:
+                suspicions.append(100.0)
+                continue
+            own_max = -1.0
+            last_own = -1
+            for t in range(begin, n):
+                ts, te = tok_byte_ranges[t]
+                if te <= ts:
+                    continue
+                if te > sb and ts < eb:
+                    if surp_by_tok[t] > own_max:
+                        own_max = surp_by_tok[t]
+                    last_own = t
+            if last_own < 0:
+                suspicions.append(100.0)
+                continue
+            found_next = False
+            next_surp = 0.0
+            for t in range(last_own + 1, n):
+                ts, te = tok_byte_ranges[t]
+                if te > ts and ts >= eb:
+                    next_surp = surp_by_tok[t]
+                    found_next = True
+                    break
+            if not found_next:
+                # Sentence-final span has no right-neighbor token; compensate median spill (+2.0)
+                next_surp = 4.0
+            suspicions.append(own_max + 0.50 * next_surp)
+        return suspicions
+
 
 class MlxOpenJevEngine(BaseOpenJevEngine):
     """Zero-compile Apple Silicon MLX backend powered by `mlx-lm`."""
@@ -706,6 +1059,7 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
         default_mode: str = "logprob",
         temperature: float = 1.0,
         n_ctx: int = 1024,
+        triage_enabled: bool = True,
     ) -> None:
         import mlx.core as mx
         from mlx_lm import load as mlx_load
@@ -725,6 +1079,7 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
             default_mode=default_mode,
             temperature=temperature,
             n_ctx=n_ctx,
+            triage_enabled=triage_enabled,
         )
         self._mx = mx
         self._make_prompt_cache = make_prompt_cache
@@ -1068,6 +1423,157 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
 
         return self._format_choice_result(options, raw_scores, temperature)
 
+    def _tokenize_with_char_offsets(self, text: str) -> tuple[List[int], List[tuple[int, int]]]:
+        """Return (tokens, [(start_char, end_char), ...]) using HF fast offset_mapping when available."""
+        inner = getattr(self.tokenizer, "_tokenizer", self.tokenizer)
+        if getattr(inner, "is_fast", False) and callable(inner):
+            try:
+                enc = inner(text, add_special_tokens=True, return_offsets_mapping=True)
+                tokens = [int(t) for t in enc["input_ids"]]
+                offsets = [(int(s), int(e)) for s, e in enc["offset_mapping"]]
+                if len(tokens) == len(offsets) and tokens:
+                    return tokens, offsets
+            except Exception:
+                pass
+
+        # Universal incremental-decode fallback for non-fast tokenizers
+        tokens = self._tokenize(text, add_bos=True)
+        offsets = []
+        prev_len = 0
+        for i in range(len(tokens)):
+            decoded = self.tokenizer.decode(tokens[: i + 1], skip_special_tokens=True)
+            cur_len = len(decoded)
+            if cur_len > prev_len:
+                offsets.append((prev_len, cur_len))
+                prev_len = cur_len
+            else:
+                offsets.append((prev_len, prev_len))
+        return tokens, offsets
+
+    def _audit_spans_surprisal(
+        self,
+        full_prompt: str,
+        span_char_ranges: List[tuple[int, int]],
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Optional[List[float]]:
+        """Single-pass MLX full-sentence surprisal audit that also warms KV cache for Stage 2."""
+        self._check_cancelled(cancel_event)
+        mx = self._mx
+        tokens, tok_offsets = self._tokenize_with_char_offsets(full_prompt)
+        max_tokens = max(128, self.n_ctx - 8)
+        if len(tokens) < 2 or len(tokens) > max_tokens:
+            return None
+
+        min_valid_char = len(full_prompt)
+        for s_ch, e_ch in span_char_ranges:
+            if 0 <= s_ch < e_ch <= len(full_prompt) and s_ch < min_valid_char:
+                min_valid_char = s_ch
+
+        first_span_tok = len(tokens)
+        for i in range(1, len(tokens)):
+            ts, te = tok_offsets[i]
+            if te > ts and te > min_valid_char:
+                first_span_tok = i
+                break
+        if first_span_tok >= len(tokens):
+            return None
+
+        # Reuse cached shared prefix up to first_span_tok - 1 so all scored tokens get fresh logits
+        eval_start = max(0, first_span_tok - 1)
+        keep = 0
+        if (
+            self._cached_cache is not None
+            and self._cached_tokens
+            and self._can_trim_prompt_cache(self._cached_cache)
+        ):
+            max_match = min(len(self._cached_tokens), eval_start)
+            while keep < max_match and self._cached_tokens[keep] == tokens[keep]:
+                keep += 1
+
+        audit_cache: Any = None
+        if keep > 0 and self._cached_cache is not None:
+            drop = len(self._cached_tokens) - keep
+            candidate_cache = self._cached_cache
+            self._reset_kv_cache()
+            trimmed = self._trim_prompt_cache(candidate_cache, drop) if drop > 0 else 0
+            if drop == 0 or trimmed == drop:
+                audit_cache = candidate_cache
+            else:
+                keep = 0
+
+        if audit_cache is None:
+            self._reset_kv_cache()
+            audit_cache = self._make_prompt_cache(self.model)
+            keep = 0
+
+        delta = tokens[keep:]
+        logits = self._forward_all_logits(
+            mx.array([delta], dtype=mx.int32),
+            cache=audit_cache,
+        )[0].astype(mx.float32)
+
+        pred_rows = logits[:-1]
+        target_ids = mx.array(tokens[keep + 1 :], dtype=mx.int32)
+        lse = mx.logsumexp(pred_rows, axis=-1)
+        chosen = mx.take_along_axis(pred_rows, target_ids[:, None], axis=-1)[..., 0]
+        surp_arr = -(chosen - lse)
+        last_logit = logits[-1]
+
+        eval_items: List[Any] = [surp_arr, last_logit]
+        for c in audit_cache:
+            if hasattr(c, "state"):
+                self._collect_mx_arrays(c.state, eval_items)
+            else:
+                self._collect_mx_arrays(
+                    (getattr(c, "keys", None), getattr(c, "values", None)),
+                    eval_items,
+                )
+        mx.eval(*eval_items)
+
+        # Keep full audited prompt warm in KV cache so Stage-2 slots trim in O(1)
+        self._cached_tokens = list(tokens)
+        self._cached_cache = audit_cache
+        self._cached_last_logit = last_logit
+        self._check_cancelled(cancel_event)
+
+        n = len(tokens)
+        begin = keep + 1
+        surp_by_tok = [0.0] * n
+        for offset, val in enumerate(surp_arr.tolist()):
+            surp_by_tok[begin + offset] = float(val)
+
+        suspicions: List[float] = []
+        for s_ch, e_ch in span_char_ranges:
+            if s_ch < 0 or e_ch <= s_ch:
+                suspicions.append(100.0)
+                continue
+            own_max = -1.0
+            last_own = -1
+            for t in range(begin, n):
+                ts, te = tok_offsets[t]
+                if te <= ts:
+                    continue
+                if te > s_ch and ts < e_ch:
+                    if surp_by_tok[t] > own_max:
+                        own_max = surp_by_tok[t]
+                    last_own = t
+            if last_own < 0:
+                suspicions.append(100.0)
+                continue
+            found_next = False
+            next_surp = 0.0
+            for t in range(last_own + 1, n):
+                ts, te = tok_offsets[t]
+                if te > ts and ts >= e_ch:
+                    next_surp = surp_by_tok[t]
+                    found_next = True
+                    break
+            if not found_next:
+                # Sentence-final span has no right-neighbor token; compensate median spill (+2.0)
+                next_surp = 4.0
+            suspicions.append(own_max + 0.50 * next_surp)
+        return suspicions
+
 
 INSTALL_HINT_MLX = "pip install --only-binary=:all: mlx-lm fastapi uvicorn"
 INSTALL_HINT_LLAMA_CPP = "pip install fastapi uvicorn llama-cpp-python huggingface-hub"
@@ -1357,6 +1863,11 @@ def main() -> None:
         action="store_true",
         help="Disable compact per-request /v1/systemone logging",
     )
+    parser.add_argument(
+        "--no-triage",
+        action="store_true",
+        help="Disable Stage-1 surprisal audit triage (score every question unconditionally)",
+    )
     args = parser.parse_args()
 
     backend = select_backend(args)
@@ -1369,10 +1880,11 @@ def main() -> None:
 
     import uvicorn
 
+    triage_enabled = not args.no_triage
     if backend == "mlx":
         model_source, model_name = resolve_mlx_model(args)
         print(
-            f"[OpenJev] Loading {model_name} (backend=mlx, mode={args.mode}, n_ctx={args.n_ctx})...",
+            f"[OpenJev] Loading {model_name} (backend=mlx, mode={args.mode}, n_ctx={args.n_ctx}, triage={triage_enabled})...",
             flush=True,
         )
         engine: BaseOpenJevEngine = MlxOpenJevEngine(
@@ -1381,11 +1893,12 @@ def main() -> None:
             default_mode=args.mode,
             temperature=args.temperature,
             n_ctx=args.n_ctx,
+            triage_enabled=triage_enabled,
         )
     else:
         model_path, model_name = resolve_model_path(args)
         print(
-            f"[OpenJev] Loading {model_name} (backend=llama-cpp, mode={args.mode}, threads={args.threads}, n_ctx={args.n_ctx}, n_gpu_layers={args.n_gpu_layers})...",
+            f"[OpenJev] Loading {model_name} (backend=llama-cpp, mode={args.mode}, threads={args.threads}, n_ctx={args.n_ctx}, n_gpu_layers={args.n_gpu_layers}, triage={triage_enabled})...",
             flush=True,
         )
         engine = OpenJevEngine(
@@ -1396,6 +1909,7 @@ def main() -> None:
             n_threads=args.threads,
             n_ctx=args.n_ctx,
             n_gpu_layers=args.n_gpu_layers,
+            triage_enabled=triage_enabled,
         )
 
     print(f"[OpenJev] Ready on http://{args.host}:{args.port} (/v1/systemone, /health)", flush=True)

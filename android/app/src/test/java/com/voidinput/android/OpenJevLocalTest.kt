@@ -779,5 +779,162 @@ class OpenJevLocalTest {
         assertEquals(" 色的", tails[0])
         assertEquals("se 的", tails[1])
     }
+
+    @Test
+    fun stage1AuditBuildsExactUtf8SpansAndStage2TriageFocusesSuspiciousSpotsWithTop12Spans() {
+        val spanOptionsJson = (1..14).joinToString(",") { i ->
+            if (i == 10) "\"想能不能\"" else "\"选项$i\""
+        }
+        val reqJson = """
+            {
+              "model": "qwen3-1.7b-q4",
+              "state": "Page(generic): Android\nSentence: 我在[seg-2]能不能把句子发给",
+              "questions": {
+                "span:2..3": {
+                  "type": "choice",
+                  "options": ["向能不能", $spanOptionsJson],
+                  "prefix": "我在",
+                  "suffix": "把句子发给",
+                  "current": "向能不能"
+                },
+                "seg-0": {
+                  "type": "choice",
+                  "options": ["我", "握"],
+                  "prefix": "",
+                  "suffix": "在向能不能把句子发给",
+                  "current": "我"
+                },
+                "seg-1": {
+                  "type": "choice",
+                  "options": ["在", "再"],
+                  "prefix": "我",
+                  "suffix": "向能不能把句子发给",
+                  "current": "在"
+                },
+                "seg-2": {
+                  "type": "choice",
+                  "options": ["向", "想", "像", "响"],
+                  "prefix": "我在",
+                  "suffix": "能不能把句子发给",
+                  "current": "向"
+                },
+                "seg-3": {
+                  "type": "choice",
+                  "options": ["能不能", "能补能"],
+                  "prefix": "我在向",
+                  "suffix": "把句子发给",
+                  "current": "能不能"
+                },
+                "seg-4": {
+                  "type": "choice",
+                  "options": ["把", "吧", "爸"],
+                  "prefix": "我在向能不能",
+                  "suffix": "句子发给",
+                  "current": "把"
+                },
+                "seg-5": {
+                  "type": "choice",
+                  "options": ["句子", "举子"],
+                  "prefix": "我在向能不能把",
+                  "suffix": "发给",
+                  "current": "句子"
+                },
+                "seg-6": {
+                  "type": "choice",
+                  "options": ["发给", "发个"],
+                  "prefix": "我在向能不能把句子",
+                  "suffix": "",
+                  "current": "发给"
+                }
+              }
+            }
+        """.trimIndent()
+
+        val parsed = OpenJevPromptFormatter.parseSystemOneRequest(reqJson)!!
+        val audit = OpenJevPromptFormatter.buildAuditInput(parsed)
+        assertNotNull(audit)
+        assertEquals("[页面: Android]\n用户输入：我在向能不能把句子发给", audit!!.fullPrompt)
+
+        // Verify exact UTF-8 byte alignment for every single question!
+        val fullBytes = audit.fullPrompt.toByteArray(Charsets.UTF_8)
+        for (i in parsed.questions.indices) {
+            val q = parsed.questions[i]
+            val sb = audit.spanStartBytes[i]
+            val eb = audit.spanEndBytes[i]
+            assertTrue("Question ${q.id} must align in UTF-8", sb >= 0 && eb > sb)
+            val sliced = String(fullBytes.copyOfRange(sb, eb), Charsets.UTF_8)
+            assertEquals("Byte slice for ${q.id} must match current text", q.current, sliced)
+        }
+
+        // Simulate real Qwen3-1.7B surprisals where `seg-2` (向) & `span:2..3` (向能不能) spike
+        val suspicions = DoubleArray(parsed.questions.size) { idx ->
+            when (parsed.questions[idx].id) {
+                "seg-2" -> 16.04
+                "span:2..3" -> 16.04
+                "seg-3" -> 15.84
+                "seg-1" -> 9.56
+                else -> 6.10
+            }
+        }
+        val plan = OpenJevPromptFormatter.selectTriagedQuestions(parsed, suspicions, isCommitted = false)
+        val keptIds = plan.toScore.map { it.id }.toSet()
+        val skippedIds = plan.skippedHealthy.map { it.id }.toSet()
+
+        // High-suspicion error slot + overlapping span MUST be kept; healthy tail slots skipped!
+        assertTrue(keptIds.contains("seg-2"))
+        assertTrue(keptIds.contains("span:2..3"))
+        assertTrue(plan.toScore.size <= 5)
+        assertTrue("Healthy slots should be skipped to cut mobile compute", skippedIds.contains("seg-4"))
+        assertTrue(skippedIds.contains("seg-5"))
+        assertTrue(skippedIds.contains("seg-6"))
+
+        // Kept span MUST be upgraded to Top-12 options so option #10 ("想能不能") survives!
+        val keptSpan = plan.toScore.first { it.id == "span:2..3" }
+        assertEquals(OpenJevPromptFormatter.MAX_FOCUSED_SPAN_OPTIONS, keptSpan.options.size)
+        assertTrue(keptSpan.options.contains("想能不能"))
+
+        // Skipped healthy slots produce high-confidence confirmation for current text
+        val healthyConfirm = OpenJevPromptFormatter.buildHealthyConfirmation(plan.skippedHealthy.first { it.id == "seg-4" })
+        assertNotNull(healthyConfirm)
+        assertEquals("把", healthyConfirm!!.answer)
+        assertEquals(0.92, healthyConfirm.confidence, 1e-4)
+    }
+
+    @Test
+    fun earlyHealthyUncertainSlotsNeverCrowdOutLateHighSurprisalBilingualErrors() {
+        // Reproduces ho-37 (`这件衣服是他们手工吗的的` -> `made`):
+        // 5 slots have `uncertain = true`, where early slots (`件/衣服/是`) have LOW surprisal,
+        // while late slot `seg-6` (`吗的` with option `made`) has HIGH surprisal -> MUST NOT be starved!
+        val reqJson = """
+            {
+              "model": "qwen3-0.6b-q4",
+              "state": "Page(generic): Android\n",
+              "questions": {
+                "seg-1": {"type":"choice","prefix":"这","suffix":"衣服是他们手工吗的的","current":"件","uncertain":true,"options":["件","间"]},
+                "seg-2": {"type":"choice","prefix":"这件","suffix":"是他们手工吗的的","current":"衣服","uncertain":true,"options":["衣服","一副"]},
+                "seg-3": {"type":"choice","prefix":"这件衣服","suffix":"他们手工吗的的","current":"是","uncertain":true,"options":["是","时"]},
+                "seg-4": {"type":"choice","prefix":"这件衣服是","suffix":"手工吗的的","current":"他们","options":["他们","它们"]},
+                "seg-5": {"type":"choice","prefix":"这件衣服是他们","suffix":"吗的的","current":"手工","uncertain":true,"options":["手工","收工"]},
+                "seg-6": {"type":"choice","prefix":"这件衣服是他们手工","suffix":"的","current":"吗的","uncertain":true,"options":["吗的","made","码的"]}
+              }
+            }
+        """.trimIndent()
+        val parsed = OpenJevPromptFormatter.parseSystemOneRequest(reqJson)!!
+        val suspicions = DoubleArray(parsed.questions.size) { idx ->
+            when (parsed.questions[idx].id) {
+                "seg-1" -> 5.2
+                "seg-2" -> 2.83
+                "seg-3" -> 6.42
+                "seg-4" -> 14.08
+                "seg-5" -> 15.60
+                "seg-6" -> 13.14
+                else -> 5.0
+            }
+        }
+        val plan = OpenJevPromptFormatter.selectTriagedQuestions(parsed, suspicions, isCommitted = false)
+        val keptIds = plan.toScore.map { it.id }.toSet()
+        assertTrue("Late high-surprisal bilingual slot `吗的/made` MUST be kept", keptIds.contains("seg-6"))
+        assertFalse("Healthy low-surprisal early slot `衣服` should be skipped", keptIds.contains("seg-2"))
+    }
 }
 

@@ -8769,11 +8769,12 @@ export class JointDecoder {
       }
     };
 
-    // Pass 1a: reserve 1 best candidate per distinct competitive segShape (score within 2.2 of top)
-    // while leaving room for high-scoring lexical variants within winning shapes.
-    const pass1aCap = Math.max(1, Math.min(maxPaths - 3, Math.ceil(maxPaths * 0.55)));
+    // Pass 1a: reserve 1 best candidate per distinct competitive segShape (score within 3.6 of top,
+    // capped at up to 5 shapes) right at the front of `alternatives` so even Android's Top-8 mobile
+    // fast profile ALWAYS sees competing phrase boundaries alongside the top lexical variants.
+    const pass1aCap = Math.max(1, Math.min(5, maxPaths - 3, Math.ceil(maxPaths * 0.55)));
     for (const nd of endNodes) {
-      if (nd.score < bestEndScore - 2.2) break;
+      if (nd.score < bestEndScore - 3.6) break;
       const { full, segs } = materialize(nd);
       recordAlternativeSegments(full, segs);
       if (seen.has(full)) continue;
@@ -9050,10 +9051,42 @@ export class JointDecoder {
     const minSettledBoundaryIdx =
       firstUnverifiedIdx !== -1 ? Math.max(0, firstUnverifiedIdx - 2) : tailAnchorIdx;
 
+    const sliceQuanpinSegSyllables = (seg: DecodedSegment): string[] | null => {
+      const syls = seg.syllables;
+      const charLen = [...seg.text].length;
+      if (!Array.isArray(syls) || syls.length !== charLen || charLen === 0) return null;
+      const raw = seg.raw;
+      const out: string[] = [];
+      let cursor = 0;
+      for (let si = 0; si < syls.length; si++) {
+        const sylLower = syls[si].toLowerCase();
+        if (!sylLower) return null;
+        const start = cursor;
+        let matched = 0;
+        while (cursor < raw.length && matched < sylLower.length) {
+          const ch = raw[cursor];
+          if (ch === "'") {
+            cursor++;
+            continue;
+          }
+          if (ch.toLowerCase() !== sylLower[matched]) return null;
+          cursor++;
+          matched++;
+        }
+        if (matched !== sylLower.length) return null;
+        if (si === syls.length - 1) {
+          while (cursor < raw.length && raw[cursor] === "'") cursor++;
+        }
+        out.push(raw.slice(start, cursor));
+      }
+      if (cursor !== raw.length || out.join('') !== raw) return null;
+      return out;
+    };
+
     const isEligibleZh = (seg: DecodedSegment | undefined, segIdx: number): boolean => {
       if (!seg || seg.userLocked || seg.isOneDrop) return false;
       if (seg.lang === 'en') {
-        return isUnanchoredEnHomograph(seg, segIdx);
+        return !this.isQuanpin && isUnanchoredEnHomograph(seg, segIdx);
       }
       if (seg.lang !== 'zh') return false;
       if (seg.pinnedChars && Object.keys(seg.pinnedChars).length > 0) return false;
@@ -9063,8 +9096,18 @@ export class JointDecoder {
       ) {
         return false;
       }
-      const rl = seg.raw.toLowerCase();
       const charLen = [...seg.text].length;
+      if (this.isQuanpin) {
+        const canon = (seg.canonicalRaw ?? '').toLowerCase();
+        return (
+          canon.length >= 2 &&
+          canon.length === charLen * 2 &&
+          this.adapter.isCodeString(canon) &&
+          !this.adapter.hasIllegalPair(canon) &&
+          sliceQuanpinSegSyllables(seg) !== null
+        );
+      }
+      const rl = seg.raw.toLowerCase();
       return (
         this.adapter.isCodeString(rl) &&
         rl.length >= 2 &&
@@ -9233,7 +9276,8 @@ export class JointDecoder {
 
       const windowSegs = segments.slice(startIdx, endIdx + 1);
       const allowNeighborKey =
-        options?.enableNeighborKeyCorrection ?? this.isNeighborKeyCorrectionEnabled();
+        !this.isQuanpin &&
+        (options?.enableNeighborKeyCorrection ?? this.isNeighborKeyCorrectionEnabled());
       const typoCands = allowNeighborKey
         ? this.findQwertyTypoSpanAlternatives(
             combinedRaw,
@@ -9256,11 +9300,47 @@ export class JointDecoder {
         return;
       }
 
-      const { alternatives: rawAlts, alternativeSegments } = this.generateDiverseNBestChinese(
-        combinedRaw,
-        currentText,
-        16
-      );
+      let rawAlts: string[];
+      let alternativeSegments: Record<string, SpanSegmentBreakdownItem[]>;
+      if (this.isQuanpin) {
+        const sylRawSlices: string[] = [];
+        let combinedCanon = '';
+        for (const ws of windowSegs) {
+          const slices = sliceQuanpinSegSyllables(ws);
+          if (!slices || !ws.canonicalRaw) return;
+          sylRawSlices.push(...slices);
+          combinedCanon += ws.canonicalRaw.toLowerCase();
+        }
+        const nbest = this.generateDiverseNBestChinese(combinedCanon, currentText, 16);
+        rawAlts = nbest.alternatives;
+        alternativeSegments = {};
+        for (const [altText, items] of Object.entries(nbest.alternativeSegments)) {
+          let sylCursor = 0;
+          let valid = true;
+          const remapped: SpanSegmentBreakdownItem[] = [];
+          for (const item of items) {
+            const sylCount = Math.floor(item.raw.length / 2);
+            if (sylCount <= 0 || sylCursor + sylCount > sylRawSlices.length) {
+              valid = false;
+              break;
+            }
+            const physRaw = sylRawSlices.slice(sylCursor, sylCursor + sylCount).join('');
+            sylCursor += sylCount;
+            remapped.push({
+              ...item,
+              raw: physRaw,
+              canonicalRaw: item.raw.toLowerCase(),
+            });
+          }
+          if (valid && sylCursor === sylRawSlices.length) {
+            alternativeSegments[altText] = remapped;
+          }
+        }
+      } else {
+        const nbest = this.generateDiverseNBestChinese(combinedRaw, currentText, 16);
+        rawAlts = nbest.alternatives;
+        alternativeSegments = nbest.alternativeSegments;
+      }
 
       // Reserve slots inside the 16-option OpenJev cap so high-value QWERTY adjacent-key typo
       // phrases (e.g. "输入法" for "输突发") are NEVER crowded out by low-rank exact homophones!
@@ -10170,29 +10250,42 @@ export class JointDecoder {
 
       // 5. X 不 XY (离合词 & 双音节正反问句: 开不开会, 跑不跑步, 喜不喜欢, 可不可以, 高不高兴, 知不知道)
       if (s1 === 'bu' && s0 === s2 && s0 !== 'bu') {
+        const dominantXbuX = this.getZhPhraseCandidates(a0 + a1 + a2).some((c) => c.score >= 7.5);
+        const buXyPhraseTexts = dominantXbuX
+          ? new Set(this.getZhPhraseCandidates(buCode + a2 + a3).map((c) => c.text))
+          : null;
         const xyCands = this.getZhPhraseCandidates(a2 + a3).filter((c) => c.score >= 5.0).slice(0, 6);
-        if (xyCands.length > 0) {
+        for (const xy of xyCands) {
+          const chars = [...xy.text];
+          if (chars.length !== 2 || chars[0] === '一') continue;
+          // When X不X is already a dominant standalone phrase (e.g. 是不是, 能不能, 要不要, 好不好),
+          // only synthesize X不XY when `不+XY` is itself a real dictionary phrase (e.g. 不适合 -> 适不适合),
+          // preventing false noun collisions like 事不事态 (是不是+太), 石不石油 (是不是+有), 诗不诗人 (是不是+人).
+          if (buXyPhraseTexts && !buXyPhraseTexts.has(`不${xy.text}`)) continue;
           matchedPattern = true;
-          for (const xy of xyCands) {
-            const chars = [...xy.text];
-            if (chars.length === 2 && chars[0] !== '一') {
-              addCand(`${chars[0]}不${xy.text}`, Math.min(11.4, Math.max(8.4, xy.score + 1.6)));
-            }
-          }
+          const boosted = dominantXbuX
+            ? Math.min(10.6, Math.max(7.8, xy.score + 0.9))
+            : Math.min(11.4, Math.max(8.4, xy.score + 1.6));
+          addCand(`${chars[0]}不${xy.text}`, boosted);
         }
       }
 
       // 6. X 没 XY (已完成体离合词正反问句: 吃没吃饭, 开没开会, 跑没跑步, 看没看见, 睡没睡觉)
       if (s1 === 'mw' && s0 === s2 && s0 !== 'mw') {
+        const dominantXmwX = this.getZhPhraseCandidates(a0 + a1 + a2).some((c) => c.score >= 7.5);
+        const mwXyPhraseTexts = dominantXmwX
+          ? new Set(this.getZhPhraseCandidates(mwCode + a2 + a3).map((c) => c.text))
+          : null;
         const xyCands = this.getZhPhraseCandidates(a2 + a3).filter((c) => c.score >= 5.0).slice(0, 6);
-        if (xyCands.length > 0) {
+        for (const xy of xyCands) {
+          const chars = [...xy.text];
+          if (chars.length !== 2 || chars[0] === '一') continue;
+          if (mwXyPhraseTexts && !mwXyPhraseTexts.has(`没${xy.text}`)) continue;
           matchedPattern = true;
-          for (const xy of xyCands) {
-            const chars = [...xy.text];
-            if (chars.length === 2 && chars[0] !== '一') {
-              addCand(`${chars[0]}没${xy.text}`, Math.min(11.2, Math.max(8.2, xy.score + 1.5)));
-            }
-          }
+          const boosted = dominantXmwX
+            ? Math.min(10.4, Math.max(7.6, xy.score + 0.8))
+            : Math.min(11.2, Math.max(8.2, xy.score + 1.5));
+          addCand(`${chars[0]}没${xy.text}`, boosted);
         }
       }
 

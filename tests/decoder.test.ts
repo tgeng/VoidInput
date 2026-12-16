@@ -639,6 +639,27 @@ describe('EnglishSpellChecker, JointDecoder & renderSegmentsWithSpans', () => {
     expect(pcSegs[0].text).toBe('跑不跑步');
     expect(pcSegs[0].alternatives).toContain('跑步跑步');
   });
+
+  it('does not let false X不XY / X没XY noun collisions hijack dominant X不X / X没X phrases (e.g. 是不是太残忍了)', () => {
+    const cases: Array<[string, string]> = [
+      ['dakauibuuitdcjrfle', '打卡是不是太残忍了'],
+      ['uibuuitd', '是不是太'],
+      ['uibuuiyz', '是不是有'],
+      ['uibuuive', '是不是这'],
+      ['uibuuiuo', '是不是说'],
+      ['uibuuixl', '是不是想'],
+      ['yzmwyzdm', '有没有点'],
+      // Valid X不XY / X没XY phrases backed by real 不+XY / 没+XY dictionary phrases still work
+      ['uibuuihe', '适不适合'],
+      ['hcbuhckj', '好不好看'],
+      ['yzmwyzys', '有没有用'],
+    ];
+
+    for (const [raw, expected] of cases) {
+      const segs = decoder.decodeClause(tokenize(raw));
+      expect(renderSegmentsWithSpans(segs, true).text, raw).toBe(expected);
+    }
+  });
 });
 
 describe('Batch 2 Decoder Fixes: Hotword Isolation, Growth Bypass, Coupled Spans, fgeng/UserLexicon EN', () => {

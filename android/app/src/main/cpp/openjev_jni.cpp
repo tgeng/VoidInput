@@ -1028,4 +1028,271 @@ Java_com_voidinput_android_OpenJevNative_nativeScoreCandidates(
     return out;
 }
 
+/**
+ * Stage-1 Single-Pass Full-Sentence Surprisal Audit:
+ * Runs ONE chunked `llama_process` forward pass over `full_prompt` (reusing warm KV prefix from
+ * `slots[0..1]` and leaving the entire prompt warm in KV cache for Stage-2!), reads exact
+ * conditional surprisal `-log P(t_k | t_{<k})` for every audited token, and maps each UTF-8
+ * byte span `[spanStartBytes[q], spanEndBytes[q])` to:
+ *     suspicion[q] = max_{t overlaps span} surprisal[t] + 0.50 * surprisal[first_token_after_span]
+ * The 0.50x next-token backward spill catches right-context homophones (e.g. `认为[那些]字不对`,
+ * `然后[在]根据`) whose anomaly manifests on the immediately following token.
+ */
+JNIEXPORT jdoubleArray JNICALL
+Java_com_voidinput_android_OpenJevNative_nativeAuditSpans(
+        JNIEnv* env,
+        jobject /* thiz */,
+        jlong j_handle,
+        jstring j_full_prompt,
+        jintArray j_span_starts,
+        jintArray j_span_ends,
+        jlong j_expected_gen) {
+    if (j_handle == 0L || !j_full_prompt || !j_span_starts || !j_span_ends) return nullptr;
+    auto* handle = reinterpret_cast<OpenJevNativeHandle*>(j_handle);
+    const int64_t expected_gen = static_cast<int64_t>(j_expected_gen);
+
+    std::lock_guard<std::mutex> lock(handle->mu);
+    if (!handle->ctx || !handle->vocab ||
+        handle->cancel_gen.load(std::memory_order_acquire) != expected_gen) {
+        return nullptr;
+    }
+
+    const jsize n_spans = env->GetArrayLength(j_span_starts);
+    if (n_spans <= 0 || env->GetArrayLength(j_span_ends) != n_spans) {
+        return env->NewDoubleArray(0);
+    }
+
+    std::vector<jint> span_starts(static_cast<size_t>(n_spans));
+    std::vector<jint> span_ends(static_cast<size_t>(n_spans));
+    env->GetIntArrayRegion(j_span_starts, 0, n_spans, span_starts.data());
+    env->GetIntArrayRegion(j_span_ends, 0, n_spans, span_ends.data());
+
+    const std::string full_prompt = jstring_to_utf8(env, j_full_prompt);
+    bool has_bos = false;
+    std::vector<llama_token> tokens = tokenize_with_bos(handle->vocab, full_prompt, &has_bos);
+    if (tokens.size() <= 1) {
+        std::vector<double> zeros(static_cast<size_t>(n_spans), 0.0);
+        jdoubleArray out = env->NewDoubleArray(n_spans);
+        if (out) env->SetDoubleArrayRegion(out, 0, n_spans, zeros.data());
+        return out;
+    }
+
+    // Map each token to its exact UTF-8 byte span inside `full_prompt` BEFORE any context trim.
+    std::vector<int32_t> tok_start(tokens.size(), 0);
+    std::vector<int32_t> tok_end(tokens.size(), 0);
+    int32_t byte_cursor = 0;
+    char piece_buf[256];
+    const size_t first_text_tok = has_bos ? 1 : 0;
+    for (size_t t = first_text_tok; t < tokens.size(); ++t) {
+        int32_t plen = llama_token_to_piece(
+            handle->vocab,
+            tokens[t],
+            piece_buf,
+            static_cast<int32_t>(sizeof(piece_buf)),
+            /*lstrip=*/0,
+            /*special=*/false);
+        if (plen < 0) {
+            plen = -plen;
+        }
+        tok_start[t] = byte_cursor;
+        byte_cursor += plen;
+        tok_end[t] = byte_cursor;
+    }
+    if (byte_cursor != static_cast<int32_t>(full_prompt.size())) {
+        LOGW("Audit byte alignment mismatch: pieces=%d prompt=%zu", byte_cursor, full_prompt.size());
+        return nullptr;
+    }
+
+    // Context overflow guard: keep BOS + trailing window if full_prompt exceeds n_ctx headroom.
+    const int32_t reserved_for_branches = std::min<int32_t>(256, handle->n_ctx / 4);
+    const size_t max_tokens = static_cast<size_t>(std::max<int32_t>(64, handle->n_ctx - reserved_for_branches));
+    if (tokens.size() > max_tokens) {
+        const size_t keep_bos = has_bos ? 1 : 0;
+        const size_t tail_keep = max_tokens > keep_bos ? (max_tokens - keep_bos) : max_tokens;
+        const size_t drop_start = tokens.size() - tail_keep;
+        std::vector<llama_token> trimmed_toks;
+        std::vector<int32_t> trimmed_starts;
+        std::vector<int32_t> trimmed_ends;
+        trimmed_toks.reserve(max_tokens);
+        trimmed_starts.reserve(max_tokens);
+        trimmed_ends.reserve(max_tokens);
+        if (keep_bos == 1) {
+            trimmed_toks.push_back(tokens[0]);
+            trimmed_starts.push_back(0);
+            trimmed_ends.push_back(0);
+        }
+        trimmed_toks.insert(trimmed_toks.end(), tokens.begin() + static_cast<std::ptrdiff_t>(drop_start), tokens.end());
+        trimmed_starts.insert(trimmed_starts.end(), tok_start.begin() + static_cast<std::ptrdiff_t>(drop_start), tok_start.end());
+        trimmed_ends.insert(trimmed_ends.end(), tok_end.begin() + static_cast<std::ptrdiff_t>(drop_start), tok_end.end());
+        tokens.swap(trimmed_toks);
+        tok_start.swap(trimmed_starts);
+        tok_end.swap(trimmed_ends);
+    }
+
+    int32_t min_span_byte = std::numeric_limits<int32_t>::max();
+    for (jsize q = 0; q < n_spans; ++q) {
+        if (span_starts[static_cast<size_t>(q)] >= 0 && span_ends[static_cast<size_t>(q)] > span_starts[static_cast<size_t>(q)]) {
+            min_span_byte = std::min(min_span_byte, static_cast<int32_t>(span_starts[static_cast<size_t>(q)]));
+        }
+    }
+    if (min_span_byte == std::numeric_limits<int32_t>::max()) {
+        std::vector<double> zeros(static_cast<size_t>(n_spans), 0.0);
+        jdoubleArray out = env->NewDoubleArray(n_spans);
+        if (out) env->SetDoubleArrayRegion(out, 0, n_spans, zeros.data());
+        return out;
+    }
+
+    // Earliest token overlapping any span (clamped >= 1 so token t - 1 exists to predict it)
+    size_t first_audit_tok = tokens.size();
+    for (size_t t = 1; t < tokens.size(); ++t) {
+        if (tok_end[t] > min_span_byte) {
+            first_audit_tok = t;
+            break;
+        }
+    }
+    if (first_audit_tok >= tokens.size()) {
+        std::vector<double> zeros(static_cast<size_t>(n_spans), 0.0);
+        jdoubleArray out = env->NewDoubleArray(n_spans);
+        if (out) env->SetDoubleArrayRegion(out, 0, n_spans, zeros.data());
+        return out;
+    }
+
+    ScoringGuard scoring_guard(handle, expected_gen);
+    BatchGuard batch_guard(handle->ctx);
+    if (!batch_guard.ptr) {
+        return nullptr;
+    }
+
+    llama_memory_t mem = llama_get_memory(handle->ctx);
+    const size_t max_reusable = first_audit_tok - 1;
+    size_t match[kNumPrefixSlots] = {0, 0};
+    for (int32_t s = 0; s < kNumPrefixSlots; ++s) {
+        match[s] = common_prefix_len(handle->slots[s].tokens, tokens, max_reusable);
+    }
+    const llama_seq_id src_seq = (match[1] > match[0]) ? 1 : 0;
+    size_t shared = match[src_seq];
+
+    // Write full audited prompt into the best slot (leaving entire prompt warm in KV cache for Stage 2!)
+    const llama_seq_id dst_seq = src_seq;
+    if (shared > 0 && mem) {
+        const llama_pos pos_max = llama_memory_seq_pos_max(mem, dst_seq);
+        if (pos_max < static_cast<llama_pos>(shared - 1)) {
+            clear_prefix_slot(handle, dst_seq);
+            shared = 0;
+        } else if (pos_max >= static_cast<llama_pos>(shared)) {
+            if (!llama_memory_seq_rm(mem, dst_seq, static_cast<llama_pos>(shared), -1)) {
+                clear_prefix_slot(handle, dst_seq);
+                shared = 0;
+            }
+        }
+    } else {
+        clear_prefix_slot(handle, dst_seq);
+        shared = 0;
+    }
+    handle->slots[dst_seq].tokens.resize(shared);
+    handle->slots[dst_seq].base_logprobs.clear();
+
+    const llama_seq_id other_seq = 1 - dst_seq;
+    if (handle->slots[other_seq].tokens.size() > 0 &&
+        tokens.size() + handle->slots[other_seq].tokens.size() + 128 > static_cast<size_t>(handle->n_ctx)) {
+        clear_prefix_slot(handle, other_seq);
+    }
+
+    std::vector<double> surprisal(tokens.size(), 0.0);
+    const size_t max_chunk = static_cast<size_t>(std::max<int32_t>(1, handle->n_batch));
+    size_t offset = shared;
+    // Decode up to tokens.size() - 1 (last token doesn't need logits, and keeping full tokens in KV cache
+    // maximizes prefix reuse across all Stage-2 questions!).
+    while (offset < tokens.size()) {
+        if (handle->cancel_gen.load(std::memory_order_acquire) != expected_gen) {
+            return nullptr;
+        }
+        const size_t chunk = std::min(tokens.size() - offset, max_chunk);
+        llama_batch_ext_clear(batch_guard.ptr);
+        std::vector<std::pair<int32_t, size_t>> logit_targets;
+        logit_targets.reserve(chunk);
+
+        for (size_t k = 0; k < chunk; ++k) {
+            const size_t pos_idx = offset + k;
+            const llama_pos pos = static_cast<llama_pos>(pos_idx);
+            const int32_t idx = llama_batch_ext_add_token(batch_guard.ptr, dst_seq, tokens[pos_idx]);
+            if (idx < 0 || !llama_batch_ext_set_pos(batch_guard.ptr, idx, &pos)) {
+                return nullptr;
+            }
+            const size_t next_tok_idx = pos_idx + 1;
+            if (next_tok_idx >= first_audit_tok && next_tok_idx < tokens.size()) {
+                if (!llama_batch_ext_set_output_logits(batch_guard.ptr, idx, true)) {
+                    return nullptr;
+                }
+                logit_targets.emplace_back(idx, next_tok_idx);
+            }
+        }
+
+        const int32_t rc = llama_process(handle->ctx, LLAMA_PROCESS_TYPE_DECODE, batch_guard.ptr);
+        if (rc != 0) {
+            if (rc != 2) {
+                LOGE("Audit llama_process failed rc=%d", rc);
+                clear_prefix_slot(handle, dst_seq);
+            } else {
+                // Preserve all previously-completed warm prefix tokens [0..keep_len) on rc==2 cancellation!
+                const size_t keep_len = handle->slots[dst_seq].tokens.size();
+                handle->slots[dst_seq].base_logprobs.clear();
+                if (!mem || keep_len == 0) {
+                    clear_prefix_slot(handle, dst_seq);
+                } else if (!llama_memory_seq_rm(mem, dst_seq, static_cast<llama_pos>(keep_len), -1) ||
+                           llama_memory_seq_pos_max(mem, dst_seq) < static_cast<llama_pos>(keep_len - 1)) {
+                    clear_prefix_slot(handle, dst_seq);
+                }
+            }
+            return nullptr;
+        }
+
+        for (const auto& pair : logit_targets) {
+            const float* logits = llama_get_logits_ith(handle->ctx, pair.first);
+            if (!logits) continue;
+            const double lp = log_softmax_at(logits, handle->n_vocab, tokens[pair.second]);
+            surprisal[pair.second] = std::max(0.0, -lp);
+        }
+
+        auto& cached = handle->slots[dst_seq].tokens;
+        cached.insert(
+            cached.end(),
+            tokens.begin() + static_cast<std::ptrdiff_t>(offset),
+            tokens.begin() + static_cast<std::ptrdiff_t>(offset + chunk));
+        offset += chunk;
+    }
+
+    std::vector<double> suspicions(static_cast<size_t>(n_spans), 0.0);
+    for (jsize q = 0; q < n_spans; ++q) {
+        const int32_t sb = static_cast<int32_t>(span_starts[static_cast<size_t>(q)]);
+        const int32_t eb = static_cast<int32_t>(span_ends[static_cast<size_t>(q)]);
+        if (sb < 0 || eb <= sb) {
+            suspicions[static_cast<size_t>(q)] = 0.0;
+            continue;
+        }
+        double own_max = 0.0;
+        double next_tok_surp = 0.0;
+        bool found_next = false;
+        for (size_t t = first_audit_tok; t < tokens.size(); ++t) {
+            if (tok_end[t] > sb && tok_start[t] < eb) {
+                if (surprisal[t] > own_max) own_max = surprisal[t];
+            } else if (!found_next && tok_start[t] >= eb) {
+                next_tok_surp = surprisal[t];
+                found_next = true;
+            }
+        }
+        if (!found_next) {
+            // Sentence-final span has no right-neighbor token; compensate median spill (+2.0)
+            next_tok_surp = 4.0;
+        }
+        suspicions[static_cast<size_t>(q)] = own_max + 0.50 * next_tok_surp;
+    }
+
+    jdoubleArray out = env->NewDoubleArray(n_spans);
+    if (out) {
+        env->SetDoubleArrayRegion(out, 0, n_spans, suspicions.data());
+    }
+    return out;
+}
+
 }  // extern "C"

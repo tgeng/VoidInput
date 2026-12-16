@@ -169,7 +169,66 @@ object OpenJevLocalEngine {
                     val t0 = System.nanoTime()
                     val resultsById = HashMap<String, OpenJevPromptFormatter.ChoiceResult>(parsed.questions.size)
 
-                    for (question in parsed.questions) {
+                    // Stage 1: Single-pass full-sentence per-token surprisal audit (when >= 4 questions).
+                    // Warms the entire KV prefix cache AND filters out healthy low-surprisal words so
+                    // Stage 2 spends 100% of compute on the Top-K genuinely suspicious spots!
+                    val questionsToScore: List<OpenJevPromptFormatter.ParsedChoiceQuestion> =
+                        if (parsed.questions.size >= OpenJevPromptFormatter.MIN_QUESTIONS_FOR_TRIAGE) {
+                            val auditInput = OpenJevPromptFormatter.buildAuditInput(parsed)
+                            if (auditInput != null) {
+                                val suspicions = OpenJevNative.nativeAuditSpans(
+                                    handle = handle,
+                                    fullPrompt = auditInput.fullPrompt,
+                                    spanStartBytes = auditInput.spanStartBytes,
+                                    spanEndBytes = auditInput.spanEndBytes,
+                                    expectedGen = expectedGen,
+                                )
+                                if (suspicions == null) {
+                                    // Cancelled mid-audit by a newer keystroke -> abort cleanly (warm KV preserved!)
+                                    if ((!isCommitted && capturedEpoch != pendingCancelEpoch.get()) ||
+                                        OpenJevNative.nativeGetCurrentGen(handle) != expectedGen
+                                    ) {
+                                        return@withContext null
+                                    }
+                                    // Non-cancellation audit mismatch fallback -> score all questions normally
+                                    parsed.questions
+                                } else {
+                                    // Never silently drop any question whose byte range could not be aligned
+                                    for (idx in suspicions.indices) {
+                                        if (idx < auditInput.spanStartBytes.size && auditInput.spanStartBytes[idx] < 0) {
+                                            suspicions[idx] = 100.0
+                                        }
+                                    }
+                                    val plan = OpenJevPromptFormatter.selectTriagedQuestions(
+                                        parsed = parsed,
+                                        suspicions = suspicions,
+                                        isCommitted = isCommitted,
+                                    )
+                                    for (healthy in plan.skippedHealthy) {
+                                        OpenJevPromptFormatter.buildHealthyConfirmation(healthy)?.let { conf ->
+                                            resultsById[healthy.id] = conf
+                                        }
+                                    }
+                                    plan.toScore
+                                }
+                            } else {
+                                parsed.questions
+                            }
+                        } else {
+                            parsed.questions.map { q ->
+                                if (q.id.startsWith("span:")) {
+                                    OpenJevPromptFormatter.withOptionBudget(
+                                        q,
+                                        OpenJevPromptFormatter.MAX_FOCUSED_SPAN_OPTIONS,
+                                    )
+                                } else {
+                                    q
+                                }
+                            }
+                        }
+
+                    // Stage 2: Focused deep conditional-logprob rescore on suspicious questions only
+                    for (question in questionsToScore) {
                         if ((!isCommitted && capturedEpoch != pendingCancelEpoch.get()) ||
                             OpenJevNative.nativeGetCurrentGen(handle) != expectedGen
                         ) {

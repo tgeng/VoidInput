@@ -2091,6 +2091,220 @@ class SpatialAndHoneycombTest {
         val clampedEnd = RelativeTrackpadStepResolver.resolveVerticalOffset(soft, caretOffset = soft.length - 2, dyLines = 3)
         assertEquals(soft.length, clampedEnd)
     }
+
+    @Test
+    fun honeycombExcludesEnHexCellsWhenWholeSpanPillShownAndJoystickReachesPills() {
+        val candidates = listOf(
+            ReselectCandidateUi(index = 0, text = "行", kind = "zh", isCurrent = true, priority = 1f, groupId = "zh:xk", groupLabel = "xk"),
+            ReselectCandidateUi(index = 1, text = "星", kind = "zh", isCurrent = false, priority = 0.9f, groupId = "zh:xk", groupLabel = "xk"),
+            ReselectCandidateUi(index = 2, text = "形", kind = "zh", isCurrent = false, priority = 0.85f, groupId = "zh:xk", groupLabel = "xk"),
+            ReselectCandidateUi(index = 3, text = "性", kind = "zh", isCurrent = false, priority = 0.8f, groupId = "zh:xk", groupLabel = "xk"),
+            ReselectCandidateUi(index = 4, text = "qildhcxlhdxk", kind = "raw", isCurrent = false, priority = 0.95f, groupId = "en", groupLabel = "EN"),
+            ReselectCandidateUi(index = 5, text = "Qildhcxlhdxk", kind = "en", isCurrent = false, priority = 0.9f, groupId = "en", groupLabel = "EN"),
+        )
+
+        val cells = HoneycombLayoutEngine.buildCells(
+            centerText = "行",
+            candidates = candidates,
+            anchorX = 540f,
+            anchorY = 400f,
+            viewportWidth = 1080f,
+            viewportHeight = 1400f,
+            baseRadiusPx = 68f,
+            excludeCandidateIndices = setOf(4, 5),
+            excludeEnglishHexCells = true,
+        )
+
+        val labels = cells.map { it.label }
+        assertTrue(labels.containsAll(listOf("行", "星", "形", "性")))
+        assertFalse("Whole-span EN cell must not duplicate in hex tiles", labels.contains("qildhcxlhdxk"))
+        assertFalse("Alt-case EN cell must not duplicate in hex tiles", labels.contains("Qildhcxlhdxk"))
+
+        // Flanking pills placed below the Honeycomb must be reachable by joystick bounds & hitTestCandidate
+        val maxCellY = cells.maxOf { it.centerY + it.radius }
+        val pillPrimary = HoneycombPillTarget(
+            candidateIndex = 4,
+            left = 260f,
+            top = maxCellY + 24f,
+            right = 560f,
+            bottom = maxCellY + 110f,
+        )
+        val pillAlt = HoneycombPillTarget(
+            candidateIndex = 5,
+            left = 576f,
+            top = maxCellY + 24f,
+            right = 800f,
+            bottom = maxCellY + 110f,
+        )
+        val pills = listOf(pillPrimary, pillAlt)
+        val bounds = HoneycombJoystickMapper.buildBounds(
+            cells = cells,
+            downRootX = 540f,
+            downRootY = 2000f,
+            screenWidthPx = 1080f,
+            screenHeightPx = 2400f,
+            density = 2.625f,
+            pillTargets = pills,
+        )
+        assertNotNull(bounds)
+        assertTrue("Joystick maxY must reach down into the EN pills", bounds!!.maxY >= pillPrimary.bottom - 1f)
+        assertEquals(4, HoneycombLayoutEngine.hitTestCandidate(pillPrimary.centerX, pillPrimary.centerY, cells, pills))
+        assertEquals(5, HoneycombLayoutEngine.hitTestCandidate(pillAlt.centerX, pillAlt.centerY, cells, pills))
+    }
+
+    @Test
+    fun cursorReselectPillResolvesTargetsStaysClearOfTextLineAndRecoversFromSystemSelection() {
+        // 1. Target resolution: Look-Right-First + end-of-word left fallback + null on empty/punct
+        assertEquals(
+            CursorPillTarget(label = "打", shiftLeftByOne = false),
+            CursorReselectPillLayout.resolveTarget("1000", "打卡是不是太残忍了"),
+        )
+        assertEquals(
+            CursorPillTarget(label = "了", shiftLeftByOne = true),
+            CursorReselectPillLayout.resolveTarget("1000大卡是不是太残忍了", ""),
+        )
+        assertEquals(
+            CursorPillTarget(label = "world", shiftLeftByOne = false),
+            CursorReselectPillLayout.resolveTarget("hello wo", "rld"),
+        )
+        assertEquals(
+            CursorPillTarget(label = "world", shiftLeftByOne = true),
+            CursorReselectPillLayout.resolveTarget("hello world", " "),
+        )
+        assertEquals(
+            CursorPillTarget(label = "implem…", shiftLeftByOne = false),
+            CursorReselectPillLayout.resolveTarget("imple", "mentation"),
+        )
+        assertNull(CursorReselectPillLayout.resolveTarget("", ""))
+        assertNull(CursorReselectPillLayout.resolveTarget("你好。", " "))
+
+        // 2. Normal mid-screen caret -> pill floats ABOVE text line without overlapping text line
+        val density = 3.0f
+        val lineH = 66f
+        val caretY = 600f
+        val above = CursorReselectPillLayout.compute(
+            caretX = 500f,
+            caretY = caretY,
+            lineHeightPx = lineH,
+            label = "打",
+            rootWidthPx = 1080f,
+            maxBottomPx = 1600f,
+            density = density,
+        )
+        assertNotNull(above)
+        assertTrue("Mid-screen pill should float above the caret line", above!!.placedAbove)
+        assertTrue(
+            "Touch rect must remain strictly above the text line top so tapping text stays pass-through",
+            above.touchBottom < caretY - lineH * 0.5f,
+        )
+
+        // 3. Caret near top status bar -> automatically flips BELOW the line instead of clipping
+        val topCaret = CursorReselectPillLayout.compute(
+            caretX = 24f,
+            caretY = 96f,
+            lineHeightPx = lineH,
+            label = "world",
+            rootWidthPx = 1080f,
+            maxBottomPx = 1600f,
+            density = density,
+        )
+        assertNotNull(topCaret)
+        assertFalse("Top-bar caret pill should flip cleanly below the line", topCaret!!.placedAbove)
+        assertTrue("Left edge must stay inside horizontal safe margin", topCaret.left >= 8f * density - 0.5f)
+
+        // 4. Collapsing an existing Android system selection -> SINGLE_TAP immediately arms pill
+        assertEquals(
+            SelectionTapAction.SINGLE_TAP,
+            SelectionTapGuard.classifySelectionChange(
+                modeActive = true,
+                engineReady = true,
+                isApplyingEngineEdit = false,
+                oldSelStart = 4,
+                oldSelEnd = 6,
+                newSelStart = 5,
+                newSelEnd = 5,
+                nowMs = 10_000L,
+                inputStartedAtMs = 1_000L,
+                lastInternalEditAtMs = 5_000L,
+                lastTapSelStart = -1,
+                lastTapAtMs = 0L,
+            ),
+        )
+    }
+
+    @Test
+    fun fallbackCandidateStripOrdersEnLeftCurrentCenterZhRightAndDirectCursorSlideSteps2D() {
+        val options = listOf(
+            ReselectCandidateUi(index = 0, text = "打", replacementText = "打", kind = "zh", isCurrent = true),
+            ReselectCandidateUi(index = 1, text = "大", replacementText = "大", kind = "zh", isCurrent = false),
+            ReselectCandidateUi(index = 2, text = "达", replacementText = "达", kind = "zh", isCurrent = false),
+            ReselectCandidateUi(index = 3, text = "搭", replacementText = "搭", kind = "zh", isCurrent = false),
+            ReselectCandidateUi(index = 4, text = "daka", replacementText = "daka", kind = "en", isCurrent = false),
+            ReselectCandidateUi(index = 5, text = "Daka", replacementText = "Daka", kind = "en", isCurrent = false),
+        )
+        val part = FallbackCandidateStripModel.build(
+            options = options,
+            centerText = "打",
+            wholeSpanEnIndex = 4,
+            wholeSpanAltEnIndex = 5,
+        )
+        assertNotNull(part)
+        // Left of center: reversed EN so primary EN ("daka") sits IMMEDIATELY left of center
+        // Center: "打"
+        // Right of center: ranked ZH ("大", "达", "搭")
+        assertEquals(listOf("Daka", "daka", "打", "大", "达", "搭"), part!!.items.map { it.candidate.text })
+        assertEquals(2, part.centerIndex)
+        assertEquals(FallbackStripSide.LEFT_EN, part.items[0].side)
+        assertEquals(FallbackStripSide.LEFT_EN, part.items[1].side)
+        assertEquals(FallbackStripSide.CENTER_CURRENT, part.items[2].side)
+        assertEquals(FallbackStripSide.RIGHT_ZH, part.items[3].side)
+
+        // Direct 2D cursor slide accumulator: horizontal drag moves chars without accidental vertical jump
+        val accum = DirectCursorSlideAccumulator(stepXPx = 20f, stepYPx = 40f)
+        var totalX = 0
+        var totalY = 0
+        repeat(4) {
+            val (dx, dy) = accum.accumulate(12f, 3f)
+            totalX += dx
+            totalY += dy
+        }
+        assertEquals(2, totalX)
+        assertEquals(0, totalY)
+
+        // Deliberate vertical drag jumps lines up/down without horizontal drift
+        accum.reset()
+        var vX = 0
+        var vY = 0
+        repeat(4) {
+            val (dx, dy) = accum.accumulate(3f, -22f)
+            vX += dx
+            vY += dy
+        }
+        assertEquals(0, vX)
+        assertEquals(-2, vY)
+    }
+
+    @Test
+    fun dockedSplitLayoutClampsHeightAndCenterGapSafelyAcrossScreenWidths() {
+        // Out-of-bounds values clamp cleanly to hard limits
+        val tooSmall = DockedSplitLayout(heightScale = 0.20f, centerGapDp = -50f).clamped()
+        assertEquals(DockedSplitLayout.MIN_HEIGHT_SCALE, tooSmall.heightScale, 1e-4f)
+        assertEquals(DockedSplitLayout.MIN_CENTER_GAP_DP, tooSmall.centerGapDp, 1e-4f)
+
+        val tooLarge = DockedSplitLayout(heightScale = 2.50f, centerGapDp = 999f).clamped()
+        assertEquals(DockedSplitLayout.MAX_HEIGHT_SCALE, tooLarge.heightScale, 1e-4f)
+        assertEquals(DockedSplitLayout.MAX_CENTER_GAP_DP, tooLarge.centerGapDp, 1e-4f)
+
+        // Wide unfolded foldable (840dp): large 280dp gap is preserved because 840 - 296 = 544 >= 280
+        val wideLayout = DockedSplitLayout(heightScale = 1.15f, centerGapDp = 280f).clamped()
+        assertEquals(280f, wideLayout.resolveCenterGapDp(screenWidthDp = 840), 1e-4f)
+
+        // Narrower landscape phone (500dp): dynamically caps gap so each half keeps >= ~148dp!
+        assertEquals(204f, wideLayout.resolveCenterGapDp(screenWidthDp = 500), 1e-4f)
+
+        // Very narrow fallback (320dp): dynamically caps to 24dp (>= MIN_CENTER_GAP_DP)
+        assertEquals(24f, wideLayout.resolveCenterGapDp(screenWidthDp = 320), 1e-4f)
+    }
 }
 
 

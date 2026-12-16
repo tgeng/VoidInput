@@ -30,5 +30,14 @@ object OpenJevNative {
     ): DoubleArray?
 
     @JvmStatic
+    external fun nativeAuditSpans(
+        handle: Long,
+        fullPrompt: String,
+        spanStartBytes: IntArray,
+        spanEndBytes: IntArray,
+        expectedGen: Long,
+    ): DoubleArray?
+
+    @JvmStatic
     external fun nativeGetCurrentGen(handle: Long): Long
 }

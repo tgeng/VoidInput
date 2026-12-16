@@ -203,7 +203,7 @@ private fun VoidInputSetupScreen(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        "零选词框双拼 + 英文混输 · 支持端侧离线 GGUF OpenJev 与折叠屏自动分体键盘",
+                        "零选词框全拼 / 双拼 + 英文滑行混输 · 支持端侧离线 GGUF OpenJev 与折叠屏自动分体键盘",
                         style = MaterialTheme.typography.bodySmall,
                     )
                     Row(
@@ -255,7 +255,7 @@ private fun VoidInputSetupScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        "双拼方案（7 套全支持 · 通用词库）",
+                        "输入方案（全拼 + 7 套双拼 · 通用词库）",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -270,12 +270,6 @@ private fun VoidInputSetupScreen(
                                 label = { Text(scheme.displayName) },
                             )
                         }
-                        FilterChip(
-                            selected = false,
-                            onClick = {},
-                            enabled = false,
-                            label = { Text("全拼（即将推出）") },
-                        )
                     }
                 }
             }

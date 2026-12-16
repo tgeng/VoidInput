@@ -2324,3 +2324,286 @@ internal object RelativeTrackpadStepResolver {
     }
 }
 
+/**
+ * Editable target resolved around the caret for the cursor-anchored floating `⬡` Honeycomb pill.
+ */
+internal data class CursorPillTarget(
+    val label: String,
+    val shiftLeftByOne: Boolean,
+)
+
+/**
+ * Exact window-coordinate bounds for the cursor-anchored floating `⬡` micro-pill.
+ * Shared verbatim by `VoidInputImeService.onComputeInsets` (TOUCHABLE_INSETS_REGION) and
+ * `VoidInputKeyboardView` (Compose overlay) so touch hitbox and visual capsule match 1:1.
+ */
+internal data class CursorPillBounds(
+    val left: Float,
+    val top: Float,
+    val width: Float,
+    val height: Float,
+    val touchLeft: Int,
+    val touchTop: Int,
+    val touchRight: Int,
+    val touchBottom: Int,
+    val placedAbove: Boolean,
+)
+
+/**
+ * Single-source-of-truth target resolver & non-obstructing layout engine for the floating
+ * cursor-anchored `⬡` Honeycomb trigger pill (100% pure Kotlin, JVM unit-testable).
+ */
+internal object CursorReselectPillLayout {
+    fun isEditableWordChar(ch: Char?): Boolean {
+        if (ch == null) return false
+        return ch in '\u4e00'..'\u9fff' || ch in 'a'..'z' || ch in 'A'..'Z'
+    }
+
+    private fun isAsciiLetter(ch: Char): Boolean = ch in 'a'..'z' || ch in 'A'..'Z'
+
+    private fun formatEnWordLabel(word: String): String =
+        if (word.length <= 7) word else "${word.take(6)}…"
+
+    /**
+     * Resolve which character/word Honeycomb will open on if the user taps the cursor pill,
+     * strictly matching Look-Right-First + end-of-word left fallback semantics.
+     * Returns `null` when there is no editable CJK/English character around the caret (e.g. empty box).
+     */
+    fun resolveTarget(textBefore: String, textAfter: String): CursorPillTarget? {
+        val rightCh = textAfter.firstOrNull()
+        if (rightCh != null && isEditableWordChar(rightCh)) {
+            if (rightCh in '\u4e00'..'\u9fff') {
+                return CursorPillTarget(label = rightCh.toString(), shiftLeftByOne = false)
+            }
+            // Extract whole English word spanning across the caret (e.g. `wo|rld` -> `world`)
+            var start = textBefore.length
+            while (start > 0 && isAsciiLetter(textBefore[start - 1])) start--
+            var end = 0
+            while (end < textAfter.length && isAsciiLetter(textAfter[end])) end++
+            val word = textBefore.substring(start) + textAfter.substring(0, end)
+            return CursorPillTarget(label = formatEnWordLabel(word), shiftLeftByOne = false)
+        }
+
+        val leftCh = textBefore.lastOrNull()
+        if (leftCh != null && isEditableWordChar(leftCh)) {
+            if (leftCh in '\u4e00'..'\u9fff') {
+                return CursorPillTarget(label = leftCh.toString(), shiftLeftByOne = true)
+            }
+            var start = textBefore.length
+            while (start > 0 && isAsciiLetter(textBefore[start - 1])) start--
+            val word = textBefore.substring(start)
+            return CursorPillTarget(label = formatEnWordLabel(word), shiftLeftByOne = true)
+        }
+
+        return null
+    }
+
+    /**
+     * Compute non-obstructing visual & touch bounds for the floating `⬡` pill anchored to
+     * `(caretX, caretY)` in IME root-window coordinates.
+     *
+     * Prefers floating cleanly ABOVE the text line (zero overlap with the text itself or Android's
+     * bottom teardrop cursor handle), automatically flipping below when the caret is near the top
+     * status bar (e.g. Chrome omnibox / top search field).
+     */
+    fun compute(
+        caretX: Float,
+        caretY: Float,
+        lineHeightPx: Float,
+        label: String,
+        rootWidthPx: Float,
+        maxBottomPx: Float,
+        density: Float,
+    ): CursorPillBounds? {
+        if (rootWidthPx <= 0f || maxBottomPx <= 0f || density <= 0f) return null
+        val safeLabel = label.ifBlank { "改字" }
+        val isCjk = safeLabel.any { it in '\u4e00'..'\u9fff' }
+        val widthDp = when {
+            isCjk && safeLabel.length <= 1 -> 58f
+            isCjk -> (44f + safeLabel.length * 13f).coerceIn(58f, 92f)
+            else -> (40f + safeLabel.length * 7.2f).coerceIn(58f, 102f)
+        }
+        val pillW = (widthDp * density).coerceAtMost((rootWidthPx - 16f * density).coerceAtLeast(48f * density))
+        val pillH = 30f * density
+        val marginX = 8f * density
+        val safeTop = 44f * density
+        val halfLineH = (if (lineHeightPx > 0f) lineHeightPx else 22f * density).coerceIn(14f * density, 48f * density) * 0.5f
+        val gapAbove = 8f * density
+        val gapBelow = 14f * density
+
+        val aboveTop = caretY - halfLineH - gapAbove - pillH
+        val belowTop = caretY + halfLineH + gapBelow
+
+        val placedAbove: Boolean
+        val pillTop: Float
+        if (aboveTop >= safeTop) {
+            placedAbove = true
+            pillTop = aboveTop.coerceAtMost((maxBottomPx - pillH - 4f * density).coerceAtLeast(4f * density))
+        } else if (belowTop + pillH <= maxBottomPx - 4f * density) {
+            placedAbove = false
+            pillTop = belowTop
+        } else {
+            placedAbove = true
+            pillTop = aboveTop.coerceIn(4f * density, (maxBottomPx - pillH - 4f * density).coerceAtLeast(4f * density))
+        }
+
+        val pillLeft = (caretX - pillW * 0.5f)
+            .coerceIn(marginX, (rootWidthPx - pillW - marginX).coerceAtLeast(marginX))
+
+        // Asymmetric touch padding: never bleed downward onto the text line itself when placed above,
+        // so tapping adjacent characters on the text line still passes 100% straight through to the host!
+        val padX = 3f * density
+        val padTop = (if (placedAbove) 4f else 1f) * density
+        val padBottom = (if (placedAbove) 1f else 4f) * density
+
+        val tLeft = (pillLeft - padX).toInt().coerceIn(0, rootWidthPx.toInt())
+        val tRight = (pillLeft + pillW + padX).toInt().coerceIn(tLeft, rootWidthPx.toInt())
+        val tTop = (pillTop - padTop).toInt().coerceIn(0, maxBottomPx.toInt())
+        val tBottom = (pillTop + pillH + padBottom).toInt().coerceIn(tTop, maxBottomPx.toInt())
+        if (tRight <= tLeft || tBottom <= tTop) return null
+
+        return CursorPillBounds(
+            left = pillLeft,
+            top = pillTop,
+            width = pillW,
+            height = pillH,
+            touchLeft = tLeft,
+            touchTop = tTop,
+            touchRight = tRight,
+            touchBottom = tBottom,
+            placedAbove = placedAbove,
+        )
+    }
+}
+
+internal enum class FallbackStripSide {
+    LEFT_EN,
+    CENTER_CURRENT,
+    RIGHT_ZH,
+}
+
+internal data class FallbackStripItem(
+    val candidate: ReselectCandidateUi,
+    val side: FallbackStripSide,
+)
+
+internal data class FallbackStripPartition(
+    val items: List<FallbackStripItem>,
+    val centerIndex: Int,
+)
+
+/**
+ * Pure-Kotlin partitioner for the coordinate-less traditional horizontal candidate strip:
+ * - **Center**: current selected text (`isCurrent == true`), auto-centered in the viewport.
+ * - **Left of center**: English candidates (reversed so highest-priority EN sits immediately left of center).
+ * - **Right of center**: Chinese candidates (highest-priority ZH sits immediately right of center).
+ */
+internal object FallbackCandidateStripModel {
+    fun build(
+        options: List<ReselectCandidateUi>,
+        centerText: String,
+        wholeSpanEnIndex: Int? = null,
+        wholeSpanAltEnIndex: Int? = null,
+    ): FallbackStripPartition? {
+        if (options.isEmpty()) return null
+        val center = options.firstOrNull { it.isCurrent }
+            ?: options.firstOrNull { it.text == centerText }
+            ?: options.first()
+
+        val enOrdered = ArrayList<ReselectCandidateUi>()
+        val seenEn = HashSet<Int>()
+        val zhOrdered = ArrayList<ReselectCandidateUi>()
+
+        // Prioritize whole-span English conversions closest to center on the left side
+        if (wholeSpanEnIndex != null && wholeSpanEnIndex != center.index) {
+            options.firstOrNull { it.index == wholeSpanEnIndex }?.let {
+                enOrdered.add(it)
+                seenEn.add(it.index)
+            }
+        }
+        if (wholeSpanAltEnIndex != null && wholeSpanAltEnIndex != center.index && seenEn.add(wholeSpanAltEnIndex)) {
+            options.firstOrNull { it.index == wholeSpanAltEnIndex }?.let {
+                enOrdered.add(it)
+            }
+        }
+
+        for (opt in options) {
+            if (opt.index == center.index || seenEn.contains(opt.index)) continue
+            val isEn = opt.kind == "en" || opt.kind == "raw" || opt.text.all { it.code < 0x80 }
+            if (isEn) {
+                enOrdered.add(opt)
+                seenEn.add(opt.index)
+            } else {
+                zhOrdered.add(opt)
+            }
+        }
+
+        // Reverse EN so rank-1 EN sits IMMEDIATELY left of center and lower-rank EN extend leftward
+        val leftItems = enOrdered.asReversed().map { FallbackStripItem(it, FallbackStripSide.LEFT_EN) }
+        val centerItem = FallbackStripItem(center, FallbackStripSide.CENTER_CURRENT)
+        val rightItems = zhOrdered.map { FallbackStripItem(it, FallbackStripSide.RIGHT_ZH) }
+
+        val items = ArrayList<FallbackStripItem>(leftItems.size + 1 + rightItems.size)
+        items.addAll(leftItems)
+        items.add(centerItem)
+        items.addAll(rightItems)
+
+        return FallbackStripPartition(
+            items = items,
+            centerIndex = leftItems.size,
+        )
+    }
+}
+
+/**
+ * Pure-Kotlin 2D Gboard-style direct cursor-sliding accumulator used when host editors do not
+ * provide CursorAnchorInfo coordinates. Supports smooth horizontal char-by-char sliding AND
+ * intentional vertical cross-line stepping with axis-dominance jitter suppression.
+ */
+internal class DirectCursorSlideAccumulator(
+    private val stepXPx: Float,
+    private val stepYPx: Float,
+) {
+    private var accumX: Float = 0f
+    private var accumY: Float = 0f
+
+    fun reset() {
+        accumX = 0f
+        accumY = 0f
+    }
+
+    /**
+     * Feed finger delta `(dxPx, dyPx)` and return discrete `(dxChars, dyLines)` steps to emit now.
+     */
+    fun accumulate(dxPx: Float, dyPx: Float): Pair<Int, Int> {
+        val absX = kotlin.math.abs(dxPx)
+        val absY = kotlin.math.abs(dyPx)
+        // Axis-dominance damping prevents horizontal char sliding from accidentally jumping lines
+        // and prevents vertical line jumping from drifting sideways!
+        if (absX >= absY * 1.45f) {
+            accumX += dxPx
+            accumY *= 0.65f
+        } else if (absY >= absX * 1.45f) {
+            accumY += dyPx
+            accumX *= 0.65f
+        } else {
+            accumX += dxPx
+            accumY += dyPx
+        }
+
+        var stepX = 0
+        var stepY = 0
+        if (stepXPx > 0f && kotlin.math.abs(accumX) >= stepXPx) {
+            stepX = (accumX / stepXPx).toInt().coerceIn(-4, 4)
+            accumX -= stepX * stepXPx
+        }
+        if (stepYPx > 0f && kotlin.math.abs(accumY) >= stepYPx) {
+            stepY = (accumY / stepYPx).toInt().coerceIn(-3, 3)
+            accumY -= stepY * stepYPx
+        }
+        return stepX to stepY
+    }
+}
+
+
+

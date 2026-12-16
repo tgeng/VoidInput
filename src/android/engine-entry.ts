@@ -31,10 +31,13 @@ import {
 } from '../core/spatial-decoder';
 import { scoreChineseBigram, setNativeLmBackend } from '../core/bigram';
 import {
+  INPUT_SCHEME_META,
+  isQuanpinScheme,
   isShuangpinSchemeId,
-  SHUANGPIN_SCHEMES,
+  type InputSchemeId,
   type ShuangpinSchemeId,
 } from '../core/shuangpin';
+import { getQuanpinIndex } from '../core/quanpin';
 import { UserLexicon } from '../core/user-lexicon';
 import {
   CHINESE_PUNCTUATION_MAP,
@@ -65,10 +68,10 @@ export interface AndroidEngineSettings {
   pageSummary?: string;
 }
 
-function resolveAndroidScheme(inputScheme: AndroidEngineSettings['inputScheme'] | undefined): ShuangpinSchemeId {
+function resolveAndroidScheme(inputScheme: AndroidEngineSettings['inputScheme'] | undefined): InputSchemeId {
   if (inputScheme === 'ziranma') return 'zrm';
   if (inputScheme === 'ms_shuangpin') return 'microsoft';
-  if (inputScheme === 'quanpin') return 'xiaohe';
+  if (isQuanpinScheme(inputScheme)) return 'quanpin';
   return isShuangpinSchemeId(inputScheme) ? inputScheme : 'xiaohe';
 }
 
@@ -99,6 +102,16 @@ export interface AndroidCommittedEdit {
   insertText: string;
   /** Optional replacement text to commit immediately AFTER the caret (caret stays before insertAfterText) */
   insertAfterText?: string;
+}
+
+export interface AndroidFallbackCandidates {
+  active: boolean;
+  centerText: string;
+  options: AndroidReselectItem[];
+  wholeSpanEnIndex?: number;
+  wholeSpanEnText?: string;
+  wholeSpanAltEnIndex?: number;
+  wholeSpanAltEnText?: string;
 }
 
 export interface AndroidEngineSnapshot {
@@ -168,7 +181,7 @@ interface ActiveAndroidClause {
   /** Parallel spatial touch distributions for the trailing word token (length == last word token raw.length) */
   lastWordTouchStream: TouchKeyDistribution[];
   ghostKey: string;
-  ghostTouchDist: TouchKeyDistribution | null;
+  ghostTouchDists: TouchKeyDistribution[];
   segments: DecodedSegment[];
   spans: RenderedSpan[];
   renderedText: string;
@@ -210,6 +223,8 @@ interface CommittedReselectTarget {
   origWindowText: string;
   /** Original UTF-16 caret offset inside origWindowText */
   origBefore: number;
+  /** Keep caret immediately AFTER the replaced character/word (used for end-of-word left fallback). */
+  keepCaretAfterReplacement?: boolean;
   /** Currently displayed window text in host editor */
   curWindowText: string;
   /** UTF-16 chars of curWindowText before current caret */
@@ -411,6 +426,7 @@ export class AndroidVoidInputEngine {
   private settings: AndroidEngineSettings = { ...DEFAULT_ANDROID_SETTINGS };
   private clause: ActiveAndroidClause | null = null;
   private reselect: ReselectState | null = null;
+  private fallbackStrip: ReselectState | null = null;
   private committedHistory: CommittedClauseRecord[] = [];
   private userLexiconDirty = false;
   private lastRescoreReq: RescoreRequest | null = null;
@@ -462,6 +478,7 @@ export class AndroidVoidInputEngine {
     setHeuristicEnglishLexicon(lexicon.english);
     this.clause = null;
     this.reselect = null;
+    this.fallbackStrip = null;
     this.committedHistory = [];
     this.userLexiconDirty = false;
     this.lastRescoreReq = null;
@@ -553,7 +570,7 @@ export class AndroidVoidInputEngine {
         tokenTouchStreams: [],
         lastWordTouchStream: [],
         ghostKey: '',
-        ghostTouchDist: null,
+        ghostTouchDists: [],
         segments: [],
         spans: [],
         renderedText: '',
@@ -805,22 +822,48 @@ export class AndroidVoidInputEngine {
   ): void {
     if (!this.clause || !this.clause.ghostKey) return;
     const g = this.clause.ghostKey;
-    const gDist = this.clause.ghostTouchDist ?? [{ key: g, logProb: 0 }];
+    const gDists: TouchKeyDistribution[] =
+      this.clause.ghostTouchDists.length === g.length
+        ? this.clause.ghostTouchDists
+        : Array.from(g, (ch) => [{ key: ch, logProb: 0 }]);
     this.clause.ghostKey = '';
-    this.clause.ghostTouchDist = null;
+    this.clause.ghostTouchDists = [];
     const lastIdx = this.clause.tokens.length - 1;
     const last = this.clause.tokens[lastIdx];
     if (last && last.kind === 'word') {
       last.raw += g;
-      this.clause.lastWordTouchStream.push(gDist);
+      this.clause.lastWordTouchStream.push(...gDists);
       this.clause.tokenTouchStreams[lastIdx] = this.clause.lastWordTouchStream;
     } else {
-      const stream = [gDist];
+      const stream = [...gDists];
       this.clause.tokens.push({ kind: 'word', raw: g });
       this.clause.tokenTouchStreams.push(stream);
       this.clause.lastWordTouchStream = stream;
     }
     this.redecodeClause(leftContext, trailingContext);
+  }
+
+  /**
+   * Auto-settle a buffered Quanpin ghost tail (e.g. extendable complete syllable `ni`, `gu`, `chang`)
+   * after a brief pause when the user stops typing without pressing Space or a next syllable.
+   */
+  settleQuanpinGhostKey(
+    leftContext: string | null = null,
+    trailingContext: string | null = null
+  ): AndroidEngineSnapshot {
+    if (!this.decoder || !this.clause || !this.clause.ghostKey) {
+      return this.buildSnapshot(false);
+    }
+    if (this.decoder.getPinyinScheme() !== 'quanpin') {
+      return this.buildSnapshot(false);
+    }
+    if (!getQuanpinIndex().canSegmentFull(this.clause.ghostKey.toLowerCase())) {
+      return this.buildSnapshot(false);
+    }
+    const effLeft = leftContext === null ? this.lastLeftContext : leftContext;
+    const effTrailing = trailingContext === null ? this.lastTrailingContext : trailingContext;
+    this.flushGhostKey(effLeft, effTrailing);
+    return this.buildSnapshot(true);
   }
 
   private hasOpenJevTargetsForSegments(
@@ -1029,6 +1072,50 @@ export class AndroidVoidInputEngine {
     }
   }
 
+  private serializeReselectOptions(rs: ReselectState | null): AndroidReselectItem[] {
+    if (!rs) return [];
+    const out: AndroidReselectItem[] = [];
+    const { options, optionMeta, centerIndex } = rs;
+    const orderedIndices: number[] = [];
+    // Emit center first, then all remaining options ordered by within-group priority descending
+    if (centerIndex >= 0 && centerIndex < options.length) {
+      orderedIndices.push(centerIndex);
+    }
+    const rest: number[] = [];
+    for (let i = 0; i < options.length; i++) {
+      if (i !== centerIndex) rest.push(i);
+    }
+    rest.sort((a, b) => {
+      const ma = optionMeta[a];
+      const mb = optionMeta[b];
+      const wa = ma?.groupWeight ?? 0.5;
+      const wb = mb?.groupWeight ?? 0.5;
+      const pa = ma?.priority ?? 0.5;
+      const pb = mb?.priority ?? 0.5;
+      if (pb !== pa) return pb - pa;
+      return wb - wa;
+    });
+    orderedIndices.push(...rest);
+
+    for (const origIdx of orderedIndices) {
+      const opt = options[origIdx];
+      const meta = optionMeta[origIdx];
+      out.push({
+        index: origIdx,
+        text: opt.text || opt.replacementText,
+        replacementText: opt.replacementText,
+        kind: opt.kind === 'en' ? 'en' : opt.kind === 'raw' ? 'raw' : 'zh',
+        // Keep center anchor fixed so live previewing never shuffles surrounding hex cells
+        isCurrent: origIdx === centerIndex,
+        priority: meta?.priority ?? 0.5,
+        groupId: meta?.groupId ?? (opt.kind === 'en' || opt.kind === 'raw' ? 'en' : 'zh'),
+        groupLabel: meta?.groupLabel ?? (opt.kind === 'en' || opt.kind === 'raw' ? 'EN' : '中'),
+        groupWeight: meta?.groupWeight ?? 1.0,
+      });
+    }
+    return out;
+  }
+
   private buildSnapshot(
     handled: boolean,
     commitText?: string,
@@ -1064,47 +1151,7 @@ export class AndroidVoidInputEngine {
       }
     }
 
-    const reselectOptions: AndroidReselectItem[] = [];
-    if (this.reselect) {
-      const { options, optionMeta, centerIndex } = this.reselect;
-      const orderedIndices: number[] = [];
-      // Emit center first, then all remaining options ordered by within-group priority descending
-      if (centerIndex >= 0 && centerIndex < options.length) {
-        orderedIndices.push(centerIndex);
-      }
-      const rest: number[] = [];
-      for (let i = 0; i < options.length; i++) {
-        if (i !== centerIndex) rest.push(i);
-      }
-      rest.sort((a, b) => {
-        const ma = optionMeta[a];
-        const mb = optionMeta[b];
-        const wa = ma?.groupWeight ?? 0.5;
-        const wb = mb?.groupWeight ?? 0.5;
-        const pa = ma?.priority ?? 0.5;
-        const pb = mb?.priority ?? 0.5;
-        if (pb !== pa) return pb - pa;
-        return wb - wa;
-      });
-      orderedIndices.push(...rest);
-
-      for (const origIdx of orderedIndices) {
-        const opt = options[origIdx];
-        const meta = optionMeta[origIdx];
-        reselectOptions.push({
-          index: origIdx,
-          text: opt.text || opt.replacementText,
-          replacementText: opt.replacementText,
-          kind: opt.kind === 'en' ? 'en' : opt.kind === 'raw' ? 'raw' : 'zh',
-          // Keep center anchor fixed so live previewing never shuffles surrounding hex cells
-          isCurrent: origIdx === centerIndex,
-          priority: meta?.priority ?? 0.5,
-          groupId: meta?.groupId ?? (opt.kind === 'en' || opt.kind === 'raw' ? 'en' : 'zh'),
-          groupLabel: meta?.groupLabel ?? (opt.kind === 'en' || opt.kind === 'raw' ? 'EN' : '中'),
-          groupWeight: meta?.groupWeight ?? 1.0,
-        });
-      }
-    }
+    const reselectOptions = this.serializeReselectOptions(this.reselect);
 
     return {
       composingText: c?.renderedText ?? '',
@@ -1137,7 +1184,7 @@ export class AndroidVoidInputEngine {
   }
 
   private markZhSyllableLandedIfApplicable(clause: ActiveAndroidClause): void {
-    if (!this.decoder) {
+    if (!this.decoder || this.decoder.getPinyinScheme() === 'quanpin') {
       this.lastZhSyllableLandedAt = 0;
       return;
     }
@@ -1187,19 +1234,110 @@ export class AndroidVoidInputEngine {
     const lastIdx = c.tokens.length - 1;
     const lastTok = c.tokens[lastIdx];
     const isLower = ch >= 'a' && ch <= 'z';
+    const isQuanpin = this.decoder.getPinyinScheme() === 'quanpin';
+
+    if (isQuanpin) {
+      const quanpin = getQuanpinIndex();
+      const lastSegQp = c.segments[c.segments.length - 1];
+      const hasPriorZh = lastTok?.kind === 'word' && lastSegQp?.lang === 'zh';
+      const ghostLeftContext = c.tokens.length === 0 ? effLeft : '';
+      const bypassGhostNewWord = this.decoder.shouldBypassGhostKeyForGluedAscii(
+        ch,
+        ghostLeftContext,
+        effTrailing
+      );
+
+      if (c.ghostKey) {
+        const combined = c.ghostKey + ch;
+        const baseDists =
+          c.ghostTouchDists.length === c.ghostKey.length
+            ? c.ghostTouchDists
+            : Array.from(c.ghostKey, (k) => [{ key: k, logProb: 0 }]);
+        const combinedDists = [...baseDists, effectiveDist];
+        const { flushPrefix, nextGhostTail } = quanpin.analyzeGhostTail(
+          combined,
+          (s) => this.decoder!.isValidEnglishPrefix(s),
+          (s) => this.decoder!.isExactEnglishWord(s),
+          hasPriorZh
+        );
+        if (!flushPrefix) {
+          c.ghostKey = nextGhostTail;
+          c.ghostTouchDists = combinedDists.slice(combined.length - nextGhostTail.length);
+          this.lastZhSyllableLandedAt = 0;
+          return this.buildSnapshot(true);
+        }
+        const flushDists = combinedDists.slice(0, flushPrefix.length);
+        const nextDists = combinedDists.slice(flushPrefix.length);
+        c.ghostKey = '';
+        c.ghostTouchDists = [];
+        if (lastTok && lastTok.kind === 'word') {
+          lastTok.raw += flushPrefix;
+          c.lastWordTouchStream.push(...flushDists);
+          c.tokenTouchStreams[lastIdx] = c.lastWordTouchStream;
+        } else {
+          const stream = [...flushDists];
+          c.tokens.push({ kind: 'word', raw: flushPrefix });
+          c.tokenTouchStreams.push(stream);
+          c.lastWordTouchStream = stream;
+        }
+        this.redecodeClause(effLeft, effTrailing);
+        if (nextGhostTail) {
+          c.ghostKey = nextGhostTail;
+          c.ghostTouchDists = nextDists;
+        }
+        this.lastZhSyllableLandedAt = 0;
+        return this.buildSnapshot(true);
+      }
+
+      if (
+        isLower &&
+        (!lastTok || lastTok.kind !== 'word' || hasPriorZh) &&
+        !(!hasPriorZh && bypassGhostNewWord)
+      ) {
+        const { flushPrefix, nextGhostTail } = quanpin.analyzeGhostTail(
+          ch,
+          (s) => this.decoder!.isValidEnglishPrefix(s),
+          (s) => this.decoder!.isExactEnglishWord(s),
+          hasPriorZh
+        );
+        if (!flushPrefix && nextGhostTail) {
+          c.ghostKey = nextGhostTail;
+          c.ghostTouchDists = [effectiveDist];
+          this.lastZhSyllableLandedAt = 0;
+          return this.buildSnapshot(true);
+        }
+      }
+
+      if (lastTok && lastTok.kind === 'word') {
+        lastTok.raw += ch;
+        c.lastWordTouchStream.push(effectiveDist);
+        c.tokenTouchStreams[lastIdx] = c.lastWordTouchStream;
+      } else {
+        const stream = [effectiveDist];
+        c.tokens.push({ kind: 'word', raw: ch });
+        c.tokenTouchStreams.push(stream);
+        c.lastWordTouchStream = stream;
+      }
+      this.redecodeClause(effLeft, effTrailing);
+      this.lastZhSyllableLandedAt = 0;
+      return this.buildSnapshot(true);
+    }
 
     if (c.ghostKey) {
       const gKey = c.ghostKey;
-      const gDist = c.ghostTouchDist ?? [{ key: gKey, logProb: 0 }];
+      const gDists =
+        c.ghostTouchDists.length === gKey.length
+          ? c.ghostTouchDists
+          : Array.from(gKey, (k) => [{ key: k, logProb: 0 }]);
       c.ghostKey = '';
-      c.ghostTouchDist = null;
+      c.ghostTouchDists = [];
       const combined = gKey + ch;
       if (lastTok && lastTok.kind === 'word') {
         lastTok.raw += combined;
-        c.lastWordTouchStream.push(gDist, effectiveDist);
+        c.lastWordTouchStream.push(...gDists, effectiveDist);
         c.tokenTouchStreams[lastIdx] = c.lastWordTouchStream;
       } else {
-        const stream = [gDist, effectiveDist];
+        const stream = [...gDists, effectiveDist];
         c.tokens.push({ kind: 'word', raw: combined });
         c.tokenTouchStreams.push(stream);
         c.lastWordTouchStream = stream;
@@ -1236,7 +1374,7 @@ export class AndroidVoidInputEngine {
 
     if (canHoldOddGhost) {
       c.ghostKey = ch;
-      c.ghostTouchDist = effectiveDist;
+      c.ghostTouchDists = [effectiveDist];
       this.lastZhSyllableLandedAt = 0;
       return this.buildSnapshot(true);
     }
@@ -1275,6 +1413,8 @@ export class AndroidVoidInputEngine {
     }
 
     const adapter = this.decoder.getShuangpinAdapter();
+    const isQuanpin = this.decoder.getPinyinScheme() === 'quanpin';
+    const quanpin = isQuanpin ? getQuanpinIndex() : null;
     this.reselect = null;
     this.lastLeftContext = effLeft;
     this.lastTrailingContext = effTrailing;
@@ -1286,7 +1426,7 @@ export class AndroidVoidInputEngine {
 
     for (const item of items) {
       const ch = item.ch;
-      const isCodeKey = isLetter(ch) || (adapter.usesSemicolon && ch === ';');
+      const isCodeKey = isLetter(ch) || (!isQuanpin && adapter.usesSemicolon && ch === ';');
       if (!isCodeKey) continue;
       anyHandled = true;
       const effectiveDist: TouchKeyDistribution =
@@ -1295,18 +1435,101 @@ export class AndroidVoidInputEngine {
       const lastTok = c.tokens[lastIdx];
       const isLower = ch >= 'a' && ch <= 'z';
 
+      if (isQuanpin && quanpin) {
+        const lastSegQp = c.segments[c.segments.length - 1];
+        const hasPriorZh =
+          lastTok?.kind === 'word' &&
+          (lastSegQp ? lastSegQp.lang === 'zh' : quanpin.canSegmentFull(lastTok.raw.toLowerCase()));
+        const ghostLeftContext = c.tokens.length === 0 ? effLeft : '';
+        const bypassGhostNewWord = this.decoder.shouldBypassGhostKeyForGluedAscii(
+          ch,
+          ghostLeftContext,
+          effTrailing
+        );
+
+        if (c.ghostKey) {
+          const combined = c.ghostKey + ch;
+          const baseDists =
+            c.ghostTouchDists.length === c.ghostKey.length
+              ? c.ghostTouchDists
+              : Array.from(c.ghostKey, (k) => [{ key: k, logProb: 0 }]);
+          const combinedDists = [...baseDists, effectiveDist];
+          const { flushPrefix, nextGhostTail } = quanpin.analyzeGhostTail(
+            combined,
+            (s) => this.decoder!.isValidEnglishPrefix(s),
+            (s) => this.decoder!.isExactEnglishWord(s),
+            hasPriorZh
+          );
+          if (!flushPrefix) {
+            c.ghostKey = nextGhostTail;
+            c.ghostTouchDists = combinedDists.slice(combined.length - nextGhostTail.length);
+            continue;
+          }
+          const flushDists = combinedDists.slice(0, flushPrefix.length);
+          const nextDists = combinedDists.slice(flushPrefix.length);
+          c.ghostKey = nextGhostTail;
+          c.ghostTouchDists = nextDists;
+          if (lastTok && lastTok.kind === 'word') {
+            lastTok.raw += flushPrefix;
+            c.lastWordTouchStream.push(...flushDists);
+            c.tokenTouchStreams[lastIdx] = c.lastWordTouchStream;
+          } else {
+            const stream = [...flushDists];
+            c.tokens.push({ kind: 'word', raw: flushPrefix });
+            c.tokenTouchStreams.push(stream);
+            c.lastWordTouchStream = stream;
+          }
+          needsDecode = true;
+          continue;
+        }
+
+        if (
+          isLower &&
+          (!lastTok || lastTok.kind !== 'word' || hasPriorZh) &&
+          !(!hasPriorZh && bypassGhostNewWord)
+        ) {
+          const { flushPrefix, nextGhostTail } = quanpin.analyzeGhostTail(
+            ch,
+            (s) => this.decoder!.isValidEnglishPrefix(s),
+            (s) => this.decoder!.isExactEnglishWord(s),
+            hasPriorZh
+          );
+          if (!flushPrefix && nextGhostTail) {
+            c.ghostKey = nextGhostTail;
+            c.ghostTouchDists = [effectiveDist];
+            continue;
+          }
+        }
+
+        if (lastTok && lastTok.kind === 'word') {
+          lastTok.raw += ch;
+          c.lastWordTouchStream.push(effectiveDist);
+          c.tokenTouchStreams[lastIdx] = c.lastWordTouchStream;
+        } else {
+          const stream = [effectiveDist];
+          c.tokens.push({ kind: 'word', raw: ch });
+          c.tokenTouchStreams.push(stream);
+          c.lastWordTouchStream = stream;
+        }
+        needsDecode = true;
+        continue;
+      }
+
       if (c.ghostKey) {
         const gKey = c.ghostKey;
-        const gDist = c.ghostTouchDist ?? [{ key: gKey, logProb: 0 }];
+        const gDists =
+          c.ghostTouchDists.length === gKey.length
+            ? c.ghostTouchDists
+            : Array.from(gKey, (k) => [{ key: k, logProb: 0 }]);
         c.ghostKey = '';
-        c.ghostTouchDist = null;
+        c.ghostTouchDists = [];
         const combined = gKey + ch;
         if (lastTok && lastTok.kind === 'word') {
           lastTok.raw += combined;
-          c.lastWordTouchStream.push(gDist, effectiveDist);
+          c.lastWordTouchStream.push(...gDists, effectiveDist);
           c.tokenTouchStreams[lastIdx] = c.lastWordTouchStream;
         } else {
-          const stream = [gDist, effectiveDist];
+          const stream = [...gDists, effectiveDist];
           c.tokens.push({ kind: 'word', raw: combined });
           c.tokenTouchStreams.push(stream);
           c.lastWordTouchStream = stream;
@@ -1342,7 +1565,7 @@ export class AndroidVoidInputEngine {
 
       if (canHoldOddGhost) {
         c.ghostKey = ch;
-        c.ghostTouchDist = effectiveDist;
+        c.ghostTouchDists = [effectiveDist];
         continue;
       }
 
@@ -1479,7 +1702,59 @@ export class AndroidVoidInputEngine {
       return this.buildSnapshot(false);
     }
     const adapter = this.decoder.getShuangpinAdapter();
-    if (adapter.usesSemicolon && ch === ';' && this.clause) {
+    const isQuanpin = this.decoder.getPinyinScheme() === 'quanpin';
+
+    // In Quanpin mode, treat apostrophe `'` after a Chinese syllable (e.g. `xi'an`, `fang'an`)
+    // as a zero-cost hard syllable boundary instead of committing or breaking into English!
+    if (isQuanpin && ch === "'" && this.clause) {
+      const c = this.clause;
+      const lastSeg = c.segments[c.segments.length - 1];
+      const ghostLower = c.ghostKey.toLowerCase();
+      const EN_CONTRACTION_PREFIXES = new Set([
+        'i', 'it', 'he', 'she', 'we', 'you', 'they', 'that', 'what', 'who',
+        'where', 'there', 'here', 'can', 'don', 'won', 'isn', 'aren', 'wasn',
+        'weren', 'hasn', 'haven', 'hadn', 'doesn', 'didn', 'wouldn', 'couldn',
+        'shouldn', 'let',
+      ]);
+      const afterZhForApostrophe =
+        (ghostLower.length > 0 &&
+          /^[a-z]+$/.test(ghostLower) &&
+          getQuanpinIndex().canSegmentFull(ghostLower) &&
+          !EN_CONTRACTION_PREFIXES.has(ghostLower)) ||
+        (!ghostLower && lastSeg?.lang === 'zh');
+      if (afterZhForApostrophe) {
+        this.lastLeftContext = leftContext;
+        this.lastTrailingContext = trailingContext;
+        this.lastZhSyllableLandedAt = 0;
+        const g = c.ghostKey;
+        const gDists: TouchKeyDistribution[] =
+          g.length > 0
+            ? c.ghostTouchDists.length === g.length
+              ? c.ghostTouchDists
+              : Array.from(g, (k) => [{ key: k, logProb: 0 }])
+            : [];
+        c.ghostKey = '';
+        c.ghostTouchDists = [];
+        const addStr = `${g}'`;
+        const addDists: TouchKeyDistribution[] = [...gDists, [{ key: "'", logProb: 0 }]];
+        const lastIdx = c.tokens.length - 1;
+        const lastTok = c.tokens[lastIdx];
+        if (lastTok && lastTok.kind === 'word') {
+          lastTok.raw += addStr;
+          c.lastWordTouchStream.push(...addDists);
+          c.tokenTouchStreams[lastIdx] = c.lastWordTouchStream;
+        } else {
+          const stream = [...addDists];
+          c.tokens.push({ kind: 'word', raw: addStr });
+          c.tokenTouchStreams.push(stream);
+          c.lastWordTouchStream = stream;
+        }
+        this.redecodeClause(leftContext, trailingContext);
+        return this.buildSnapshot(true);
+      }
+    }
+
+    if (!isQuanpin && adapter.usesSemicolon && ch === ';' && this.clause) {
       const c = this.clause;
       const lastTok = c.tokens[c.tokens.length - 1];
       const lastSeg = c.segments[c.segments.length - 1];
@@ -1578,9 +1853,15 @@ export class AndroidVoidInputEngine {
     if (this.clause.ghostKey) {
       if (this.clause.ghostKey.length > 1) {
         this.clause.ghostKey = this.clause.ghostKey.slice(0, -1);
+        if (this.clause.ghostTouchDists.length > this.clause.ghostKey.length) {
+          this.clause.ghostTouchDists = this.clause.ghostTouchDists.slice(
+            0,
+            this.clause.ghostKey.length
+          );
+        }
       } else {
         this.clause.ghostKey = '';
-        this.clause.ghostTouchDist = null;
+        this.clause.ghostTouchDists = [];
       }
       if (!this.clause.ghostKey && this.clause.tokens.length === 0) {
         this.clause = null;
@@ -1597,7 +1878,7 @@ export class AndroidVoidInputEngine {
     const lastTok = this.clause.tokens[lastIdx];
     const lastSeg = this.clause.segments[this.clause.segments.length - 1];
     let restoredGhostKey = '';
-    let restoredGhostTouchDist: TouchKeyDistribution | null = null;
+    let restoredGhostTouchDists: TouchKeyDistribution[] = [];
     let nextShrunkFromEnglish = false;
 
     if (lastTok.kind === 'space' || lastTok.kind === 'punct') {
@@ -1611,33 +1892,31 @@ export class AndroidVoidInputEngine {
         wasEnglishWord ||
         lastSeg?.lang !== 'zh' ||
         isResumedFromEnglishBackspace;
-
-      const isCleanXiaoheTail =
-        !inEnglishContext &&
-        lastSeg?.lang === 'zh' &&
-        lastTok.raw.length >= 2 &&
-        this.decoder != null &&
-        this.decoder.getShuangpinAdapter().isValidPair(lastTok.raw.slice(-2).toLowerCase()) &&
-        lastSeg.raw.length >= 2 &&
-        lastSeg.raw.length % 2 === 0;
-
-      // Chrome-matching sub-syllable Backspace: if a 2-key Shuangpin Chinese char JUST landed
-      // within 1200ms and this is a single (non-repeat) Backspace, delete ONLY the final key
-      // and restore the initial key into `ghostKey` so fixing a mistyped final takes 1 tap!
-      const shouldSplitToInitial =
-        isCleanXiaoheTail &&
-        !isRepeat &&
-        prevZhLandedAt > 0 &&
-        nowMs - prevZhLandedAt < AndroidVoidInputEngine.ZH_FINAL_BACKSPACE_WINDOW_MS;
-
       const curStream = this.clause.tokenTouchStreams[lastIdx];
-      if (shouldSplitToInitial) {
-        restoredGhostKey = lastTok.raw.slice(-2, -1);
-        restoredGhostTouchDist =
-          curStream && curStream.length >= 2
-            ? curStream[curStream.length - 2]
-            : [{ key: restoredGhostKey, logProb: 0 }];
-        lastTok.raw = lastTok.raw.slice(0, -2);
+
+      if (
+        this.decoder?.getPinyinScheme() === 'quanpin' &&
+        !inEnglishContext &&
+        lastSeg?.lang === 'zh'
+      ) {
+        // Quanpin: delete trailing apostrophe if any, then remove the exact last syllable (1..6 chars = 1 Hanzi)
+        if (lastTok.raw.endsWith("'")) {
+          lastTok.raw = lastTok.raw.slice(0, -1);
+        }
+        const alignedSyls =
+          lastSeg.syllables && lastSeg.syllables.length > 0
+            ? lastSeg.syllables
+            : getQuanpinIndex().alignSyllablesForText(lastSeg.raw, lastSeg.text, this.lexicon)
+                ?.syllables;
+        const lastSyl = alignedSyls?.[alignedSyls.length - 1];
+        let trimLen = lastSyl ? Math.min(lastTok.raw.length, lastSyl.length) : 1;
+        if (
+          trimLen < lastTok.raw.length &&
+          lastTok.raw[lastTok.raw.length - trimLen - 1] === "'"
+        ) {
+          trimLen += 1;
+        }
+        lastTok.raw = lastTok.raw.slice(0, -trimLen);
         if (curStream) {
           curStream.length = Math.min(curStream.length, lastTok.raw.length);
         }
@@ -1646,17 +1925,52 @@ export class AndroidVoidInputEngine {
           this.clause.tokenTouchStreams.pop();
         }
       } else {
-        const trimLen = !inEnglishContext && lastSeg?.lang === 'zh' && lastTok.raw.length >= 2 ? 2 : 1;
-        nextShrunkFromEnglish =
-          trimLen === 1 && (wasEnglishWord || isResumedFromEnglishBackspace);
-        lastTok.raw = lastTok.raw.slice(0, -trimLen);
-        if (curStream) {
-          curStream.length = Math.min(curStream.length, lastTok.raw.length);
-        }
-        if (!lastTok.raw) {
-          this.clause.tokens.pop();
-          this.clause.tokenTouchStreams.pop();
-          nextShrunkFromEnglish = false;
+        const isCleanXiaoheTail =
+          !inEnglishContext &&
+          lastSeg?.lang === 'zh' &&
+          lastTok.raw.length >= 2 &&
+          this.decoder != null &&
+          this.decoder.getShuangpinAdapter().isValidPair(lastTok.raw.slice(-2).toLowerCase()) &&
+          lastSeg.raw.length >= 2 &&
+          lastSeg.raw.length % 2 === 0;
+
+        // Chrome-matching sub-syllable Backspace: if a 2-key Shuangpin Chinese char JUST landed
+        // within 1200ms and this is a single (non-repeat) Backspace, delete ONLY the final key
+        // and restore the initial key into `ghostKey` so fixing a mistyped final takes 1 tap!
+        const shouldSplitToInitial =
+          isCleanXiaoheTail &&
+          !isRepeat &&
+          prevZhLandedAt > 0 &&
+          nowMs - prevZhLandedAt < AndroidVoidInputEngine.ZH_FINAL_BACKSPACE_WINDOW_MS;
+
+        if (shouldSplitToInitial) {
+          restoredGhostKey = lastTok.raw.slice(-2, -1);
+          restoredGhostTouchDists = [
+            curStream && curStream.length >= 2
+              ? curStream[curStream.length - 2]
+              : [{ key: restoredGhostKey, logProb: 0 }],
+          ];
+          lastTok.raw = lastTok.raw.slice(0, -2);
+          if (curStream) {
+            curStream.length = Math.min(curStream.length, lastTok.raw.length);
+          }
+          if (!lastTok.raw) {
+            this.clause.tokens.pop();
+            this.clause.tokenTouchStreams.pop();
+          }
+        } else {
+          const trimLen = !inEnglishContext && lastSeg?.lang === 'zh' && lastTok.raw.length >= 2 ? 2 : 1;
+          nextShrunkFromEnglish =
+            trimLen === 1 && (wasEnglishWord || isResumedFromEnglishBackspace);
+          lastTok.raw = lastTok.raw.slice(0, -trimLen);
+          if (curStream) {
+            curStream.length = Math.min(curStream.length, lastTok.raw.length);
+          }
+          if (!lastTok.raw) {
+            this.clause.tokens.pop();
+            this.clause.tokenTouchStreams.pop();
+            nextShrunkFromEnglish = false;
+          }
         }
       }
     } else {
@@ -1674,7 +1988,7 @@ export class AndroidVoidInputEngine {
         this.clause.trailingSpace = false;
         this.clause.lastWordTouchStream = [];
         this.clause.ghostKey = restoredGhostKey;
-        this.clause.ghostTouchDist = restoredGhostTouchDist;
+        this.clause.ghostTouchDists = restoredGhostTouchDists;
         this.clause.revision += 1;
         return this.buildSnapshot(true);
       }
@@ -1692,7 +2006,7 @@ export class AndroidVoidInputEngine {
     this.redecodeClause();
     if (restoredGhostKey) {
       this.clause.ghostKey = restoredGhostKey;
-      this.clause.ghostTouchDist = restoredGhostTouchDist;
+      this.clause.ghostTouchDists = restoredGhostTouchDists;
     }
     return this.buildSnapshot(true);
   }
@@ -1782,7 +2096,7 @@ export class AndroidVoidInputEngine {
       tokenTouchStreams: [null],
       lastWordTouchStream: [],
       ghostKey: '',
-      ghostTouchDist: null,
+      ghostTouchDists: [],
       segments: [seg],
       spans: [{ segmentId: 'seg-0', index: 0, start: 0, end: cleanWord.length, prefixSpaceLen: 0 }],
       renderedText: cleanWord,
@@ -1838,6 +2152,7 @@ export class AndroidVoidInputEngine {
     }
     this.clause = null;
     this.reselect = null;
+    this.fallbackStrip = null;
     this.lastRescoreReq = null;
     this.liveFixpointSession = null;
     this.lastLeftContext = '';
@@ -2168,6 +2483,7 @@ export class AndroidVoidInputEngine {
     this.lastZhSyllableLandedAt = 0;
     this.clause = null;
     this.reselect = null;
+    this.fallbackStrip = null;
     this.committedHistory = [];
     this.lastRescoreReq = null;
     this.liveFixpointSession = null;
@@ -2345,30 +2661,58 @@ export class AndroidVoidInputEngine {
   } {
     const seg = baseSegments[targetSegIdx];
     const adapter = this.decoder!.getShuangpinAdapter();
+    const isQuanpin = this.decoder!.getPinyinScheme() === 'quanpin';
+    const quanpin = isQuanpin ? getQuanpinIndex() : null;
     const chars = [...seg.text];
+    const qpAlignedSyllables =
+      isQuanpin && quanpin && seg.lang === 'zh' && chars.length > 0
+        ? seg.syllables && seg.syllables.length === chars.length
+          ? seg.syllables
+          : (quanpin.alignSyllablesForText(seg.raw, seg.text, this.lexicon)?.syllables ??
+            (seg.canonicalRaw && seg.canonicalRaw.length === chars.length * 2
+              ? Array.from({ length: chars.length }, (_, idx) => {
+                  const canon = seg.canonicalRaw!.slice(idx * 2, idx * 2 + 2);
+                  return quanpin.fromCanonicalSyllable(canon) ?? canon;
+                })
+              : null))
+        : null;
     const isShuangpinZhSeg =
+      !isQuanpin &&
       seg.lang === 'zh' &&
       chars.length > 0 &&
       seg.raw.length === chars.length * 2 &&
       adapter.isCodeString(seg.raw.toLowerCase());
-    const targetCharIdx = isShuangpinZhSeg
+    const isQuanpinZhSeg = Boolean(
+      isQuanpin && qpAlignedSyllables && qpAlignedSyllables.length === chars.length
+    );
+    const isZhCharAlignedSeg = isShuangpinZhSeg || isQuanpinZhSeg;
+    const targetCharIdx = isZhCharAlignedSeg
       ? preferRight
         ? Math.max(0, Math.min(charOffsetInSeg, chars.length - 1))
         : charOffsetInSeg > 0
           ? Math.min(charOffsetInSeg - 1, chars.length - 1)
           : 0
       : 0;
-    const primarySyl = isShuangpinZhSeg
-      ? seg.raw.slice(targetCharIdx * 2, targetCharIdx * 2 + 2).toLowerCase()
-      : seg.raw.length === 2 && adapter.isValidPair(seg.raw.toLowerCase())
-        ? seg.raw.toLowerCase()
-        : '';
+    const primaryRawSyl = isQuanpinZhSeg && qpAlignedSyllables
+      ? qpAlignedSyllables[targetCharIdx].toLowerCase()
+      : isShuangpinZhSeg
+        ? seg.raw.slice(targetCharIdx * 2, targetCharIdx * 2 + 2).toLowerCase()
+        : isQuanpin && quanpin && quanpin.isValidSyllable(seg.raw.toLowerCase())
+          ? seg.raw.toLowerCase()
+          : !isQuanpin && seg.raw.length === 2 && adapter.isValidPair(seg.raw.toLowerCase())
+            ? seg.raw.toLowerCase()
+            : '';
+    // Code used for `decoder.getZhCharCandidates(...)` (2-char canonical Xiaohe in Quanpin; scheme code in Shuangpin)
+    const primaryLookupCode = isQuanpin && quanpin
+      ? (primaryRawSyl ? (quanpin.toCanonicalSyllable(primaryRawSyl) ?? '') : '')
+      : primaryRawSyl;
+    const primarySyl = primaryRawSyl;
 
     const primaryZhGroupId = primarySyl ? `zh:${primarySyl}` : 'zh';
     const primaryZhLabel = primarySyl || '中';
     const primarySylCharSet = new Set<string>();
-    if (primarySyl && adapter.isValidPair(primarySyl)) {
-      for (const cand of this.decoder!.getZhCharCandidates(primarySyl)) {
+    if (primaryLookupCode && adapter.isValidPair(primaryLookupCode)) {
+      for (const cand of this.decoder!.getZhCharCandidates(primaryLookupCode)) {
         primarySylCharSet.add(cand.text);
       }
     }
@@ -2386,37 +2730,6 @@ export class AndroidVoidInputEngine {
           (d) => d && d.length >= 2 && d[1].logProb - d[0].logProb >= -1.2
         )
     );
-    const centerCharForReadings = chars[targetCharIdx] ?? '';
-    const centerReadings = new Set<string>(
-      seg.synthesizedFromDom &&
-        !hasSpatialBorderAmbiguity &&
-        centerCharForReadings &&
-        /[\u4e00-\u9fff]/.test(centerCharForReadings)
-        ? this.decoder!.getAllSchemeCodesForChar(centerCharForReadings)
-        : []
-    );
-    const resolveZhGroup = (displayLabel: string): { gid: string; label: string } => {
-      if (!primarySyl || primarySylCharSet.size === 0) {
-        return { gid: primaryZhGroupId, label: primaryZhLabel };
-      }
-      if ([...displayLabel].length === 1 && /[\u4e00-\u9fff]/.test(displayLabel)) {
-        if (primarySylCharSet.has(displayLabel)) {
-          return { gid: primaryZhGroupId, label: primaryZhLabel };
-        }
-        const codes = this.decoder!.getAllSchemeCodesForChar(displayLabel);
-        if (codes.includes(primarySyl)) {
-          return { gid: primaryZhGroupId, label: primaryZhLabel };
-        }
-        // Only split into a separate reading sector if the char belongs to another genuine
-        // reading of the polyphonic center character (e.g. `的` -> `de` vs `di`).
-        const polyCode = codes.find((c) => c !== primarySyl && centerReadings.has(c));
-        if (polyCode) {
-          return { gid: `zh:${polyCode}`, label: polyCode };
-        }
-      }
-      return { gid: primaryZhGroupId, label: primaryZhLabel };
-    };
-
     // Identify the enclosing space/punctuation-delimited word span `[wordStartSeg..wordEndSeg]`
     const spanInfo = this.computeSpaceDelimitedTokenSpan(baseSegments, targetSegIdx);
     const wordStartSeg = spanInfo?.startSegIndex ?? targetSegIdx;
@@ -2434,6 +2747,48 @@ export class AndroidVoidInputEngine {
     const literalLower = literalSpanRaw.toLowerCase();
     const isMultiSegSpan = wordEndSeg > wordStartSeg;
     const spanCharCount = [...wordSpanText].length;
+
+    const centerCharForReadings = chars[targetCharIdx] ?? '';
+    const isPhraseDisambiguatedSynth = Boolean(
+      seg.synthesizedFromDom &&
+        spanCharCount >= 2 &&
+        centerCharForReadings !== '的' &&
+        primaryLookupCode &&
+        primarySylCharSet.size > 0
+    );
+    const centerReadings = new Set<string>(
+      seg.synthesizedFromDom &&
+        !isPhraseDisambiguatedSynth &&
+        !hasSpatialBorderAmbiguity &&
+        centerCharForReadings &&
+        /[\u4e00-\u9fff]/.test(centerCharForReadings)
+        ? this.decoder!.getAllSchemeCodesForChar(centerCharForReadings)
+        : []
+    );
+    const resolveZhGroup = (displayLabel: string): { gid: string; label: string } => {
+      if (!primarySyl || primarySylCharSet.size === 0) {
+        return { gid: primaryZhGroupId, label: primaryZhLabel };
+      }
+      if ([...displayLabel].length === 1 && /[\u4e00-\u9fff]/.test(displayLabel)) {
+        if (primarySylCharSet.has(displayLabel)) {
+          return { gid: primaryZhGroupId, label: primaryZhLabel };
+        }
+        const codes = this.decoder!.getAllSchemeCodesForChar(displayLabel);
+        if (primaryLookupCode && codes.includes(primaryLookupCode)) {
+          return { gid: primaryZhGroupId, label: primaryZhLabel };
+        }
+        // Only split into a separate reading sector if the char belongs to another genuine
+        // reading of the polyphonic center character (e.g. `的` -> `de` vs `di`).
+        const polyCode = codes.find((c) => c !== primaryLookupCode && centerReadings.has(c));
+        if (polyCode) {
+          const polyLabel = isQuanpin && quanpin
+            ? (quanpin.fromCanonicalSyllable(polyCode) ?? polyCode)
+            : polyCode;
+          return { gid: `zh:${polyLabel}`, label: polyLabel };
+        }
+      }
+      return { gid: primaryZhGroupId, label: primaryZhLabel };
+    };
     const hasExplicitSpaceBoundary = Boolean(
       baseSegments[wordStartSeg]?.spaceBefore ||
         baseSegments[wordEndSeg + 1]?.spaceBefore ||
@@ -2498,6 +2853,16 @@ export class AndroidVoidInputEngine {
         displayLabel.toLowerCase() === segRawLower &&
         segRawLower !== wordRawLower;
       if (isPartialSingleSegEn) continue;
+      if (
+        !isEnLike &&
+        isPhraseDisambiguatedSynth &&
+        [...displayLabel].length === 1 &&
+        /[\u4e00-\u9fff]/.test(displayLabel) &&
+        !primarySylCharSet.has(displayLabel) &&
+        !(primaryLookupCode && this.decoder!.getAllSchemeCodesForChar(displayLabel).includes(primaryLookupCode))
+      ) {
+        continue;
+      }
 
       seenDisplayLabels.add(displayLabel);
       options.push(opt);
@@ -2581,7 +2946,7 @@ export class AndroidVoidInputEngine {
     // 1. Expand primary Chinese syllable homophones (up to 64 chars) for rich organic multi-ring growth,
     //    promoting any homophone with strong contextual bigram affinity to the immediate left/right char
     //    (e.g. "自动|一动" -> "移" + "动" = 移动 -> Ring 1!)
-    if (isShuangpinZhSeg && primarySyl && adapter.isValidPair(primarySyl)) {
+    if (isZhCharAlignedSeg && primaryLookupCode && adapter.isValidPair(primaryLookupCode)) {
       const leftNeighbor =
         targetCharIdx > 0
           ? chars[targetCharIdx - 1]
@@ -2596,7 +2961,7 @@ export class AndroidVoidInputEngine {
             (targetSegIdx + 1 < baseSegments.length && baseSegments[targetSegIdx + 1].lang === 'zh'
               ? [...baseSegments[targetSegIdx + 1].text][0]
               : '');
-      const extraChars = this.decoder!.getZhCharCandidates(primarySyl).slice(0, 64);
+      const extraChars = this.decoder!.getZhCharCandidates(primaryLookupCode).slice(0, 64);
       for (const cand of extraChars) {
         const nextSegText =
           chars.slice(0, targetCharIdx).join('') +
@@ -2654,7 +3019,7 @@ export class AndroidVoidInputEngine {
     // 2a. Nearby-key Chinese syllable expansion (e.g. tap between 'f' & 'd' + 'a' -> both 'fa' and 'da'!)
     // Never inject Chinese syllable neighbors into an explicit-uppercase English segment.
     const segHasUpper = /[A-Z]/.test(seg.raw);
-    const sylDists = segHasUpper
+    const sylDists = segHasUpper || isQuanpin
       ? null
       : segDists && isShuangpinZhSeg && targetCharIdx * 2 + 2 <= segDists.length
         ? [normalizeTap(segDists[targetCharIdx * 2]), normalizeTap(segDists[targetCharIdx * 2 + 1])]
@@ -3270,6 +3635,7 @@ export class AndroidVoidInputEngine {
 
     const preferRight = true;
     const combined = safeBefore + safeAfter;
+    const combinedNorm = combined.replace(/\u00A0/g, ' ');
     const caret = safeBefore.length;
 
     let baseSegments: DecodedSegment[] | null = null;
@@ -3325,34 +3691,38 @@ export class AndroidVoidInputEngine {
       startPos: number;
       resolved: { segIdx: number; charOffset: number };
       hasLocks: boolean;
+      exactPrefix: boolean;
     } | null = null;
 
     for (let h = this.committedHistory.length - 1; h >= 0; h--) {
       const rec = this.committedHistory[h];
       const needle = rec.renderedText;
       if (!needle) continue;
+      const needleNorm = needle.replace(/\u00A0/g, ' ');
+      const recLeftNorm = rec.leftContext.replace(/\u00A0/g, ' ');
       const recHasLocks = rec.segments.some((s) => this.isSegUserPinned(s));
       if (bestHistMatch) {
         if (bestHistMatch.hasLocks && !recHasLocks) continue;
         if (
           bestHistMatch.hasLocks === recHasLocks &&
-          needle.length <= bestHistMatch.rec.renderedText.length
+          bestHistMatch.exactPrefix &&
+          needleNorm.length <= bestHistMatch.rec.renderedText.length
         ) {
           continue;
         }
       }
 
       let searchFrom = 0;
-      while (searchFrom <= combined.length - needle.length) {
-        const pos = combined.indexOf(needle, searchFrom);
+      while (searchFrom <= combinedNorm.length - needleNorm.length) {
+        const pos = combinedNorm.indexOf(needleNorm, searchFrom);
         if (pos < 0) break;
         const inRange = preferRight
-          ? pos <= caret && caret < pos + needle.length
-          : pos < caret && caret <= pos + needle.length;
+          ? pos <= caret && caret < pos + needleNorm.length
+          : pos < caret && caret <= pos + needleNorm.length;
         if (inRange) {
-          const domPrefix = combined.slice(Math.max(0, pos - 40), pos);
-          const recLeftTail = rec.leftContext.slice(
-            -Math.min(rec.leftContext.length, domPrefix.length)
+          const domPrefix = combinedNorm.slice(Math.max(0, pos - 40), pos);
+          const recLeftTail = recLeftNorm.slice(
+            -Math.min(recLeftNorm.length, domPrefix.length)
           );
           const domLeftTail = domPrefix.slice(-recLeftTail.length);
           if (recLeftTail.length >= 2 && domLeftTail !== recLeftTail) {
@@ -3366,7 +3736,7 @@ export class AndroidVoidInputEngine {
             !preferRight
           );
           if (resolved) {
-            bestHistMatch = { rec, startPos: pos, resolved, hasLocks: recHasLocks };
+            bestHistMatch = { rec, startPos: pos, resolved, hasLocks: recHasLocks, exactPrefix: true };
             break;
           }
         }
@@ -3548,6 +3918,103 @@ export class AndroidVoidInputEngine {
     return this.buildSnapshot(true);
   }
 
+  /**
+   * Non-modal candidate lookup for the coordinate-less fallback candidate strip
+   * (e.g. WebViews / Antigravity when CursorAnchorInfo reports no coordinates).
+   * Never enters modal `reselectActive` Honeycomb mode and supports both active
+   * composing clauses and committed text (Look-Right-First + end-of-word left fallback).
+   */
+  peekFallbackCandidates(
+    textBefore = '',
+    textAfter = '',
+    caretOffsetInComposing?: number
+  ): AndroidFallbackCandidates {
+    const empty: AndroidFallbackCandidates = { active: false, centerText: '', options: [] };
+    if (!this.decoder) {
+      this.fallbackStrip = null;
+      return empty;
+    }
+
+    const prevReselect = this.reselect;
+    let captured: ReselectState | null = null;
+    try {
+      this.reselect = null;
+      if (this.clause && this.clause.segments.length > 0) {
+        this.openReselect(caretOffsetInComposing, true, true);
+        captured = this.reselect as ReselectState | null;
+      } else {
+        const safeBefore = textBefore ?? '';
+        const safeAfter = textAfter ?? '';
+        const isWordChar = (ch: string): boolean =>
+          ch.length === 1 && /[\u4e00-\u9fffA-Za-z]/.test(ch);
+        if (isWordChar(safeAfter[0] ?? '')) {
+          this.openReselectForCommittedText(safeBefore, safeAfter);
+          captured = this.reselect as ReselectState | null;
+        } else if (safeBefore.length > 0 && isWordChar(safeBefore[safeBefore.length - 1])) {
+          this.openReselectForCommittedText(
+            safeBefore.slice(0, -1),
+            safeBefore.slice(-1) + safeAfter
+          );
+          captured = this.reselect as ReselectState | null;
+          // Shift caret offsets +1 back to the live unshifted cursor position so
+          // selectFallbackCandidate emits exact deleteBefore/deleteAfter without moving host selection!
+          if (captured?.committedTarget) {
+            captured.committedTarget.origBefore = Math.min(
+              captured.committedTarget.origWindowText.length,
+              captured.committedTarget.origBefore + 1
+            );
+            captured.committedTarget.curBefore = Math.min(
+              captured.committedTarget.curWindowText.length,
+              captured.committedTarget.curBefore + 1
+            );
+            captured.committedTarget.curAfter = Math.max(
+              0,
+              captured.committedTarget.curWindowText.length - captured.committedTarget.curBefore
+            );
+            captured.committedTarget.keepCaretAfterReplacement = true;
+          }
+        }
+      }
+    } finally {
+      this.reselect = prevReselect;
+    }
+
+    this.fallbackStrip = captured;
+    const options = this.serializeReselectOptions(captured);
+    if (!captured || options.length <= 1) {
+      this.fallbackStrip = null;
+      return empty;
+    }
+    return {
+      active: true,
+      centerText: captured.centerText,
+      options,
+      ...(captured.wholeSpanEnIndex !== undefined ? { wholeSpanEnIndex: captured.wholeSpanEnIndex } : {}),
+      ...(captured.wholeSpanEnText ? { wholeSpanEnText: captured.wholeSpanEnText } : {}),
+      ...(captured.wholeSpanAltEnIndex !== undefined ? { wholeSpanAltEnIndex: captured.wholeSpanAltEnIndex } : {}),
+      ...(captured.wholeSpanAltEnText ? { wholeSpanAltEnText: captured.wholeSpanAltEnText } : {}),
+    };
+  }
+
+  /**
+   * Commit a selection from the non-modal fallback candidate strip using the exact same
+   * userLocked pinning, UserLexicon learning, and OpenJev propagation pipeline as Honeycomb.
+   */
+  selectFallbackCandidate(optionIndex: number): AndroidEngineSnapshot {
+    const target = this.fallbackStrip;
+    if (!target) {
+      return this.buildSnapshot(false);
+    }
+    this.fallbackStrip = null;
+    this.reselect = target;
+    return this.selectCandidate(optionIndex);
+  }
+
+  /** Clear cached non-modal fallback candidate strip state without touching active composing. */
+  clearFallbackCandidates(): void {
+    this.fallbackStrip = null;
+  }
+
   private buildReplacementResult(
     baseSegments: DecodedSegment[],
     opt: ReselectOption,
@@ -3610,6 +4077,12 @@ export class AndroidVoidInputEngine {
       return Math.max(0, Math.min(target.origBefore, nextWindowText.length));
     }
     const relSegStart = updatedSpan.start - target.prefixBeforeWindow.length;
+    if (target.keepCaretAfterReplacement) {
+      const hlEnd =
+        opt.highlightRangeInReplacement?.end ??
+        Math.max(0, updatedSpan.end - updatedSpan.start);
+      return Math.max(0, Math.min(relSegStart + hlEnd, nextWindowText.length));
+    }
     const hlStart = opt.highlightRangeInReplacement?.start ?? 0;
     return Math.max(0, Math.min(relSegStart + hlStart, nextWindowText.length));
   }
@@ -4099,6 +4572,10 @@ export class AndroidVoidInputEngine {
       }
       let hasLocked = false;
       let combinedRaw = '';
+      let combinedCanonicalRaw = '';
+      let allHaveCanonical = true;
+      const combinedSyllables: string[] = [];
+      let allHaveSyllables = true;
       let oldText = '';
       for (let k = sp.startSegIndex; k <= sp.endSegIndex; k++) {
         if (this.isSegUserPinned(next[k])) {
@@ -4107,15 +4584,26 @@ export class AndroidVoidInputEngine {
         }
         combinedRaw += next[k].raw;
         oldText += next[k].text;
+        if (next[k].canonicalRaw) {
+          combinedCanonicalRaw += next[k].canonicalRaw;
+        } else {
+          allHaveCanonical = false;
+        }
+        if (Array.isArray(next[k].syllables) && next[k].syllables!.length > 0) {
+          combinedSyllables.push(...next[k].syllables!);
+        } else {
+          allHaveSyllables = false;
+        }
       }
       if (hasLocked || !sp.newText || sp.newText === oldText) continue;
 
       const firstSeg = next[sp.startSegIndex];
+      const isEnText = /^[\x00-\x7F]+$/.test(sp.newText);
       const replacement: DecodedSegment = {
         ...firstSeg,
         raw: combinedRaw,
         text: sp.newText,
-        lang: /^[\x00-\x7F]+$/.test(sp.newText) ? 'en' : 'zh',
+        lang: isEnText ? 'en' : 'zh',
         alternatives: Array.from(new Set([sp.newText, oldText, combinedRaw])),
         selectedIndex: 0,
         uncertain: false,
@@ -4123,6 +4611,11 @@ export class AndroidVoidInputEngine {
         aiResolved: true,
         aiPass2Verified: true,
         aiConfidence: sp.confidence ?? 0.9,
+        canonicalRaw: !isEnText && allHaveCanonical ? combinedCanonicalRaw : undefined,
+        syllables:
+          !isEnText && allHaveSyllables && combinedSyllables.length === [...sp.newText].length
+            ? combinedSyllables
+            : undefined,
       };
       next.splice(sp.startSegIndex, sp.endSegIndex - sp.startSegIndex + 1, replacement);
       changed = true;
@@ -5374,7 +5867,7 @@ const rpc = {
   },
   getSchemeMeta(schemeId?: string): string {
     const resolved = resolveAndroidScheme(schemeId as AndroidEngineSettings['inputScheme'] | undefined);
-    const spec = SHUANGPIN_SCHEMES[resolved];
+    const spec = INPUT_SCHEME_META[resolved];
     return JSON.stringify({
       id: spec.id,
       name: spec.name,
@@ -5382,6 +5875,9 @@ const rpc = {
       usesSemicolon: spec.usesSemicolon,
       keyHints: spec.keyHints,
     });
+  },
+  settleQuanpinGhostKey(leftContext: string | null = null, trailingContext: string | null = null): string {
+    return JSON.stringify(engine.settleQuanpinGhostKey(leftContext, trailingContext));
   },
   exportUserLexicon(): string {
     return JSON.stringify(engine.exportUserLexicon());
@@ -5480,6 +5976,16 @@ const rpc = {
   },
   closeReselect(): string {
     return JSON.stringify(engine.closeReselect());
+  },
+  peekFallbackCandidates(textBefore = '', textAfter = '', caretOffset?: number): string {
+    return JSON.stringify(engine.peekFallbackCandidates(textBefore, textAfter, caretOffset));
+  },
+  selectFallbackCandidate(optionIndex: number): string {
+    return JSON.stringify(engine.selectFallbackCandidate(optionIndex));
+  },
+  clearFallbackCandidates(): string {
+    engine.clearFallbackCandidates();
+    return '{"ok":true}';
   },
   rescoreOffline(leftContext = '', pageSummary = 'Android', expectedRevision?: number): string {
     return JSON.stringify(engine.rescoreOffline(leftContext, pageSummary, expectedRevision));

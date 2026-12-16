@@ -90,4 +90,17 @@ class EditorInfoClassifierTest {
             stripTrailingComposingFromLeftContext("unchanged", "")
         )
     }
+
+    @Test
+    fun resolvesQuanpinAndShuangpinSchemeOptions() {
+        val qp = ShuangpinSchemeOption.fromId("quanpin")
+        assertEquals(ShuangpinSchemeOption.QUANPIN, qp)
+        assertTrue(qp.isQuanpin)
+        assertEquals("全拼", qp.shortName)
+        assertFalse(qp.usesSemicolon)
+
+        val xh = ShuangpinSchemeOption.fromId("xiaohe")
+        assertFalse(xh.isQuanpin)
+        assertEquals("小鹤", xh.shortName)
+    }
 }

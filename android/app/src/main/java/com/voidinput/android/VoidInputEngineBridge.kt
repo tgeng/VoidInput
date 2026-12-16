@@ -48,6 +48,16 @@ data class EngineSnapshot(
     val resolvedLastRaw: String? = null,
 )
 
+data class FallbackCandidatesResult(
+    val active: Boolean = false,
+    val centerText: String = "",
+    val options: List<ReselectCandidateUi> = emptyList(),
+    val wholeSpanEnIndex: Int? = null,
+    val wholeSpanEnText: String? = null,
+    val wholeSpanAltEnIndex: Int? = null,
+    val wholeSpanAltEnText: String? = null,
+)
+
 data class OpenJevPendingRequest(
     val revision: Int,
     val bodyJson: String,
@@ -246,6 +256,19 @@ class VoidInputEngineBridge(private val context: Context) {
             shortName = obj.optString("shortName", "小鹤"),
             usesSemicolon = obj.optBoolean("usesSemicolon", false),
             keyHints = hints,
+        )
+    }
+
+    /** Auto-settle a complete extendable Quanpin ghost tail (e.g. `ni`, `gu`) after a brief pause. */
+    suspend fun settleQuanpinGhostKey(
+        leftContext: String? = null,
+        trailingContext: String? = null,
+    ): EngineSnapshot = withContext(jsDispatcher) {
+        val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
+        val leftArg = if (leftContext == null) "null" else JSONObject.quote(leftContext)
+        val trailArg = if (trailingContext == null) "null" else JSONObject.quote(trailingContext)
+        parseSnapshot(
+            qjs.evaluate<String>("VoidInputEngine.settleQuanpinGhostKey($leftArg, $trailArg)")
         )
     }
 
@@ -457,6 +480,26 @@ class VoidInputEngineBridge(private val context: Context) {
 
     suspend fun closeReselect(): EngineSnapshot =
         callSnapshot("VoidInputEngine.closeReselect()")
+
+    suspend fun peekFallbackCandidates(
+        textBefore: String,
+        textAfter: String,
+        caretOffsetInComposing: Int? = null,
+    ): FallbackCandidatesResult = withContext(jsDispatcher) {
+        val qjs = quickJs ?: return@withContext FallbackCandidatesResult()
+        val caretArg = caretOffsetInComposing?.toString() ?: "undefined"
+        val raw = qjs.evaluate<String>(
+            "VoidInputEngine.peekFallbackCandidates(${JSONObject.quote(textBefore)}, ${JSONObject.quote(textAfter)}, $caretArg)"
+        )
+        parseFallbackCandidates(raw)
+    }
+
+    suspend fun selectFallbackCandidate(index: Int): EngineSnapshot =
+        callSnapshot("VoidInputEngine.selectFallbackCandidate($index)")
+
+    suspend fun clearFallbackCandidates() = withContext(jsDispatcher) {
+        quickJs?.evaluate<String>("VoidInputEngine.clearFallbackCandidates()")
+    }
 
     suspend fun exportUserLexiconJson(): String? = withContext(jsDispatcher) {
         val qjs = quickJs ?: return@withContext null
@@ -736,6 +779,74 @@ class VoidInputEngineBridge(private val context: Context) {
             userLexiconDirty = obj.optBoolean("userLexiconDirty", false),
             resolvedLastRaw = resolvedRaw,
         )
+        }
+
+        internal fun parseFallbackCandidates(rawJson: String): FallbackCandidatesResult {
+            val obj = try {
+                JSONObject(rawJson)
+            } catch (_: Exception) {
+                return FallbackCandidatesResult()
+            }
+            val active = obj.optBoolean("active", false)
+            if (!active) return FallbackCandidatesResult()
+
+            val options = ArrayList<ReselectCandidateUi>()
+            val optArr = obj.optJSONArray("options")
+            if (optArr != null) {
+                for (i in 0 until optArr.length()) {
+                    val item = optArr.optJSONObject(i) ?: continue
+                    val text = item.optString("text", "")
+                    if (text.isEmpty()) continue
+                    val kind = item.optString("kind", "zh")
+                    val defaultGroupId = if (kind == "en" || kind == "raw") "en" else "zh"
+                    val defaultGroupLabel = if (kind == "en" || kind == "raw") "EN" else "中"
+                    options.add(
+                        ReselectCandidateUi(
+                            index = item.optInt("index", i),
+                            text = text,
+                            replacementText = item.optString("replacementText", text),
+                            kind = kind,
+                            isCurrent = item.optBoolean("isCurrent", false),
+                            priority = item.optDouble("priority", 1.0).toFloat(),
+                            groupId = item.optString("groupId", defaultGroupId).ifBlank { defaultGroupId },
+                            groupLabel = item.optString("groupLabel", defaultGroupLabel).ifBlank { defaultGroupLabel },
+                            groupWeight = item.optDouble("groupWeight", 1.0).toFloat().coerceIn(0.05f, 1f),
+                        )
+                    )
+                }
+            }
+            if (options.size <= 1) return FallbackCandidatesResult()
+
+            val wholeSpanEnIndex = if (obj.has("wholeSpanEnIndex") && !obj.isNull("wholeSpanEnIndex")) {
+                obj.optInt("wholeSpanEnIndex")
+            } else {
+                null
+            }
+            val wholeSpanEnText = if (obj.has("wholeSpanEnText") && !obj.isNull("wholeSpanEnText")) {
+                obj.optString("wholeSpanEnText").ifBlank { null }
+            } else {
+                null
+            }
+            val wholeSpanAltEnIndex = if (obj.has("wholeSpanAltEnIndex") && !obj.isNull("wholeSpanAltEnIndex")) {
+                obj.optInt("wholeSpanAltEnIndex")
+            } else {
+                null
+            }
+            val wholeSpanAltEnText = if (obj.has("wholeSpanAltEnText") && !obj.isNull("wholeSpanAltEnText")) {
+                obj.optString("wholeSpanAltEnText").ifBlank { null }
+            } else {
+                null
+            }
+
+            return FallbackCandidatesResult(
+                active = true,
+                centerText = obj.optString("centerText", ""),
+                options = options,
+                wholeSpanEnIndex = wholeSpanEnIndex,
+                wholeSpanEnText = wholeSpanEnText,
+                wholeSpanAltEnIndex = wholeSpanAltEnIndex,
+                wholeSpanAltEnText = wholeSpanAltEnText,
+            )
         }
     }
 }
