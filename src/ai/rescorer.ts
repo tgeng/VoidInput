@@ -17,6 +17,7 @@ import {
   buildOpenJevSpanRequest,
   getOpenJevTargetSlotBatches,
   getOpenJevTargetSlots,
+  mergeCandidateProbs,
   parseOpenJevJointPairResponse,
   parseOpenJevResponseDetailed,
   parseOpenJevSpanResponse,
@@ -382,6 +383,7 @@ type OpenJevRunResult =
       patches: RescorePatch[];
       spanPatches: RescoreSpanPatch[];
       confirmations: RescoreConfirmation[];
+      slotProbabilities?: Record<string, Record<string, number>>;
       pass2Chained?: boolean;
       stabilized?: boolean;
       iterationsRun?: number;
@@ -389,6 +391,28 @@ type OpenJevRunResult =
     }
   | { aborted: true }
   | null;
+
+function buildOpenJevRescoreResponse(
+  requestId: string,
+  latencyMs: number,
+  openjevRes: Exclude<OpenJevRunResult, { aborted: true } | null>
+): RescoreResponse {
+  return {
+    requestId,
+    backendUsed: 'openjev',
+    latencyMs,
+    patches: openjevRes.patches,
+    ...(openjevRes.spanPatches.length > 0 ? { spanPatches: openjevRes.spanPatches } : {}),
+    ...(openjevRes.confirmations.length > 0 ? { confirmations: openjevRes.confirmations } : {}),
+    ...(openjevRes.slotProbabilities ? { slotProbabilities: openjevRes.slotProbabilities } : {}),
+    ...(openjevRes.pass2Chained !== undefined ? { pass2Chained: openjevRes.pass2Chained } : {}),
+    ...(openjevRes.stabilized ? { stabilized: true } : {}),
+    ...(openjevRes.iterationsRun !== undefined ? { iterationsRun: openjevRes.iterationsRun } : {}),
+    ...(openjevRes.jointPairsEvaluated !== undefined
+      ? { jointPairsEvaluated: openjevRes.jointPairsEvaluated }
+      : {}),
+  };
+}
 
 interface QueuedOpenJevJob {
   queueKey: string;
@@ -763,6 +787,7 @@ export class SemanticRescorer {
         aborted?: false;
         patches: RescorePatch[];
         confirmations: RescoreConfirmation[];
+        slotProbabilities?: Record<string, Record<string, number>>;
         iterationsRun: number;
         jointPairsEvaluated: number;
       }
@@ -788,6 +813,16 @@ export class SemanticRescorer {
     const latestPatchInfo = new Map<string, { confidence?: number; reason?: string }>();
     const latestConfirmConf = new Map<string, number>();
     const telemetryMap = new Map<string, OpenJevSlotTelemetry>();
+    const slotProbMap: Record<string, Record<string, number>> = {};
+    const recordSlotProbs = (
+      segId: string,
+      probs: Readonly<Record<string, number>> | undefined,
+      alts: ReadonlyArray<string>,
+      subsetMerge = false
+    ): void => {
+      const merged = mergeCandidateProbs(slotProbMap[segId], probs, alts, subsetMerge);
+      if (merged) slotProbMap[segId] = merged;
+    };
 
     let iterationsRun = 0;
     let jointPairsEvaluated = 0;
@@ -832,6 +867,8 @@ export class SemanticRescorer {
 
       for (const [id, tel] of detailed.telemetry) {
         telemetryMap.set(id, tel);
+        const seg = workingReq.segments[tel.index];
+        if (seg) recordSlotProbs(id, tel.probabilities, seg.alternatives);
       }
       for (const p of detailed.patches) {
         latestPatchInfo.set(p.segmentId, { confidence: p.confidence, reason: p.reason });
@@ -910,6 +947,8 @@ export class SemanticRescorer {
 
         for (const [id, tel] of detailed.telemetry) {
           telemetryMap.set(id, tel);
+          const seg = workingReq.segments[tel.index];
+          if (seg) recordSlotProbs(id, tel.probabilities, seg.alternatives);
         }
 
         // Detect 2-cycle oscillation (A -> B -> A): block blind bounce-back and defer to joint scoring / tie-break
@@ -965,6 +1004,12 @@ export class SemanticRescorer {
             minConfidence
           );
           if (jointParsed) {
+            if (jointParsed.slotProbabilities) {
+              for (const [segId, probs] of jointParsed.slotProbabilities) {
+                const seg = workingReq.segments.find((s) => s.id === segId);
+                if (seg) recordSlotProbs(segId, probs, seg.alternatives, true);
+              }
+            }
             for (const p of jointParsed.patches) {
               latestPatchInfo.set(p.segmentId, { confidence: p.confidence, reason: p.reason });
             }
@@ -987,6 +1032,7 @@ export class SemanticRescorer {
     const finalConfirmations: RescoreConfirmation[] = [];
     for (const seg of workingReq.segments) {
       const origText = baseTextById.get(seg.id);
+      const segProbs = slotProbMap[seg.id];
       if (origText !== undefined && seg.text !== origText) {
         const info = latestPatchInfo.get(seg.id);
         finalPatches.push({
@@ -994,6 +1040,7 @@ export class SemanticRescorer {
           newText: seg.text,
           reason: info?.reason ?? 'openjev-direct-readout',
           ...(info?.confidence !== undefined ? { confidence: info.confidence } : {}),
+          ...(segProbs ? { probabilities: segProbs } : {}),
         });
       } else {
         const conf = latestConfirmConf.get(seg.id);
@@ -1002,6 +1049,7 @@ export class SemanticRescorer {
             segmentId: seg.id,
             text: seg.text,
             confidence: conf,
+            ...(segProbs ? { probabilities: segProbs } : {}),
           });
         }
       }
@@ -1010,6 +1058,7 @@ export class SemanticRescorer {
     return {
       patches: finalPatches,
       confirmations: finalConfirmations,
+      ...(Object.keys(slotProbMap).length > 0 ? { slotProbabilities: slotProbMap } : {}),
       iterationsRun,
       jointPairsEvaluated,
     };
@@ -1067,6 +1116,9 @@ export class SemanticRescorer {
                     patches: pass2Res.patches,
                     spanPatches: applied.appliedSpans,
                     confirmations: pass2Res.confirmations,
+                    ...(pass2Res.slotProbabilities
+                      ? { slotProbabilities: pass2Res.slotProbabilities }
+                      : {}),
                     pass2Chained: true,
                     ...(req.stabilizeMode ? { stabilized: true } : {}),
                     iterationsRun: pass2Res.iterationsRun,
@@ -1120,6 +1172,7 @@ export class SemanticRescorer {
       patches: pass2Res.patches,
       spanPatches: [],
       confirmations: pass2Res.confirmations,
+      ...(pass2Res.slotProbabilities ? { slotProbabilities: pass2Res.slotProbabilities } : {}),
       ...(req.stabilizeMode ? { stabilized: true } : {}),
       iterationsRun: pass2Res.iterationsRun,
       jointPairsEvaluated: pass2Res.jointPairsEvaluated,
@@ -1170,24 +1223,11 @@ export class SemanticRescorer {
             aborted: true,
           };
         }
-        return {
-          requestId: req.requestId,
-          backendUsed: 'openjev',
-          latencyMs: Math.max(0, Math.round(performance.now() - start)),
-          patches: openjevRes.patches,
-          ...(openjevRes.spanPatches.length > 0 ? { spanPatches: openjevRes.spanPatches } : {}),
-          ...(openjevRes.confirmations.length > 0
-            ? { confirmations: openjevRes.confirmations }
-            : {}),
-          ...(openjevRes.pass2Chained !== undefined ? { pass2Chained: openjevRes.pass2Chained } : {}),
-          ...(openjevRes.stabilized ? { stabilized: true } : {}),
-          ...(openjevRes.iterationsRun !== undefined
-            ? { iterationsRun: openjevRes.iterationsRun }
-            : {}),
-          ...(openjevRes.jointPairsEvaluated !== undefined
-            ? { jointPairsEvaluated: openjevRes.jointPairsEvaluated }
-            : {}),
-        };
+        return buildOpenJevRescoreResponse(
+          req.requestId,
+          Math.max(0, Math.round(performance.now() - start)),
+          openjevRes
+        );
       }
       return {
         requestId: req.requestId,
@@ -1216,24 +1256,11 @@ export class SemanticRescorer {
             aborted: true,
           };
         }
-        return {
-          requestId: req.requestId,
-          backendUsed: 'openjev',
-          latencyMs: Math.max(0, Math.round(performance.now() - start)),
-          patches: openjevRes.patches,
-          ...(openjevRes.spanPatches.length > 0 ? { spanPatches: openjevRes.spanPatches } : {}),
-          ...(openjevRes.confirmations.length > 0
-            ? { confirmations: openjevRes.confirmations }
-            : {}),
-          ...(openjevRes.pass2Chained !== undefined ? { pass2Chained: openjevRes.pass2Chained } : {}),
-          ...(openjevRes.stabilized ? { stabilized: true } : {}),
-          ...(openjevRes.iterationsRun !== undefined
-            ? { iterationsRun: openjevRes.iterationsRun }
-            : {}),
-          ...(openjevRes.jointPairsEvaluated !== undefined
-            ? { jointPairsEvaluated: openjevRes.jointPairsEvaluated }
-            : {}),
-        };
+        return buildOpenJevRescoreResponse(
+          req.requestId,
+          Math.max(0, Math.round(performance.now() - start)),
+          openjevRes
+        );
       }
     }
 

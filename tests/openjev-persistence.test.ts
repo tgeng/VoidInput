@@ -3,12 +3,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import lexiconJson from '../src/data/lexicon.generated.json';
 import {
   applyPatchesToRequestInMemory,
+  buildOpenJevJointPairRequest,
   buildOpenJevRequest,
   buildOpenJevSpanRequest,
   cleanOptionsForSlot,
   getOpenJevTargetSlots,
   getSlotBoundaryAsciiGlue,
   isSettledAiSegment,
+  parseOpenJevJointPairResponse,
   parseOpenJevResponse,
   parseOpenJevResponseDetailed,
   parseOpenJevResponseWithConfirmations,
@@ -25,7 +27,9 @@ import { JointDecoder, renderSegmentsWithSpans, type ClauseToken } from '../src/
 import {
   DEFAULT_SETTINGS,
   SENTENCE_STOP_RE,
+  applyAiProbsToSegment,
   countSameSentenceTrailingChars,
+  sortAlternativesByAiProbs,
 } from '../src/shared/constants';
 import type {
   AiSpanPrior,
@@ -197,10 +201,21 @@ describe('OpenJev confirmations, settled-slot skipping, and oscillation hysteres
     );
     expect(detailed).not.toBeNull();
     expect(detailed!.patches).toEqual([
-      { segmentId: 'seg-1', newText: 'code', reason: 'openjev-direct-readout', confidence: 0.89 },
+      {
+        segmentId: 'seg-1',
+        newText: 'code',
+        reason: 'openjev-direct-readout',
+        confidence: 0.89,
+        probabilities: { code: 0.89, 错的: 0.09 },
+      },
     ]);
     expect(detailed!.confirmations).toEqual([
-      { segmentId: 'seg-0', text: '我们', confidence: 0.94 },
+      {
+        segmentId: 'seg-0',
+        text: '我们',
+        confidence: 0.94,
+        probabilities: { 我们: 0.94, 沃们: 0.06 },
+      },
     ]);
 
     // Propagates through SemanticRescorer and service-worker RESCORE_CLAUSE
@@ -337,7 +352,13 @@ describe('OpenJev confirmations, settled-slot skipping, and oscillation hysteres
         0.55
       )
     ).toEqual([
-      { segmentId: 'seg-0', newText: 'code', reason: 'openjev-direct-readout', confidence: 0.88 },
+      {
+        segmentId: 'seg-0',
+        newText: 'code',
+        reason: 'openjev-direct-readout',
+        confidence: 0.88,
+        probabilities: { code: 0.88, 错的: 0.12 },
+      },
     ]);
 
     // Case B: Previously verified WITHOUT right context (conf=0.80, hadRightContext=false) ->
@@ -365,7 +386,13 @@ describe('OpenJev confirmations, settled-slot skipping, and oscillation hysteres
         0.55
       )
     ).toEqual([
-      { segmentId: 'seg-0', newText: 'code', reason: 'openjev-direct-readout', confidence: 0.84 },
+      {
+        segmentId: 'seg-0',
+        newText: 'code',
+        reason: 'openjev-direct-readout',
+        confidence: 0.84,
+        probabilities: { code: 0.84, 错的: 0.16 },
+      },
     ]);
 
     // Medium #9: overwhelming 0.95 flip is allowed on revisable slots with aiConfidence=0.84 (threshold capped at 0.90)
@@ -399,7 +426,13 @@ describe('OpenJev confirmations, settled-slot skipping, and oscillation hysteres
         0.55
       )
     ).toEqual([
-      { segmentId: 'seg-0', newText: 'code', reason: 'openjev-direct-readout', confidence: 0.95 },
+      {
+        segmentId: 'seg-0',
+        newText: 'code',
+        reason: 'openjev-direct-readout',
+        confidence: 0.95,
+        probabilities: { code: 0.95, 错的: 0.05 },
+      },
     ]);
   });
 });
@@ -2998,7 +3031,15 @@ describe('Scraped English casing protection, OpenJev Pass 2 gatekeeping & aiOver
         grownReq,
         0.55
       )
-    ).toEqual([{ segmentId: 'seg-0', newText: '整句', reason: 'openjev-direct-readout', confidence: 0.8 }]);
+    ).toEqual([
+      {
+        segmentId: 'seg-0',
+        newText: '整句',
+        reason: 'openjev-direct-readout',
+        confidence: 0.8,
+        probabilities: { 整句: 0.8, 证据: 0.12 },
+      },
+    ]);
 
     // 2. Controller E2E: pause at "vgjude", then finish "zvhzmm" -> un-freezes & flips to "整句的最后面"
     document.body.innerHTML = `<input id="vg-input" type="text" />`;
@@ -4911,6 +4952,618 @@ describe('Scraped English casing protection, OpenJev Pass 2 gatekeeping & aiOver
       } finally {
         cycleController.destroy();
         cycleTa.remove();
+      }
+    });
+
+    it('v0.10.15: ranks Chrome Mode A, Mode B, joint-pair, and ReselectBar candidates by OpenJev posterior probabilities and preserves them past Stage-1 skips', async () => {
+      const origFetch = globalThis.fetch;
+      clearOpenJevHealthCache();
+
+      const isWordChar = (s: string) => s.length > 0 && !/^[0-9a-zA-Z]+$/.test(s);
+      let stage1SkipOnly = false;
+      let preferSecondJoint = false;
+
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/health')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ status: 'ok', loaded: true }),
+          } as unknown as Response;
+        }
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          questions?: Record<string, { type?: string; options?: unknown[] }>;
+        };
+        const answers: Record<string, unknown> = {};
+        for (const [qid, q] of Object.entries(body.questions ?? {})) {
+          if (qid.startsWith('joint:') && Array.isArray(q.options)) {
+            const opts = (q.options as string[]).filter(Boolean);
+            const chosen = preferSecondJoint && opts.length >= 3 ? (opts.find((o) => o.startsWith('做')) ?? opts[1]) : opts[0];
+            const probs: Record<string, number> = {};
+            const others = opts.filter((o) => o !== chosen);
+            if (others.length > 0 && opts.includes('做米') && opts.includes('做迷') && opts.includes('左米') && opts.includes('左迷')) {
+              probs['做米'] = 0.72;
+              probs['做迷'] = 0.16;
+              probs['左米'] = 0.09;
+              probs['左迷'] = 0.03;
+            } else {
+              probs[chosen] = 0.72;
+              let rem = 0.28;
+              others.forEach((o, idx) => {
+                const share = idx === others.length - 1 ? rem : Number((rem * 0.6).toFixed(4));
+                probs[o] = share;
+                rem = Math.max(0.001, Number((rem - share).toFixed(4)));
+              });
+            }
+            answers[qid] = {
+              type: 'choice',
+              answer: chosen,
+              confidence: probs[chosen] ?? 0.72,
+              probabilities: probs,
+            };
+            continue;
+          }
+          const opts = Array.isArray(q.options) ? (q.options as string[]) : [];
+          const cur = opts[0] ?? '';
+          if (stage1SkipOnly) {
+            answers[qid] = {
+              type: 'choice',
+              answer: cur,
+              confidence: 0.92,
+              probabilities: { [cur]: 0.92 },
+            };
+            continue;
+          }
+          if (preferSecondJoint) {
+            // Near-tie Pass 1 posteriors so Pillar-3 joint pair scoring triggers on both slots
+            const alt = opts.find((o) => o !== cur && isWordChar(o)) ?? cur;
+            answers[qid] = {
+              type: 'choice',
+              answer: cur,
+              confidence: 0.56,
+              probabilities: { [cur]: 0.56, [alt]: 0.44 },
+            };
+            continue;
+          }
+          const zhAlts = opts.slice(1).filter((o) => isWordChar(o));
+          const reversedZh = [...zhAlts].reverse();
+          const probs: Record<string, number> = {};
+          if (reversedZh.length >= 2) {
+            // Keep current as winner so patch does not flip text, while inverting ZH runner-up ordering
+            probs[cur] = 0.55;
+            let budget = 0.45;
+            reversedZh.forEach((cand, idx) => {
+              const share =
+                idx === reversedZh.length - 1 ? budget : Number((budget * 0.55).toFixed(4));
+              probs[cand] = share;
+              budget = Math.max(0.001, Number((budget - share).toFixed(4)));
+            });
+            for (const o of opts) {
+              if (probs[o] === undefined) probs[o] = 0.0;
+            }
+          } else {
+            for (const o of opts) {
+              probs[o] = o === cur ? 0.95 : 0.05;
+            }
+          }
+          answers[qid] = {
+            type: 'choice',
+            answer: cur,
+            confidence: 0.55,
+            probabilities: probs,
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            model: 'qwen3-1.7b',
+            mode: 'logprob',
+            latency_ms: 4.2,
+            answers,
+          }),
+        } as unknown as Response;
+      }) as unknown as typeof fetch;
+
+      // 1. Joint-pair marginalization & slotProbabilities via SemanticRescorer
+      const rescorer = new SemanticRescorer();
+      const jointReq: RescoreRequest = {
+        requestId: 'joint-probs-test',
+        pageSummary: '',
+        domainKind: 'generic',
+        leftContext: '这个',
+        stabilizeMode: true,
+        segments: [
+          {
+            id: 'seg-0',
+            raw: 'zo',
+            text: '左',
+            alternatives: ['左', '做'],
+            uncertain: true,
+            userLocked: false,
+            lang: 'zh',
+          },
+          {
+            id: 'seg-1',
+            raw: 'mi',
+            text: '米',
+            alternatives: ['米', '迷'],
+            uncertain: true,
+            userLocked: false,
+            lang: 'zh',
+          },
+        ],
+        settings: {
+          aiBackend: 'openjev',
+          ollamaUrl: DEFAULT_SETTINGS.ollamaUrl,
+          ollamaModel: DEFAULT_SETTINGS.ollamaModel,
+          pinyinScheme: 'xiaohe',
+        },
+      };
+      preferSecondJoint = true;
+      const jointRes = await rescorer.rescore(jointReq);
+      expect(jointRes.backendUsed).toBe('openjev');
+      expect(jointRes.jointPairsEvaluated).toBe(1);
+      expect(jointRes.slotProbabilities?.['seg-0']).toBeDefined();
+      expect(jointRes.slotProbabilities?.['seg-1']).toBeDefined();
+      const seg0Probs = jointRes.slotProbabilities!['seg-0'];
+      expect(seg0Probs['做']).toBeCloseTo(0.88, 2);
+      expect(seg0Probs['左']).toBeCloseTo(0.12, 2);
+      const seg0Sum = Object.values(seg0Probs).reduce((a, b) => a + b, 0);
+      expect(seg0Sum).toBeCloseTo(1.0, 2);
+      preferSecondJoint = false;
+
+      // 2. End-to-end Chrome VoidInputController Mode A + Stage-1 skip preservation + Mode B ranking
+      const ta = document.createElement('textarea');
+      document.body.appendChild(ta);
+      const rescoreHistory: RescoreResponse[] = [];
+      const controller = new VoidInputController({
+        doc: document,
+        lexicon,
+        idlePatchWindowMs: 5,
+        stabilizeDelayMs: 5000,
+        settings: {
+          defaultActive: true,
+          pinyinScheme: 'xiaohe',
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          rescoreDelayMs: 10,
+        },
+        rescoreTransport: async (req) => {
+          const resp = await rescorer.rescore(req);
+          rescoreHistory.push(resp);
+          return resp;
+        },
+      });
+      await controller.init();
+
+      try {
+        ta.focus();
+        ta.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+        // 2a. Mode A ('zo'): active clause stays open; OpenJev assigns highest runner-up probability to the LAST ZH alt
+        typeString(ta, 'zo');
+        await waitFor(() => rescoreHistory.some((r) => Boolean(r.slotProbabilities?.['seg-0'])));
+        const clauseAfterModeA = controller.getActiveClause() ?? controller.getTrackedClauses(ta).at(-1)!;
+        expect(clauseAfterModeA).toBeTruthy();
+        const zoSeg = clauseAfterModeA.segments[0];
+        const zoProbs = zoSeg.aiCandidateProbs;
+        expect(zoProbs).toBeDefined();
+        const zoRunnerUps = zoSeg.alternatives.filter((a) => a !== zoSeg.text && isWordChar(a));
+        expect(zoRunnerUps.length).toBeGreaterThanOrEqual(2);
+        expect(zoProbs![zoRunnerUps[0]] ?? 0).toBeGreaterThanOrEqual(zoProbs![zoRunnerUps[1]] ?? 0);
+
+        // Opening Mode A Shift drum puts the OpenJev-highest runner-up directly below center (first in lowerWing)
+        ta.setSelectionRange(0, 0);
+        document.dispatchEvent(new Event('selectionchange'));
+        fireKey(ta, 'Shift');
+        expect(controller.getReselectBar().isVisible()).toBe(true);
+        const modeAState = controller.getReselectBar().getState();
+        const modeACenterIdx = modeAState.enCount;
+        expect(modeAState.candidates[modeACenterIdx]).toBe(zoSeg.text);
+        expect(modeAState.candidates[modeACenterIdx + 1]).toBe(zoRunnerUps[0]);
+        fireKey(ta, 'Escape');
+        expect(controller.getReselectBar().isVisible()).toBe(false);
+
+        // 2b. Type 'bf' (zobf -> 左本, avoiding 2-char merge) + Stage-1 healthy skip { cur: 0.92 } MUST preserve rich probs
+        const reqsBeforeSkip = rescoreHistory.length;
+        stage1SkipOnly = true;
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+        document.dispatchEvent(new Event('selectionchange'));
+        typeString(ta, 'bf');
+        await waitFor(() => rescoreHistory.length > reqsBeforeSkip);
+        const clauseAfterSkip = controller.getActiveClause() ?? controller.getTrackedClauses(ta).at(-1)!;
+        const zoSegAfterSkip = clauseAfterSkip.segments[0];
+        expect(Object.keys(zoSegAfterSkip.aiCandidateProbs ?? {}).length).toBeGreaterThanOrEqual(3);
+        expect(zoSegAfterSkip.alternatives.filter((a) => a !== zoSegAfterSkip.text && isWordChar(a))[0]).toBe(
+          zoRunnerUps[0]
+        );
+
+        // 2c. Mode B bilingual homograph ('name '): OpenJev probabilities order ZH options in lowerWing
+        stage1SkipOnly = false;
+        fireKey(ta, 'Enter');
+        const reqsBeforeModeB = rescoreHistory.length;
+        typeString(ta, 'name ');
+        await waitFor(
+          () => {
+            const cl = controller.getActiveClause() ?? controller.getTrackedClauses(ta).at(-1);
+            return (
+              rescoreHistory
+                .slice(reqsBeforeModeB)
+                .some((r) => Boolean(r.slotProbabilities?.['seg-0'])) &&
+              Boolean(cl) &&
+              cl!.segments[0]?.raw === 'name' &&
+              Object.keys(cl!.segments[0]?.aiCandidateProbs ?? {}).length >= 2
+            );
+          }
+        );
+        const nameClause = controller.getActiveClause() ?? controller.getTrackedClauses(ta).at(-1)!;
+        expect(nameClause.segments[0].raw).toBe('name');
+        const nameSeg = nameClause.segments[0];
+        const nameZhRunnerUps = nameSeg.alternatives.filter((a) => a !== nameSeg.text && isWordChar(a));
+        expect(nameZhRunnerUps.length).toBeGreaterThanOrEqual(2);
+        expect(nameSeg.aiCandidateProbs![nameZhRunnerUps[0]] ?? 0).toBeGreaterThanOrEqual(
+          nameSeg.aiCandidateProbs![nameZhRunnerUps[1]] ?? 0
+        );
+
+        ta.setSelectionRange(ta.value.length - 2, ta.value.length - 2);
+        document.dispatchEvent(new Event('selectionchange'));
+        fireKey(ta, 'Shift');
+        expect(controller.getReselectBar().isVisible()).toBe(true);
+        const modeBState = controller.getReselectBar().getState();
+        const modeBZhWing = modeBState.candidates.slice(modeBState.enCount + 1);
+        expect(modeBZhWing[0]).toBe(nameZhRunnerUps[0]);
+        fireKey(ta, 'Escape');
+      } finally {
+        controller.destroy();
+        ta.remove();
+        globalThis.fetch = origFetch;
+        clearOpenJevHealthCache();
+      }
+    });
+
+    it('v0.10.15 regression guards: stabilize skip preservation, stale-rev slotProbabilities guard, raw-tail safety, Mode A whole-word protection, joint partial-subset splicing, and sub-threshold persistence', async () => {
+      // 1. Finding 3: promoted EN ('make') and 0.0 raw-tail checks in applyAiProbsToSegment / sortAlternativesByAiProbs
+      const promotedEnSeg: DecodedSegment = {
+        id: 'seg-0',
+        raw: 'make',
+        text: '马可',
+        lang: 'zh',
+        alternatives: ['马可', '马克', 'make', '马科'],
+        selectedIndex: 0,
+        confidence: 0.7,
+        uncertain: true,
+        userLocked: false,
+        spaceBefore: false,
+      };
+      applyAiProbsToSegment(promotedEnSeg, { 马可: 0.92 }, 'xiaohe');
+      expect(promotedEnSeg.alternatives.indexOf('make')).toBeLessThan(promotedEnSeg.alternatives.length - 1);
+      expect(cleanOptionsForSlot(promotedEnSeg, 'xiaohe')).toContain('make');
+
+      const manualTailZeroSeg: DecodedSegment = {
+        id: 'seg-0',
+        raw: 'zo',
+        text: '左',
+        lang: 'zh',
+        alternatives: ['左', '做', '作', 'zo'],
+        selectedIndex: 0,
+        confidence: 0.7,
+        uncertain: true,
+        userLocked: false,
+        spaceBefore: false,
+      };
+      applyAiProbsToSegment(manualTailZeroSeg, { 左: 0.6, 作: 0.4, zo: 0 }, 'xiaohe');
+      expect(manualTailZeroSeg.alternatives).toEqual(['左', '作', '做', 'zo']);
+      expect(
+        sortAlternativesByAiProbs(['左', '做', '作', 'zo'], '左', { 左: 0.6, 作: 0.4, zo: 0 }, 'zo')
+      ).toEqual(['左', '作', '做', 'zo']);
+
+      // 2. Finding 4: Mode A upperWing preserves multi-segment whole-token 'lego' at 1-tap ↑ above single-seg 'Go'
+      const dec = new JointDecoder(lexicon);
+      const woSeg = dec.decodeClause(tokenize('wo'))[0];
+      const leSeg = dec.decodeClause(tokenize('le'))[0];
+      const goSeg = dec.decodeClause(tokenize('go'))[0];
+      const legoSegs: DecodedSegment[] = [
+        { ...woSeg, id: 'seg-0' },
+        { ...leSeg, id: 'seg-1', spaceBefore: true },
+        {
+          ...goSeg,
+          id: 'seg-2',
+          spaceBefore: false,
+          aiCandidateProbs: { [goSeg.text]: 0.85, 国: 0.14, Go: 0.01 },
+        },
+      ];
+      const modeASlot = dec.getSlotMachineCandidatesForClause(
+        legoSegs,
+        2,
+        0,
+        {
+          startSegIndex: 1,
+          endSegIndex: 2,
+          raw: 'lego',
+        }
+      );
+      expect(modeASlot.enCount).toBeGreaterThanOrEqual(2);
+      const oneTapUp = modeASlot.options[modeASlot.centerIndex - 1];
+      expect(oneTapUp.text.toLowerCase()).toBe('lego');
+
+      // 3. Finding 6: joint-pair 2-entry marginals preserve Pass-1 #3/#4 candidates AND rejected breaksA emits zero probs
+      const dictPhraseReq: RescoreRequest = {
+        requestId: 'dict-phrase-joint-guard',
+        pageSummary: '',
+        domainKind: 'generic',
+        leftContext: '我',
+        stabilizeMode: true,
+        segments: [
+          {
+            id: 'seg-0',
+            raw: 'knhz',
+            text: '开会',
+            alternatives: ['开会', '开回'],
+            uncertain: true,
+            userLocked: false,
+            lang: 'zh',
+            isDictPhrase: true,
+            dictPhrases: ['开会'],
+          },
+          {
+            id: 'seg-1',
+            raw: 'bf',
+            text: '本',
+            alternatives: ['本', '笨'],
+            uncertain: true,
+            userLocked: false,
+            lang: 'zh',
+          },
+        ],
+        settings: {
+          aiBackend: 'openjev',
+          ollamaUrl: DEFAULT_SETTINGS.ollamaUrl,
+          ollamaModel: DEFAULT_SETTINGS.ollamaModel,
+          pinyinScheme: 'xiaohe',
+        },
+      };
+      const dictTelemetry = new Map([
+        ['seg-0', { segmentId: 'seg-0', index: 0, chosen: '开会', top1: '开会', top1Prob: 0.56, top2: '开回', top2Prob: 0.44 }],
+        ['seg-1', { segmentId: 'seg-1', index: 1, chosen: '本', top1: '本', top1Prob: 0.56, top2: '笨', top2Prob: 0.44 }],
+      ]);
+      const builtDictJoint = buildOpenJevJointPairRequest(dictPhraseReq, 'openjev-local', dictTelemetry)!;
+      expect(builtDictJoint).not.toBeNull();
+      const rejectedJoint = parseOpenJevJointPairResponse(
+        {
+          answers: {
+            'joint:0:1': {
+              answer: '开回本',
+              confidence: 0.72,
+              probabilities: { 开回本: 0.72, 开会本: 0.20, 开会笨: 0.05, 开回笨: 0.03 },
+            },
+          },
+        },
+        dictPhraseReq,
+        builtDictJoint.pairMetas,
+        0.55
+      );
+      expect(rejectedJoint?.patches).toEqual([]);
+      expect(rejectedJoint?.slotProbabilities).toBeUndefined();
+
+      const origFetch = globalThis.fetch;
+      clearOpenJevHealthCache();
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).includes('/health')) {
+          return { ok: true, status: 200, json: async () => ({ status: 'ok', loaded: true }) } as unknown as Response;
+        }
+        const body = JSON.parse(String(init?.body ?? '{}')) as { questions?: Record<string, { options: string[] }> };
+        const answers: Record<string, unknown> = {};
+        for (const [qid, q] of Object.entries(body.questions ?? {})) {
+          if (qid.startsWith('joint:')) {
+            answers[qid] = {
+              answer: '做米',
+              confidence: 0.72,
+              probabilities: { 做米: 0.72, 做迷: 0.16, 左米: 0.09, 左迷: 0.03 },
+            };
+          } else if (qid === 'seg-0') {
+            answers[qid] = {
+              answer: '左',
+              confidence: 0.45,
+              probabilities: { 左: 0.45, 做: 0.35, 作: 0.12, 坐: 0.08 },
+            };
+          } else {
+            answers[qid] = {
+              answer: '米',
+              confidence: 0.46,
+              probabilities: { 米: 0.46, 迷: 0.34, 密: 0.15, 弥: 0.05 },
+            };
+          }
+        }
+        return { ok: true, status: 200, json: async () => ({ answers }) } as unknown as Response;
+      }) as unknown as typeof fetch;
+
+      try {
+        const spliceRescorer = new SemanticRescorer();
+        const spliceRes = await spliceRescorer.rescore({
+          requestId: 'splice-joint',
+          pageSummary: '',
+          domainKind: 'generic',
+          leftContext: '这',
+          stabilizeMode: true,
+          segments: [
+            { id: 'seg-0', raw: 'zo', text: '左', alternatives: ['左', '做', '作', '坐'], uncertain: true, userLocked: false, lang: 'zh' },
+            { id: 'seg-1', raw: 'mi', text: '米', alternatives: ['米', '迷', '密', '弥'], uncertain: true, userLocked: false, lang: 'zh' },
+          ],
+          settings: {
+            aiBackend: 'openjev',
+            ollamaUrl: DEFAULT_SETTINGS.ollamaUrl,
+            ollamaModel: DEFAULT_SETTINGS.ollamaModel,
+            pinyinScheme: 'xiaohe',
+          },
+        });
+        expect(spliceRes.jointPairsEvaluated).toBe(1);
+        const s0 = spliceRes.slotProbabilities!['seg-0'];
+        expect(s0['作']).toBeCloseTo(0.12, 3);
+        expect(s0['坐']).toBeCloseTo(0.08, 3);
+        expect(s0['做']).toBeGreaterThan(s0['左']);
+
+        // 4. Findings 1, 2, 7: stabilize skip preservation, stale-rev slotProbabilities rejection, & sub-threshold persistence
+        let subThresholdFlipMode = true;
+        let sendStaleRevResponse = false;
+        const seenRequests: RescoreRequest[] = [];
+        const ta = document.createElement('textarea');
+        document.body.appendChild(ta);
+        const controller = new VoidInputController({
+          doc: document,
+          lexicon,
+          idlePatchWindowMs: 5,
+          stabilizeDelayMs: 120,
+          settings: {
+            defaultActive: true,
+            pinyinScheme: 'xiaohe',
+            aiBackend: 'openjev',
+            openjevUrl: 'http://127.0.0.1:8765',
+            rescoreDelayMs: 10,
+          },
+          rescoreTransport: async (req) => {
+            seenRequests.push(req);
+            const seg0 = req.segments[0];
+            const alts0 = seg0?.alternatives ?? [];
+            const zhRunners = alts0.filter((a) => a !== seg0?.text && !/^[a-zA-Z0-9]+$/.test(a));
+            if (subThresholdFlipMode && seg0 && zhRunners.length >= 2) {
+              // Rejected/sub-threshold flip (confidence 0.50 < 0.55): empty patches & confirmations, only slotProbabilities!
+              return {
+                requestId: req.requestId,
+                backendUsed: 'openjev',
+                latencyMs: 3,
+                patches: [],
+                confirmations: [],
+                slotProbabilities: {
+                  [seg0.id]: { [zhRunners[zhRunners.length - 1]]: 0.50, [seg0.text]: 0.45, [zhRunners[0]]: 0.05 },
+                },
+              };
+            }
+            if (req.stabilizeMode) {
+              // Simulate Stage-1 healthy skip on seg-0 ({ cur: 0.92 }) while seg-1 gets sub-threshold multi-option probs
+              const slotProbabilities: Record<string, Record<string, number>> = {};
+              if (seg0) slotProbabilities[seg0.id] = { [seg0.text]: 0.92 };
+              if (req.segments[1]) {
+                const s1 = req.segments[1];
+                const r1 = s1.alternatives.filter((a) => a !== s1.text && !/^[a-zA-Z0-9]+$/.test(a));
+                if (r1.length >= 2) {
+                  slotProbabilities[s1.id] = { [s1.text]: 0.52, [r1[r1.length - 1]]: 0.35, [r1[0]]: 0.13 };
+                }
+              }
+              return {
+                requestId: req.requestId,
+                backendUsed: 'openjev',
+                latencyMs: 3,
+                stabilized: true,
+                patches: [],
+                confirmations: seg0 ? [{ segmentId: seg0.id, text: seg0.text, confidence: 0.92, probabilities: { [seg0.text]: 0.92 } }] : [],
+                slotProbabilities,
+              };
+            }
+            if (sendStaleRevResponse && seg0 && zhRunners.length >= 2) {
+              return {
+                requestId: req.requestId,
+                backendUsed: 'openjev',
+                latencyMs: 3,
+                patches: [],
+                confirmations: [],
+                slotProbabilities: {
+                  [seg0.id]: { [seg0.text]: 0.45, [zhRunners[0]]: 0.40, [zhRunners[zhRunners.length - 1]]: 0.15 },
+                },
+              };
+            }
+            return {
+              requestId: req.requestId,
+              backendUsed: 'openjev',
+              latencyMs: 3,
+              patches: [],
+              confirmations: [],
+            };
+          },
+        });
+        await controller.init();
+
+        try {
+          ta.focus();
+          ta.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+          // Type 'zo' (subThresholdFlipMode = true -> zero patches/confirmations, only slotProbabilities!)
+          typeString(ta, 'zo');
+          await waitFor(() => Boolean(controller.getActiveClause()?.segments[0]?.aiCandidateProbs));
+          const cAfterZo = controller.getActiveClause()!;
+          const seg0Zo = cAfterZo.segments[0];
+          expect(seg0Zo.aiResolved).toBeUndefined();
+          const lastZoRunner = seg0Zo.alternatives.filter((a) => !/^[a-zA-Z0-9]+$/.test(a))[0];
+
+          // Type 'bf' BEFORE stabilize: probsOnly AiSpanOverride MUST keep lastZoRunner ranked first across keystroke,
+          // and must NOT force aiResolved = true!
+          subThresholdFlipMode = false;
+          typeString(ta, 'bf');
+          const cAfterBf = controller.getActiveClause()!;
+          expect(cAfterBf.segments[0].raw).toBe('zo');
+          expect(cAfterBf.segments[0].aiResolved).toBeUndefined();
+          expect(Object.keys(cAfterBf.segments[0].aiCandidateProbs ?? {}).length).toBeGreaterThanOrEqual(2);
+          const bfZoAlts = cAfterBf.segments[0].alternatives.filter((a) => !/^[a-zA-Z0-9]+$/.test(a));
+          expect(bfZoAlts[0]).toBe(lastZoRunner);
+
+          // Verify Finding 2 on live in-flight append ('zobf' -> 'zobfma'):
+          // staleRev (< ov.sourceRevision) is rejected by Step 3b while newerRev (> ov.sourceRevision) succeeds.
+          const preMaTokens = cAfterBf.tokens.map((t) => ({ ...t }));
+          const preMaSegs = cAfterBf.segments.map((s) => ({ ...s, alternatives: [...s.alternatives] }));
+          const preMaRanges = [
+            { segIndex: 0, rawStart: 0, rawEnd: 2, raw: 'zo' },
+            { segIndex: 1, rawStart: 2, rawEnd: 4, raw: 'bf' },
+          ];
+          const curOvRev = cAfterBf.aiOverrides[0]?.sourceRevision ?? cAfterBf.revision;
+          typeString(ta, 'ma');
+          const cAfterMa = controller.getActiveClause()!;
+          const savedBeforeStale = { ...cAfterMa.segments[0].aiCandidateProbs };
+          const altMid = bfZoAlts.find((a) => a !== cAfterMa.segments[0].text && a !== lastZoRunner) ?? '作';
+          controller['retainSafeOverridesFromResponse'](
+            cAfterMa,
+            preMaTokens,
+            preMaSegs,
+            preMaRanges,
+            {
+              requestId: 'stale-rev-test',
+              backendUsed: 'openjev',
+              latencyMs: 2,
+              patches: [],
+              confirmations: [],
+              slotProbabilities: {
+                [preMaSegs[0].id]: {
+                  [cAfterMa.segments[0].text]: 0.70,
+                  [altMid]: 0.25,
+                  [lastZoRunner]: 0.05,
+                },
+              },
+            },
+            curOvRev - 1,
+            false,
+            '',
+            ''
+          );
+          expect(cAfterMa.segments[0].aiCandidateProbs).toEqual(savedBeforeStale);
+
+          // Wait for stabilizeMode rescore (stabilizeDelayMs = 25ms): Stage-1 skip { cur: 0.92 } MUST preserve rich seg-0 probs
+          // AND sub-threshold seg-1 probs must also persist in stabilized clause segments/overrides!
+          await waitFor(() => seenRequests.some((r) => Boolean(r.stabilizeMode)));
+          await waitFor(() => {
+            const cl = controller.getTrackedClauses(ta).find((c) => c.segments[0]?.raw === 'zo');
+            return Boolean(cl?.segments[1]?.aiCandidateProbs);
+          });
+          const stabilizedClause = controller.getTrackedClauses(ta).find((c) => c.segments[0]?.raw === 'zo')!;
+          expect(Object.keys(stabilizedClause.segments[0].aiCandidateProbs ?? {}).length).toBeGreaterThanOrEqual(3);
+          const stabZoAlts = stabilizedClause.segments[0].alternatives.filter((a) => !/^[a-zA-Z0-9]+$/.test(a));
+          expect(stabZoAlts[0]).toBe(lastZoRunner);
+          expect(Object.keys(stabilizedClause.segments[1].aiCandidateProbs ?? {}).length).toBeGreaterThanOrEqual(3);
+        } finally {
+          controller.destroy();
+          ta.remove();
+        }
+      } finally {
+        globalThis.fetch = origFetch;
+        clearOpenJevHealthCache();
       }
     });
   });

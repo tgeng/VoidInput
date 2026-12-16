@@ -41,9 +41,11 @@ import { getQuanpinIndex } from '../core/quanpin';
 import { UserLexicon } from '../core/user-lexicon';
 import {
   CHINESE_PUNCTUATION_MAP,
+  applyAiProbsToSegment,
   countRightNonPunctChars,
   isCasingOnlyEnSegment,
   isTrailingAsciiCodeClauseBoundary,
+  mergeCandidateProbs,
   preserveUserCasing,
 } from '../shared/constants';
 import type {
@@ -637,6 +639,7 @@ export class AndroidVoidInputEngine {
         uncertain: false,
         ...(ov.canonicalRaw ? { canonicalRaw: ov.canonicalRaw } : {}),
         ...(ov.isOneDrop ? { isOneDrop: true } : {}),
+        ...(ov.aiCandidateProbs ? { aiCandidateProbs: { ...ov.aiCandidateProbs } } : {}),
       });
     }
     for (const ov of c.aiOverrides) {
@@ -653,6 +656,8 @@ export class AndroidVoidInputEngine {
         ...(ov.uncertain !== undefined ? { uncertain: ov.uncertain } : {}),
         ...(ov.canonicalRaw ? { canonicalRaw: ov.canonicalRaw } : {}),
         ...(ov.isOneDrop ? { isOneDrop: true } : {}),
+        ...(ov.probsOnly ? { probsOnly: true } : {}),
+        ...(ov.aiCandidateProbs ? { aiCandidateProbs: { ...ov.aiCandidateProbs } } : {}),
       });
     }
     return out;
@@ -713,7 +718,10 @@ export class AndroidVoidInputEngine {
     for (let i = 0; i < c.segments.length; i++) {
       const seg = c.segments[i];
       const range = ranges[i];
-      if (!range || this.isSegUserPinned(seg) || !seg.aiPass2Verified) continue;
+      const hasRichProbs = Boolean(
+        seg.aiCandidateProbs && Object.keys(seg.aiCandidateProbs).length >= 2
+      );
+      if (!range || this.isSegUserPinned(seg) || (!seg.aiPass2Verified && !hasRichProbs)) continue;
       if (seg.lang !== 'zh' && seg.lang !== 'en' && seg.lang !== 'punct') continue;
       upsertAndroidAiOverride(c.aiOverrides, {
         rawStart: range.rawStart,
@@ -722,15 +730,17 @@ export class AndroidVoidInputEngine {
         text: seg.text,
         lang: seg.lang,
         confidence: seg.aiConfidence,
-        pass2Verified: true,
+        pass2Verified: Boolean(seg.aiPass2Verified),
         hadRightContext: Boolean(seg.aiHadRightContext),
         ...(seg.aiRightContextLen !== undefined
           ? { rightContextLen: seg.aiRightContextLen }
           : {}),
         uncertain: seg.uncertain,
+        ...(!seg.aiPass2Verified ? { probsOnly: true } : {}),
         sourceRevision: c.revision,
         ...(seg.canonicalRaw ? { canonicalRaw: seg.canonicalRaw } : {}),
         ...(seg.isOneDrop ? { isOneDrop: true } : {}),
+        ...(seg.aiCandidateProbs ? { aiCandidateProbs: { ...seg.aiCandidateProbs } } : {}),
       });
     }
   }
@@ -4626,10 +4636,22 @@ export class AndroidVoidInputEngine {
 
   private applySegmentPatchesToList(
     segments: DecodedSegment[],
-    patches: ReadonlyArray<{ segmentId: string; newText: string; confidence?: number }>,
-    confirmations?: ReadonlyArray<{ segmentId: string; confidence: number }>
+    patches: ReadonlyArray<{
+      segmentId: string;
+      newText: string;
+      confidence?: number;
+      probabilities?: Record<string, number>;
+    }>,
+    confirmations?: ReadonlyArray<{
+      segmentId: string;
+      confidence: number;
+      probabilities?: Record<string, number>;
+    }>,
+    slotProbabilities?: Readonly<Record<string, Record<string, number>>>,
+    subsetMerge = false
   ): boolean {
     let changed = false;
+    const scheme = resolveAndroidScheme(this.settings.inputScheme);
     for (const patch of patches) {
       const segIdx = segments.findIndex((s) => s.id === patch.segmentId);
       const seg = segIdx >= 0 ? segments[segIdx] : undefined;
@@ -4663,20 +4685,42 @@ export class AndroidVoidInputEngine {
         }
         changed = true;
       }
+      applyAiProbsToSegment(
+        seg,
+        slotProbabilities?.[seg.id] ?? patch.probabilities,
+        scheme,
+        subsetMerge
+      );
     }
 
     if (confirmations) {
       for (const conf of confirmations) {
         const segIdx = segments.findIndex((s) => s.id === conf.segmentId);
         const seg = segIdx >= 0 ? segments[segIdx] : undefined;
-        if (seg && !this.isSegUserPinned(seg) && conf.confidence >= this.settings.openjevMinConfidence) {
-          const rightLen = countRightNonPunctChars(segments, segIdx);
-          seg.uncertain = false;
-          seg.aiResolved = true;
-          seg.aiPass2Verified = true;
-          seg.aiConfidence = conf.confidence;
-          seg.aiHadRightContext = rightLen > 0;
-          seg.aiRightContextLen = rightLen;
+        if (seg && !this.isSegUserPinned(seg)) {
+          if (conf.confidence >= this.settings.openjevMinConfidence) {
+            const rightLen = countRightNonPunctChars(segments, segIdx);
+            seg.uncertain = false;
+            seg.aiResolved = true;
+            seg.aiPass2Verified = true;
+            seg.aiConfidence = conf.confidence;
+            seg.aiHadRightContext = rightLen > 0;
+            seg.aiRightContextLen = rightLen;
+          }
+          applyAiProbsToSegment(
+            seg,
+            slotProbabilities?.[seg.id] ?? conf.probabilities,
+            scheme,
+            subsetMerge
+          );
+        }
+      }
+    }
+
+    if (slotProbabilities) {
+      for (const seg of segments) {
+        if (!this.isSegUserPinned(seg) && slotProbabilities[seg.id]) {
+          applyAiProbsToSegment(seg, slotProbabilities[seg.id], scheme, subsetMerge);
         }
       }
     }
@@ -4793,13 +4837,40 @@ export class AndroidVoidInputEngine {
             );
       if (jointParsed) {
         schemaValid = true;
+        const jointProbsObj: Record<string, Record<string, number>> = {};
+        if (jointParsed.slotProbabilities) {
+          for (const [segId, probs] of jointParsed.slotProbabilities.entries()) {
+            const existingTel = session.telemetry.get(segId);
+            const curSeg = nextSegs.find((s) => s.id === segId);
+            const merged = curSeg
+              ? mergeCandidateProbs(
+                  curSeg.aiCandidateProbs ?? existingTel?.probabilities,
+                  probs,
+                  curSeg.alternatives,
+                  true
+                )
+              : probs;
+            if (existingTel && merged) {
+              session.telemetry.set(segId, { ...existingTel, probabilities: merged });
+            }
+            if (merged) {
+              jointProbsObj[segId] = merged;
+            }
+          }
+        }
         for (const p of jointParsed.patches) {
           const seg = nextSegs.find((s) => s.id === p.segmentId);
           if (seg && !this.isSegUserPinned(seg) && seg.text !== p.newText && seg.alternatives.includes(p.newText)) {
             changedIds.add(seg.id);
           }
         }
-        this.applySegmentPatchesToList(nextSegs, jointParsed.patches, jointParsed.confirmations);
+        this.applySegmentPatchesToList(
+          nextSegs,
+          jointParsed.patches,
+          jointParsed.confirmations,
+          Object.keys(jointProbsObj).length > 0 ? jointProbsObj : undefined,
+          true
+        );
       }
     } else {
       const detailed =
@@ -4822,8 +4893,18 @@ export class AndroidVoidInputEngine {
         schemaValid = true;
       }
       if (detailed) {
+        const detailedProbsObj: Record<string, Record<string, number>> = {};
         for (const [segId, tel] of detailed.telemetry.entries()) {
-          session.telemetry.set(segId, tel);
+          const existingTel = session.telemetry.get(segId);
+          const curSeg = nextSegs.find((s) => s.id === segId);
+          const mergedProbs = curSeg
+            ? mergeCandidateProbs(existingTel?.probabilities, tel.probabilities, curSeg.alternatives)
+            : tel.probabilities;
+          session.telemetry.set(
+            segId,
+            mergedProbs ? { ...tel, probabilities: mergedProbs } : tel
+          );
+          if (mergedProbs) detailedProbsObj[segId] = mergedProbs;
         }
         for (const p of detailed.patches) {
           const seg = nextSegs.find((s) => s.id === p.segmentId);
@@ -4831,7 +4912,12 @@ export class AndroidVoidInputEngine {
             changedIds.add(seg.id);
           }
         }
-        this.applySegmentPatchesToList(nextSegs, detailed.patches, detailed.confirmations);
+        this.applySegmentPatchesToList(
+          nextSegs,
+          detailed.patches,
+          detailed.confirmations,
+          detailedProbsObj
+        );
       }
       if (spanPatches && spanPatches.length > 0) {
         const spanRes = this.applySpanPatchesToSegments(nextSegs, spanPatches);

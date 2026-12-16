@@ -36,6 +36,7 @@ import {
   SENTENCE_STOP_RE,
   STORAGE_KEY_SETTINGS,
   ZH_TO_ASCII_PUNCTUATION_MAP,
+  applyAiProbsToSegment,
   countNonPunctChars,
   countRightContextChars,
   countRightNonPunctChars,
@@ -44,6 +45,7 @@ import {
   isCasingOnlyEnSegment,
   isSettledAiSegment,
   isTrailingAsciiCodeClauseBoundary,
+  mergeCandidateProbs,
   sliceTrailingSameSentence,
 } from '../shared/constants';
 import { getQuanpinIndex } from '../core/quanpin';
@@ -456,6 +458,91 @@ function resolvePatchedUncertain(
   return currentUncertain;
 }
 
+function syncOverrideProbsForSegments(
+  segments: DecodedSegment[],
+  ranges: SegmentStreamRange[] | null,
+  overrides: AiSpanOverride[],
+  slotProbabilities: Readonly<Record<string, Record<string, number>>> | undefined,
+  scheme: InputSchemeId,
+  options?: {
+    targetRevision?: number;
+    upsertSubThresholdProbs?: boolean;
+    blockedSegIds?: ReadonlySet<string>;
+    subsetMerge?: boolean;
+  }
+): boolean {
+  if (!slotProbabilities) return false;
+  let updated = false;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (options?.blockedSegIds?.has(seg.id)) continue;
+    if (seg.userLocked || (seg.pinnedChars && Object.keys(seg.pinnedChars).length > 0)) continue;
+    const probs = slotProbabilities[seg.id];
+    if (!probs) continue;
+    const r = ranges?.[i];
+    if (
+      r &&
+      options?.targetRevision !== undefined &&
+      hasOverlappingOverrideWithRevision(overrides, r.rawStart, r.rawEnd, options.targetRevision, false)
+    ) {
+      continue;
+    }
+    const existingOv = r
+      ? overrides.find(
+          (ov) =>
+            ov.rawStart === r.rawStart &&
+            ov.rawEnd === r.rawEnd &&
+            ov.raw.toLowerCase() === seg.raw.toLowerCase()
+        )
+      : undefined;
+    if (existingOv?.aiCandidateProbs && !seg.aiCandidateProbs) {
+      seg.aiCandidateProbs = { ...existingOv.aiCandidateProbs };
+    }
+    if (applyAiProbsToSegment(seg, probs, scheme, options?.subsetMerge)) {
+      updated = true;
+    }
+    if (r && seg.aiCandidateProbs) {
+      if (existingOv) {
+        existingOv.aiCandidateProbs = { ...seg.aiCandidateProbs };
+        if (existingOv.probsOnly && !seg.aiResolved) {
+          existingOv.text = seg.text;
+          if (options?.targetRevision !== undefined) {
+            existingOv.sourceRevision = options.targetRevision;
+          }
+        }
+      } else if (
+        options?.upsertSubThresholdProbs &&
+        options.targetRevision !== undefined &&
+        !seg.aiResolved &&
+        Object.keys(seg.aiCandidateProbs).length >= 2 &&
+        (seg.lang === 'zh' || seg.lang === 'en' || seg.lang === 'punct')
+      ) {
+        upsertAiOverride(overrides, {
+          rawStart: r.rawStart,
+          rawEnd: r.rawEnd,
+          raw: seg.raw,
+          text: seg.text,
+          lang: seg.lang,
+          confidence: seg.aiConfidence,
+          pass2Verified: Boolean(seg.aiPass2Verified),
+          hadRightContext: Boolean(seg.aiHadRightContext),
+          ...(seg.aiRightContextLen !== undefined
+            ? { rightContextLen: seg.aiRightContextLen }
+            : {}),
+          uncertain: seg.uncertain,
+          probsOnly: true,
+          sourceRevision: options.targetRevision,
+          aiCandidateProbs: { ...seg.aiCandidateProbs },
+          ...(seg.lang === 'zh' && seg.canonicalRaw ? { canonicalRaw: seg.canonicalRaw } : {}),
+          ...(seg.lang === 'zh' && seg.isOneDrop ? { isOneDrop: true } : {}),
+        });
+        updated = true;
+      }
+    }
+  }
+  return updated;
+}
+
 function persistSingleOptionZhOverrides(
   segments: DecodedSegment[],
   ranges: SegmentStreamRange[] | null,
@@ -521,6 +608,7 @@ function persistSingleOptionZhOverrides(
       sourceRevision: targetRevision,
       ...(seg.canonicalRaw ? { canonicalRaw: seg.canonicalRaw } : {}),
       ...(seg.isOneDrop ? { isOneDrop: true } : {}),
+      ...(seg.aiCandidateProbs ? { aiCandidateProbs: { ...seg.aiCandidateProbs } } : {}),
     });
     updated = true;
   }
@@ -4460,6 +4548,8 @@ export class VoidInputController {
       ...(ov.uncertain !== undefined ? { uncertain: ov.uncertain } : {}),
       ...(ov.canonicalRaw ? { canonicalRaw: ov.canonicalRaw } : {}),
       ...(ov.isOneDrop ? { isOneDrop: true } : {}),
+      ...(ov.probsOnly ? { probsOnly: true } : {}),
+      ...(ov.aiCandidateProbs ? { aiCandidateProbs: { ...ov.aiCandidateProbs } } : {}),
     }));
   }
 
@@ -7466,6 +7556,43 @@ export class VoidInputController {
       ...(s.syllables ? { syllables: [...s.syllables] } : {}),
     }));
 
+    // Carry forward existing multi-option AI posterior distributions per span BEFORE applying
+    // Stage-1 skip confirmations or partial batches so healthy skips ({ cur: 0.92 }) or omitted
+    // slots never erase richer previously recorded candidate rankings.
+    const priorProbsBySpan = new Map<string, Record<string, number>>();
+    for (const ov of clause.aiOverrides) {
+      if (ov.aiCandidateProbs && Object.keys(ov.aiCandidateProbs).length > 0) {
+        priorProbsBySpan.set(`${ov.rawStart}:${ov.rawEnd}:${ov.raw.toLowerCase()}`, {
+          ...ov.aiCandidateProbs,
+        });
+      }
+    }
+    const prevClauseRanges = computeSegmentStreamRanges(clause.tokens, clause.segments);
+    if (prevClauseRanges) {
+      for (const r of prevClauseRanges) {
+        const prevSeg = clause.segments[r.segIndex];
+        if (prevSeg?.aiCandidateProbs && Object.keys(prevSeg.aiCandidateProbs).length > 0) {
+          const key = `${r.rawStart}:${r.rawEnd}:${r.raw.toLowerCase()}`;
+          if (!priorProbsBySpan.has(key)) {
+            priorProbsBySpan.set(key, { ...prevSeg.aiCandidateProbs });
+          }
+        }
+      }
+    }
+    const cleanBaseRanges = computeSegmentStreamRanges(clause.tokens, nextSegments);
+    if (cleanBaseRanges && priorProbsBySpan.size > 0) {
+      for (const r of cleanBaseRanges) {
+        const seg = nextSegments[r.segIndex];
+        if (!seg || seg.userLocked || (seg.pinnedChars && Object.keys(seg.pinnedChars).length > 0)) {
+          continue;
+        }
+        const savedProbs = priorProbsBySpan.get(`${r.rawStart}:${r.rawEnd}:${r.raw.toLowerCase()}`);
+        if (savedProbs) {
+          applyAiProbsToSegment(seg, savedProbs, this.settings.pinyinScheme);
+        }
+      }
+    }
+
     const clearConf = Math.max(minConfidence, AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD);
 
     // 1. Apply Pass-1 span re-segmentation patches onto cleanBase in memory
@@ -7585,6 +7712,11 @@ export class VoidInputController {
       seg.aiConfidence = patch.confidence;
       seg.uncertain =
         seg.uncertain && (patch.confidence === undefined || patch.confidence < clearConf);
+      applyAiProbsToSegment(
+        seg,
+        res.slotProbabilities?.[patch.segmentId] ?? patch.probabilities,
+        this.settings.pinyinScheme
+      );
     }
 
     // 3. Apply confirmations
@@ -7597,7 +7729,23 @@ export class VoidInputController {
       seg.aiPass2Verified = true;
       seg.aiConfidence = conf.confidence;
       seg.uncertain = seg.uncertain && conf.confidence < AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD;
+      applyAiProbsToSegment(
+        seg,
+        res.slotProbabilities?.[conf.segmentId] ?? conf.probabilities,
+        this.settings.pinyinScheme
+      );
     }
+
+    const hasJointEval = Boolean(res.jointPairsEvaluated && res.jointPairsEvaluated > 0);
+    // 3b. Apply any remaining per-slot OpenJev probabilities (including sub-threshold candidates)
+    syncOverrideProbsForSegments(
+      nextSegments,
+      null,
+      [],
+      res.slotProbabilities,
+      this.settings.pinyinScheme,
+      { subsetMerge: hasJointEval }
+    );
 
     // 4. Refresh right-context metadata using request-time context and rebuild clean aiOverrides
     const cleanRightExtra = countSameSentenceTrailingChars(evalTrailingContext);
@@ -7605,10 +7753,15 @@ export class VoidInputController {
     const convergedRanges = computeSegmentStreamRanges(clause.tokens, nextSegments);
     for (let i = 0; i < nextSegments.length; i++) {
       const seg = nextSegments[i];
-      if (!seg.aiResolved) continue;
+      const hasRichProbs = Boolean(
+        seg.aiCandidateProbs && Object.keys(seg.aiCandidateProbs).length >= 2
+      );
+      if (!seg.aiResolved && !hasRichProbs) continue;
       const rightLen = countRightContextChars(nextSegments, i, cleanRightExtra);
-      seg.aiHadRightContext = rightLen > 0;
-      seg.aiRightContextLen = rightLen;
+      if (seg.aiResolved) {
+        seg.aiHadRightContext = rightLen > 0;
+        seg.aiRightContextLen = rightLen;
+      }
       const r = convergedRanges?.[i];
       if (r && !seg.userLocked && (seg.lang === 'zh' || seg.lang === 'en' || seg.lang === 'punct')) {
         upsertAiOverride(convergedOverrides, {
@@ -7622,9 +7775,11 @@ export class VoidInputController {
           hadRightContext: rightLen > 0,
           rightContextLen: rightLen,
           uncertain: seg.uncertain,
+          ...(!seg.aiResolved ? { probsOnly: true } : {}),
           sourceRevision: targetRevision,
           ...(seg.lang === 'zh' && seg.canonicalRaw ? { canonicalRaw: seg.canonicalRaw } : {}),
           ...(seg.lang === 'zh' && seg.isOneDrop ? { isOneDrop: true } : {}),
+          ...(seg.aiCandidateProbs ? { aiCandidateProbs: { ...seg.aiCandidateProbs } } : {}),
         });
       }
     }
@@ -7939,13 +8094,25 @@ export class VoidInputController {
     if (res.patches.length === 0 && spanPatchCount === 0 && confCount === 0) {
       if (res.backendUsed === 'openjev') {
         if (clause.revision === targetRevision && this.previewSession?.clause !== clause) {
+          const curRanges = computeSegmentStreamRanges(clause.tokens, clause.segments);
+          const probsUpdated = syncOverrideProbsForSegments(
+            clause.segments,
+            curRanges,
+            clause.aiOverrides,
+            res.slotProbabilities,
+            this.settings.pinyinScheme,
+            {
+              targetRevision,
+              upsertSubThresholdProbs: true,
+              subsetMerge: Boolean(res.jointPairsEvaluated && res.jointPairsEvaluated > 0),
+            }
+          );
           const marked = markSingleOptionSegmentsVerified(
             clause.segments,
             this.settings.pinyinScheme,
             leftContext,
             trailingContext
           );
-          const curRanges = computeSegmentStreamRanges(clause.tokens, clause.segments);
           const persisted = persistSingleOptionZhOverrides(
             clause.segments,
             curRanges,
@@ -7955,7 +8122,7 @@ export class VoidInputController {
             leftContext,
             trailingContext
           );
-          if (marked || persisted) {
+          if (marked || persisted || probsUpdated) {
             this.updateHighlightsForElement(clause.element);
           }
           recordEvaluatedContextSig(
@@ -8349,6 +8516,16 @@ export class VoidInputController {
     const overlapsRejectedSpan = (start: number, end: number): boolean =>
       rejectedSpanRanges.some((rr) => rr.start < end && rr.end > start);
 
+    const hasJointEval = Boolean(res.jointPairsEvaluated && res.jointPairsEvaluated > 0);
+    const handledOrBlockedProbIds = new Set<string>();
+    const findOverrideProbs = (rawStart: number, rawEnd: number, raw: string) =>
+      clause.aiOverrides.find(
+        (ov) =>
+          ov.rawStart === rawStart &&
+          ov.rawEnd === rawEnd &&
+          ov.raw.toLowerCase() === raw.toLowerCase()
+      )?.aiCandidateProbs;
+
     // 2. Retain safe single-segment patches
     for (const patch of res.patches) {
       const idx = evalSegIndexById.get(patch.segmentId);
@@ -8370,8 +8547,10 @@ export class VoidInputController {
         (!isOpenJev &&
           hasOverlappingPass2VerifiedOverride(clause.aiOverrides, r.rawStart, r.rawEnd))
       ) {
+        handledOrBlockedProbIds.add(patch.segmentId);
         continue;
       }
+      handledOrBlockedProbIds.add(patch.segmentId);
 
       const evalRightChars = countRightNonPunctChars(evalReqSegments, idx);
       const hadRight = evalRightChars > 0 && curStream.slice(r.rawEnd).trim().length > 0;
@@ -8394,6 +8573,20 @@ export class VoidInputController {
           : /^[\x00-\x7F]+$/.test(patch.newText)
             ? 'en'
             : 'zh';
+      const matchingCur = curSegRanges?.find(
+        (cr) =>
+          cr.rawStart === r.rawStart &&
+          cr.rawEnd === r.rawEnd &&
+          cr.raw.toLowerCase() === r.raw.toLowerCase()
+      );
+      const patchCurSeg = matchingCur ? clause.segments[matchingCur.segIndex] : undefined;
+      const existingOvProbs = findOverrideProbs(r.rawStart, r.rawEnd, r.raw);
+      const patchProbs = mergeCandidateProbs(
+        patchCurSeg?.aiCandidateProbs ?? existingOvProbs,
+        res.slotProbabilities?.[patch.segmentId] ?? patch.probabilities,
+        reqSeg.alternatives,
+        hasJointEval
+      );
       upsertAiOverride(clause.aiOverrides, {
         rawStart: r.rawStart,
         rawEnd: r.rawEnd,
@@ -8410,12 +8603,16 @@ export class VoidInputController {
           ? { canonicalRaw: reqSeg.canonicalRaw }
           : {}),
         ...(nextPatchLang === 'zh' && reqSeg.isOneDrop ? { isOneDrop: true } : {}),
+        ...(patchProbs ? { aiCandidateProbs: patchProbs } : {}),
       });
-      const matchingCur = curSegRanges?.find(
-        (cr) => cr.rawStart === r.rawStart && cr.rawEnd === r.rawEnd
-      );
-      if (!matchingCur || clause.segments[matchingCur.segIndex]?.text !== patch.newText) {
+      if (!patchCurSeg || patchCurSeg.text !== patch.newText) {
         retainedTextMismatch = true;
+      } else if (
+        !skipRefresh &&
+        patchProbs &&
+        applyAiProbsToSegment(patchCurSeg, patchProbs, this.settings.pinyinScheme, hasJointEval)
+      ) {
+        retainedMetadataUpdate = true;
       }
     }
 
@@ -8440,8 +8637,10 @@ export class VoidInputController {
         (!isOpenJev &&
           hasOverlappingPass2VerifiedOverride(clause.aiOverrides, r.rawStart, r.rawEnd))
       ) {
+        handledOrBlockedProbIds.add(conf.segmentId);
         continue;
       }
+      handledOrBlockedProbIds.add(conf.segmentId);
 
       const evalRightChars = countRightNonPunctChars(evalReqSegments, idx);
       const hadRight = evalRightChars > 0 && curStream.slice(r.rawEnd).trim().length > 0;
@@ -8454,6 +8653,20 @@ export class VoidInputController {
           : keepHomographUncertain
             ? true
             : reqSeg.uncertain && conf.confidence < AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD;
+      const matchingCur = curSegRanges?.find(
+        (cr) =>
+          cr.rawStart === r.rawStart &&
+          cr.rawEnd === r.rawEnd &&
+          cr.raw.toLowerCase() === r.raw.toLowerCase()
+      );
+      const curSeg = matchingCur ? clause.segments[matchingCur.segIndex] : undefined;
+      const existingOvProbs = findOverrideProbs(r.rawStart, r.rawEnd, r.raw);
+      const confProbs = mergeCandidateProbs(
+        curSeg?.aiCandidateProbs ?? existingOvProbs,
+        res.slotProbabilities?.[conf.segmentId] ?? conf.probabilities,
+        reqSeg.alternatives,
+        hasJointEval
+      );
       upsertAiOverride(clause.aiOverrides, {
         rawStart: r.rawStart,
         rawEnd: r.rawEnd,
@@ -8470,12 +8683,9 @@ export class VoidInputController {
           ? { canonicalRaw: reqSeg.canonicalRaw }
           : {}),
         ...(reqSeg.lang === 'zh' && reqSeg.isOneDrop ? { isOneDrop: true } : {}),
+        ...(confProbs ? { aiCandidateProbs: confProbs } : {}),
       });
 
-      const matchingCur = curSegRanges?.find(
-        (cr) => cr.rawStart === r.rawStart && cr.rawEnd === r.rawEnd
-      );
-      const curSeg = matchingCur ? clause.segments[matchingCur.segIndex] : undefined;
       if (curSeg && curSeg.text === conf.text && !curSeg.userLocked) {
         curSeg.aiResolved = true;
         curSeg.aiPass2Verified = true;
@@ -8486,9 +8696,89 @@ export class VoidInputController {
           curSeg.lang === 'punct' && !hadRight
             ? curSeg.uncertain
             : curSeg.uncertain && conf.confidence < AI_UNCERTAIN_CLEAR_CONFIDENCE_THRESHOLD;
+        applyAiProbsToSegment(curSeg, confProbs, this.settings.pinyinScheme, hasJointEval);
         retainedMetadataUpdate = true;
       } else if (!curSeg || curSeg.text !== conf.text) {
         retainedTextMismatch = true;
+      }
+    }
+
+    // 3b. Retain safe sub-threshold slot probabilities onto matching live segments/overrides
+    if (!skipRefresh && res.slotProbabilities && curSegRanges) {
+      for (const [segId, rawProbs] of Object.entries(res.slotProbabilities)) {
+        if (handledOrBlockedProbIds.has(segId)) continue;
+        const idx = evalSegIndexById.get(segId);
+        if (idx === undefined) continue;
+        const r = evalReqSegRanges[idx];
+        const reqSeg = evalReqSegments[idx];
+        if (!r || !reqSeg || reqSeg.userLocked || overlapsRejectedSpan(r.rawStart, r.rawEnd)) continue;
+        if (!isSafeInflightRange(r.rawStart, r.rawEnd, r.raw)) continue;
+        if (
+          hasOverlappingOverrideWithRevision(
+            clause.aiOverrides,
+            r.rawStart,
+            r.rawEnd,
+            targetRevision,
+            !res.pass2Chained
+          )
+        ) {
+          continue;
+        }
+        const matchingCur = curSegRanges.find(
+          (cr) =>
+            cr.rawStart === r.rawStart &&
+            cr.rawEnd === r.rawEnd &&
+            cr.raw.toLowerCase() === r.raw.toLowerCase()
+        );
+        const curSeg = matchingCur ? clause.segments[matchingCur.segIndex] : undefined;
+        if (
+          !curSeg ||
+          curSeg.userLocked ||
+          (curSeg.pinnedChars && Object.keys(curSeg.pinnedChars).length > 0)
+        ) {
+          continue;
+        }
+        const existingOv = clause.aiOverrides.find(
+          (ov) =>
+            ov.rawStart === r.rawStart &&
+            ov.rawEnd === r.rawEnd &&
+            ov.raw.toLowerCase() === r.raw.toLowerCase()
+        );
+        if (existingOv?.aiCandidateProbs && !curSeg.aiCandidateProbs) {
+          curSeg.aiCandidateProbs = { ...existingOv.aiCandidateProbs };
+        }
+        if (applyAiProbsToSegment(curSeg, rawProbs, this.settings.pinyinScheme, hasJointEval)) {
+          if (existingOv && curSeg.aiCandidateProbs) {
+            existingOv.aiCandidateProbs = { ...curSeg.aiCandidateProbs };
+          } else if (
+            curSeg.aiCandidateProbs &&
+            Object.keys(curSeg.aiCandidateProbs).length >= 2 &&
+            (curSeg.lang === 'zh' || curSeg.lang === 'en' || curSeg.lang === 'punct')
+          ) {
+            const evalRightChars = countRightNonPunctChars(evalReqSegments, idx);
+            const hadRight = evalRightChars > 0 && curStream.slice(r.rawEnd).trim().length > 0;
+            upsertAiOverride(clause.aiOverrides, {
+              rawStart: r.rawStart,
+              rawEnd: r.rawEnd,
+              raw: r.raw,
+              text: curSeg.text,
+              lang: curSeg.lang,
+              confidence: curSeg.aiConfidence,
+              pass2Verified: Boolean(curSeg.aiPass2Verified),
+              hadRightContext: hadRight,
+              rightContextLen: hadRight ? evalRightChars : 0,
+              uncertain: curSeg.uncertain,
+              probsOnly: !curSeg.aiResolved || undefined,
+              sourceRevision: targetRevision,
+              aiCandidateProbs: { ...curSeg.aiCandidateProbs },
+              ...(curSeg.lang === 'zh' && curSeg.canonicalRaw
+                ? { canonicalRaw: curSeg.canonicalRaw }
+                : {}),
+              ...(curSeg.lang === 'zh' && curSeg.isOneDrop ? { isOneDrop: true } : {}),
+            });
+          }
+          retainedMetadataUpdate = true;
+        }
       }
     }
 
@@ -9138,6 +9428,10 @@ export class VoidInputController {
 
     // 2. Apply single-segment patches (and treat same-text OpenJev patches as confirmations so rightContextLen advances)
     const sameTextConfirmations: RescoreConfirmation[] = [];
+    const blockedOrHandledPatchProbIds = new Set<string>();
+    const hasJointRes = Boolean(
+      pendingMeta?.res.jointPairsEvaluated && pendingMeta.res.jointPairsEvaluated > 0
+    );
     if (pass2SegsAligned) {
       for (const patch of patches) {
         const segIdx = nextSegments.findIndex((s) => s.id === patch.segmentId);
@@ -9151,6 +9445,7 @@ export class VoidInputController {
               segmentId: patch.segmentId,
               text: patch.newText,
               confidence: patch.confidence,
+              ...(patch.probabilities ? { probabilities: patch.probabilities } : {}),
             });
           }
           continue;
@@ -9188,8 +9483,10 @@ export class VoidInputController {
                 segRange.rawEnd
               )))
         ) {
+          blockedOrHandledPatchProbIds.add(patch.segmentId);
           continue;
         }
+        blockedOrHandledPatchProbIds.add(patch.segmentId);
 
         const rightContextLen = countRightContextChars(nextSegments, segIdx, extraTrailingLen);
         const hadRightContext = rightContextLen > 0;
@@ -9225,6 +9522,12 @@ export class VoidInputController {
                 clearConf,
                 keepHomographUncertain
               );
+        applyAiProbsToSegment(
+          seg,
+          pendingMeta?.res.slotProbabilities?.[patch.segmentId] ?? patch.probabilities,
+          this.settings.pinyinScheme,
+          hasJointRes
+        );
 
         // When an un-locked bilingual homograph flips back en -> zh (e.g. "换成 UI 以后" -> "换成是以后"),
         // clear any stray spaceBefore inserted on the following Chinese segment after Space.
@@ -9273,6 +9576,7 @@ export class VoidInputController {
               ? { canonicalRaw: seg.canonicalRaw }
               : {}),
             ...(resolvedPatchLang === 'zh' && seg.isOneDrop ? { isOneDrop: true } : {}),
+            ...(seg.aiCandidateProbs ? { aiCandidateProbs: { ...seg.aiCandidateProbs } } : {}),
           });
         }
 
@@ -9317,8 +9621,10 @@ export class VoidInputController {
                 segRange.rawEnd
               )))
         ) {
+          blockedOrHandledPatchProbIds.add(conf.segmentId);
           continue;
         }
+        blockedOrHandledPatchProbIds.add(conf.segmentId);
 
         const rightContextLen = countRightContextChars(nextSegments, segIdx, extraTrailingLen);
         const hadRightContext = rightContextLen > 0;
@@ -9336,6 +9642,12 @@ export class VoidInputController {
         seg.aiHadRightContext = hadRightContext;
         seg.aiRightContextLen = rightContextLen;
         seg.uncertain = nextUncertain;
+        applyAiProbsToSegment(
+          seg,
+          pendingMeta?.res.slotProbabilities?.[conf.segmentId] ?? conf.probabilities,
+          this.settings.pinyinScheme,
+          hasJointRes
+        );
         metadataChanged = true;
 
         const resolvedConfLang: 'punct' | 'en' | 'zh' =
@@ -9357,8 +9669,33 @@ export class VoidInputController {
               ? { canonicalRaw: seg.canonicalRaw }
               : {}),
             ...(resolvedConfLang === 'zh' && seg.isOneDrop ? { isOneDrop: true } : {}),
+            ...(seg.aiCandidateProbs ? { aiCandidateProbs: { ...seg.aiCandidateProbs } } : {}),
           });
         }
+      }
+    }
+
+    if (
+      pass2SegsAligned &&
+      pendingMeta?.res.slotProbabilities &&
+      (!spanChanged || pass2Chained)
+    ) {
+      if (
+        syncOverrideProbsForSegments(
+          nextSegments,
+          activeRanges,
+          nextOverrides,
+          pendingMeta.res.slotProbabilities,
+          this.settings.pinyinScheme,
+          {
+            targetRevision,
+            upsertSubThresholdProbs: true,
+            blockedSegIds: blockedOrHandledPatchProbIds,
+            subsetMerge: hasJointRes,
+          }
+        )
+      ) {
+        metadataChanged = true;
       }
     }
 
@@ -11239,6 +11576,11 @@ export class VoidInputController {
           ws.aiResolved = true;
           ws.aiPass2Verified = res.backendUsed === 'openjev';
           ws.aiConfidence = p.confidence;
+          applyAiProbsToSegment(
+            ws,
+            res.slotProbabilities?.[p.segmentId] ?? p.probabilities,
+            this.settings.pinyinScheme
+          );
           winChanged = true;
         }
         if (res.pass2Chained && res.confirmations) {
@@ -11249,11 +11591,84 @@ export class VoidInputController {
             ws.aiPass2Verified = res.backendUsed === 'openjev';
             ws.aiConfidence = conf.confidence;
             ws.uncertain = false;
+            applyAiProbsToSegment(
+              ws,
+              res.slotProbabilities?.[conf.segmentId] ?? conf.probabilities,
+              this.settings.pinyinScheme
+            );
           }
         }
+        syncOverrideProbsForSegments(
+          nextWinSegs,
+          null,
+          [],
+          res.slotProbabilities,
+          this.settings.pinyinScheme,
+          { subsetMerge: Boolean(res.jointPairsEvaluated && res.jointPairsEvaluated > 0) }
+        );
       }
 
-      if (!winChanged) return true;
+      if (!winChanged) {
+        if (
+          appliedSpanCount === 0 &&
+          clause === this.activeClause &&
+          nextMidStartIdx >= 0 &&
+          nextMidEndIdx - nextMidStartIdx + 1 === clause.segments.length
+        ) {
+          const midRanges = computeSegmentStreamRanges(clause.tokens, clause.segments);
+          const midJoint = Boolean(res.jointPairsEvaluated && res.jointPairsEvaluated > 0);
+          for (let k = 0; k < clause.segments.length; k++) {
+            const ws = nextWinSegs[nextMidStartIdx + k];
+            const cs = clause.segments[k];
+            if (
+              ws &&
+              cs &&
+              !cs.userLocked &&
+              !(cs.pinnedChars && Object.keys(cs.pinnedChars).length > 0) &&
+              ws.text === cs.text &&
+              ws.aiCandidateProbs
+            ) {
+              applyAiProbsToSegment(cs, ws.aiCandidateProbs, this.settings.pinyinScheme, midJoint);
+              const r = midRanges?.[k];
+              if (r && cs.aiCandidateProbs) {
+                const existingOv = clause.aiOverrides.find(
+                  (ov) =>
+                    ov.rawStart === r.rawStart &&
+                    ov.rawEnd === r.rawEnd &&
+                    ov.raw.toLowerCase() === cs.raw.toLowerCase()
+                );
+                if (existingOv) {
+                  existingOv.aiCandidateProbs = { ...cs.aiCandidateProbs };
+                } else if (
+                  Object.keys(cs.aiCandidateProbs).length >= 2 &&
+                  (cs.lang === 'zh' || cs.lang === 'en' || cs.lang === 'punct')
+                ) {
+                  upsertAiOverride(clause.aiOverrides, {
+                    rawStart: r.rawStart,
+                    rawEnd: r.rawEnd,
+                    raw: cs.raw,
+                    text: cs.text,
+                    lang: cs.lang,
+                    confidence: cs.aiConfidence,
+                    pass2Verified: Boolean(cs.aiPass2Verified),
+                    hadRightContext: Boolean(cs.aiHadRightContext),
+                    ...(cs.aiRightContextLen !== undefined
+                      ? { rightContextLen: cs.aiRightContextLen }
+                      : {}),
+                    uncertain: cs.uncertain,
+                    probsOnly: !cs.aiResolved || undefined,
+                    sourceRevision: clause.revision,
+                    aiCandidateProbs: { ...cs.aiCandidateProbs },
+                    ...(cs.lang === 'zh' && cs.canonicalRaw ? { canonicalRaw: cs.canonicalRaw } : {}),
+                    ...(cs.lang === 'zh' && cs.isOneDrop ? { isOneDrop: true } : {}),
+                  });
+                }
+              }
+            }
+          }
+        }
+        return true;
+      }
       if (
         nextMidStartIdx < 0 ||
         nextMidEndIdx < nextMidStartIdx ||

@@ -1191,5 +1191,153 @@ class JoinWithNaturalSpacePunctTests(unittest.TestCase):
         self.assertFalse(any("ReactUI" in s for s in decoded_react))
 
 
+class SurprisalTriageTests(unittest.TestCase):
+    """Ensure Stage-1 BPE CJK-length normalization prevents merged tokens from starving real typos."""
+
+    def test_merged_multi_char_bpe_token_does_not_starve_single_char_typos(self) -> None:
+        class _TriageFakeEngine(OJ.BaseOpenJevEngine):
+            def __init__(self) -> None:
+                super().__init__("fake-model", n_ctx=512)
+                self.scored_qids: List[str] = []
+
+            def _audit_spans_surprisal(
+                self,
+                full_prompt: str,
+                span_char_ranges: List[Tuple[int, int]],
+                cancel_event: Optional[threading.Event] = None,
+            ) -> Optional[List[float]]:
+                # Simulate BPE tokens over "我们现在开会讨轮这个技述方案":
+                # tok[1]="我们现在"(10.41, 4 CJK chars), tok[2]="开会"(9.48, 2 chars),
+                # tok[3]="讨"(10.44), tok[4]="轮"(20.19), tok[5]="这个"(9.38, 2 chars),
+                # tok[6]="技"(9.02), tok[7]="述"(8.19), tok[8]="方案"(3.63, 2 chars)
+                header_len = full_prompt.index("我们")
+                tok_pieces = ["header", "我们现在", "开会", "讨", "轮", "这个", "技", "述", "方案"]
+                raw_surps = [0.0, 10.41, 9.48, 10.44, 20.19, 9.38, 9.02, 8.19, 3.63]
+                tok_ranges: List[Tuple[int, int]] = [(0, header_len)]
+                cur = header_len
+                for piece in tok_pieces[1:]:
+                    tok_ranges.append((cur, cur + len(piece)))
+                    cur += len(piece)
+                norm_surp = [0.0]
+                for i in range(1, len(tok_pieces)):
+                    norm_surp.append(self._normalize_token_surprisal(raw_surps[i], tok_pieces[i]))
+                return self._compute_span_suspicions(
+                    1, len(tok_pieces), tok_ranges, span_char_ranges, norm_surp
+                )
+
+            def _prepare_logprob_candidates(
+                self, state: str, options: List[str], q: OJ.QuestionSpec
+            ) -> Tuple[List[List[int]], int]:
+                return [[ord(ch) for ch in o] for o in options], 0
+
+            def score_choice_logprob(
+                self,
+                state: str,
+                q: OJ.QuestionSpec,
+                temperature: float,
+                cancel_event: Optional[threading.Event] = None,
+                prepared: Optional[Any] = None,
+            ) -> Dict[str, Any]:
+                self.scored_qids.append(q.current or "")
+                fixed = {"讨轮": "讨论", "技述": "技术"}.get(q.current or "", q.options[-1])
+                return {
+                    "type": "choice",
+                    "answer": fixed,
+                    "confidence": 0.99,
+                    "probabilities": {fixed: 0.99, (q.current or ""): 0.01},
+                }
+
+        eng = _TriageFakeEngine()
+        # Even under the tight 4-slot budget, normalized "我们现在"/"开会" must not starve "讨轮"/"技述".
+        eng.MAX_TRIAGE_SLOTS = 4
+        req = OJ.SystemOneRequest(
+            state="Page(design): doc\nSentence: 我们现在开会讨轮这个技述方案",
+            questions={
+                "seg-0": OJ.QuestionSpec(options=["我们", "握门"], prefix="", suffix="现在开会讨轮这个技述方案", current="我们"),
+                "seg-1": OJ.QuestionSpec(options=["现在", "线在"], prefix="我们", suffix="开会讨轮这个技述方案", current="现在"),
+                "seg-2": OJ.QuestionSpec(options=["开会", "开回"], prefix="我们现在", suffix="讨轮这个技述方案", current="开会"),
+                "seg-3": OJ.QuestionSpec(options=["讨轮", "讨论"], prefix="我们现在开会", suffix="这个技述方案", current="讨轮"),
+                "seg-4": OJ.QuestionSpec(options=["这个", "遮格"], prefix="我们现在开会讨轮", suffix="技述方案", current="这个"),
+                "seg-5": OJ.QuestionSpec(options=["技述", "技术"], prefix="我们现在开会讨轮这个", suffix="方案", current="技述"),
+                "seg-6": OJ.QuestionSpec(options=["方案", "仿按"], prefix="我们现在开会讨轮这个技述", suffix="", current="方案"),
+            },
+        )
+        res = eng.evaluate(req)
+        self.assertEqual(res["answers"]["seg-3"]["answer"], "讨论")
+        self.assertEqual(res["answers"]["seg-5"]["answer"], "技术")
+        self.assertIn("技述", eng.scored_qids)
+        self.assertNotIn("我们", eng.scored_qids)
+        self.assertNotIn("现在", eng.scored_qids)
+
+    def test_merged_two_char_homophone_typo_stays_above_min_suspicion(self) -> None:
+        class _TwoCharHomophoneEngine(OJ.BaseOpenJevEngine):
+            def __init__(self) -> None:
+                super().__init__("fake-model", n_ctx=512)
+                self.scored_qids: List[str] = []
+
+            def _audit_spans_surprisal(
+                self,
+                full_prompt: str,
+                span_char_ranges: List[Tuple[int, int]],
+                cancel_event: Optional[threading.Event] = None,
+            ) -> Optional[List[float]]:
+                # Merged 2-char real-word typo "权力" (raw=12.0) followed by fluent "问题" (raw=3.6).
+                # Linear /2 would give 12.0/2 + 0.5*(3.6/2) = 6.9 < MIN_SLOT_SUSPICION (7.2), dropping it!
+                # sqrt(2) gives ~8.49 + 1.27 = 9.76 >= 7.2 so it stays triaged.
+                header_len = full_prompt.index("我们")
+                tok_pieces = ["header", "我们", "需要", "保护", "权力", "问题"]
+                raw_surps = [0.0, 2.0, 9.0, 9.2, 12.0, 3.6]
+                tok_ranges: List[Tuple[int, int]] = [(0, header_len)]
+                cur = header_len
+                for piece in tok_pieces[1:]:
+                    tok_ranges.append((cur, cur + len(piece)))
+                    cur += len(piece)
+                norm_surp = [0.0] + [
+                    self._normalize_token_surprisal(raw_surps[i], tok_pieces[i])
+                    for i in range(1, len(tok_pieces))
+                ]
+                return self._compute_span_suspicions(
+                    1, len(tok_pieces), tok_ranges, span_char_ranges, norm_surp
+                )
+
+            def _prepare_logprob_candidates(
+                self, state: str, options: List[str], q: OJ.QuestionSpec
+            ) -> Tuple[List[List[int]], int]:
+                return [[ord(ch) for ch in o] for o in options], 0
+
+            def score_choice_logprob(
+                self,
+                state: str,
+                q: OJ.QuestionSpec,
+                temperature: float,
+                cancel_event: Optional[threading.Event] = None,
+                prepared: Optional[Any] = None,
+            ) -> Dict[str, Any]:
+                self.scored_qids.append(q.current or "")
+                fixed = "权利" if q.current == "权力" else (q.current or q.options[0])
+                return {
+                    "type": "choice",
+                    "answer": fixed,
+                    "confidence": 0.98,
+                    "probabilities": {fixed: 0.98, (q.current or ""): 0.02},
+                }
+
+        eng = _TwoCharHomophoneEngine()
+        eng.MAX_TRIAGE_SLOTS = 2
+        req = OJ.SystemOneRequest(
+            state="Sentence: 我们需要保护权力问题",
+            questions={
+                "seg-0": OJ.QuestionSpec(options=["我们", "我门"], prefix="", suffix="需要保护权力问题", current="我们"),
+                "seg-1": OJ.QuestionSpec(options=["需要", "虚要"], prefix="我们", suffix="保护权力问题", current="需要"),
+                "seg-2": OJ.QuestionSpec(options=["保护", "宝护"], prefix="我们需要", suffix="权力问题", current="保护"),
+                "seg-3": OJ.QuestionSpec(options=["权力", "权利"], prefix="我们需要保护", suffix="问题", current="权力"),
+                "seg-4": OJ.QuestionSpec(options=["问题", "问提"], prefix="我们需要保护权力", suffix="", current="问题"),
+            },
+        )
+        res = eng.evaluate(req)
+        self.assertIn("权力", eng.scored_qids)
+        self.assertEqual(res["answers"]["seg-3"]["answer"], "权利")
+
+
 if __name__ == "__main__":
     unittest.main()

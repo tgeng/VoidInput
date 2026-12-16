@@ -2,7 +2,7 @@ import {
   getShuangpinAdapter,
   type InputSchemeId,
 } from '../core/shuangpin';
-import type { SegmentLang, VoidInputSettings } from './types';
+import type { DecodedSegment, SegmentLang, VoidInputSettings } from './types';
 
 export const STORAGE_KEY_SETTINGS = 'voidinput:settings:v1';
 export const STORAGE_KEY_SITE_STATES = 'voidinput:siteStates:v1';
@@ -471,4 +471,174 @@ export function preserveUserCasing(raw: string, candidate: string): string {
     }
   }
   return chars.join('');
+}
+
+/**
+ * Filter a raw probability map down to finite non-negative scores for valid alternatives.
+ */
+export function sanitizeCandidateProbs(
+  probabilities: Readonly<Record<string, number>> | undefined,
+  validOptions: ReadonlyArray<string>
+): Record<string, number> | undefined {
+  if (!probabilities) return undefined;
+  const allowed = new Set(validOptions);
+  const out: Record<string, number> = {};
+  let count = 0;
+  for (const [opt, p] of Object.entries(probabilities)) {
+    if (allowed.has(opt) && typeof p === 'number' && Number.isFinite(p) && p >= 0) {
+      out[opt] = p;
+      count++;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
+/**
+ * Merge a fresh Layer 2 probability distribution onto an existing segment distribution
+ * without letting a 1-entry healthy-skip confirmation clobber prior multi-option rankings,
+ * and splicing partial-subset joint-pair posteriors without truncating tail candidates.
+ */
+export function mergeCandidateProbs(
+  existing: Readonly<Record<string, number>> | undefined,
+  incoming: Readonly<Record<string, number>> | undefined,
+  validOptions: ReadonlyArray<string>,
+  subsetMerge = false
+): Record<string, number> | undefined {
+  const cleanIncoming = sanitizeCandidateProbs(incoming, validOptions);
+  const cleanExisting = sanitizeCandidateProbs(existing, validOptions);
+  if (!cleanIncoming) return cleanExisting;
+  if (!cleanExisting) return cleanIncoming;
+  const incomingEntries = Object.entries(cleanIncoming);
+  const existingKeys = Object.keys(cleanExisting);
+  if (incomingEntries.length <= 1 && existingKeys.length >= 2) {
+    const onlyOpt = incomingEntries[0]?.[0];
+    if (onlyOpt !== undefined && cleanExisting[onlyOpt] !== undefined) {
+      return cleanExisting;
+    }
+  }
+  if (subsetMerge && existingKeys.length > incomingEntries.length) {
+    let incomingSum = 0;
+    let matchedMass = 0;
+    const incomingKeySet = new Set<string>();
+    for (const [k, v] of incomingEntries) {
+      incomingKeySet.add(k);
+      incomingSum += v;
+      if (cleanExisting[k] !== undefined) matchedMass += cleanExisting[k];
+    }
+    const merged: Record<string, number> = {};
+    let restSum = 0;
+    for (const [k, v] of Object.entries(cleanExisting)) {
+      if (!incomingKeySet.has(k)) {
+        merged[k] = v;
+        restSum += v;
+      }
+    }
+    if (Object.keys(merged).length > 0 && incomingSum > 0) {
+      const allocMass = matchedMass > 0 ? matchedMass : Math.max(0.01, 1 - restSum);
+      for (const [k, v] of incomingEntries) {
+        merged[k] = Math.round((allocMass * (v / incomingSum)) * 10000) / 10000;
+      }
+      return merged;
+    }
+  }
+  return cleanIncoming;
+}
+
+/**
+ * Stably reorder segment `alternatives` by descending OpenJev posterior probabilities while
+ * preserving Layer-1 tie-break order and keeping any unscored manual raw escape hatch at the tail.
+ */
+export function sortAlternativesByAiProbs(
+  alternatives: ReadonlyArray<string>,
+  currentText: string,
+  probabilities?: Readonly<Record<string, number>>,
+  rawTail?: string
+): string[] {
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const alt of alternatives) {
+    if (alt && !seen.has(alt)) {
+      seen.add(alt);
+      deduped.push(alt);
+    }
+  }
+  if (!probabilities || deduped.length <= 1) return deduped;
+
+  let anyScored = false;
+  for (const alt of deduped) {
+    const p = probabilities[alt];
+    if (typeof p === 'number' && Number.isFinite(p)) {
+      anyScored = true;
+      break;
+    }
+  }
+  if (!anyScored) return deduped;
+
+  const deferRawTail = Boolean(
+    rawTail &&
+      rawTail !== currentText &&
+      seen.has(rawTail) &&
+      !(typeof probabilities[rawTail] === 'number' && Number.isFinite(probabilities[rawTail]) && probabilities[rawTail] > 0)
+  );
+
+  const scored: Array<{ alt: string; prob: number; origIdx: number }> = [];
+  const unscored: string[] = [];
+  deduped.forEach((alt, origIdx) => {
+    if (deferRawTail && alt === rawTail) return;
+    const p = probabilities[alt];
+    if (typeof p === 'number' && Number.isFinite(p)) {
+      scored.push({ alt, prob: p, origIdx });
+    } else {
+      unscored.push(alt);
+    }
+  });
+  scored.sort((a, b) => b.prob - a.prob || a.origIdx - b.origIdx);
+
+  const out = [...scored.map((s) => s.alt), ...unscored];
+  if (deferRawTail && rawTail) {
+    out.push(rawTail);
+  }
+  return out;
+}
+
+/**
+ * Attach Layer 2 posterior probabilities onto `seg`, reorder `seg.alternatives`, and sync
+ * `seg.selectedIndex` without changing `seg.text` or overriding user-locked choices.
+ */
+export function applyAiProbsToSegment(
+  seg: DecodedSegment,
+  incomingProbs: Readonly<Record<string, number>> | undefined,
+  scheme: InputSchemeId = 'xiaohe',
+  subsetMerge = false
+): boolean {
+  if (!incomingProbs || seg.userLocked) return false;
+  const merged = mergeCandidateProbs(seg.aiCandidateProbs, incomingProbs, seg.alternatives, subsetMerge);
+  if (!merged) return false;
+
+  // Only treat `seg.raw` as a deferrable manual tail if it actually occupies the tail of `seg.alternatives`
+  // before sorting; promoted English words / glued ASCII tokens appear earlier and must stay eligible.
+  const isAtRawTail =
+    seg.alternatives.length >= 2 && seg.alternatives[seg.alternatives.length - 1] === seg.raw;
+  const keepRawTail =
+    isAtRawTail &&
+    seg.lang === 'zh' &&
+    !isBilingualHomographRaw(seg.raw, scheme) &&
+    seg.raw === seg.raw.toLowerCase()
+      ? seg.raw
+      : undefined;
+  const sortedAlts = sortAlternativesByAiProbs(seg.alternatives, seg.text, merged, keepRawTail);
+  const altsChanged =
+    sortedAlts.length !== seg.alternatives.length ||
+    sortedAlts.some((alt, idx) => alt !== seg.alternatives[idx]);
+  const prev = seg.aiCandidateProbs;
+  const probsChanged =
+    !prev ||
+    Object.keys(prev).length !== Object.keys(merged).length ||
+    Object.entries(merged).some(([k, v]) => prev[k] !== v);
+
+  seg.aiCandidateProbs = merged;
+  seg.alternatives = sortedAlts;
+  const nextIdx = sortedAlts.indexOf(seg.text);
+  if (nextIdx >= 0) seg.selectedIndex = nextIdx;
+  return altsChanged || probsChanged;
 }

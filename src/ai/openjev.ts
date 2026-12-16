@@ -11,6 +11,9 @@ import {
   getBilingualHomographForScheme,
   isBilingualHomographRaw,
   isSettledAiSegment,
+  mergeCandidateProbs,
+  sanitizeCandidateProbs,
+  sortAlternativesByAiProbs,
 } from '../shared/constants';
 import type {
   RescoreConfirmation,
@@ -24,7 +27,7 @@ import type {
 } from '../shared/types';
 import { getAmbiguousSegments } from './prompt';
 
-export { isSettledAiSegment };
+export { isSettledAiSegment, mergeCandidateProbs, sanitizeCandidateProbs, sortAlternativesByAiProbs };
 
 const MAX_OPENJEV_OPTIONS = 16;
 const MAX_OPENJEV_SLOTS = 16;
@@ -766,15 +769,15 @@ export function parseOpenJevResponseDetailed(
     if (seg.userLocked) continue; // NEVER overwrite user-locked words
     if (!seg.alternatives.includes(chosen)) continue; // 0% hallucination guard
 
+    const cleanProbs = sanitizeCandidateProbs(probabilities, seg.alternatives);
+
     // Record top-2 option telemetry strictly inside seg.alternatives
     let top1: string | undefined = chosen;
     let top1Prob: number | undefined = confidence;
     let top2: string | undefined;
     let top2Prob: number | undefined;
-    if (probabilities) {
-      const ranked = Object.entries(probabilities)
-        .filter(([opt, p]) => seg.alternatives.includes(opt) && typeof p === 'number' && Number.isFinite(p))
-        .sort((a, b) => b[1] - a[1]);
+    if (cleanProbs) {
+      const ranked = Object.entries(cleanProbs).sort((a, b) => b[1] - a[1]);
       if (ranked.length >= 1) {
         top1 = ranked[0][0];
         top1Prob = ranked[0][1];
@@ -794,7 +797,7 @@ export function parseOpenJevResponseDetailed(
       top1Prob,
       top2,
       top2Prob,
-      probabilities,
+      probabilities: cleanProbs,
     });
 
     if (chosen === seg.text) {
@@ -803,6 +806,7 @@ export function parseOpenJevResponseDetailed(
         segmentId: segId,
         text: chosen,
         confidence: Math.round(topProb * 1000) / 1000,
+        ...(cleanProbs ? { probabilities: cleanProbs } : {}),
       });
       continue;
     }
@@ -934,6 +938,7 @@ export function parseOpenJevResponseDetailed(
       newText: chosen,
       reason: 'openjev-direct-readout',
       ...(confidence !== undefined ? { confidence: Math.round(confidence * 1000) / 1000 } : {}),
+      ...(cleanProbs ? { probabilities: cleanProbs } : {}),
     });
   }
 
@@ -1159,6 +1164,7 @@ export function parseOpenJevSpanResponse(
     let chosen: string | null = null;
     let confidence: number | undefined;
     let currentProb: number | undefined;
+    let probabilities: Record<string, number> | undefined;
 
     if (typeof rawAnswer === 'string') {
       chosen = rawAnswer;
@@ -1176,6 +1182,9 @@ export function parseOpenJevSpanResponse(
       if (candidate !== null) {
         chosen = candidate;
         sawAnyValidAnswerObj = true;
+      }
+      if (a.probabilities && typeof a.probabilities === 'object') {
+        probabilities = sanitizeCandidateProbs(a.probabilities, sp.alternatives);
       }
       if (typeof a.confidence === 'number' && Number.isFinite(a.confidence)) {
         confidence = a.confidence;
@@ -1269,6 +1278,7 @@ export function parseOpenJevSpanResponse(
       newSegments: sp.alternativeSegments?.[chosen],
       reason: 'openjev-nbest-lattice',
       ...(confidence !== undefined ? { confidence: Math.round(confidence * 1000) / 1000 } : {}),
+      ...(probabilities ? { probabilities } : {}),
     });
   }
 
@@ -1802,7 +1812,11 @@ export function parseOpenJevJointPairResponse(
   req: RescoreRequest,
   pairMetas: OpenJevJointPairMeta[],
   minConfidence = 0.55
-): { patches: RescorePatch[]; confirmations: RescoreConfirmation[] } | null {
+): {
+  patches: RescorePatch[];
+  confirmations: RescoreConfirmation[];
+  slotProbabilities?: Map<string, Record<string, number>>;
+} | null {
   if (!rawJson || typeof rawJson !== 'object') return null;
 
   const obj = rawJson as Record<string, unknown>;
@@ -1816,6 +1830,7 @@ export function parseOpenJevJointPairResponse(
 
   const patches: RescorePatch[] = [];
   const confirmations: RescoreConfirmation[] = [];
+  const slotProbabilities = new Map<string, Record<string, number>>();
   let sawAnyValidAnswer = false;
 
   for (const [pairId, rawAnswer] of Object.entries(answersMap)) {
@@ -1828,6 +1843,7 @@ export function parseOpenJevJointPairResponse(
     let chosen: string | null = null;
     let confidence: number | undefined;
     let currentProb: number | undefined;
+    let rawPairProbs: Record<string, number> | undefined;
 
     if (typeof rawAnswer === 'string') {
       chosen = rawAnswer;
@@ -1846,6 +1862,9 @@ export function parseOpenJevJointPairResponse(
         chosen = candidate;
         sawAnyValidAnswer = true;
       }
+      if (a.probabilities && typeof a.probabilities === 'object') {
+        rawPairProbs = a.probabilities;
+      }
       if (typeof a.confidence === 'number' && Number.isFinite(a.confidence)) {
         confidence = a.confidence;
       } else if (candidate && a.probabilities && typeof a.probabilities[candidate] === 'number') {
@@ -1862,10 +1881,53 @@ export function parseOpenJevJointPairResponse(
     const [optA, optB] = pairTexts;
     if (!segA.alternatives.includes(optA) || !segB.alternatives.includes(optB)) continue;
 
+    // Marginalize joint 2-slot distribution into per-slot posterior maps for candidate ordering.
+    let probsA: Record<string, number> | undefined;
+    let probsB: Record<string, number> | undefined;
+    if (rawPairProbs) {
+      const margA: Record<string, number> = {};
+      const margB: Record<string, number> = {};
+      let sumA = 0;
+      let sumB = 0;
+      for (const [joinedOpt, pVal] of Object.entries(rawPairProbs)) {
+        if (typeof pVal !== 'number' || !Number.isFinite(pVal) || pVal < 0) continue;
+        const pair = meta.optionMap.get(joinedOpt);
+        if (!pair) continue;
+        if (segA.alternatives.includes(pair[0])) {
+          margA[pair[0]] = (margA[pair[0]] ?? 0) + pVal;
+          sumA += pVal;
+        }
+        if (segB.alternatives.includes(pair[1])) {
+          margB[pair[1]] = (margB[pair[1]] ?? 0) + pVal;
+          sumB += pVal;
+        }
+      }
+      if (sumA > 0) {
+        for (const k of Object.keys(margA)) margA[k] = Math.round((margA[k] / sumA) * 10000) / 10000;
+        probsA = margA;
+      }
+      if (sumB > 0) {
+        for (const k of Object.keys(margB)) margB[k] = Math.round((margB[k] / sumB) * 10000) / 10000;
+        probsB = margB;
+      }
+    }
+
     if (optA === segA.text && optB === segB.text) {
+      if (probsA) slotProbabilities.set(segA.id, probsA);
+      if (probsB) slotProbabilities.set(segB.id, probsB);
       const confVal = Math.round((confidence ?? currentProb ?? minConfidence) * 1000) / 1000;
-      confirmations.push({ segmentId: segA.id, text: segA.text, confidence: confVal });
-      confirmations.push({ segmentId: segB.id, text: segB.text, confidence: confVal });
+      confirmations.push({
+        segmentId: segA.id,
+        text: segA.text,
+        confidence: confVal,
+        ...(probsA ? { probabilities: probsA } : {}),
+      });
+      confirmations.push({
+        segmentId: segB.id,
+        text: segB.text,
+        confidence: confVal,
+        ...(probsB ? { probabilities: probsB } : {}),
+      });
       continue;
     }
 
@@ -1883,6 +1945,9 @@ export function parseOpenJevJointPairResponse(
       segB.isDictPhrase === true &&
       !(segB.dictPhrases?.includes(optB));
     if ((breaksA || breaksB) && (confidence ?? 0) < 0.95) continue;
+
+    if (probsA) slotProbabilities.set(segA.id, probsA);
+    if (probsB) slotProbabilities.set(segB.id, probsB);
 
     const effectiveMin = Math.max(minConfidence, 0.60);
     const strongRelativeWin =
@@ -1902,9 +1967,15 @@ export function parseOpenJevJointPairResponse(
         newText: optA,
         reason: 'openjev-joint-pair',
         ...(roundedConf !== undefined ? { confidence: roundedConf } : {}),
+        ...(probsA ? { probabilities: probsA } : {}),
       });
     } else if (roundedConf !== undefined) {
-      confirmations.push({ segmentId: segA.id, text: segA.text, confidence: roundedConf });
+      confirmations.push({
+        segmentId: segA.id,
+        text: segA.text,
+        confidence: roundedConf,
+        ...(probsA ? { probabilities: probsA } : {}),
+      });
     }
 
     if (optB !== segB.text) {
@@ -1913,15 +1984,25 @@ export function parseOpenJevJointPairResponse(
         newText: optB,
         reason: 'openjev-joint-pair',
         ...(roundedConf !== undefined ? { confidence: roundedConf } : {}),
+        ...(probsB ? { probabilities: probsB } : {}),
       });
     } else if (roundedConf !== undefined) {
-      confirmations.push({ segmentId: segB.id, text: segB.text, confidence: roundedConf });
+      confirmations.push({
+        segmentId: segB.id,
+        text: segB.text,
+        confidence: roundedConf,
+        ...(probsB ? { probabilities: probsB } : {}),
+      });
     }
   }
 
   if (!sawAnyValidAnswer && Object.keys(answersMap).length > 0 && !obj.answers && !obj.results) {
     return null;
   }
-  return { patches, confirmations };
+  return {
+    patches,
+    confirmations,
+    ...(slotProbabilities.size > 0 ? { slotProbabilities } : {}),
+  };
 }
 

@@ -830,7 +830,13 @@ describe('Layer 2: SemanticRescorer & Backend Health', () => {
 
     // s3 passes (>=0.55), s4 filtered by confidence gate (<0.55), s5 locked, s0 hallucinated
     expect(patches).toEqual([
-      { segmentId: 's3', newText: 'name', reason: 'openjev-direct-readout', confidence: 0.91 },
+      {
+        segmentId: 's3',
+        newText: 'name',
+        reason: 'openjev-direct-readout',
+        confidence: 0.91,
+        probabilities: { name: 0.91, 那么: 0.07, 那没: 0.02 },
+      },
     ]);
   });
 
@@ -887,7 +893,13 @@ describe('Layer 2: SemanticRescorer & Backend Health', () => {
     const res = await rescorer.rescore(req);
     expect(res.backendUsed).toBe('openjev');
     expect(res.patches).toEqual([
-      { segmentId: 's1', newText: '反映', reason: 'openjev-direct-readout', confidence: 0.88 },
+      {
+        segmentId: 's1',
+        newText: '反映',
+        reason: 'openjev-direct-readout',
+        confidence: 0.88,
+        probabilities: { 反映: 0.88, 反应: 0.12 },
+      },
     ]);
   });
 
@@ -978,7 +990,13 @@ describe('Layer 2: SemanticRescorer & Backend Health', () => {
       0.55
     );
     expect(relPatches).toEqual([
-      { segmentId: 's0', newText: '直出', reason: 'openjev-direct-readout', confidence: 0.46 },
+      {
+        segmentId: 's0',
+        newText: '直出',
+        reason: 'openjev-direct-readout',
+        confidence: 0.46,
+        probabilities: { 直出: 0.46, 支出: 0.14, 指出: 0.1 },
+      },
     ]);
 
     // In 'auto' mode, when OpenJev is configured and online, OpenJev runs ahead of Chrome Built-in
@@ -1091,6 +1109,7 @@ describe('Layer 2: SemanticRescorer & Backend Health', () => {
         ],
         reason: 'openjev-nbest-lattice',
         confidence: 0.94,
+        probabilities: { 点复制调试: 0.94, 电复制调试: 0.03, 颠覆纸条是: 0.03 },
       },
     ]);
   });
@@ -2000,7 +2019,15 @@ describe('>=5-char ALL-CAPS stopword exclusion & silent casing-only EN ambiguity
         noRightReq,
         0.55
       )
-    ).toEqual([{ segmentId: 's0', newText: '字', reason: 'openjev-direct-readout', confidence: 0.662 }]);
+    ).toEqual([
+      {
+        segmentId: 's0',
+        newText: '字',
+        reason: 'openjev-direct-readout',
+        confidence: 0.662,
+        probabilities: { 字: 0.6619, 资: 0.0027 },
+      },
+    ]);
 
     expect(
       parseOpenJevResponse(
@@ -2012,7 +2039,15 @@ describe('>=5-char ALL-CAPS stopword exclusion & silent casing-only EN ambiguity
         noRightReq,
         0.55
       )
-    ).toEqual([{ segmentId: 's0', newText: '字', reason: 'openjev-direct-readout', confidence: 0.52 }]);
+    ).toEqual([
+      {
+        segmentId: 's0',
+        newText: '字',
+        reason: 'openjev-direct-readout',
+        confidence: 0.52,
+        probabilities: { 字: 0.52, 资: 0.15 },
+      },
+    ]);
 
     expect(
       parseOpenJevResponse(
@@ -2069,6 +2104,7 @@ describe('>=5-char ALL-CAPS stopword exclusion & silent casing-only EN ambiguity
         newSegments: undefined,
         reason: 'openjev-nbest-lattice',
         confidence: 0.64,
+        probabilities: { 一个汉字: 0.64, 一个汉子: 0.18 },
       },
     ]);
 
@@ -2211,7 +2247,13 @@ describe('>=5-char ALL-CAPS stopword exclusion & silent casing-only EN ambiguity
       0.55
     );
     expect(parsedBlocked).toEqual([
-      { segmentId: 's1', newText: '汉字', reason: 'openjev-direct-readout', confidence: 0.78 },
+      {
+        segmentId: 's1',
+        newText: '汉字',
+        reason: 'openjev-direct-readout',
+        confidence: 0.78,
+        probabilities: { 汉字: 0.78, 汉子: 0.22 },
+      },
     ]);
 
     // High confidence (>= 0.95) still allows override
@@ -2436,7 +2478,13 @@ describe('>=5-char ALL-CAPS stopword exclusion & silent casing-only EN ambiguity
     expect(second.backendUsed).toBe('openjev');
     expect(second.aborted).toBeUndefined();
     expect(second.patches).toEqual([
-      { segmentId: 's0', newText: '直出', reason: 'openjev-direct-readout', confidence: 0.91 },
+      {
+        segmentId: 's0',
+        newText: '直出',
+        reason: 'openjev-direct-readout',
+        confidence: 0.91,
+        probabilities: { 直出: 0.91, 指出: 0.09 },
+      },
     ]);
   });
 
@@ -2502,7 +2550,13 @@ describe('>=5-char ALL-CAPS stopword exclusion & silent casing-only EN ambiguity
         0.55
       )
     ).toEqual([
-      { segmentId: 's1', newText: '.', reason: 'openjev-direct-readout', confidence: 0.93 },
+      {
+        segmentId: 's1',
+        newText: '.',
+        reason: 'openjev-direct-readout',
+        confidence: 0.93,
+        probabilities: { '.': 0.93, '。': 0.07 },
+      },
     ]);
 
     // When trailingContext supplies right text, leading space is preserved and standard confidence threshold applies
@@ -2523,7 +2577,13 @@ describe('>=5-char ALL-CAPS stopword exclusion & silent casing-only EN ambiguity
         0.55
       )
     ).toEqual([
-      { segmentId: 's1', newText: '.', reason: 'openjev-direct-readout', confidence: 0.72 },
+      {
+        segmentId: 's1',
+        newText: '.',
+        reason: 'openjev-direct-readout',
+        confidence: 0.72,
+        probabilities: { '.': 0.72, '。': 0.28 },
+      },
     ]);
 
     // Heuristic rescorer resolves uncertain punct cleanly with trailingContext and code-shaped tokens
@@ -2868,7 +2928,15 @@ describe('>=5-char ALL-CAPS stopword exclusion & silent casing-only EN ambiguity
       expect(seenStates[1]).toContain('新二');
       blockers.shift()?.();
       const r2New = await p2New;
-      expect(r2New.patches).toEqual([{ segmentId: 's0', newText: '直出', reason: 'openjev-direct-readout', confidence: 0.91 }]);
+      expect(r2New.patches).toEqual([
+        {
+          segmentId: 's0',
+          newText: '直出',
+          reason: 'openjev-direct-readout',
+          confidence: 0.91,
+          probabilities: { 直出: 0.91, 指出: 0.09 },
+        },
+      ]);
 
       // Cooldown tolerance: 2 timeouts stay online (uncertain bypassed anyway, check bypassCooldown=false via 'auto' mode)
       clearOpenJevHealthCache();

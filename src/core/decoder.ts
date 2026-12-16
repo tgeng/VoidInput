@@ -10,6 +10,8 @@ import {
   isBilingualHomographRaw,
   isSettledAiSegment,
   preserveUserCasing,
+  sanitizeCandidateProbs,
+  sortAlternativesByAiProbs,
 } from '../shared/constants';
 import type {
   AiSpanPrior,
@@ -6066,7 +6068,7 @@ export class JointDecoder {
     const candidates: AiSpanPrior[] = [];
 
     for (const p of spanPriors) {
-      if (p.lang === 'punct') continue;
+      if (p.probsOnly || p.lang === 'punct') continue;
       if (!p.text || !p.raw) continue;
       if (p.start < word.streamStart || p.end > word.streamEnd) continue;
       const localStart = p.start - word.streamStart;
@@ -6504,8 +6506,12 @@ export class JointDecoder {
             (!leftBoundary.isStandalone || rightRawGlue.length > 0 || Boolean(combinedEntry));
         }
 
+        let localRawOff = 0;
         for (let sIdx = 0; sIdx < chosen.segments.length; sIdx++) {
           const seg = chosen.segments[sIdx];
+          const segStreamStart = wordItem.streamStart + localRawOff;
+          const segStreamEnd = segStreamStart + seg.raw.length;
+          localRawOff += seg.raw.length;
           const segLower = seg.raw.toLowerCase();
           const homo = getBilingualHomographForScheme(seg.raw, this.pinyinScheme);
           const isExplicitUpperEn = seg.lang === 'en' && /[A-Z]/.test(seg.raw);
@@ -6577,13 +6583,42 @@ export class JointDecoder {
                   ...seg.alternatives.slice(2),
                 ];
 
-          const finalAlts = ensureRawFallback(mergedAlts, seg.raw);
+          const prior = seg.prior;
+          const probOnlyPrior = !prior
+            ? options.spanPriors?.find(
+                (p) =>
+                  p.probsOnly &&
+                  p.lang !== 'punct' &&
+                  p.start === segStreamStart &&
+                  p.end === segStreamEnd &&
+                  p.raw.toLowerCase() === segLower &&
+                  Boolean(p.aiCandidateProbs)
+              )
+            : undefined;
+          const inheritedProbs = prior?.aiCandidateProbs ?? probOnlyPrior?.aiCandidateProbs;
+          const rawFinalAlts = ensureRawFallback(mergedAlts, seg.raw);
+          const isAtRawTail =
+            rawFinalAlts.length >= 2 && rawFinalAlts[rawFinalAlts.length - 1] === seg.raw;
+          const keepZhRawTail =
+            isAtRawTail &&
+            seg.lang === 'zh' &&
+            !homo &&
+            !gluedUncertainEligible &&
+            seg.raw === segLower
+              ? seg.raw
+              : undefined;
+          const cleanInheritedProbs = inheritedProbs
+            ? sanitizeCandidateProbs(inheritedProbs, rawFinalAlts)
+            : undefined;
+          const finalAlts = cleanInheritedProbs
+            ? sortAlternativesByAiProbs(rawFinalAlts, seg.text, cleanInheritedProbs, keepZhRawTail)
+            : rawFinalAlts;
+          const finalSelectedIndex = Math.max(0, finalAlts.indexOf(seg.text));
           const isPureEnglishSentence =
             allStrongEnSpaced &&
             !hasZh &&
             chosenHypotheses.length >= 4 &&
             chosenHypotheses.every((h) => h.lang === 'en');
-          const prior = seg.prior;
           const isOneDropSeg = Boolean(seg.isOneDrop || prior?.isOneDrop);
           const resolvedCanonicalRaw = seg.canonicalRaw ?? prior?.canonicalRaw;
           const intraMargin = seg.score - seg.secondScore;
@@ -6623,7 +6658,7 @@ export class JointDecoder {
             text: seg.text,
             lang: seg.lang,
             alternatives: finalAlts,
-            selectedIndex: 0,
+            selectedIndex: finalSelectedIndex,
             confidence: clampConfidence(Math.max(0, margin)),
             uncertain: isUncertain,
             userLocked: false,
@@ -6646,8 +6681,11 @@ export class JointDecoder {
                   ...(prior.rightContextLen !== undefined
                     ? { aiRightContextLen: prior.rightContextLen }
                     : {}),
+                  ...(cleanInheritedProbs ? { aiCandidateProbs: cleanInheritedProbs } : {}),
                 }
-              : {}),
+              : cleanInheritedProbs
+                ? { aiCandidateProbs: cleanInheritedProbs }
+                : {}),
           });
         }
         wPtr++;
@@ -6655,11 +6693,23 @@ export class JointDecoder {
         const pItem = punctItems[pPtr];
         const punctPrior = options.spanPriors?.find(
           (p) =>
+            !p.probsOnly &&
             p.lang === 'punct' &&
             p.start === pItem.streamStart &&
             p.end === pItem.streamEnd &&
             p.raw === pItem.raw
         );
+        const punctProbPrior = !punctPrior
+          ? options.spanPriors?.find(
+              (p) =>
+                p.probsOnly &&
+                p.lang === 'punct' &&
+                p.start === pItem.streamStart &&
+                p.end === pItem.streamEnd &&
+                p.raw === pItem.raw &&
+                Boolean(p.aiCandidateProbs)
+            )
+          : undefined;
         const mapped = CHINESE_PUNCTUATION_MAP[pItem.raw];
         const revAscii = ZH_TO_ASCII_PUNCTUATION_MAP[pItem.raw];
         let text: string;
@@ -6694,7 +6744,7 @@ export class JointDecoder {
           text = useZhPunct && mapped ? mapped : pItem.raw;
         }
 
-        const alts = mapped
+        const rawPunctAlts = mapped
           ? text === mapped
             ? [mapped, pItem.raw]
             : [pItem.raw, mapped]
@@ -6703,14 +6753,21 @@ export class JointDecoder {
               ? [revAscii, pItem.raw]
               : [pItem.raw, revAscii]
             : [pItem.raw];
+        const rawPunctProbs = punctPrior?.aiCandidateProbs ?? punctProbPrior?.aiCandidateProbs;
+        const cleanPunctProbs = rawPunctProbs
+          ? sanitizeCandidateProbs(rawPunctProbs, rawPunctAlts)
+          : undefined;
+        const punctAlts = cleanPunctProbs
+          ? sortAlternativesByAiProbs(rawPunctAlts, text, cleanPunctProbs)
+          : rawPunctAlts;
 
         decoded.push({
           id: `seg-${segCounter++}`,
           raw: pItem.raw,
           text,
           lang: 'punct',
-          alternatives: alts,
-          selectedIndex: 0,
+          alternatives: punctAlts,
+          selectedIndex: Math.max(0, punctAlts.indexOf(text)),
           confidence: 0.99,
           uncertain,
           userLocked: false,
@@ -6725,8 +6782,11 @@ export class JointDecoder {
                 ...(punctPrior.rightContextLen !== undefined
                   ? { aiRightContextLen: punctPrior.rightContextLen }
                   : {}),
+                ...(cleanPunctProbs ? { aiCandidateProbs: cleanPunctProbs } : {}),
               }
-            : {}),
+            : cleanPunctProbs
+              ? { aiCandidateProbs: cleanPunctProbs }
+              : {}),
         });
         pPtr++;
       }
@@ -6758,6 +6818,24 @@ export class JointDecoder {
       seg.alternatives = gluedPromoteRawSegIds.has(seg.id)
         ? dedupeStrings([seg.text, seg.raw, ...promotedAlts], 17)
         : ensureRawFallback(promotedAlts, seg.raw);
+      if (seg.aiCandidateProbs) {
+        const isAtRawTail =
+          seg.alternatives.length >= 2 && seg.alternatives[seg.alternatives.length - 1] === seg.raw;
+        const keepRawTail =
+          isAtRawTail &&
+          !gluedPromoteRawSegIds.has(seg.id) &&
+          !isBilingualHomographRaw(seg.raw, this.pinyinScheme) &&
+          seg.raw === seg.raw.toLowerCase()
+            ? seg.raw
+            : undefined;
+        seg.alternatives = sortAlternativesByAiProbs(
+          seg.alternatives,
+          seg.text,
+          seg.aiCandidateProbs,
+          keepRawTail
+        );
+        seg.selectedIndex = Math.max(0, seg.alternatives.indexOf(seg.text));
+      }
     }
 
     // General 1-key QWERTY neighbor CJK candidate injection for OpenJev & Honeycomb (touchscreen / neighbor-key mode only):
@@ -7209,6 +7287,44 @@ export class JointDecoder {
         targetRaw: '',
       };
     }
+
+    const aiProbs = seg.aiCandidateProbs;
+    const rankByAiProbs = (
+      optsList: ReselectOption[],
+      singleSegOnly = false,
+      keepFirstFixed = false
+    ): ReselectOption[] => {
+      if (!aiProbs || optsList.length <= 1) return optsList;
+      const eligibleIndices: number[] = [];
+      const eligibleItems: Array<{ opt: ReselectOption; origIdx: number; aiProb?: number }> = [];
+      optsList.forEach((opt, origIdx) => {
+        if (keepFirstFixed && origIdx === 0) return;
+        const eligible =
+          !singleSegOnly || (opt.startSegIndex === segIndex && opt.endSegIndex === segIndex);
+        if (!eligible) return;
+        const p = aiProbs[opt.text] ?? aiProbs[opt.replacementText];
+        const aiProb = typeof p === 'number' && Number.isFinite(p) ? p : undefined;
+        eligibleIndices.push(origIdx);
+        eligibleItems.push({ opt, origIdx, aiProb });
+      });
+      if (eligibleItems.length <= 1 || !eligibleItems.some((item) => item.aiProb !== undefined)) {
+        return optsList;
+      }
+      eligibleItems.sort((a, b) => {
+        const aHas = a.aiProb !== undefined ? 1 : 0;
+        const bHas = b.aiProb !== undefined ? 1 : 0;
+        if (aHas !== bHas) return bHas - aHas;
+        if (a.aiProb !== undefined && b.aiProb !== undefined && a.aiProb !== b.aiProb) {
+          return b.aiProb - a.aiProb;
+        }
+        return a.origIdx - b.origIdx;
+      });
+      const out = [...optsList];
+      eligibleIndices.forEach((targetIdx, k) => {
+        out[targetIdx] = eligibleItems[k].opt;
+      });
+      return out;
+    };
 
     // Mode P: Punctuation toggle (`。 <-> .`, `， <-> ,`, etc.) — half-width in ↑ upperWing, full-width in ↓ lowerWing
     if (seg.lang === 'punct') {
@@ -7698,7 +7814,7 @@ export class JointDecoder {
           detail: '原文',
         });
       }
-      const upperWing = upperFromCenter.reverse();
+      const upperWing = rankByAiProbs(upperFromCenter, true).reverse();
 
       const lowerWing: ReselectOption[] = [];
       if (hasAlignedWindow && w) {
@@ -7824,12 +7940,13 @@ export class JointDecoder {
         }
       }
 
-      const options = [...upperWing, centerOpt, ...lowerWing];
+      const rankedLower = rankByAiProbs(lowerWing, !hasAlignedWindow);
+      const options = [...upperWing, centerOpt, ...rankedLower];
       return {
         options,
         centerIndex: upperWing.length,
         enCount: upperWing.length,
-        zhCount: lowerWing.length,
+        zhCount: rankedLower.length,
         targetMode: 'word',
         targetRaw: seg.raw,
       };
@@ -8089,7 +8206,7 @@ export class JointDecoder {
           }
         }
       }
-      const upperWing = upperFromCenter.reverse();
+      const upperWing = rankByAiProbs(upperFromCenter, true, isBrokenRawSkipToken).reverse();
 
       // Lower Wing (↓): EVERY single Chinese character for `targetSyl`, dynamically re-decoding
       // ONLY unpinned neighbors while keeping EVERY previously pinned character 100% frozen!
@@ -8099,8 +8216,8 @@ export class JointDecoder {
         sylsForRun: string[],
         rawForRun: string,
         physSylsForRun: string[]
-      ): Array<{ opt: ReselectOption; rankScore: number }> => {
-        const items: Array<{ opt: ReselectOption; rankScore: number }> = [];
+      ): Array<{ opt: ReselectOption; rankScore: number; aiProb?: number }> => {
+        const items: Array<{ opt: ReselectOption; rankScore: number; aiProb?: number }> = [];
         for (const c of this.getZhCharCandidates(sylCode)) {
           if (!c.text || seenLower.has(c.text)) continue;
           seenLower.add(c.text);
@@ -8129,8 +8246,15 @@ export class JointDecoder {
               ? { raw: adjustedSegRaw, text: adjustedSegText }
               : undefined;
 
+          const rawAiProb =
+            aiProbs?.[adjustedSegText] ??
+            (segChars.length === 1 ? aiProbs?.[c.text] : undefined);
+          const aiProb =
+            typeof rawAiProb === 'number' && Number.isFinite(rawAiProb) ? rawAiProb : undefined;
+
           items.push({
             rankScore: solved.score * 0.7 + c.score * 0.3,
+            aiProb,
             opt: {
               text: c.text,
               replacementText: solved.text,
@@ -8151,7 +8275,15 @@ export class JointDecoder {
             },
           });
         }
-        items.sort((a, b) => b.rankScore - a.rankScore);
+        items.sort((a, b) => {
+          const aHas = a.aiProb !== undefined ? 1 : 0;
+          const bHas = b.aiProb !== undefined ? 1 : 0;
+          if (aHas !== bHas) return bHas - aHas;
+          if (a.aiProb !== undefined && b.aiProb !== undefined && a.aiProb !== b.aiProb) {
+            return b.aiProb - a.aiProb;
+          }
+          return b.rankScore - a.rankScore;
+        });
         return items;
       };
 
@@ -8334,7 +8466,7 @@ export class JointDecoder {
       pushWholeTokenModeB();
       pushSuggestedEnAlts();
     }
-    const upperWing = upperFromCenter.reverse();
+    const upperWing = (isBrokenRawSkipToken ? upperFromCenter : rankByAiProbs(upperFromCenter, true)).reverse();
 
     const lowerWing: ReselectOption[] = [];
     const pushLowerZh = (text: string): void => {
@@ -8395,12 +8527,13 @@ export class JointDecoder {
       }
     }
 
-    const options = [...upperWing, centerOpt, ...lowerWing];
+    const rankedLower = rankByAiProbs(lowerWing, true);
+    const options = [...upperWing, centerOpt, ...rankedLower];
     return {
       options,
       centerIndex: upperWing.length,
       enCount: upperWing.length,
-      zhCount: lowerWing.length,
+      zhCount: rankedLower.length,
       targetMode: 'word',
       targetRaw: seg.raw,
       preferWholeTokenOnShift: isBrokenRawSkipToken || undefined,

@@ -2172,6 +2172,119 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(applied.committedEdit?.deleteAfter).toBe(0);
     expect(applied.committedEdit?.insertText).toBe('乐');
   });
+
+  it('orders Honeycomb reselectOptions by OpenJev posterior probabilities and preserves multi-option probs past Stage-1 skips', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, null, { openjevEnabled: true });
+
+    for (const ch of 'zo') {
+      engine.onLetter(ch, '这个');
+    }
+    const req1 = engine.buildOpenJevScoreRequest('这个', 'Android');
+    expect(req1).not.toBeNull();
+    const q0 = (req1!.body.questions as Record<string, { options: string[] }>)['seg-0'];
+    expect(q0).toBeDefined();
+    const opts = q0.options.filter((o) => o.length > 0);
+    const cur = opts[0];
+    const runners = opts.slice(1).filter((o) => !/^[a-zA-Z0-9]+$/.test(o));
+    expect(runners.length).toBeGreaterThanOrEqual(2);
+    const inverted = [...runners].reverse();
+    const probs: Record<string, number> = { [cur]: 0.62 };
+    let budget = 0.38;
+    inverted.forEach((cand, idx) => {
+      const p = idx === inverted.length - 1 ? budget : Number((budget * 0.6).toFixed(4));
+      probs[cand] = p;
+      budget = Math.max(0.001, Number((budget - p).toFixed(4)));
+    });
+
+    const applied = engine.applyOpenJevScoreResponse(req1!.revision, {
+      model: 'qwen3-0.6b-q4',
+      mode: 'logprob',
+      latency_ms: 6.1,
+      answers: {
+        'seg-0': {
+          type: 'choice',
+          answer: cur,
+          confidence: 0.62,
+          probabilities: probs,
+        },
+      },
+    });
+    expect(applied).not.toBeNull();
+    expect(applied!.composingText.length).toBeGreaterThan(0);
+
+    const opened = engine.openReselect(0, true);
+    expect(opened.reselectActive).toBe(true);
+    const reselectRunners = opened.reselectOptions
+      .filter((o) => !o.isCurrent && !/^[a-zA-Z0-9]+$/.test(o.text))
+      .map((o) => o.text);
+    const idxBest = reselectRunners.indexOf(inverted[0]);
+    const idxWorst = reselectRunners.indexOf(inverted[inverted.length - 1]);
+    expect(idxBest).toBeGreaterThanOrEqual(0);
+    expect(idxWorst).toBeGreaterThan(idxBest);
+
+    // Type further char ('bf' -> 本, avoiding 2-char phrase merge) and simulate Stage-1 1-entry skip
+    // confirmation { cur: 0.92 }: must NOT wipe zo's multi-option posterior distribution!
+    for (const ch of 'bf') {
+      engine.onLetter(ch, '这个');
+    }
+    const req2 = engine.buildOpenJevScoreRequest('这个', 'Android');
+    expect(req2).not.toBeNull();
+    const qZo2 = (req2!.body.questions as Record<string, { options: string[] }>)['seg-0'];
+    expect(qZo2).toBeDefined();
+    engine.applyOpenJevScoreResponse(req2!.revision, {
+      model: 'qwen3-0.6b-q4',
+      mode: 'logprob',
+      latency_ms: 3.0,
+      answers: {
+        'seg-0': {
+          type: 'choice',
+          answer: cur,
+          confidence: 0.92,
+          probabilities: { [cur]: 0.92 },
+        },
+      },
+    });
+    const reopened = engine.openReselect(0, true);
+    const reopenedRunners = reopened.reselectOptions
+      .filter((o) => !o.isCurrent && !/^[a-zA-Z0-9]+$/.test(o.text))
+      .map((o) => o.text);
+    const idxBestAfter = reopenedRunners.indexOf(inverted[0]);
+    const idxWorstAfter = reopenedRunners.indexOf(inverted[inverted.length - 1]);
+    expect(idxBestAfter).toBeGreaterThanOrEqual(0);
+    expect(idxWorstAfter).toBeGreaterThan(idxBestAfter);
+
+    // Also verify low-confidence (< 0.55) confirmation persists multi-option probsOnly across keystrokes
+    engine.reset();
+    for (const ch of 'zo') engine.onLetter(ch, '这个');
+    const reqLow = engine.buildOpenJevScoreRequest('这个', 'Android');
+    expect(reqLow).not.toBeNull();
+    const lowOpts = (reqLow!.body.questions as Record<string, { options: string[] }>)['seg-0'].options;
+    const lowCur = lowOpts[0];
+    const lowRunners = lowOpts.slice(1).filter((o) => !/^[a-zA-Z0-9]+$/.test(o));
+    const lowMid = lowRunners[Math.floor(lowRunners.length / 2)];
+    const lowLast = lowRunners[lowRunners.length - 1];
+    engine.applyOpenJevScoreResponse(reqLow!.revision, {
+      model: 'qwen3-0.6b-q4',
+      mode: 'logprob',
+      latency_ms: 4.0,
+      answers: {
+        'seg-0': {
+          type: 'choice',
+          answer: lowCur,
+          confidence: 0.48,
+          probabilities: { [lowCur]: 0.48, [lowLast]: 0.42, [lowMid]: 0.10 },
+        },
+      },
+    });
+    for (const ch of 'bf') engine.onLetter(ch, '这个');
+    const lowReopened = engine.openReselect(0, true);
+    const lowList = lowReopened.reselectOptions
+      .filter((o) => !o.isCurrent && !/^[a-zA-Z0-9]+$/.test(o.text))
+      .map((o) => o.text);
+    expect(lowList.indexOf(lowLast)).toBeGreaterThanOrEqual(0);
+    expect(lowList.indexOf(lowLast)).toBeLessThan(lowList.indexOf(lowMid));
+  });
 });
 
 

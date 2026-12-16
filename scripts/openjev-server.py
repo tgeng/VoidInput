@@ -228,9 +228,9 @@ class BaseOpenJevEngine:
     MIN_QUESTIONS_FOR_TRIAGE: int = 4
     MIN_SLOT_SUSPICION: float = 7.2
     MIN_SPAN_SUSPICION: float = 8.5
-    MAX_TRIAGE_SLOTS: int = 4
+    MAX_TRIAGE_SLOTS: int = 6
     MAX_TRIAGE_SPANS: int = 2
-    MAX_TRIAGE_TOTAL: int = 6
+    MAX_TRIAGE_TOTAL: int = 8
 
     def __init__(
         self,
@@ -552,6 +552,53 @@ class BaseOpenJevEngine:
     ) -> Optional[List[float]]:
         """Single-pass full-sentence per-span surprisal (`own_max + 0.50 * next_token`)."""
         return None
+
+    @staticmethod
+    def _cjk_char_count(text: str) -> int:
+        """Count Han characters in a token slice for BPE multi-char surprisal normalization."""
+        return sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+
+    @classmethod
+    def _normalize_token_surprisal(cls, raw_surprisal: float, token_text: str) -> float:
+        """Scale multi-Han BPE token surprisal sublinearly (by sqrt(cjk_chars)) so long fluent words do not starve typos while 2-char merged-token errors stay above MIN_SLOT_SUSPICION."""
+        cjk_n = cls._cjk_char_count(token_text)
+        return raw_surprisal / math.sqrt(cjk_n) if cjk_n >= 2 else raw_surprisal
+
+    @staticmethod
+    def _compute_span_suspicions(
+        begin: int,
+        n_tokens: int,
+        tok_ranges: List[tuple[int, int]],
+        span_ranges: List[tuple[int, int]],
+        norm_surp_by_tok: List[float],
+    ) -> List[float]:
+        """Aggregate length-normalized token surprisals into `own_max + 0.50 * next_token` per span."""
+        suspicions: List[float] = []
+        for s_off, e_off in span_ranges:
+            if s_off < 0 or e_off <= s_off:
+                suspicions.append(100.0)
+                continue
+            own_max = -1.0
+            last_own = -1
+            for t in range(begin, n_tokens):
+                ts, te = tok_ranges[t]
+                if te <= ts:
+                    continue
+                if te > s_off and ts < e_off:
+                    if norm_surp_by_tok[t] > own_max:
+                        own_max = norm_surp_by_tok[t]
+                    last_own = t
+            if last_own < 0:
+                suspicions.append(100.0)
+                continue
+            next_surp = 4.0
+            for t in range(last_own + 1, n_tokens):
+                ts, te = tok_ranges[t]
+                if te > ts and ts >= e_off:
+                    next_surp = norm_surp_by_tok[t]
+                    break
+            suspicions.append(own_max + 0.50 * next_surp)
+        return suspicions
 
     def _select_triaged_choice_indices(
         self,
@@ -1010,41 +1057,16 @@ class OpenJevEngine(BaseOpenJevEngine):
         chosen = rows[np.arange(len(targets)), targets]
         surp_vals = -(chosen - lse)
 
-        surp_by_tok = [0.0] * n
+        norm_surp_by_tok = [0.0] * n
         for offset, val in enumerate(surp_vals.tolist()):
-            surp_by_tok[begin + offset] = float(val)
+            t = begin + offset
+            ts, te = tok_byte_ranges[t]
+            tok_text = prompt_bytes[ts:te].decode("utf-8", errors="ignore") if te > ts else ""
+            norm_surp_by_tok[t] = self._normalize_token_surprisal(float(val), tok_text)
 
-        suspicions: List[float] = []
-        for sb, eb in span_byte_ranges:
-            if sb < 0 or eb <= sb:
-                suspicions.append(100.0)
-                continue
-            own_max = -1.0
-            last_own = -1
-            for t in range(begin, n):
-                ts, te = tok_byte_ranges[t]
-                if te <= ts:
-                    continue
-                if te > sb and ts < eb:
-                    if surp_by_tok[t] > own_max:
-                        own_max = surp_by_tok[t]
-                    last_own = t
-            if last_own < 0:
-                suspicions.append(100.0)
-                continue
-            found_next = False
-            next_surp = 0.0
-            for t in range(last_own + 1, n):
-                ts, te = tok_byte_ranges[t]
-                if te > ts and ts >= eb:
-                    next_surp = surp_by_tok[t]
-                    found_next = True
-                    break
-            if not found_next:
-                # Sentence-final span has no right-neighbor token; compensate median spill (+2.0)
-                next_surp = 4.0
-            suspicions.append(own_max + 0.50 * next_surp)
-        return suspicions
+        return self._compute_span_suspicions(
+            begin, n, tok_byte_ranges, span_byte_ranges, norm_surp_by_tok
+        )
 
 
 class MlxOpenJevEngine(BaseOpenJevEngine):
@@ -1538,41 +1560,16 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
 
         n = len(tokens)
         begin = keep + 1
-        surp_by_tok = [0.0] * n
+        norm_surp_by_tok = [0.0] * n
         for offset, val in enumerate(surp_arr.tolist()):
-            surp_by_tok[begin + offset] = float(val)
+            t = begin + offset
+            ts, te = tok_offsets[t]
+            tok_text = full_prompt[ts:te] if te > ts else ""
+            norm_surp_by_tok[t] = self._normalize_token_surprisal(float(val), tok_text)
 
-        suspicions: List[float] = []
-        for s_ch, e_ch in span_char_ranges:
-            if s_ch < 0 or e_ch <= s_ch:
-                suspicions.append(100.0)
-                continue
-            own_max = -1.0
-            last_own = -1
-            for t in range(begin, n):
-                ts, te = tok_offsets[t]
-                if te <= ts:
-                    continue
-                if te > s_ch and ts < e_ch:
-                    if surp_by_tok[t] > own_max:
-                        own_max = surp_by_tok[t]
-                    last_own = t
-            if last_own < 0:
-                suspicions.append(100.0)
-                continue
-            found_next = False
-            next_surp = 0.0
-            for t in range(last_own + 1, n):
-                ts, te = tok_offsets[t]
-                if te > ts and ts >= e_ch:
-                    next_surp = surp_by_tok[t]
-                    found_next = True
-                    break
-            if not found_next:
-                # Sentence-final span has no right-neighbor token; compensate median spill (+2.0)
-                next_surp = 4.0
-            suspicions.append(own_max + 0.50 * next_surp)
-        return suspicions
+        return self._compute_span_suspicions(
+            begin, n, tok_offsets, span_char_ranges, norm_surp_by_tok
+        )
 
 
 INSTALL_HINT_MLX = "pip install --only-binary=:all: mlx-lm fastapi uvicorn"

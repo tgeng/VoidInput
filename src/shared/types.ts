@@ -148,6 +148,9 @@ export interface AiSpanPrior {
   userLocked?: boolean;
   canonicalRaw?: string;
   isOneDrop?: boolean;
+  /** True when this prior carries only posterior candidate probabilities without locking `text` */
+  probsOnly?: boolean;
+  aiCandidateProbs?: Record<string, number>;
 }
 
 export interface AiSpanOverride {
@@ -164,6 +167,9 @@ export interface AiSpanOverride {
   sourceRevision: number;
   canonicalRaw?: string;
   isOneDrop?: boolean;
+  /** True when this override carries only posterior candidate probabilities without locking `text` */
+  probsOnly?: boolean;
+  aiCandidateProbs?: Record<string, number>;
 }
 
 export interface DecodedSegment {
@@ -214,6 +220,8 @@ export interface DecodedSegment {
   oneDropWindow?: OneDropWindowInfo;
   /** True when this English word was committed via Android glide/swipe typing */
   isSwiped?: boolean;
+  /** Posterior candidate probability distribution from latest Layer 2 OpenJev evaluation */
+  aiCandidateProbs?: Record<string, number>;
 }
 
 export interface RescoreSegmentInput {
@@ -310,6 +318,8 @@ export interface RescorePatch {
   reason?: string;
   /** Optional calibrated probability (0..1) reported by OpenJev direct-readout */
   confidence?: number;
+  /** Optional calibrated posterior distribution across evaluated alternatives */
+  probabilities?: Record<string, number>;
 }
 
 export interface RescoreSpanPatch {
@@ -320,12 +330,14 @@ export interface RescoreSpanPatch {
   newSegments?: SpanSegmentBreakdownItem[];
   reason?: string;
   confidence?: number;
+  probabilities?: Record<string, number>;
 }
 
 export interface RescoreConfirmation {
   segmentId: string;
   text: string;
   confidence: number;
+  probabilities?: Record<string, number>;
 }
 
 export interface RescoreResponse {
@@ -335,6 +347,8 @@ export interface RescoreResponse {
   patches: RescorePatch[];
   spanPatches?: RescoreSpanPatch[];
   confirmations?: RescoreConfirmation[];
+  /** Per-segment posterior candidate distributions across evaluated OpenJev slots */
+  slotProbabilities?: Record<string, Record<string, number>>;
   /** True when Pass 2 per-slot rescoring was chained in-flight after Pass 1 span patches */
   pass2Chained?: boolean;
   /** True when this response came from a history-free full-sentence stabilize pass */
