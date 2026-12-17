@@ -66,11 +66,52 @@ internal interface NpuConstrainedBackend {
 }
 
 /**
- * Hardware capability checks and curated Google Tensor G6 `.litertlm` model registry.
+ * Direct-logprob System-1 NPU backend backed by native LiteRT `CompiledModel` (`libvoidinput_litert_npu.so`),
+ * bypassing LiteRT-LM's generative chat wrapper to read raw `[1, seq_len, vocab_size]` logits directly.
+ */
+internal interface NpuDirectLogprobBackend {
+    fun isAvailable(): Boolean
+    fun isLoaded(modelPath: String): Boolean
+    fun ensureLoaded(config: NpuEngineInitConfig): Boolean
+    fun getCurrentGen(): Long
+    fun getBackendInfo(): String
+    fun auditSpans(
+        fullPrompt: String,
+        spanStartBytes: IntArray,
+        spanEndBytes: IntArray,
+        expectedGen: Long,
+    ): DoubleArray?
+    fun scoreCandidates(
+        prefix: String,
+        tails: Array<String>,
+        expectedGen: Long,
+    ): DoubleArray?
+    fun scoreCandidatesWithSpanStats(
+        prefix: String,
+        beamPrefix: String,
+        tails: Array<String>,
+        optTexts: Array<String>,
+        expectedGen: Long,
+    ): DoubleArray?
+    fun phoneticBeamSearch(
+        beamPrefix: String,
+        syllables: Array<Array<String>>,
+        topFinal: Int,
+        expectedGen: Long,
+    ): Array<String>?
+    fun cancelInFlight()
+    fun unload()
+}
+
+/**
+ * Hardware capability checks and curated Google Tensor G6 `.litertlm` / System-1 `.tflite` registry.
  */
 object OpenJevNpuCapabilities {
     private val LITERTLM_MAGIC = byteArrayOf(
         0x4C, 0x49, 0x54, 0x45, 0x52, 0x54, 0x4C, 0x4D, // "LITERTLM"
+    )
+    private val TFLITE_MAGIC = byteArrayOf(
+        0x54, 0x46, 0x4C, 0x33, // "TFL3" at offset 4
     )
 
     val TENSOR_G6_MODELS: List<NpuModelPreset> = listOf(
@@ -108,6 +149,17 @@ object OpenJevNpuCapabilities {
     }
 
     /**
+     * Validate a TFLite/LiteRT FlatBuffer header (`"TFL3"` file identifier at bytes 4..7).
+     */
+    fun isValidTfLiteMagic(header: ByteArray): Boolean {
+        if (header.size < 8) return false
+        for (i in TFLITE_MAGIC.indices) {
+            if (header[4 + i] != TFLITE_MAGIC[i]) return false
+        }
+        return true
+    }
+
+    /**
      * Check whether [file] is an existing, non-trivial `.litertlm` bundle with valid magic bytes.
      */
     fun isValidLiteRtLmFile(file: File): Boolean {
@@ -122,6 +174,60 @@ object OpenJevNpuCapabilities {
             false
         }
     }
+
+    fun isValidTfLiteFile(file: File): Boolean {
+        if (!file.isFile || file.length() < 64L) return false
+        return try {
+            FileInputStream(file).use { input ->
+                val header = ByteArray(8)
+                val read = input.read(header)
+                read == 8 && isValidTfLiteMagic(header)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Check whether [file] is a valid System-1 LiteRT split-cache NPU bundle:
+     *   - A directory containing a main `.tflite` model (`model*.tflite`) and `tokenizer.json`, OR
+     *   - A `.tflite` model file with a sibling `tokenizer.json` in the same or parent directory.
+     */
+    fun isValidSystemOneLiteRtBundle(file: File): Boolean {
+        if (!file.exists()) return false
+        if (file.isDirectory) {
+            val hasTok = File(file, "tokenizer.json").isFile ||
+                (file.parentFile?.let { File(it, "tokenizer.json").isFile } == true)
+            if (!hasTok) return false
+            val preferred = listOf(
+                "model_quantized_aot_compiled.tflite",
+                "model_aot_compiled.tflite",
+                "model_quantized.tflite",
+                "model.tflite",
+            )
+            for (name in preferred) {
+                val cand = File(file, name)
+                if (isValidTfLiteFile(cand)) return true
+            }
+            val anyMain = file.listFiles()?.any { f ->
+                f.isFile &&
+                    f.name.endsWith(".tflite", ignoreCase = true) &&
+                    !f.name.contains("embedder", ignoreCase = true) &&
+                    !f.name.contains("aux", ignoreCase = true) &&
+                    isValidTfLiteFile(f)
+            } ?: false
+            return anyMain
+        }
+        if (file.isFile && file.name.endsWith(".tflite", ignoreCase = true) && isValidTfLiteFile(file)) {
+            val dir = file.parentFile ?: return false
+            return File(dir, "tokenizer.json").isFile ||
+                (dir.parentFile?.let { File(it, "tokenizer.json").isFile } == true)
+        }
+        return false
+    }
+
+    fun isValidAnyNpuModel(file: File): Boolean =
+        isValidLiteRtLmFile(file) || isValidSystemOneLiteRtBundle(file)
 
     /**
      * Detect presence of Google Tensor EdgeTPU LiteRT vendor shared libraries on device.
@@ -737,8 +843,160 @@ internal class LiteRtLmNpuBackend : NpuConstrainedBackend {
 }
 
 /**
- * Process-wide singleton managing on-device **Google Tensor G6 EdgeTPU NPU** rescoring via
- * LiteRT-LM (`com.google.ai.edge.litertlm:litertlm-android:0.20.1`) + LLGuidance constrained decoding.
+ * Production System-1 Direct-Logprob NPU backend driving LiteRT C `CompiledModel` directly
+ * (`libvoidinput_litert_npu.so` -> `libLiteRt.so` + `libLiteRtDispatch_GoogleTensor.so`).
+ *
+ * Bypasses LiteRT-LM's generative chat wrapper to read raw logits for Stage-1 surprisal audit,
+ * shared-KV conditional logprob candidate scoring, and phonetic-constrained beam search.
+ */
+internal class LiteRtDirectNpuBackend : NpuDirectLogprobBackend {
+    private val stateLock = Any()
+
+    @Volatile
+    private var nativeHandle: Long = 0L
+
+    @Volatile
+    private var loadedModelPath: String? = null
+
+    override fun isAvailable(): Boolean = OpenJevLiteRtNpuNative.isAvailable
+
+    override fun isLoaded(modelPath: String): Boolean {
+        synchronized(stateLock) {
+            return nativeHandle != 0L && loadedModelPath == modelPath
+        }
+    }
+
+    override fun ensureLoaded(config: NpuEngineInitConfig): Boolean {
+        synchronized(stateLock) {
+            if (nativeHandle != 0L && loadedModelPath == config.modelPath) {
+                return true
+            }
+            unloadLocked()
+            if (!OpenJevLiteRtNpuNative.isAvailable) return false
+
+            val bundleFile = File(config.modelPath)
+            if (!OpenJevNpuCapabilities.isValidSystemOneLiteRtBundle(bundleFile)) {
+                return false
+            }
+
+            val t0 = System.nanoTime()
+            val handle = OpenJevLiteRtNpuNative.nativeLoadModel(
+                modelPath = config.modelPath,
+                nativeLibraryDir = config.nativeLibraryDir,
+                cacheDir = config.cacheDir.orEmpty(),
+            )
+            if (handle == 0L) {
+                logDirectWarn("Failed to load LiteRT System-1 NPU bundle: ${config.modelPath}")
+                return false
+            }
+            nativeHandle = handle
+            loadedModelPath = config.modelPath
+            val ms = (System.nanoTime() - t0) / 1_000_000L
+            logDirectInfo("Loaded LiteRT System-1 NPU bundle in ${ms}ms: ${OpenJevLiteRtNpuNative.nativeGetBackendInfo(handle)}")
+            return true
+        }
+    }
+
+    override fun getCurrentGen(): Long {
+        val h = nativeHandle
+        return if (h != 0L) OpenJevLiteRtNpuNative.nativeGetCurrentGen(h) else 0L
+    }
+
+    override fun getBackendInfo(): String {
+        val h = nativeHandle
+        return if (h != 0L) OpenJevLiteRtNpuNative.nativeGetBackendInfo(h) else "unloaded"
+    }
+
+    override fun auditSpans(
+        fullPrompt: String,
+        spanStartBytes: IntArray,
+        spanEndBytes: IntArray,
+        expectedGen: Long,
+    ): DoubleArray? {
+        val h = nativeHandle
+        if (h == 0L) return null
+        return OpenJevLiteRtNpuNative.nativeNpuAuditSpans(h, fullPrompt, spanStartBytes, spanEndBytes, expectedGen)
+    }
+
+    override fun scoreCandidates(
+        prefix: String,
+        tails: Array<String>,
+        expectedGen: Long,
+    ): DoubleArray? {
+        val h = nativeHandle
+        if (h == 0L) return null
+        return OpenJevLiteRtNpuNative.nativeNpuScoreCandidates(h, prefix, tails, expectedGen)
+    }
+
+    override fun scoreCandidatesWithSpanStats(
+        prefix: String,
+        beamPrefix: String,
+        tails: Array<String>,
+        optTexts: Array<String>,
+        expectedGen: Long,
+    ): DoubleArray? {
+        val h = nativeHandle
+        if (h == 0L) return null
+        return OpenJevLiteRtNpuNative.nativeNpuScoreCandidatesWithSpanStats(
+            h, prefix, beamPrefix, tails, optTexts, expectedGen,
+        )
+    }
+
+    override fun phoneticBeamSearch(
+        beamPrefix: String,
+        syllables: Array<Array<String>>,
+        topFinal: Int,
+        expectedGen: Long,
+    ): Array<String>? {
+        val h = nativeHandle
+        if (h == 0L) return null
+        return OpenJevLiteRtNpuNative.nativeNpuPhoneticBeamSearch(h, beamPrefix, syllables, topFinal, expectedGen)
+    }
+
+    override fun cancelInFlight() {
+        val h = nativeHandle
+        if (h != 0L) {
+            OpenJevLiteRtNpuNative.nativeCancel(h)
+        }
+    }
+
+    override fun unload() {
+        synchronized(stateLock) {
+            unloadLocked()
+        }
+    }
+
+    private fun unloadLocked() {
+        val h = nativeHandle
+        nativeHandle = 0L
+        loadedModelPath = null
+        if (h != 0L) {
+            OpenJevLiteRtNpuNative.nativeRelease(h)
+        }
+    }
+
+    private fun logDirectInfo(message: String) {
+        try {
+            Log.i("VoidInputOpenJevNpu", message)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun logDirectWarn(message: String) {
+        try {
+            Log.w("VoidInputOpenJevNpu", message)
+        } catch (_: Throwable) {
+        }
+    }
+}
+
+/**
+ * Process-wide singleton managing on-device **Google Tensor G6 EdgeTPU NPU** rescoring via:
+ *   1. **System-1 Direct-Logprob LiteRT `CompiledModel` Engine** (`LiteRtDirectNpuBackend`) for
+ *      exported Qwen3 split-cache `.tflite` bundles (raw logits, Stage-1 AuditSpans, shared-KV
+ *      SpanStats, and phonetic-constrained beam search — 0% hallucination); and
+ *   2. **LiteRT-LM Constrained Generation** (`LiteRtLmNpuBackend`) for `.litertlm` packages
+ *      (e.g., Gemma 4 E2B / Gemma 3 1B) with full backward compatibility.
  *
  * Mirrors [OpenJevLocalEngine]'s `/v1/systemone` contract, lock-free keystroke cancellation,
  * post-commit protection (`cancelLiveInFlight`), and idle unloading so the IME service can route
@@ -754,6 +1012,7 @@ object OpenJevNpuEngine {
     private val committedInFlightCount = AtomicInteger(0)
 
     internal const val DEFAULT_IDLE_UNLOAD_DELAY_MS = 5 * 60 * 1000L
+    private const val MAX_BEAM_CACHE_ENTRIES = 32
 
     @Volatile
     internal var idleUnloadDelayMs: Long = DEFAULT_IDLE_UNLOAD_DELAY_MS
@@ -764,18 +1023,69 @@ object OpenJevNpuEngine {
     @Volatile
     internal var backend: NpuConstrainedBackend = LiteRtLmNpuBackend()
 
+    @Volatile
+    internal var directBackend: NpuDirectLogprobBackend = LiteRtDirectNpuBackend()
+
+    @Volatile
+    private var directBackendForcedForTest: Boolean = false
+
     private val idleScheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "voidinput-openjev-npu-idle").apply { isDaemon = true }
     }
     private val idleLock = Any()
     private var idleUnloadFuture: ScheduledFuture<*>? = null
 
+    private val beamCacheLock = Any()
+    private val beamResultCache = object : LinkedHashMap<String, List<String>>(MAX_BEAM_CACHE_ENTRIES, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<String>>?): Boolean {
+            return size > MAX_BEAM_CACHE_ENTRIES
+        }
+    }
+
     @Volatile
     private var loadedModelPath: String? = null
 
+    @Volatile
+    private var loadedIsDirect: Boolean = false
+
+    internal fun shouldUseDirectBackend(modelPath: String): Boolean {
+        if (directBackendForcedForTest) return true
+        val lower = modelPath.lowercase()
+        if (lower.endsWith(".litertlm")) return false
+        if (lower.endsWith(".tflite")) return true
+        val f = File(modelPath)
+        return f.isDirectory || OpenJevNpuCapabilities.isValidSystemOneLiteRtBundle(f)
+    }
+
     fun isModelLoaded(): Boolean {
         val path = loadedModelPath ?: return false
-        return backend.isLoaded(path)
+        return if (loadedIsDirect) directBackend.isLoaded(path) else backend.isLoaded(path)
+    }
+
+    private fun buildBeamCacheKey(modelPath: String, beamPrefix: String, syllables: List<List<String>>): String {
+        val sb = StringBuilder(beamPrefix.length + syllables.size * 12 + 32)
+        sb.append(modelPath).append('\u0000').append(beamPrefix.takeLast(80)).append('\u0000')
+        for (syl in syllables) {
+            for (ch in syl) sb.append(ch)
+            sb.append('|')
+        }
+        return sb.toString()
+    }
+
+    private fun getCachedBeamResult(key: String): List<String>? = synchronized(beamCacheLock) {
+        beamResultCache[key]
+    }
+
+    private fun putCachedBeamResult(key: String, results: List<String>) {
+        synchronized(beamCacheLock) {
+            beamResultCache[key] = results
+        }
+    }
+
+    private fun clearBeamCache() {
+        synchronized(beamCacheLock) {
+            beamResultCache.clear()
+        }
     }
 
     fun scheduleIdleUnload() {
@@ -806,6 +1116,7 @@ object OpenJevNpuEngine {
     fun cancelInFlight() {
         pendingCancelEpoch.incrementAndGet()
         backend.cancelInFlight()
+        directBackend.cancelInFlight()
     }
 
     /**
@@ -817,15 +1128,29 @@ object OpenJevNpuEngine {
     }
 
     /**
-     * Pre-load the Tensor NPU `.litertlm` bundle off the main thread.
+     * Pre-load the Tensor NPU bundle (System-1 `.tflite` dir or `.litertlm`) off the main thread.
      */
     fun warmUp(config: NpuEngineInitConfig) {
-        if (loadedModelPath == config.modelPath && backend.isLoaded(config.modelPath)) return
+        val useDirect = shouldUseDirectBackend(config.modelPath)
+        val already = loadedModelPath == config.modelPath &&
+            loadedIsDirect == useDirect &&
+            (if (useDirect) directBackend.isLoaded(config.modelPath) else backend.isLoaded(config.modelPath))
+        if (already) return
         cancelIdleUnload()
         inferenceExecutor.execute {
             try {
-                if (backend.ensureLoaded(config)) {
-                    loadedModelPath = config.modelPath
+                if (useDirect) {
+                    backend.unload()
+                    if (directBackend.ensureLoaded(config)) {
+                        loadedModelPath = config.modelPath
+                        loadedIsDirect = true
+                    }
+                } else {
+                    directBackend.unload()
+                    if (backend.ensureLoaded(config)) {
+                        loadedModelPath = config.modelPath
+                        loadedIsDirect = false
+                    }
                 }
             } catch (_: Throwable) {
                 // Best-effort warmup
@@ -838,8 +1163,10 @@ object OpenJevNpuEngine {
     }
 
     /**
-     * Score a `/v1/systemone` request JSON on Google Tensor NPU using LLGuidance constrained decoding
-     * with strict 0%-hallucination post-verification.
+     * Score a `/v1/systemone` request JSON on Google Tensor NPU.
+     * Routes automatically to:
+     *   - Direct-Logprob System-1 LiteRT `CompiledModel` pipeline for `.tflite` / directory bundles;
+     *   - LiteRT-LM LLGuidance constrained decoding pipeline for `.litertlm` packages.
      *
      * Returns `null` if cancelled, model fails to initialize, or no valid answers pass verification.
      */
@@ -847,6 +1174,299 @@ object OpenJevNpuEngine {
         config: NpuEngineInitConfig,
         requestJson: String,
         isCommitted: Boolean = false,
+    ): String? {
+        if (shouldUseDirectBackend(config.modelPath)) {
+            return scoreDirectLogprob(config, requestJson, isCommitted)
+        }
+        return scoreConstrainedLiteRtLm(config, requestJson, isCommitted)
+    }
+
+    private suspend fun scoreDirectLogprob(
+        config: NpuEngineInitConfig,
+        requestJson: String,
+        isCommitted: Boolean,
+    ): String? {
+        if (isCommitted) {
+            committedInFlightCount.incrementAndGet()
+        }
+        val capturedEpoch = pendingCancelEpoch.get()
+        cancelIdleUnload()
+        try {
+            return withContext(engineDispatcher) {
+                try {
+                    if (!isCommitted && capturedEpoch != pendingCancelEpoch.get()) {
+                        return@withContext null
+                    }
+                    if (!directBackend.isAvailable()) {
+                        return@withContext null
+                    }
+                    val parsed = OpenJevPromptFormatter.parseSystemOneRequest(requestJson)
+                        ?: return@withContext null
+                    if (parsed.questions.isEmpty()) {
+                        return@withContext null
+                    }
+
+                    backend.unload()
+                    if (!directBackend.ensureLoaded(config)) {
+                        return@withContext null
+                    }
+                    loadedModelPath = config.modelPath
+                    loadedIsDirect = true
+
+                    val expectedGen = directBackend.getCurrentGen()
+                    if (!isCommitted && capturedEpoch != pendingCancelEpoch.get()) {
+                        return@withContext null
+                    }
+
+                    val t0 = System.nanoTime()
+                    val resultsById = HashMap<String, OpenJevPromptFormatter.ChoiceResult>(parsed.questions.size)
+
+                    // Stage 1: Single-pass full-sentence surprisal audit (when >= 4 questions).
+                    val questionsToScore: List<OpenJevPromptFormatter.ParsedChoiceQuestion> =
+                        if (parsed.questions.size >= OpenJevPromptFormatter.MIN_QUESTIONS_FOR_TRIAGE) {
+                            val auditInput = OpenJevPromptFormatter.buildAuditInput(parsed)
+                            if (auditInput != null) {
+                                val suspicions = directBackend.auditSpans(
+                                    fullPrompt = auditInput.fullPrompt,
+                                    spanStartBytes = auditInput.spanStartBytes,
+                                    spanEndBytes = auditInput.spanEndBytes,
+                                    expectedGen = expectedGen,
+                                )
+                                if (suspicions == null) {
+                                    if ((!isCommitted && capturedEpoch != pendingCancelEpoch.get()) ||
+                                        directBackend.getCurrentGen() != expectedGen
+                                    ) {
+                                        return@withContext null
+                                    }
+                                    parsed.questions
+                                } else {
+                                    for (idx in suspicions.indices) {
+                                        if (idx < auditInput.spanStartBytes.size && auditInput.spanStartBytes[idx] < 0) {
+                                            suspicions[idx] = 100.0
+                                        }
+                                    }
+                                    val plan = OpenJevPromptFormatter.selectTriagedQuestions(
+                                        parsed = parsed,
+                                        suspicions = suspicions,
+                                        isCommitted = isCommitted,
+                                    )
+                                    for (healthy in plan.skippedHealthy) {
+                                        OpenJevPromptFormatter.buildHealthyConfirmation(healthy)?.let { conf ->
+                                            resultsById[healthy.id] = conf
+                                        }
+                                    }
+                                    plan.toScore
+                                }
+                            } else {
+                                parsed.questions
+                            }
+                        } else {
+                            parsed.questions.map { q ->
+                                if (q.id.startsWith("span:")) {
+                                    OpenJevPromptFormatter.withOptionBudget(
+                                        q,
+                                        OpenJevPromptFormatter.MAX_FOCUSED_SPAN_OPTIONS,
+                                    )
+                                } else {
+                                    q
+                                }
+                            }
+                        }
+
+                    // Stage 2: Direct-logprob scoring + phonetic-constrained beam search.
+                    var beamUsedThisPass = false
+                    for (question in questionsToScore) {
+                        if ((!isCommitted && capturedEpoch != pendingCancelEpoch.get()) ||
+                            directBackend.getCurrentGen() != expectedGen
+                        ) {
+                            return@withContext null
+                        }
+
+                        if (question.options.size == 1 && (question.syllables?.size ?: 0) < 2) {
+                            val onlyOpt = question.options[0]
+                            resultsById[question.id] = OpenJevPromptFormatter.ChoiceResult(
+                                answer = onlyOpt,
+                                confidence = 1.0,
+                                probabilities = linkedMapOf(onlyOpt to 1.0),
+                            )
+                            continue
+                        }
+
+                        val syls = question.syllables
+                        if (syls != null && syls.size in 2..12) {
+                            val initBudget = if (syls.size == 2) {
+                                OpenJevPromptFormatter.MAX_BEAM_INIT_SHORT_SPAN_OPTIONS
+                            } else {
+                                OpenJevPromptFormatter.MAX_BEAM_INIT_SPAN_OPTIONS
+                            }
+                            val initQuestion = OpenJevPromptFormatter.withOptionBudget(question, initBudget)
+                            val (initPrefix, initTails) = OpenJevPromptFormatter.buildPromptCandidates(
+                                sharedHeader = parsed.sharedHeader,
+                                question = initQuestion,
+                            )
+                            val beamPrefix = OpenJevPromptFormatter.buildBeamPrefix(
+                                sharedHeader = parsed.sharedHeader,
+                                question = initQuestion,
+                            )
+                            val packed = directBackend.scoreCandidatesWithSpanStats(
+                                prefix = initPrefix,
+                                beamPrefix = beamPrefix,
+                                tails = initTails,
+                                optTexts = initQuestion.options.toTypedArray(),
+                                expectedGen = expectedGen,
+                            ) ?: return@withContext null
+
+                            val nOpts = initQuestion.options.size
+                            if (packed.size != nOpts + 3) return@withContext null
+                            var activeOptions = initQuestion.options
+                            var activeScores = packed.copyOfRange(0, nOpts)
+                            var meanNll = packed[nOpts]
+                            var maxNormNll = packed[nOpts + 1]
+                            val initBpLcp = packed[nOpts + 2]
+
+                            val beamCacheKey = buildBeamCacheKey(config.modelPath, beamPrefix, syls)
+                            val cachedBeam = getCachedBeamResult(beamCacheKey)
+                            val allowBeamNow = cachedBeam != null || (!beamUsedThisPass && (isCommitted || syls.size <= 5))
+                            if (allowBeamNow && OpenJevPromptFormatter.shouldTriggerSpanBeam(initQuestion, meanNll, maxNormNll)) {
+                                val beamCands: List<String> = if (cachedBeam != null) {
+                                    cachedBeam
+                                } else {
+                                    beamUsedThisPass = true
+                                    val sylArrays = Array(syls.size) { i -> syls[i].toTypedArray() }
+                                    val fresh = directBackend.phoneticBeamSearch(
+                                        beamPrefix = beamPrefix,
+                                        syllables = sylArrays,
+                                        topFinal = OpenJevPromptFormatter.SPAN_BEAM_TOP_FINAL,
+                                        expectedGen = expectedGen,
+                                    ) ?: return@withContext null
+                                    // Strict 0%-hallucination guard on beam outputs
+                                    val verifiedBeam = fresh.filter { OpenJevNpuConstraintBuilder.matchesSyllableLattice(it, syls) }
+                                    putCachedBeamResult(beamCacheKey, verifiedBeam)
+                                    verifiedBeam
+                                }
+
+                                val extraOpts = beamCands.filter { it.isNotEmpty() && !activeOptions.contains(it) }
+                                if (extraOpts.isNotEmpty()) {
+                                    var incrementalMerged = false
+                                    if (initBpLcp > 0.0) {
+                                        val extraQuestion = initQuestion.copy(options = extraOpts)
+                                        val (extraPrefix, extraTails) = OpenJevPromptFormatter.buildPromptCandidates(
+                                            sharedHeader = parsed.sharedHeader,
+                                            question = extraQuestion,
+                                        )
+                                        val extraPacked = directBackend.scoreCandidatesWithSpanStats(
+                                            prefix = extraPrefix,
+                                            beamPrefix = beamPrefix,
+                                            tails = extraTails,
+                                            optTexts = extraOpts.toTypedArray(),
+                                            expectedGen = expectedGen,
+                                        ) ?: return@withContext null
+
+                                        val nExtra = extraOpts.size
+                                        if (extraPacked.size == nExtra + 3 && extraPacked[nExtra + 2] == initBpLcp) {
+                                            val extraScores = extraPacked.copyOfRange(0, nExtra)
+                                            var initBest = Double.NEGATIVE_INFINITY
+                                            for (s in activeScores) if (s > initBest) initBest = s
+                                            var extraBest = Double.NEGATIVE_INFINITY
+                                            for (s in extraScores) if (s > extraBest) extraBest = s
+
+                                            activeOptions = activeOptions + extraOpts
+                                            activeScores = activeScores + extraScores
+                                            if (extraBest > initBest) {
+                                                meanNll = extraPacked[nExtra]
+                                                maxNormNll = extraPacked[nExtra + 1]
+                                            }
+                                            incrementalMerged = true
+                                        }
+                                    }
+
+                                    if (!incrementalMerged) {
+                                        val mergedOptions = activeOptions + extraOpts
+                                        val mergedQuestion = initQuestion.copy(options = mergedOptions)
+                                        val (mergedPrefix, mergedTails) = OpenJevPromptFormatter.buildPromptCandidates(
+                                            sharedHeader = parsed.sharedHeader,
+                                            question = mergedQuestion,
+                                        )
+                                        val mergedPacked = directBackend.scoreCandidatesWithSpanStats(
+                                            prefix = mergedPrefix,
+                                            beamPrefix = beamPrefix,
+                                            tails = mergedTails,
+                                            optTexts = mergedOptions.toTypedArray(),
+                                            expectedGen = expectedGen,
+                                        ) ?: return@withContext null
+
+                                        if (mergedPacked.size == mergedOptions.size + 3) {
+                                            activeOptions = mergedOptions
+                                            activeScores = mergedPacked.copyOfRange(0, mergedOptions.size)
+                                            meanNll = mergedPacked[mergedOptions.size]
+                                            maxNormNll = mergedPacked[mergedOptions.size + 1]
+                                        }
+                                    }
+                                }
+                            }
+
+                            val abstained = OpenJevPromptFormatter.maybeAbstainJunkSpan(
+                                question = initQuestion,
+                                options = activeOptions,
+                                rawScores = activeScores,
+                                meanNll = meanNll,
+                                maxNormNll = maxNormNll,
+                            )
+                            resultsById[question.id] = abstained ?: OpenJevPromptFormatter.scoresToChoiceResult(
+                                options = activeOptions,
+                                logprobs = activeScores,
+                                temperature = parsed.temperature,
+                            )
+                        } else {
+                            val (prefix, tails) = OpenJevPromptFormatter.buildPromptCandidates(
+                                sharedHeader = parsed.sharedHeader,
+                                question = question,
+                            )
+                            val rawScores = directBackend.scoreCandidates(
+                                prefix = prefix,
+                                tails = tails,
+                                expectedGen = expectedGen,
+                            ) ?: return@withContext null
+                            if (rawScores.size != question.options.size) return@withContext null
+
+                            resultsById[question.id] = OpenJevPromptFormatter.scoresToChoiceResult(
+                                options = question.options,
+                                logprobs = rawScores,
+                                temperature = parsed.temperature,
+                            )
+                        }
+                    }
+
+                    val orderedAnswers = LinkedHashMap<String, OpenJevPromptFormatter.ChoiceResult>(parsed.originalOrderIds.size)
+                    for (qid in parsed.originalOrderIds) {
+                        val res = resultsById[qid] ?: continue
+                        orderedAnswers[qid] = res
+                    }
+                    if (orderedAnswers.isEmpty()) return@withContext null
+
+                    val latencyMs = (System.nanoTime() - t0) / 1_000_000.0
+                    OpenJevPromptFormatter.formatSystemOneResponseJson(
+                        modelName = "${parsed.model}-npu-direct",
+                        latencyMs = latencyMs,
+                        answers = orderedAnswers,
+                    )
+                } finally {
+                    if (isModelLoaded()) {
+                        scheduleIdleUnload()
+                    }
+                }
+            }
+        } finally {
+            if (isCommitted) {
+                committedInFlightCount.decrementAndGet()
+            }
+        }
+    }
+
+    private suspend fun scoreConstrainedLiteRtLm(
+        config: NpuEngineInitConfig,
+        requestJson: String,
+        isCommitted: Boolean,
     ): String? {
         if (isCommitted) {
             committedInFlightCount.incrementAndGet()
@@ -881,10 +1501,12 @@ object OpenJevNpuEngine {
                     val t0 = System.nanoTime()
 
                     if (npuQuestions.isNotEmpty()) {
+                        directBackend.unload()
                         if (!backend.ensureLoaded(config)) {
                             return@withContext null
                         }
                         loadedModelPath = config.modelPath
+                        loadedIsDirect = false
                         if (!isCommitted && capturedEpoch != pendingCancelEpoch.get()) {
                             return@withContext null
                         }
@@ -948,8 +1570,75 @@ object OpenJevNpuEngine {
      */
     suspend fun runSelfTest(config: NpuEngineInitConfig): OpenJevSelfTestResult {
         cancelIdleUnload()
+        val useDirect = shouldUseDirectBackend(config.modelPath)
         return withContext(engineDispatcher) {
             try {
+                if (useDirect) {
+                    if (!directBackend.isAvailable()) {
+                        return@withContext OpenJevSelfTestResult(
+                            ok = false,
+                            summary = "LiteRT System-1 NPU 原生库 libvoidinput_litert_npu.so 未加载",
+                        )
+                    }
+                    backend.unload()
+                    if (!directBackend.ensureLoaded(config)) {
+                        return@withContext OpenJevSelfTestResult(
+                            ok = false,
+                            summary = "LiteRT System-1 NPU 模型加载失败（请检查 .tflite + tokenizer.json 与 Tensor NPU 运行时）",
+                        )
+                    }
+                    loadedModelPath = config.modelPath
+                    loadedIsDirect = true
+
+                    val expectedGen = directBackend.getCurrentGen()
+                    val t0 = System.nanoTime()
+
+                    val p1Opts = listOf("按", "案", "安")
+                    val q1 = OpenJevPromptFormatter.ParsedChoiceQuestion(
+                        id = "npu_direct_1",
+                        origIndex = 0,
+                        prefix = "我",
+                        suffix = "删除",
+                        options = p1Opts,
+                        prefixHadSpace = false,
+                        suffixHadSpace = false,
+                    )
+                    val (p1Prefix, p1Tails) = OpenJevPromptFormatter.buildPromptCandidates("用户输入：", q1)
+                    val s1 = directBackend.scoreCandidates(p1Prefix, p1Tails, expectedGen)
+                        ?: return@withContext OpenJevSelfTestResult(ok = false, summary = "NPU System-1 推理被取消或失败")
+                    val res1 = OpenJevPromptFormatter.scoresToChoiceResult(p1Opts, s1)
+
+                    val p2Opts = listOf("出在", "处在")
+                    val q2 = OpenJevPromptFormatter.ParsedChoiceQuestion(
+                        id = "npu_direct_2",
+                        origIndex = 1,
+                        prefix = "不知道问题是",
+                        suffix = "哪里",
+                        options = p2Opts,
+                        prefixHadSpace = false,
+                        suffixHadSpace = false,
+                    )
+                    val (p2Prefix, p2Tails) = OpenJevPromptFormatter.buildPromptCandidates("用户输入：", q2)
+                    val s2 = directBackend.scoreCandidates(p2Prefix, p2Tails, expectedGen)
+                        ?: return@withContext OpenJevSelfTestResult(ok = false, summary = "NPU System-1 推理被取消或失败")
+                    val res2 = OpenJevPromptFormatter.scoresToChoiceResult(p2Opts, s2)
+
+                    val totalMs = (System.nanoTime() - t0) / 1_000_000.0
+                    val c1Pct = String.format("%.1f", res1.confidence * 100.0)
+                    val c2Pct = String.format("%.1f", res2.confidence * 100.0)
+                    val summary = "NPU System-1: 我${res1.answer}删除 (${c1Pct}%) · ${res2.answer} (${c2Pct}%) · ${totalMs.toInt()}ms"
+                    return@withContext OpenJevSelfTestResult(
+                        ok = true,
+                        summary = summary,
+                        latencyMs = totalMs,
+                        cases = listOf(
+                            OpenJevSelfTestCase("我[按/案/安]删除", res1.answer, res1.confidence),
+                            OpenJevSelfTestCase("不知道问题是[出在/处在]哪里", res2.answer, res2.confidence),
+                        ),
+                    )
+                }
+
+                directBackend.unload()
                 if (!backend.ensureLoaded(config)) {
                     return@withContext OpenJevSelfTestResult(
                         ok = false,
@@ -957,6 +1646,7 @@ object OpenJevNpuEngine {
                     )
                 }
                 loadedModelPath = config.modelPath
+                loadedIsDirect = false
 
                 val q1 = OpenJevPromptFormatter.ParsedChoiceQuestion(
                     id = "npu_self_1",
@@ -1027,8 +1717,11 @@ object OpenJevNpuEngine {
         cancelIdleUnload()
         cancelInFlight()
         inferenceExecutor.execute {
+            clearBeamCache()
             loadedModelPath = null
+            loadedIsDirect = false
             backend.unload()
+            directBackend.unload()
         }
     }
 
@@ -1036,18 +1729,39 @@ object OpenJevNpuEngine {
         cancelIdleUnload()
         cancelInFlight()
         withContext(engineDispatcher) {
+            clearBeamCache()
             loadedModelPath = null
+            loadedIsDirect = false
             backend.unload()
+            directBackend.unload()
         }
     }
 
     internal fun resetForTest(testBackend: NpuConstrainedBackend) {
         cancelIdleUnload()
+        clearBeamCache()
         pendingCancelEpoch.set(0L)
         committedInFlightCount.set(0)
         idleUnloadDelayMs = DEFAULT_IDLE_UNLOAD_DELAY_MS
         onIdleUnloadTriggeredForTest = null
         loadedModelPath = null
+        loadedIsDirect = false
+        directBackendForcedForTest = false
         backend = testBackend
+        directBackend = LiteRtDirectNpuBackend()
+    }
+
+    internal fun resetDirectForTest(testDirectBackend: NpuDirectLogprobBackend) {
+        cancelIdleUnload()
+        clearBeamCache()
+        pendingCancelEpoch.set(0L)
+        committedInFlightCount.set(0)
+        idleUnloadDelayMs = DEFAULT_IDLE_UNLOAD_DELAY_MS
+        onIdleUnloadTriggeredForTest = null
+        loadedModelPath = null
+        loadedIsDirect = false
+        directBackendForcedForTest = true
+        directBackend = testDirectBackend
+        backend = LiteRtLmNpuBackend()
     }
 }

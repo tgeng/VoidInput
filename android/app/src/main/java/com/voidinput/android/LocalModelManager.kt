@@ -26,7 +26,14 @@ import java.net.URL
 enum class ModelFormat {
     GGUF,
     LITERTLM,
+    LITERT_DIRECT,
 }
+
+data class ModelBundleFile(
+    val fileName: String,
+    val url: String,
+    val expectedBytes: Long = 0L,
+)
 
 data class LocalModelPreset(
     val id: String,
@@ -37,6 +44,7 @@ data class LocalModelPreset(
     val badge: String,
     val description: String,
     val format: ModelFormat = ModelFormat.GGUF,
+    val bundleFiles: List<ModelBundleFile> = emptyList(),
 )
 
 enum class DownloadStatus {
@@ -80,6 +88,9 @@ object LocalModelManager {
     const val DEFAULT_NPU_MODEL_ID = "gemma4-e2b-it-tensor-g6"
     const val CUSTOM_MODEL_ID = "custom"
 
+    private const val QWEN3_0_6B_LITERT_BASE_URL =
+        "https://huggingface.co/tgeng7/VoidInput-Qwen3-0.6B-LiteRT/resolve/main"
+
     val NPU_PRESETS: List<LocalModelPreset> = listOf(
         LocalModelPreset(
             id = "gemma4-e2b-it-tensor-g6",
@@ -100,6 +111,43 @@ object LocalModelManager {
             badge = "轻量 · 快速加载",
             description = "约 2.01 GB · 社区 Tensor G6 int8 编译包，体积较小、加载更快",
             format = ModelFormat.LITERTLM,
+        ),
+        LocalModelPreset(
+            id = "qwen3-0.6b-litert-direct",
+            displayName = "Qwen3-0.6B (System-1 Direct LiteRT · int8)",
+            fileName = "qwen3-0.6b-tensor-g6",
+            url = "$QWEN3_0_6B_LITERT_BASE_URL/model_quantized.tflite",
+            expectedBytes = 782_229_056L,
+            badge = "System-1 直读 · 实验",
+            description = "约 746 MB · 直读原始 Logits（支持 Stage-1 审计与音节 Beam；含 5 个 LiteRT 拆分文件，当前为端侧 JIT/CPU 测试版）",
+            format = ModelFormat.LITERT_DIRECT,
+            bundleFiles = listOf(
+                ModelBundleFile(
+                    fileName = "model_quantized.tflite",
+                    url = "$QWEN3_0_6B_LITERT_BASE_URL/model_quantized.tflite",
+                    expectedBytes = 611_477_648L,
+                ),
+                ModelBundleFile(
+                    fileName = "embedder_quantized.tflite",
+                    url = "$QWEN3_0_6B_LITERT_BASE_URL/embedder_quantized.tflite",
+                    expectedBytes = 159_233_152L,
+                ),
+                ModelBundleFile(
+                    fileName = "auxiliary.tflite",
+                    url = "$QWEN3_0_6B_LITERT_BASE_URL/auxiliary.tflite",
+                    expectedBytes = 94_880L,
+                ),
+                ModelBundleFile(
+                    fileName = "tokenizer.json",
+                    url = "$QWEN3_0_6B_LITERT_BASE_URL/tokenizer.json",
+                    expectedBytes = 11_422_650L,
+                ),
+                ModelBundleFile(
+                    fileName = "config.json",
+                    url = "$QWEN3_0_6B_LITERT_BASE_URL/config.json",
+                    expectedBytes = 726L,
+                ),
+            ),
         ),
     )
 
@@ -170,6 +218,35 @@ object LocalModelManager {
     fun isValidModelFile(file: File, format: ModelFormat): Boolean = when (format) {
         ModelFormat.GGUF -> isValidGgufFile(file)
         ModelFormat.LITERTLM -> OpenJevNpuCapabilities.isValidLiteRtLmFile(file)
+        ModelFormat.LITERT_DIRECT -> OpenJevNpuCapabilities.isValidSystemOneLiteRtBundle(file)
+    }
+
+    private fun isValidBundleFile(file: File, fileName: String): Boolean {
+        if (!file.isFile || file.length() <= 0L) return false
+        return if (fileName.endsWith(".tflite", ignoreCase = true)) {
+            OpenJevNpuCapabilities.isValidTfLiteFile(file)
+        } else {
+            true
+        }
+    }
+
+    internal fun isPresetDownloadedInDir(dir: File, preset: LocalModelPreset): Boolean {
+        val target = File(dir, preset.fileName)
+        if (preset.bundleFiles.isNotEmpty()) {
+            if (!OpenJevNpuCapabilities.isValidSystemOneLiteRtBundle(target)) return false
+            return preset.bundleFiles.all { bf ->
+                isValidBundleFile(File(target, bf.fileName), bf.fileName)
+            }
+        }
+        return isValidModelFile(target, preset.format)
+    }
+
+    fun calculateModelSizeBytes(file: File): Long {
+        if (!file.exists()) return 0L
+        if (file.isFile) return file.length()
+        return file.listFiles()?.sumOf { child ->
+            if (child.isFile) child.length() else calculateModelSizeBytes(child)
+        } ?: 0L
     }
 
     fun modelsDir(context: Context): File {
@@ -192,13 +269,23 @@ object LocalModelManager {
 
     fun getNpuPresetFile(context: Context, presetId: String): File? {
         val preset = findNpuPreset(presetId) ?: return null
-        val file = File(modelsDir(context), preset.fileName)
-        return if (OpenJevNpuCapabilities.isValidLiteRtLmFile(file)) file else null
+        val dir = modelsDir(context)
+        return if (isPresetDownloadedInDir(dir, preset)) File(dir, preset.fileName) else null
     }
 
     fun getPresetPartBytes(context: Context, presetId: String): Long {
         val preset = findAnyPreset(presetId) ?: return 0L
-        val part = File(modelsDir(context), "${preset.fileName}.part")
+        return getPresetPartBytesInDir(modelsDir(context), preset)
+    }
+
+    internal fun getPresetPartBytesInDir(dir: File, preset: LocalModelPreset): Long {
+        if (preset.bundleFiles.isNotEmpty()) {
+            if (isPresetDownloadedInDir(dir, preset)) return 0L
+            val bundleDir = File(dir, preset.fileName)
+            if (!bundleDir.isDirectory) return 0L
+            return bundleDir.listFiles()?.filter { it.isFile }?.sumOf { it.length() } ?: 0L
+        }
+        val part = File(dir, "${preset.fileName}.part")
         return if (part.isFile) part.length() else 0L
     }
 
@@ -213,9 +300,21 @@ object LocalModelManager {
     fun resolveActiveNpuModelFile(context: Context, settings: VoidInputAndroidSettings): File? {
         if (settings.npuModelId == CUSTOM_MODEL_ID || settings.npuModelPath.isNotBlank()) {
             val custom = File(settings.npuModelPath)
-            if (OpenJevNpuCapabilities.isValidLiteRtLmFile(custom)) return custom
+            if (OpenJevNpuCapabilities.isValidAnyNpuModel(custom)) return custom
         }
         return getNpuPresetFile(context, settings.npuModelId)
+    }
+
+    /**
+     * Discover any local System-1 LiteRT split-cache NPU bundle directories (e.g. `qwen3-0.6b-tensor-g6/`)
+     * placed under `context.filesDir/models/`.
+     */
+    fun findLocalDirectNpuBundles(context: Context): List<File> {
+        val dir = modelsDir(context)
+        val entries = dir.listFiles() ?: return emptyList()
+        return entries
+            .filter { OpenJevNpuCapabilities.isValidSystemOneLiteRtBundle(it) }
+            .sortedBy { it.name }
     }
 
     fun hasAnyDownloadedModel(context: Context): Boolean {
@@ -254,7 +353,7 @@ object LocalModelManager {
             activeDownloadJob = managerScope.launch {
                 val ok = downloadPreset(appCtx, preset)
                 if (ok) {
-                    if (preset.format == ModelFormat.LITERTLM) {
+                    if (preset.format == ModelFormat.LITERTLM || preset.format == ModelFormat.LITERT_DIRECT) {
                         OpenJevLocalEngine.unloadAndAwait()
                         OpenJevNpuEngine.unloadAndAwait()
                         val prefs = VoidInputPrefs(appCtx)
@@ -378,6 +477,142 @@ object LocalModelManager {
     suspend fun downloadPreset(context: Context, preset: LocalModelPreset): Boolean =
         downloadPresetToDir(modelsDir(context), preset)
 
+    private data class SingleFileDownloadResult(
+        val ok: Boolean,
+        val finalBytes: Long = 0L,
+        val downloadedSoFar: Long = 0L,
+        val resolvedTotalBytes: Long = 0L,
+        val errorMessage: String? = null,
+    )
+
+    private suspend fun downloadSingleFileWithResume(
+        url: String,
+        partFile: File,
+        finalFile: File,
+        fallbackExpectedBytes: Long,
+        validator: (File) -> Boolean,
+        invalidFormatMessage: String,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+        onVerifying: ((downloadedBytes: Long, totalBytes: Long) -> Unit)? = null,
+    ): SingleFileDownloadResult {
+        var conn: HttpURLConnection? = null
+        try {
+            var existingBytes = if (partFile.isFile) partFile.length() else 0L
+            onProgress(existingBytes, fallbackExpectedBytes)
+
+            var opened = openRedirectedConnection(url, existingBytes)
+            conn = opened.first
+            var code = conn.responseCode
+
+            // If server rejected Range (416) or returned a mismatched 206 Content-Range,
+            // reset .part and retry once from byte 0.
+            val invalidPartialRange =
+                code == HttpURLConnection.HTTP_PARTIAL &&
+                    existingBytes > 0L &&
+                    !isContentRangeValid(conn.getHeaderField("Content-Range"), existingBytes)
+
+            if ((code == 416 || invalidPartialRange) && existingBytes > 0L) {
+                conn.disconnect()
+                partFile.delete()
+                existingBytes = 0L
+                opened = openRedirectedConnection(url, 0L)
+                conn = opened.first
+                code = conn.responseCode
+            }
+
+            if (code != HttpURLConnection.HTTP_OK && code != HttpURLConnection.HTTP_PARTIAL) {
+                return SingleFileDownloadResult(
+                    ok = false,
+                    downloadedSoFar = existingBytes,
+                    resolvedTotalBytes = fallbackExpectedBytes,
+                    errorMessage = "下载失败：HTTP $code",
+                )
+            }
+
+            val append = (code == HttpURLConnection.HTTP_PARTIAL && existingBytes > 0L)
+            if (!append) {
+                existingBytes = 0L
+            }
+
+            val contentLen = conn.contentLengthLong
+            val totalBytes = when {
+                append && contentLen > 0L -> existingBytes + contentLen
+                contentLen > 0L -> contentLen
+                else -> fallbackExpectedBytes
+            }
+
+            var downloaded = existingBytes
+            var lastEmitMs = System.currentTimeMillis()
+            val buffer = ByteArray(64 * 1024)
+
+            conn.inputStream.use { input ->
+                FileOutputStream(partFile, append).use { output ->
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        if (read == 0) continue
+                        output.write(buffer, 0, read)
+                        downloaded += read
+
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmitMs >= 120L) {
+                            lastEmitMs = now
+                            onProgress(downloaded, totalBytes)
+                        }
+                    }
+                    output.flush()
+                }
+            }
+
+            if (contentLen > 0L && downloaded != totalBytes) {
+                if (downloaded > totalBytes) {
+                    partFile.delete()
+                }
+                val remainingBytes = if (partFile.isFile) partFile.length() else 0L
+                return SingleFileDownloadResult(
+                    ok = false,
+                    downloadedSoFar = remainingBytes,
+                    resolvedTotalBytes = totalBytes,
+                    errorMessage = "下载不完整：已接收 $downloaded / $totalBytes 字节，请重试继续下载",
+                )
+            }
+
+            onVerifying?.invoke(downloaded, totalBytes)
+
+            if (!validator(partFile)) {
+                partFile.delete()
+                return SingleFileDownloadResult(
+                    ok = false,
+                    downloadedSoFar = 0L,
+                    resolvedTotalBytes = totalBytes,
+                    errorMessage = invalidFormatMessage,
+                )
+            }
+
+            if (finalFile.exists()) {
+                finalFile.delete()
+            }
+            if (!partFile.renameTo(finalFile)) {
+                return SingleFileDownloadResult(
+                    ok = false,
+                    downloadedSoFar = downloaded,
+                    resolvedTotalBytes = totalBytes,
+                    errorMessage = "保存模型文件失败",
+                )
+            }
+
+            return SingleFileDownloadResult(
+                ok = true,
+                finalBytes = finalFile.length(),
+                downloadedSoFar = finalFile.length(),
+                resolvedTotalBytes = finalFile.length(),
+            )
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
     internal suspend fun downloadPresetToDir(dir: File, preset: LocalModelPreset): Boolean =
         coroutineScope {
             val job = coroutineContext[Job]
@@ -389,145 +624,62 @@ object LocalModelManager {
 
             withContext(Dispatchers.IO) {
                 if (!dir.exists()) dir.mkdirs()
-                val finalFile = File(dir, preset.fileName)
-                val partFile = File(dir, "${preset.fileName}.part")
 
-                if (isValidModelFile(finalFile, preset.format)) {
+                if (isPresetDownloadedInDir(dir, preset)) {
+                    val existingSize = calculateModelSizeBytes(File(dir, preset.fileName))
                     _downloadState.value = ModelDownloadState(
                         status = DownloadStatus.COMPLETED,
                         activeModelId = preset.id,
-                        bytesDownloaded = finalFile.length(),
-                        totalBytes = finalFile.length(),
+                        bytesDownloaded = existingSize,
+                        totalBytes = existingSize,
                         percent = 100,
                     )
                     return@withContext true
                 }
 
-                var conn: HttpURLConnection? = null
                 try {
-                    var existingBytes = if (partFile.isFile) partFile.length() else 0L
-                    _downloadState.value = ModelDownloadState(
-                        status = DownloadStatus.DOWNLOADING,
-                        activeModelId = preset.id,
-                        bytesDownloaded = existingBytes,
-                        totalBytes = preset.expectedBytes,
-                        percent = computePercent(existingBytes, preset.expectedBytes),
+                    if (preset.bundleFiles.isNotEmpty()) {
+                        return@withContext downloadBundlePresetToDir(dir, preset)
+                    }
+
+                    val finalFile = File(dir, preset.fileName)
+                    val partFile = File(dir, "${preset.fileName}.part")
+                    val fmtLabel = if (preset.format == ModelFormat.LITERTLM) "LITERTLM" else "GGUF"
+                    val res = downloadSingleFileWithResume(
+                        url = preset.url,
+                        partFile = partFile,
+                        finalFile = finalFile,
+                        fallbackExpectedBytes = preset.expectedBytes,
+                        validator = { isValidModelFile(it, preset.format) },
+                        invalidFormatMessage = "文件校验失败：不是有效的 $fmtLabel 格式",
+                        onProgress = { downloaded, total ->
+                            _downloadState.value = ModelDownloadState(
+                                status = DownloadStatus.DOWNLOADING,
+                                activeModelId = preset.id,
+                                bytesDownloaded = downloaded,
+                                totalBytes = total,
+                                percent = computePercent(downloaded, total),
+                            )
+                        },
+                        onVerifying = { downloaded, total ->
+                            _downloadState.value = ModelDownloadState(
+                                status = DownloadStatus.VERIFYING,
+                                activeModelId = preset.id,
+                                bytesDownloaded = downloaded,
+                                totalBytes = total,
+                                percent = 100,
+                            )
+                        },
                     )
 
-                    var opened = openRedirectedConnection(preset.url, existingBytes)
-                    conn = opened.first
-                    var code = conn.responseCode
-
-                    // If server rejected Range (416) or returned a mismatched 206 Content-Range,
-                    // reset .part and retry once from byte 0.
-                    val invalidPartialRange =
-                        code == HttpURLConnection.HTTP_PARTIAL &&
-                            existingBytes > 0L &&
-                            !isContentRangeValid(conn.getHeaderField("Content-Range"), existingBytes)
-
-                    if ((code == 416 || invalidPartialRange) && existingBytes > 0L) {
-                        conn.disconnect()
-                        partFile.delete()
-                        existingBytes = 0L
-                        opened = openRedirectedConnection(preset.url, 0L)
-                        conn = opened.first
-                        code = conn.responseCode
-                    }
-
-                    if (code != HttpURLConnection.HTTP_OK && code != HttpURLConnection.HTTP_PARTIAL) {
+                    if (!res.ok) {
                         _downloadState.value = ModelDownloadState(
                             status = DownloadStatus.ERROR,
                             activeModelId = preset.id,
-                            errorMessage = "下载失败：HTTP $code",
-                        )
-                        return@withContext false
-                    }
-
-                    val append = (code == HttpURLConnection.HTTP_PARTIAL && existingBytes > 0L)
-                    if (!append) {
-                        existingBytes = 0L
-                    }
-
-                    val contentLen = conn.contentLengthLong
-                    val totalBytes = when {
-                        append && contentLen > 0L -> existingBytes + contentLen
-                        contentLen > 0L -> contentLen
-                        else -> preset.expectedBytes
-                    }
-
-                    var downloaded = existingBytes
-                    var lastEmitMs = System.currentTimeMillis()
-                    val buffer = ByteArray(64 * 1024)
-
-                    conn.inputStream.use { input ->
-                        FileOutputStream(partFile, append).use { output ->
-                            while (true) {
-                                ensureActive()
-                                val read = input.read(buffer)
-                                if (read < 0) break
-                                if (read == 0) continue
-                                output.write(buffer, 0, read)
-                                downloaded += read
-
-                                val now = System.currentTimeMillis()
-                                if (now - lastEmitMs >= 120L) {
-                                    lastEmitMs = now
-                                    _downloadState.value = ModelDownloadState(
-                                        status = DownloadStatus.DOWNLOADING,
-                                        activeModelId = preset.id,
-                                        bytesDownloaded = downloaded,
-                                        totalBytes = totalBytes,
-                                        percent = computePercent(downloaded, totalBytes),
-                                    )
-                                }
-                            }
-                            output.flush()
-                        }
-                    }
-
-                    if (contentLen > 0L && downloaded != totalBytes) {
-                        if (downloaded > totalBytes) {
-                            partFile.delete()
-                        }
-                        val remainingBytes = if (partFile.isFile) partFile.length() else 0L
-                        _downloadState.value = ModelDownloadState(
-                            status = DownloadStatus.ERROR,
-                            activeModelId = preset.id,
-                            bytesDownloaded = remainingBytes,
-                            totalBytes = totalBytes,
-                            percent = computePercent(remainingBytes, totalBytes),
-                            errorMessage = "下载不完整：已接收 $downloaded / $totalBytes 字节，请重试继续下载",
-                        )
-                        return@withContext false
-                    }
-
-                    _downloadState.value = ModelDownloadState(
-                        status = DownloadStatus.VERIFYING,
-                        activeModelId = preset.id,
-                        bytesDownloaded = downloaded,
-                        totalBytes = totalBytes,
-                        percent = 100,
-                    )
-
-                    if (!isValidModelFile(partFile, preset.format)) {
-                        partFile.delete()
-                        val fmtLabel = if (preset.format == ModelFormat.LITERTLM) "LITERTLM" else "GGUF"
-                        _downloadState.value = ModelDownloadState(
-                            status = DownloadStatus.ERROR,
-                            activeModelId = preset.id,
-                            errorMessage = "文件校验失败：不是有效的 $fmtLabel 格式",
-                        )
-                        return@withContext false
-                    }
-
-                    if (finalFile.exists()) {
-                        finalFile.delete()
-                    }
-                    if (!partFile.renameTo(finalFile)) {
-                        _downloadState.value = ModelDownloadState(
-                            status = DownloadStatus.ERROR,
-                            activeModelId = preset.id,
-                            errorMessage = "保存模型文件失败",
+                            bytesDownloaded = res.downloadedSoFar,
+                            totalBytes = res.resolvedTotalBytes,
+                            percent = computePercent(res.downloadedSoFar, res.resolvedTotalBytes),
+                            errorMessage = res.errorMessage ?: "下载失败",
                         )
                         return@withContext false
                     }
@@ -535,8 +687,8 @@ object LocalModelManager {
                     _downloadState.value = ModelDownloadState(
                         status = DownloadStatus.COMPLETED,
                         activeModelId = preset.id,
-                        bytesDownloaded = finalFile.length(),
-                        totalBytes = finalFile.length(),
+                        bytesDownloaded = res.finalBytes,
+                        totalBytes = res.finalBytes,
                         percent = 100,
                     )
                     true
@@ -547,16 +699,17 @@ object LocalModelManager {
                     )
                     throw ce
                 } catch (e: Exception) {
+                    val savedBytes = getPresetPartBytesInDir(dir, preset)
                     _downloadState.value = ModelDownloadState(
                         status = DownloadStatus.ERROR,
                         activeModelId = preset.id,
-                        bytesDownloaded = if (partFile.isFile) partFile.length() else 0L,
+                        bytesDownloaded = savedBytes,
                         totalBytes = preset.expectedBytes,
+                        percent = computePercent(savedBytes, preset.expectedBytes),
                         errorMessage = e.message ?: "网络下载异常",
                     )
                     false
                 } finally {
-                    conn?.disconnect()
                     synchronized(transferLock) {
                         if (activeDownloadJob === job) {
                             activeDownloadJob = null
@@ -565,6 +718,107 @@ object LocalModelManager {
                 }
             }
         }
+
+    private suspend fun downloadBundlePresetToDir(dir: File, preset: LocalModelPreset): Boolean {
+        val bundleDir = File(dir, preset.fileName)
+        if (!bundleDir.exists()) bundleDir.mkdirs()
+
+        val resolvedTotals = preset.bundleFiles.map { bf ->
+            val existing = File(bundleDir, bf.fileName)
+            if (isValidBundleFile(existing, bf.fileName)) existing.length() else bf.expectedBytes
+        }.toMutableList()
+
+        var completedBytes = 0L
+        for ((idx, bf) in preset.bundleFiles.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            val targetFile = File(bundleDir, bf.fileName)
+            val partFile = File(bundleDir, "${bf.fileName}.part")
+
+            if (isValidBundleFile(targetFile, bf.fileName)) {
+                if (partFile.exists()) partFile.delete()
+                val size = targetFile.length()
+                resolvedTotals[idx] = size
+                completedBytes += size
+                val aggTotal = maxOf(resolvedTotals.sum(), completedBytes)
+                _downloadState.value = ModelDownloadState(
+                    status = DownloadStatus.DOWNLOADING,
+                    activeModelId = preset.id,
+                    bytesDownloaded = completedBytes,
+                    totalBytes = aggTotal,
+                    percent = computePercent(completedBytes, aggTotal),
+                )
+                continue
+            }
+
+            val res = downloadSingleFileWithResume(
+                url = bf.url,
+                partFile = partFile,
+                finalFile = targetFile,
+                fallbackExpectedBytes = bf.expectedBytes,
+                validator = { isValidBundleFile(it, bf.fileName) },
+                invalidFormatMessage = "文件校验失败：${bf.fileName} 格式无效",
+                onProgress = { fileDownloaded, fileTotal ->
+                    if (fileTotal > 0L) {
+                        resolvedTotals[idx] = fileTotal
+                    }
+                    val aggDownloaded = completedBytes + fileDownloaded
+                    val aggTotal = maxOf(resolvedTotals.sum(), aggDownloaded)
+                    _downloadState.value = ModelDownloadState(
+                        status = DownloadStatus.DOWNLOADING,
+                        activeModelId = preset.id,
+                        bytesDownloaded = aggDownloaded,
+                        totalBytes = aggTotal,
+                        percent = computePercent(aggDownloaded, aggTotal),
+                    )
+                },
+            )
+
+            if (!res.ok) {
+                val aggDownloaded = completedBytes + res.downloadedSoFar
+                val aggTotal = maxOf(resolvedTotals.sum(), aggDownloaded)
+                _downloadState.value = ModelDownloadState(
+                    status = DownloadStatus.ERROR,
+                    activeModelId = preset.id,
+                    bytesDownloaded = aggDownloaded,
+                    totalBytes = aggTotal,
+                    percent = computePercent(aggDownloaded, aggTotal),
+                    errorMessage = "${bf.fileName}：${res.errorMessage ?: "下载失败"}",
+                )
+                return false
+            }
+
+            resolvedTotals[idx] = res.finalBytes
+            completedBytes += res.finalBytes
+        }
+
+        val totalAfterDownload = maxOf(resolvedTotals.sum(), completedBytes)
+        _downloadState.value = ModelDownloadState(
+            status = DownloadStatus.VERIFYING,
+            activeModelId = preset.id,
+            bytesDownloaded = completedBytes,
+            totalBytes = totalAfterDownload,
+            percent = 100,
+        )
+
+        if (!isPresetDownloadedInDir(dir, preset)) {
+            _downloadState.value = ModelDownloadState(
+                status = DownloadStatus.ERROR,
+                activeModelId = preset.id,
+                errorMessage = "模型包校验失败：缺少有效的 LiteRT System-1 必需文件",
+            )
+            return false
+        }
+
+        val totalFinal = calculateModelSizeBytes(bundleDir)
+        _downloadState.value = ModelDownloadState(
+            status = DownloadStatus.COMPLETED,
+            activeModelId = preset.id,
+            bytesDownloaded = totalFinal,
+            totalBytes = totalFinal,
+            percent = 100,
+        )
+        return true
+    }
 
     suspend fun importModelFromUri(context: Context, uri: Uri): Result<File> =
         withContext(Dispatchers.IO) {
@@ -710,25 +964,32 @@ object LocalModelManager {
         }
     }
 
-    suspend fun deletePresetModel(context: Context, presetId: String): Boolean {
-        val preset = findAnyPreset(presetId) ?: return false
-        val dir = modelsDir(context)
+    internal suspend fun deletePresetInDir(dir: File, preset: LocalModelPreset): Boolean {
         val finalFile = File(dir, preset.fileName)
         val partFile = File(dir, "${preset.fileName}.part")
-        if (activeDownloadJob != null && _downloadState.value.activeModelId == presetId) {
+        if (activeDownloadJob != null && _downloadState.value.activeModelId == preset.id) {
             cancelDownload()
         }
-        if (preset.format == ModelFormat.LITERTLM) {
+        if (preset.format == ModelFormat.LITERTLM || preset.format == ModelFormat.LITERT_DIRECT) {
             OpenJevNpuEngine.unloadAndAwait()
         } else {
             OpenJevLocalEngine.unloadAndAwait()
         }
-        val deletedFinal = if (finalFile.exists()) finalFile.delete() else true
+        val deletedFinal = when {
+            !finalFile.exists() -> true
+            finalFile.isDirectory -> finalFile.deleteRecursively()
+            else -> finalFile.delete()
+        }
         if (partFile.exists()) partFile.delete()
-        if (_downloadState.value.activeModelId == presetId) {
+        if (_downloadState.value.activeModelId == preset.id) {
             _downloadState.value = ModelDownloadState()
         }
         return deletedFinal
+    }
+
+    suspend fun deletePresetModel(context: Context, presetId: String): Boolean {
+        val preset = findAnyPreset(presetId) ?: return false
+        return deletePresetInDir(modelsDir(context), preset)
     }
 
     suspend fun deleteCustomModel(context: Context, path: String): Boolean {
@@ -740,7 +1001,7 @@ object LocalModelManager {
         return try {
             val canonicalTarget = target.canonicalFile
             if (canonicalTarget.parentFile == modelsRoot && canonicalTarget.exists()) {
-                canonicalTarget.delete()
+                if (canonicalTarget.isDirectory) canonicalTarget.deleteRecursively() else canonicalTarget.delete()
             } else {
                 false
             }

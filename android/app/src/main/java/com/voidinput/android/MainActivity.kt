@@ -141,7 +141,7 @@ private fun VoidInputSetupScreen(
                 modelRevision++
                 val preset = downloadState.activeModelId?.let { LocalModelManager.findAnyPreset(it) }
                 val presetName = preset?.displayName ?: "模型"
-                if (preset?.format == ModelFormat.LITERTLM) {
+                if (preset?.format == ModelFormat.LITERTLM || preset?.format == ModelFormat.LITERT_DIRECT) {
                     npuTestStatus = "✅ $presetName 下载完成并已启用"
                 } else {
                     localTestStatus = "✅ $presetName 下载完成并已启用"
@@ -747,7 +747,11 @@ private fun VoidInputSetupScreen(
                                                 verticalAlignment = Alignment.CenterVertically,
                                             ) {
                                                 val progressLabel = if (downloadState.status == DownloadStatus.VERIFYING) {
-                                                    "正在校验 LITERTLM 文件头..."
+                                                    if (preset.format == ModelFormat.LITERT_DIRECT) {
+                                                        "正在校验 System-1 LiteRT 模型包..."
+                                                    } else {
+                                                        "正在校验 LITERTLM 文件头..."
+                                                    }
                                                 } else {
                                                     "${LocalModelManager.formatBytes(downloadState.bytesDownloaded)} / ${LocalModelManager.formatBytes(downloadState.totalBytes)} (${downloadState.percent}%)"
                                                 }
@@ -768,7 +772,9 @@ private fun VoidInputSetupScreen(
                                                 verticalAlignment = Alignment.CenterVertically,
                                             ) {
                                                 if (downloadedFile != null) {
-                                                    val sizeLabel = LocalModelManager.formatBytes(downloadedFile.length())
+                                                    val sizeLabel = LocalModelManager.formatBytes(
+                                                        LocalModelManager.calculateModelSizeBytes(downloadedFile)
+                                                    )
                                                     if (isSelected) {
                                                         Button(
                                                             onClick = {},
@@ -840,9 +846,79 @@ private fun VoidInputSetupScreen(
                                 )
                             }
 
-                            if (settings.npuModelId == LocalModelManager.CUSTOM_MODEL_ID && settings.npuModelPath.isNotBlank()) {
+                            val localDirectBundles = remember(modelRevision, downloadState, settings.npuModelPath) {
+                                val presetDirNames = LocalModelManager.NPU_PRESETS
+                                    .filter { it.format == ModelFormat.LITERT_DIRECT }
+                                    .map { it.fileName }
+                                    .toSet()
+                                LocalModelManager.findLocalDirectNpuBundles(context)
+                                    .filter { it.name !in presetDirNames }
+                            }
+                            for (bundleDir in localDirectBundles) {
+                                val isBundleSelected =
+                                    settings.npuModelId == LocalModelManager.CUSTOM_MODEL_ID &&
+                                        settings.npuModelPath == bundleDir.absolutePath
+                                val bundleBytes = remember(bundleDir, modelRevision) {
+                                    LocalModelManager.calculateModelSizeBytes(bundleDir)
+                                }
+                                Surface(
+                                    shape = MaterialTheme.shapes.medium,
+                                    tonalElevation = if (isBundleSelected) 4.dp else 1.dp,
+                                    border = if (isBundleSelected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(12.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "System-1 Direct NPU：${bundleDir.name}",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                            Text(
+                                                text = "直读原始 Logits · ${LocalModelManager.formatBytes(bundleBytes)}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                            )
+                                        }
+                                        if (isBundleSelected) {
+                                            Text(
+                                                text = "使用中",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.primary,
+                                            )
+                                        } else {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    scope.launch {
+                                                        OpenJevNpuEngine.unloadAndAwait()
+                                                        updateSettings(
+                                                            settings.copy(
+                                                                npuModelId = LocalModelManager.CUSTOM_MODEL_ID,
+                                                                npuModelPath = bundleDir.absolutePath,
+                                                            )
+                                                        )
+                                                        modelRevision++
+                                                    }
+                                                },
+                                            ) {
+                                                Text("启用")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (settings.npuModelId == LocalModelManager.CUSTOM_MODEL_ID &&
+                                settings.npuModelPath.isNotBlank() &&
+                                localDirectBundles.none { it.absolutePath == settings.npuModelPath }
+                            ) {
                                 val customFile = File(settings.npuModelPath)
-                                val customValid = OpenJevNpuCapabilities.isValidLiteRtLmFile(customFile)
+                                val customValid = OpenJevNpuCapabilities.isValidAnyNpuModel(customFile)
                                 Surface(
                                     shape = MaterialTheme.shapes.medium,
                                     tonalElevation = 4.dp,
