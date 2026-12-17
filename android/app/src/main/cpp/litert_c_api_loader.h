@@ -23,6 +23,8 @@ struct LiteRtTensorT;
 using LiteRtTensor = LiteRtTensorT*;
 struct LiteRtOptionsT;
 using LiteRtOptions = LiteRtOptionsT*;
+struct LiteRtOpaqueOptionsT;
+using LiteRtOpaqueOptions = LiteRtOpaqueOptionsT*;
 struct LiteRtCompiledModelT;
 using LiteRtCompiledModel = LiteRtCompiledModelT*;
 struct LiteRtTensorBufferT;
@@ -216,6 +218,9 @@ struct LiteRtApi {
   LiteRtStatus (*CreateOptions)(LiteRtOptions*) = nullptr;
   void (*DestroyOptions)(LiteRtOptions) = nullptr;
   LiteRtStatus (*SetOptionsHardwareAccelerators)(LiteRtOptions, LiteRtHwAcceleratorSet) = nullptr;
+  LiteRtStatus (*CreateOpaqueOptions)(const char*, void*, void (*)(void*), LiteRtOpaqueOptions*) = nullptr;
+  LiteRtStatus (*AddOpaqueOptions)(LiteRtOptions, LiteRtOpaqueOptions) = nullptr;
+  void (*DestroyOpaqueOptions)(LiteRtOpaqueOptions) = nullptr;
 
   LiteRtStatus (*CreateCompiledModel)(LiteRtEnvironment, LiteRtModel, LiteRtOptions, LiteRtCompiledModel*) = nullptr;
   void (*DestroyCompiledModel)(LiteRtCompiledModel) = nullptr;
@@ -281,6 +286,9 @@ struct LiteRtApi {
     ok &= resolve(CreateOptions, "LiteRtCreateOptions");
     ok &= resolve(DestroyOptions, "LiteRtDestroyOptions");
     ok &= resolve(SetOptionsHardwareAccelerators, "LiteRtSetOptionsHardwareAccelerators");
+    ok &= resolve(CreateOpaqueOptions, "LiteRtCreateOpaqueOptions", false);
+    ok &= resolve(AddOpaqueOptions, "LiteRtAddOpaqueOptions", false);
+    ok &= resolve(DestroyOpaqueOptions, "LiteRtDestroyOpaqueOptions", false);
     ok &= resolve(CreateCompiledModel, "LiteRtCreateCompiledModel");
     ok &= resolve(DestroyCompiledModel, "LiteRtDestroyCompiledModel");
     ok &= resolve(GetCompiledModelInputBufferRequirements, "LiteRtGetCompiledModelInputBufferRequirements");

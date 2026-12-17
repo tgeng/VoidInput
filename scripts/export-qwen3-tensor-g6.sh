@@ -38,6 +38,7 @@ PREFILL_FULL_LOGITS="${PREFILL_FULL_LOGITS:-1}"
 BUNDLE_LITERT_LM="${BUNDLE_LITERT_LM:-0}"
 LOW_RAM="${LOW_RAM:-0}"
 KEEP_FP32="${KEEP_FP32:-0}"
+SPLIT_SIGNATURES="${SPLIT_SIGNATURES:-1}"
 AOT_MODE="${AOT_MODE:-auto}" # auto | on | off
 VENV_DIR="${VENV_DIR:-/home/antigravity/.venv-litert}"
 
@@ -53,6 +54,8 @@ while [[ $# -gt 0 ]]; do
     --bundle-litert-lm) BUNDLE_LITERT_LM=1; shift ;;
     --low-ram) LOW_RAM=1; shift ;;
     --keep-fp32) KEEP_FP32=1; shift ;;
+    --split-signatures) SPLIT_SIGNATURES=1; shift ;;
+    --no-split-signatures) SPLIT_SIGNATURES=0; shift ;;
     --aot) AOT_MODE="on"; shift ;;
     --no-aot) AOT_MODE="off"; shift ;;
     --venv) VENV_DIR="$2"; shift 2 ;;
@@ -194,6 +197,18 @@ for fname in wanted:
   except Exception as e:
     print(f"[WARN] Could not fetch {fname}: {e}")
 PY
+
+if [[ "${SPLIT_SIGNATURES}" == "1" && "${USE_AOT}" == "0" ]]; then
+  SPLIT_SRC="${OUTPUT_DIR}/model_quantized.tflite"
+  if [[ ! -f "${SPLIT_SRC}" && -f "${OUTPUT_DIR}/model.tflite" ]]; then
+    SPLIT_SRC="${OUTPUT_DIR}/model.tflite"
+  fi
+  if [[ -f "${SPLIT_SRC}" ]]; then
+    echo ""
+    echo "[INFO] Splitting ${SPLIT_SRC} into single-signature .tflite files for Tensor G6 ODC..."
+    "${PYTHON_BIN}" "${SCRIPT_DIR}/split-litert-signatures.py" "${SPLIT_SRC}" --output-dir "${OUTPUT_DIR}"
+  fi
+fi
 
 echo ""
 "${PYTHON_BIN}" "${SCRIPT_DIR}/inspect-litert-model.py" "${OUTPUT_DIR}"

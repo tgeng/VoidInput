@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -67,6 +69,10 @@ class LiteRtSystemOneEngine {
   struct SignatureInfo {
     std::string key;
     litert::LiteRtParamIndex sig_index = 0;
+    litert::LiteRtCompiledModel owner_compiled = nullptr;
+    bool is_non_cpu_fully_accel = false;
+    bool is_fully_accel = false;
+    int64_t owner_load_ms = 0;
     std::vector<TensorSpec> inputs;
     std::vector<TensorSpec> outputs;
     std::unordered_map<std::string, size_t> input_by_name;
@@ -130,13 +136,15 @@ class LiteRtSystemOneEngine {
     std::lock_guard<std::mutex> lock(mu_);
     ReleaseLocked();
 
+    const auto t_load_start = std::chrono::steady_clock::now();
     std::string err;
     if (!api_.Load(litert_so_override.empty() ? nullptr : litert_so_override.c_str(), &err)) {
       SetErr(err_out, err);
       return false;
     }
 
-    // Resolve bundle paths (accepts either a directory or a direct `.tflite` file).
+    // Resolve bundle paths (prefers split model_prefill_*.tflite + model_decode.tflite for ODC NPU,
+    // falling back to single-file model_quantized.tflite / direct .tflite path).
     if (!ResolveBundleFiles(model_path, &err)) {
       SetErr(err_out, err);
       return false;
@@ -183,43 +191,70 @@ class LiteRtSystemOneEngine {
       return false;
     }
 
-    // Compile main transformer model: request NPU + CPU fallback when allowed.
+    // Compile each main transformer `.tflite` file independently so Google Tensor ODC sees
+    // `num_partitions == 1` per model when split into `model_prefill_*.tflite` + `model_decode.tflite`.
+    // Each slot independently tries NPU+CPU and falls back to CPU-only if needed.
     const litert::LiteRtHwAcceleratorSet main_accels =
         allow_npu ? (litert::kLiteRtHwAcceleratorNpu | litert::kLiteRtHwAcceleratorCpu)
                   : litert::kLiteRtHwAcceleratorCpu;
-    if (!LoadSubModel(main_model_path_, main_accels, main_model_, main_compiled_, main_sigs_, &err)) {
-      if (allow_npu) {
-        VI_NPU_LOGW("NPU|CPU compilation failed (%s), retrying CPU-only", err.c_str());
-        if (!LoadSubModel(main_model_path_, litert::kLiteRtHwAcceleratorCpu,
-                          main_model_, main_compiled_, main_sigs_, &err)) {
-          SetErr(err_out, "Main model load failed: " + err);
+    main_models_.reserve(main_model_paths_.size());
+    for (const auto& mpath : main_model_paths_) {
+      ModelSlot slot;
+      slot.path = mpath;
+      std::vector<SignatureInfo> slot_sigs;
+      const auto t_slot = std::chrono::steady_clock::now();
+      if (!LoadSubModel(mpath, main_accels, slot.model, slot.compiled, slot_sigs, &err)) {
+        if (allow_npu) {
+          VI_NPU_LOGW("NPU|CPU compilation failed for %s (%s), retrying CPU-only",
+                      fs::path(mpath).filename().string().c_str(), err.c_str());
+          if (!LoadSubModel(mpath, litert::kLiteRtHwAcceleratorCpu,
+                            slot.model, slot.compiled, slot_sigs, &err)) {
+            SetErr(err_out, "Main model load failed (" + mpath + "): " + err);
+            ReleaseLocked();
+            return false;
+          }
+        } else {
+          SetErr(err_out, "Main model load failed (" + mpath + "): " + err);
           ReleaseLocked();
           return false;
         }
-      } else {
-        SetErr(err_out, "Main model load failed: " + err);
-        ReleaseLocked();
-        return false;
       }
+      slot.load_ms = ElapsedMs(t_slot);
+
+      // Register lock-free cancellation callback on this compiled model.
+      api_.SetCompiledModelCancellationFunction(slot.compiled, this, &CheckCancelledTrampoline);
+
+      if (api_.CompiledModelIsNonCpuFullyAccelerated) {
+        bool non_cpu = false;
+        if (api_.CompiledModelIsNonCpuFullyAccelerated(slot.compiled, &non_cpu) == litert::kLiteRtStatusOk) {
+          slot.non_cpu_full = non_cpu;
+        }
+      }
+      if (api_.CompiledModelIsFullyAccelerated) {
+        bool fully = false;
+        if (api_.CompiledModelIsFullyAccelerated(slot.compiled, &fully) == litert::kLiteRtStatusOk) {
+          slot.full_accel = fully;
+        }
+      }
+
+      VI_NPU_LOGI("Compiled slot %s in %lldms (sigs=%zu, nonCpuFull=%d, fullAccel=%d)",
+                  fs::path(mpath).filename().string().c_str(),
+                  static_cast<long long>(slot.load_ms),
+                  slot_sigs.size(),
+                  slot.non_cpu_full ? 1 : 0,
+                  slot.full_accel ? 1 : 0);
+
+      for (auto& sig : slot_sigs) {
+        sig.owner_compiled = slot.compiled;
+        sig.is_non_cpu_fully_accel = slot.non_cpu_full;
+        sig.is_fully_accel = slot.full_accel;
+        sig.owner_load_ms = slot.load_ms;
+        main_sigs_.push_back(std::move(sig));
+      }
+      main_models_.push_back(std::move(slot));
     }
 
-    // Register lock-free cancellation callback on the main compiled model.
-    api_.SetCompiledModelCancellationFunction(main_compiled_, this, &CheckCancelledTrampoline);
-
-    if (api_.CompiledModelIsNonCpuFullyAccelerated) {
-      bool non_cpu = false;
-      if (api_.CompiledModelIsNonCpuFullyAccelerated(main_compiled_, &non_cpu) == litert::kLiteRtStatusOk) {
-        npu_non_cpu_fully_accelerated_ = non_cpu;
-      }
-    }
-    if (api_.CompiledModelIsFullyAccelerated) {
-      bool fully = false;
-      if (api_.CompiledModelIsFullyAccelerated(main_compiled_, &fully) == litert::kLiteRtStatusOk) {
-        npu_fully_accelerated_ = fully;
-      }
-    }
-
-    // Inspect main model signatures, discover decode, prefill_*, KV layout, and allocate buffers.
+    // Inspect main model signatures, discover decode, prefill_*, KV layout, and allocate shared buffers.
     if (!AnalyzeAndBindMainModel(&err)) {
       SetErr(err_out, err);
       ReleaseLocked();
@@ -228,6 +263,7 @@ class LiteRtSystemOneEngine {
 
     // Load optional externalized embedder on CPU.
     if (!embedder_model_path_.empty()) {
+      const auto t_emb = std::chrono::steady_clock::now();
       if (!LoadSubModel(embedder_model_path_, litert::kLiteRtHwAcceleratorCpu,
                         emb_model_, emb_compiled_, emb_sigs_, &err)) {
         SetErr(err_out, "Embedder model load failed: " + err);
@@ -239,6 +275,9 @@ class LiteRtSystemOneEngine {
         ReleaseLocked();
         return false;
       }
+      VI_NPU_LOGI("Loaded embedder %s in %lldms",
+                  fs::path(embedder_model_path_).filename().string().c_str(),
+                  static_cast<long long>(ElapsedMs(t_emb)));
     }
 
     // Precompute exact RoPE table [0 .. cache_length - 1] from auxiliary.tflite (if present)
@@ -249,6 +288,7 @@ class LiteRtSystemOneEngine {
       return false;
     }
 
+    total_load_ms_ = ElapsedMs(t_load_start);
     loaded_ = true;
     VI_NPU_LOGI("Loaded LiteRT System-1 engine: %s", GetBackendInfoUnlocked().c_str());
     return true;
@@ -291,6 +331,7 @@ class LiteRtSystemOneEngine {
                   int64_t expected_gen,
                   std::vector<double>& out_suspicions) {
     std::lock_guard<std::mutex> lock(mu_);
+    const auto t_start = std::chrono::steady_clock::now();
     out_suspicions.clear();
     if (!loaded_ || IsCancelled(expected_gen)) return false;
 
@@ -455,6 +496,8 @@ class LiteRtSystemOneEngine {
       }
       out_suspicions[q] = own_max + 0.50 * next_tok_surp;
     }
+    VI_NPU_LOGI("AuditSpans(toks=%zu, spans=%zu) -> %lldms",
+                tokens.size(), n_spans, static_cast<long long>(ElapsedMs(t_start)));
     return true;
   }
 
@@ -465,6 +508,7 @@ class LiteRtSystemOneEngine {
                        const std::vector<std::string>& tails,
                        int64_t expected_gen,
                        std::vector<double>& out_scores) {
+    const auto t_start = std::chrono::steady_clock::now();
     std::vector<std::string> empty_opts;
     std::vector<double> packed;
     if (!ScoreCandidatesInternal(prefix, "", tails, empty_opts, /*with_span_stats=*/false,
@@ -472,6 +516,8 @@ class LiteRtSystemOneEngine {
       return false;
     }
     out_scores = std::move(packed);
+    VI_NPU_LOGI("ScoreCandidates(n=%zu) -> %lldms",
+                tails.size(), static_cast<long long>(ElapsedMs(t_start)));
     return true;
   }
 
@@ -485,8 +531,14 @@ class LiteRtSystemOneEngine {
                                     const std::vector<std::string>& opt_texts,
                                     int64_t expected_gen,
                                     std::vector<double>& out_packed) {
-    return ScoreCandidatesInternal(prefix, beam_prefix, tails, opt_texts, /*with_span_stats=*/true,
-                                   expected_gen, out_packed);
+    const auto t_start = std::chrono::steady_clock::now();
+    const bool ok = ScoreCandidatesInternal(prefix, beam_prefix, tails, opt_texts, /*with_span_stats=*/true,
+                                            expected_gen, out_packed);
+    if (ok) {
+      VI_NPU_LOGI("ScoreCandidatesWithSpanStats(n=%zu) -> %lldms",
+                  tails.size(), static_cast<long long>(ElapsedMs(t_start)));
+    }
+    return ok;
   }
 
   // =========================================================================
@@ -501,6 +553,7 @@ class LiteRtSystemOneEngine {
                           int64_t expected_gen,
                           std::vector<std::string>& out_results) {
     std::lock_guard<std::mutex> lock(mu_);
+    const auto t_start = std::chrono::steady_clock::now();
     out_results.clear();
     if (!loaded_ || IsCancelled(expected_gen)) return false;
 
@@ -647,6 +700,8 @@ class LiteRtSystemOneEngine {
             out_results.push_back(next_cands[i].text);
           }
         }
+        VI_NPU_LOGI("PhoneticBeamSearch(L=%zu, out=%zu) -> %lldms",
+                    L, out_results.size(), static_cast<long long>(ElapsedMs(t_start)));
         return true;
       }
 
@@ -670,10 +725,27 @@ class LiteRtSystemOneEngine {
     for (size_t i = 0; i < out_n; ++i) {
       out_results.push_back(beams[i].text);
     }
+    VI_NPU_LOGI("PhoneticBeamSearch(L=%zu, out=%zu) -> %lldms",
+                L, out_results.size(), static_cast<long long>(ElapsedMs(t_start)));
     return true;
   }
 
  private:
+  struct ModelSlot {
+    std::string path;
+    litert::LiteRtModel model = nullptr;
+    litert::LiteRtCompiledModel compiled = nullptr;
+    bool non_cpu_full = false;
+    bool full_accel = false;
+    int64_t load_ms = 0;
+  };
+
+  static int64_t ElapsedMs(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - start)
+        .count();
+  }
+
   struct ActiveGenGuard {
     LiteRtSystemOneEngine* self;
     ActiveGenGuard(LiteRtSystemOneEngine* s, int64_t expected_gen) : self(s) {
@@ -706,27 +778,61 @@ class LiteRtSystemOneEngine {
     return static_cast<size_t>(std::max<int32_t>(32, cache_length_ - reserved));
   }
 
+  void AttachTomlOpaqueOption(litert::LiteRtOptions opts,
+                              const char* identifier,
+                              const std::string& toml_body) {
+    if (!api_.CreateOpaqueOptions || !api_.AddOpaqueOptions || !opts || !identifier || toml_body.empty()) {
+      return;
+    }
+    char* copy = static_cast<char*>(std::malloc(toml_body.size() + 1));
+    if (!copy) return;
+    std::memcpy(copy, toml_body.data(), toml_body.size() + 1);
+    litert::LiteRtOpaqueOptions opaque = nullptr;
+    auto st = api_.CreateOpaqueOptions(identifier, copy, &std::free, &opaque);
+    if (st != litert::kLiteRtStatusOk || !opaque) {
+      std::free(copy);
+      VI_NPU_LOGW("LiteRtCreateOpaqueOptions(%s) failed: %s", identifier, api_.StatusString(st).c_str());
+      return;
+    }
+    st = api_.AddOpaqueOptions(opts, opaque);
+    if (st != litert::kLiteRtStatusOk) {
+      if (api_.DestroyOpaqueOptions) api_.DestroyOpaqueOptions(opaque);
+      VI_NPU_LOGW("LiteRtAddOpaqueOptions(%s) failed: %s", identifier, api_.StatusString(st).c_str());
+    }
+  }
+
   std::string GetBackendInfoUnlocked() const {
     std::ostringstream oss;
     oss << "LiteRT-CompiledModel("
-        << "nonCpuFull=" << (npu_non_cpu_fully_accelerated_ ? 1 : 0)
-        << ", fullAccel=" << (npu_fully_accelerated_ ? 1 : 0)
+        << "split=" << (is_split_model_ ? 1 : 0);
+    if (decode_sig_index_ >= 0 && static_cast<size_t>(decode_sig_index_) < main_sigs_.size()) {
+      const auto& d = main_sigs_[decode_sig_index_];
+      oss << ", decode(nonCpuFull=" << (d.is_non_cpu_fully_accel ? 1 : 0)
+          << ",fullAccel=" << (d.is_fully_accel ? 1 : 0)
+          << ",loadMs=" << d.owner_load_ms << ")";
+    }
+    oss << ", prefill=[";
+    for (size_t i = 0; i < prefill_sig_indices_.size(); ++i) {
+      if (i) oss << ",";
+      const auto& s = main_sigs_[prefill_sig_indices_[i]];
+      oss << s.key << "(L=" << s.seq_len
+          << ",logits=" << (s.has_logits ? s.logits_seq_len : 0)
+          << ",nonCpuFull=" << (s.is_non_cpu_fully_accel ? 1 : 0)
+          << ",fullAccel=" << (s.is_fully_accel ? 1 : 0)
+          << ",loadMs=" << s.owner_load_ms << ")";
+    }
+    oss << "], totalLoadMs=" << total_load_ms_
         << ", layers=" << num_layers_
         << ", cacheLen=" << cache_length_
         << ", vocab=" << vocab_size_
         << ", extEmb=" << (emb_compiled_ ? 1 : 0)
-        << ", prefillSigs=[";
-    for (size_t i = 0; i < prefill_sig_indices_.size(); ++i) {
-      if (i) oss << ",";
-      const auto& s = main_sigs_[prefill_sig_indices_[i]];
-      oss << s.key << "(L=" << s.seq_len << ",logits=" << (s.has_logits ? s.logits_seq_len : 0) << ")";
-    }
-    oss << "])";
+        << ")";
     return oss.str();
   }
 
   bool ResolveBundleFiles(const std::string& model_path, std::string* err_out) {
-    main_model_path_.clear();
+    main_model_paths_.clear();
+    is_split_model_ = false;
     embedder_model_path_.clear();
     aux_model_path_.clear();
     tokenizer_path_.clear();
@@ -741,21 +847,44 @@ class LiteRtSystemOneEngine {
     fs::path dir;
     if (fs::is_directory(p)) {
       dir = p;
-      const char* main_candidates[] = {
-          "model_quantized_aot_compiled.tflite",
-          "model_aot_compiled.tflite",
-          "model_quantized.tflite",
-          "model.tflite",
-      };
-      for (const char* name : main_candidates) {
-        if (fs::exists(dir / name)) {
-          main_model_path_ = (dir / name).string();
-          break;
+      // Priority 1: Split single-signature models for Google Tensor G6 ODC (num_partitions == 1 per file).
+      const fs::path split_decode = dir / "model_decode.tflite";
+      if (fs::exists(split_decode)) {
+        std::vector<fs::path> split_prefills;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+          if (!entry.is_regular_file()) continue;
+          const auto fname = entry.path().filename().string();
+          if (fname.rfind("model_prefill_", 0) == 0 && entry.path().extension() == ".tflite") {
+            split_prefills.push_back(entry.path());
+          }
+        }
+        std::sort(split_prefills.begin(), split_prefills.end());
+        for (const auto& pf : split_prefills) {
+          main_model_paths_.push_back(pf.string());
+        }
+        main_model_paths_.push_back(split_decode.string());
+        is_split_model_ = true;
+      }
+
+      // Priority 2: Backward-compatible monolithic `.tflite` bundle.
+      if (main_model_paths_.empty()) {
+        const char* main_candidates[] = {
+            "model_quantized_aot_compiled.tflite",
+            "model_aot_compiled.tflite",
+            "model_quantized.tflite",
+            "model.tflite",
+        };
+        for (const char* name : main_candidates) {
+          if (fs::exists(dir / name)) {
+            main_model_paths_.push_back((dir / name).string());
+            break;
+          }
         }
       }
-      if (main_model_path_.empty()) {
+      if (main_model_paths_.empty()) {
         // Fallback: pick largest .tflite that is not embedder/auxiliary.
         uintmax_t best_sz = 0;
+        std::string best_path;
         for (const auto& entry : fs::directory_iterator(dir)) {
           if (!entry.is_regular_file()) continue;
           const auto ext = entry.path().extension().string();
@@ -764,16 +893,19 @@ class LiteRtSystemOneEngine {
           if (fname.find("embedder") != std::string::npos || fname.find("aux") != std::string::npos) continue;
           if (entry.file_size() > best_sz) {
             best_sz = entry.file_size();
-            main_model_path_ = entry.path().string();
+            best_path = entry.path().string();
           }
+        }
+        if (!best_path.empty()) {
+          main_model_paths_.push_back(std::move(best_path));
         }
       }
     } else {
-      main_model_path_ = p.string();
+      main_model_paths_.push_back(p.string());
       dir = p.parent_path();
     }
 
-    if (main_model_path_.empty()) {
+    if (main_model_paths_.empty()) {
       SetErr(err_out, "No main .tflite model found at: " + model_path);
       return false;
     }
@@ -801,7 +933,7 @@ class LiteRtSystemOneEngine {
     }
 
     if (tokenizer_path_.empty()) {
-      SetErr(err_out, "tokenizer.json not found near: " + main_model_path_);
+      SetErr(err_out, "tokenizer.json not found near: " + main_model_paths_.front());
       return false;
     }
     return true;
@@ -813,6 +945,16 @@ class LiteRtSystemOneEngine {
                     litert::LiteRtCompiledModel& out_compiled,
                     std::vector<SignatureInfo>& out_sigs,
                     std::string* err_out) {
+    if (out_compiled) {
+      api_.DestroyCompiledModel(out_compiled);
+      out_compiled = nullptr;
+    }
+    if (out_model) {
+      api_.DestroyModel(out_model);
+      out_model = nullptr;
+    }
+    out_sigs.clear();
+
     auto st = api_.CreateModelFromFile(env_, path.c_str(), &out_model);
     if (st != litert::kLiteRtStatusOk || !out_model) {
       if (err_out) *err_out = "LiteRtCreateModelFromFile(" + path + ") failed: " + api_.StatusString(st);
@@ -822,14 +964,28 @@ class LiteRtSystemOneEngine {
     litert::LiteRtOptions opts = nullptr;
     st = api_.CreateOptions(&opts);
     if (st != litert::kLiteRtStatusOk || !opts) {
+      api_.DestroyModel(out_model);
+      out_model = nullptr;
       if (err_out) *err_out = "LiteRtCreateOptions failed: " + api_.StatusString(st);
       return false;
     }
     api_.SetOptionsHardwareAccelerators(opts, accels);
 
+    // Pass vendor-specific TOML opaque options (verified against LiteRT v2.4.1):
+    //   - "google_tensor": enable_large_model_support = true for ~576 MB Qwen3 subgraphs on Tensor G6 ODC.
+    //   - "cpu_options": num_threads = 4 so XNNPACK CPU fallback / embedder runs multi-threaded.
+    if ((accels & litert::kLiteRtHwAcceleratorNpu) != 0) {
+      AttachTomlOpaqueOption(opts, "google_tensor", "enable_large_model_support = true\n");
+    }
+    if ((accels & litert::kLiteRtHwAcceleratorCpu) != 0) {
+      AttachTomlOpaqueOption(opts, "cpu_options", "num_threads = 4\n");
+    }
+
     st = api_.CreateCompiledModel(env_, out_model, opts, &out_compiled);
     api_.DestroyOptions(opts);
     if (st != litert::kLiteRtStatusOk || !out_compiled) {
+      api_.DestroyModel(out_model);
+      out_model = nullptr;
       if (err_out) *err_out = "LiteRtCreateCompiledModel(" + path + ") failed: " + api_.StatusString(st);
       return false;
     }
@@ -1093,16 +1249,28 @@ class LiteRtSystemOneEngine {
     }
 
     // Allocate shared KV cache TensorBuffers ONCE (owned by engine, bound to ALL signatures!).
+    // Prefer an NPU-accelerated CompiledModel's buffer requirements so AHWB/DMA-BUF alignment
+    // satisfies zero-copy cross-CompiledModel sharing on Tensor G6.
+    int kv_owner_sig_idx = decode_sig_index_;
+    if (!main_sigs_[kv_owner_sig_idx].is_non_cpu_fully_accel) {
+      for (int pf_idx : prefill_sig_indices_) {
+        if (main_sigs_[pf_idx].is_non_cpu_fully_accel) {
+          kv_owner_sig_idx = pf_idx;
+          break;
+        }
+      }
+    }
+    const auto& kv_owner = main_sigs_[kv_owner_sig_idx];
     kv_cache_k_bufs_.assign(static_cast<size_t>(num_layers_), nullptr);
     kv_cache_v_bufs_.assign(static_cast<size_t>(num_layers_), nullptr);
     for (int32_t l = 0; l < num_layers_; ++l) {
       kv_cache_k_bufs_[l] = AllocManagedBuffer(
-          main_compiled_, dec.sig_index, dec.inputs[dec.input_kv_k_idx[l]], true, err_out);
+          kv_owner.owner_compiled, kv_owner.sig_index, kv_owner.inputs[kv_owner.input_kv_k_idx[l]], true, err_out);
       kv_cache_v_bufs_[l] = AllocManagedBuffer(
-          main_compiled_, dec.sig_index, dec.inputs[dec.input_kv_v_idx[l]], true, err_out);
+          kv_owner.owner_compiled, kv_owner.sig_index, kv_owner.inputs[kv_owner.input_kv_v_idx[l]], true, err_out);
       if (!kv_cache_k_bufs_[l] || !kv_cache_v_bufs_[l]) return false;
-      ZeroTensorBuffer(kv_cache_k_bufs_[l], dec.inputs[dec.input_kv_k_idx[l]].byte_size);
-      ZeroTensorBuffer(kv_cache_v_bufs_[l], dec.inputs[dec.input_kv_v_idx[l]].byte_size);
+      ZeroTensorBuffer(kv_cache_k_bufs_[l], kv_owner.inputs[kv_owner.input_kv_k_idx[l]].byte_size);
+      ZeroTensorBuffer(kv_cache_v_bufs_[l], kv_owner.inputs[kv_owner.input_kv_v_idx[l]].byte_size);
     }
 
     // Allocate per-signature non-KV input/output buffers and bind shared KV buffers.
@@ -1125,14 +1293,14 @@ class LiteRtSystemOneEngine {
           sig.input_buffers[i] = kv_cache_v_bufs_[layer];
           sig.owns_input_buffer[i] = false;
         } else {
-          sig.input_buffers[i] = AllocManagedBuffer(main_compiled_, sig.sig_index, sig.inputs[i], true, err_out);
+          sig.input_buffers[i] = AllocManagedBuffer(sig.owner_compiled, sig.sig_index, sig.inputs[i], true, err_out);
           if (!sig.input_buffers[i]) return false;
         }
       }
 
       sig.output_buffers.assign(sig.outputs.size(), nullptr);
       for (size_t o = 0; o < sig.outputs.size(); ++o) {
-        sig.output_buffers[o] = AllocManagedBuffer(main_compiled_, sig.sig_index, sig.outputs[o], false, err_out);
+        sig.output_buffers[o] = AllocManagedBuffer(sig.owner_compiled, sig.sig_index, sig.outputs[o], false, err_out);
         if (!sig.output_buffers[o]) return false;
       }
     }
@@ -1609,14 +1777,14 @@ class LiteRtSystemOneEngine {
   // ---- Signature selection & execution ----
   int ChoosePrefillSigForFullLogits(size_t needed_len) const {
     if (needed_len <= 1) return -1;
-    // On CPU-only fallback, prefer decode for very short tails (<= 6 tokens) when smallest
-    // prefill bucket is large (e.g., 128) to avoid 20x padded compute. On NPU, matrix-matrix
-    // prefill is parallel so prefer prefill for >= 3 tokens.
-    const size_t min_prefill_worth = npu_non_cpu_fully_accelerated_ ? 3 : 16;
+    // On CPU-only fallback, prefer decode for very short tails when smallest prefill bucket is large
+    // (e.g., 128) to avoid excessive padded compute. On NPU, matrix-matrix prefill is parallel so
+    // prefer prefill for >= 3 tokens.
     int best = -1;
     for (int idx : prefill_sig_indices_) {
       const auto& s = main_sigs_[idx];
       if (!s.has_logits || s.logits_seq_len < s.seq_len) continue;
+      const size_t min_prefill_worth = s.is_non_cpu_fully_accel ? 3 : 16;
       if (static_cast<size_t>(s.seq_len) >= needed_len) {
         if (needed_len >= min_prefill_worth || static_cast<size_t>(s.seq_len) <= needed_len * 2) {
           return idx;
@@ -1630,10 +1798,10 @@ class LiteRtSystemOneEngine {
 
   int ChooseAnyPrefillSig(size_t needed_len) const {
     if (needed_len <= 1 || prefill_sig_indices_.empty()) return -1;
-    const size_t min_prefill_worth = npu_non_cpu_fully_accelerated_ ? 3 : 16;
     int best = -1;
     for (int idx : prefill_sig_indices_) {
       const auto& s = main_sigs_[idx];
+      const size_t min_prefill_worth = s.is_non_cpu_fully_accel ? 3 : 16;
       if (static_cast<size_t>(s.seq_len) >= needed_len) {
         if (needed_len >= min_prefill_worth || static_cast<size_t>(s.seq_len) <= needed_len * 2) {
           return idx;
@@ -1646,9 +1814,9 @@ class LiteRtSystemOneEngine {
   }
 
   bool RunSignature(const SignatureInfo& sig, int64_t expected_gen) {
-    if (IsCancelled(expected_gen)) return false;
+    if (IsCancelled(expected_gen) || !sig.owner_compiled) return false;
     auto st = api_.RunCompiledModel(
-        main_compiled_,
+        sig.owner_compiled,
         sig.sig_index,
         sig.input_buffers.size(),
         const_cast<litert::LiteRtTensorBuffer*>(sig.input_buffers.data()),
@@ -2139,10 +2307,16 @@ class LiteRtSystemOneEngine {
 
       if (emb_compiled_) { api_.DestroyCompiledModel(emb_compiled_); emb_compiled_ = nullptr; }
       if (emb_model_) { api_.DestroyModel(emb_model_); emb_model_ = nullptr; }
-      if (main_compiled_) { api_.DestroyCompiledModel(main_compiled_); main_compiled_ = nullptr; }
-      if (main_model_) { api_.DestroyModel(main_model_); main_model_ = nullptr; }
+      for (auto& slot : main_models_) {
+        if (slot.compiled) { api_.DestroyCompiledModel(slot.compiled); slot.compiled = nullptr; }
+        if (slot.model) { api_.DestroyModel(slot.model); slot.model = nullptr; }
+      }
+      main_models_.clear();
       if (env_) { api_.DestroyEnvironment(env_); env_ = nullptr; }
     }
+    main_model_paths_.clear();
+    is_split_model_ = false;
+    total_load_ms_ = 0;
     decode_sig_index_ = -1;
     prefill_sig_indices_.clear();
     emb_decode_sig_ = -1;
@@ -2152,8 +2326,6 @@ class LiteRtSystemOneEngine {
     vocab_size_ = 0;
     hidden_size_ = 0;
     head_dim_ = 0;
-    npu_fully_accelerated_ = false;
-    npu_non_cpu_fully_accelerated_ = false;
   }
 
   mutable std::mutex mu_;
@@ -2165,7 +2337,9 @@ class LiteRtSystemOneEngine {
   litert::LiteRtApi api_;
   litert::LiteRtEnvironment env_ = nullptr;
 
-  std::string main_model_path_;
+  std::vector<std::string> main_model_paths_;
+  bool is_split_model_ = false;
+  int64_t total_load_ms_ = 0;
   std::string embedder_model_path_;
   std::string aux_model_path_;
   std::string tokenizer_path_;
@@ -2173,8 +2347,7 @@ class LiteRtSystemOneEngine {
 
   QwenBpeTokenizer tokenizer_;
 
-  litert::LiteRtModel main_model_ = nullptr;
-  litert::LiteRtCompiledModel main_compiled_ = nullptr;
+  std::vector<ModelSlot> main_models_;
   std::vector<SignatureInfo> main_sigs_;
   int decode_sig_index_ = -1;
   std::vector<int> prefill_sig_indices_;
@@ -2190,8 +2363,6 @@ class LiteRtSystemOneEngine {
   int32_t vocab_size_ = 0;
   int32_t hidden_size_ = 0;
   int32_t head_dim_ = 0;
-  bool npu_fully_accelerated_ = false;
-  bool npu_non_cpu_fully_accelerated_ = false;
 
   std::vector<KvLayerMeta> kv_meta_;
   std::vector<litert::LiteRtTensorBuffer> kv_cache_k_bufs_;

@@ -72,11 +72,26 @@ def inspect_tflite(path: Path) -> dict[str, Any]:
     dt = _dtype_name(d["dtype"])
     dtype_counts[dt] = dtype_counts.get(dt, 0) + 1
 
+  # Read FlatBuffer-level subgraph & signature counts without loading appended weight buffers.
+  num_subgraphs = 0
+  num_signature_defs = len(sig_list)
+  try:
+    from ai_edge_litert import schema_py_generated as schema
+    with path.open("rb") as f:
+      peek = f.read(min(path.stat().st_size, 32 * 1024 * 1024))
+    fb_model = schema.Model.GetRootAs(peek, 0)
+    num_subgraphs = int(fb_model.SubgraphsLength())
+    num_signature_defs = int(fb_model.SignatureDefsLength())
+  except Exception:
+    pass
+
   return {
       "file": path.name,
       "path": str(path),
       "size_bytes": path.stat().st_size,
       "size_mb": round(path.stat().st_size / (1024 * 1024), 2),
+      "num_subgraphs": num_subgraphs,
+      "num_signature_defs": num_signature_defs,
       "tensor_dtype_counts": dtype_counts,
       "signatures": signatures,
   }
@@ -179,7 +194,10 @@ def main() -> int:
 
   print(f"=== LiteRT Artifact Inspection: {artifact_dir} ===")
   for m in report["tflite_models"]:
-    print(f"\n[TFLite] {m['relative_path']} ({m['size_mb']} MB)")
+    print(
+        f"\n[TFLite] {m['relative_path']} ({m['size_mb']} MB, "
+        f"subgraphs={m.get('num_subgraphs', '?')}, signature_defs={m.get('num_signature_defs', '?')})"
+    )
     print(f"  Tensor dtype histogram: {m['tensor_dtype_counts']}")
     for sig_name, sig in m["signatures"].items():
       print(f"  Signature: {sig_name}")

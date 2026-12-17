@@ -116,16 +116,21 @@ object LocalModelManager {
             id = "qwen3-0.6b-litert-direct",
             displayName = "Qwen3-0.6B (System-1 Direct LiteRT · int8)",
             fileName = "qwen3-0.6b-tensor-g6",
-            url = "$QWEN3_0_6B_LITERT_BASE_URL/model_quantized.tflite",
-            expectedBytes = 782_229_056L,
-            badge = "System-1 直读 · 实验",
-            description = "约 746 MB · 直读原始 Logits（支持 Stage-1 审计与音节 Beam；含 5 个 LiteRT 拆分文件，当前为端侧 JIT/CPU 测试版）",
+            url = "$QWEN3_0_6B_LITERT_BASE_URL/model_decode.tflite",
+            expectedBytes = 1_378_484_656L,
+            badge = "System-1 直读 · NPU",
+            description = "约 1.28 GB · 单子图拆分版（适配 Tensor G6 端侧 ODC 真 NPU 编译，支持 Stage-1 审计与音节 Beam；首次加载编译并缓存）",
             format = ModelFormat.LITERT_DIRECT,
             bundleFiles = listOf(
                 ModelBundleFile(
-                    fileName = "model_quantized.tflite",
-                    url = "$QWEN3_0_6B_LITERT_BASE_URL/model_quantized.tflite",
-                    expectedBytes = 611_477_648L,
+                    fileName = "model_prefill_128.tflite",
+                    url = "$QWEN3_0_6B_LITERT_BASE_URL/model_prefill_128.tflite",
+                    expectedBytes = 603_898_240L,
+                ),
+                ModelBundleFile(
+                    fileName = "model_decode.tflite",
+                    url = "$QWEN3_0_6B_LITERT_BASE_URL/model_decode.tflite",
+                    expectedBytes = 603_835_008L,
                 ),
                 ModelBundleFile(
                     fileName = "embedder_quantized.tflite",
@@ -283,7 +288,15 @@ object LocalModelManager {
             if (isPresetDownloadedInDir(dir, preset)) return 0L
             val bundleDir = File(dir, preset.fileName)
             if (!bundleDir.isDirectory) return 0L
-            return bundleDir.listFiles()?.filter { it.isFile }?.sumOf { it.length() } ?: 0L
+            return preset.bundleFiles.sumOf { bf ->
+                val f = File(bundleDir, bf.fileName)
+                val p = File(bundleDir, "${bf.fileName}.part")
+                when {
+                    f.isFile -> f.length()
+                    p.isFile -> p.length()
+                    else -> 0L
+                }
+            }
         }
         val part = File(dir, "${preset.fileName}.part")
         return if (part.isFile) part.length() else 0L

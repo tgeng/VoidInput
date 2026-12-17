@@ -200,6 +200,7 @@ object OpenJevNpuCapabilities {
                 (file.parentFile?.let { File(it, "tokenizer.json").isFile } == true)
             if (!hasTok) return false
             val preferred = listOf(
+                "model_decode.tflite",
                 "model_quantized_aot_compiled.tflite",
                 "model_aot_compiled.tflite",
                 "model_quantized.tflite",
@@ -1626,7 +1627,8 @@ object OpenJevNpuEngine {
                     val totalMs = (System.nanoTime() - t0) / 1_000_000.0
                     val c1Pct = String.format("%.1f", res1.confidence * 100.0)
                     val c2Pct = String.format("%.1f", res2.confidence * 100.0)
-                    val summary = "NPU System-1: 我${res1.answer}删除 (${c1Pct}%) · ${res2.answer} (${c2Pct}%) · ${totalMs.toInt()}ms"
+                    val backendInfo = directBackend.getBackendInfo()
+                    val summary = "NPU System-1: 我${res1.answer}删除 (${c1Pct}%) · ${res2.answer} (${c2Pct}%) · ${totalMs.toInt()}ms\n$backendInfo"
                     return@withContext OpenJevSelfTestResult(
                         ok = true,
                         summary = summary,
