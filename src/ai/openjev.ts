@@ -95,6 +95,8 @@ export interface OpenJevChoiceQuestion {
   current?: string;
   /** True when Layer 1 marked this slot/span as uncertain, bilingual homograph, raw typo, or 1-drop */
   uncertain?: boolean;
+  /** Optional per-syllable valid single-character options for high-perplexity phonetic beam search */
+  syllables?: string[][];
 }
 
 export function getSlotBoundaryAsciiGlue(
@@ -1065,6 +1067,10 @@ export function buildOpenJevSpanRequest(
     if (opts.length < 2) continue;
 
     const isPrioritySpan = Boolean(sp.isOneDropSpan || (sp.typoAlternatives && sp.typoAlternatives.length > 0));
+    const hasValidSyllables =
+      Array.isArray(sp.syllableChars) &&
+      sp.syllableChars.length >= 2 &&
+      sp.syllableChars.every((list) => Array.isArray(list) && list.length > 0);
     questions[sp.spanId] = {
       type: 'choice',
       instructions: `Pick the most natural Chinese phrase/segmentation for [${sp.spanId}] in this input sentence.`,
@@ -1075,6 +1081,7 @@ export function buildOpenJevSpanRequest(
       ...(glueRight ? { glueRight: true } : {}),
       current: sp.currentText,
       ...(isPrioritySpan ? { uncertain: true } : {}),
+      ...(hasValidSyllables ? { syllables: sp.syllableChars } : {}),
     };
   }
 
@@ -1184,7 +1191,19 @@ export function parseOpenJevSpanResponse(
         sawAnyValidAnswerObj = true;
       }
       if (a.probabilities && typeof a.probabilities === 'object') {
-        probabilities = sanitizeCandidateProbs(a.probabilities, sp.alternatives);
+        const extraAllowed = new Set<string>(sp.alternatives);
+        if (Array.isArray(sp.syllableChars) && sp.syllableChars.length > 0) {
+          for (const optKey of Object.keys(a.probabilities)) {
+            const optChars = [...optKey];
+            if (
+              optChars.length === sp.syllableChars.length &&
+              optChars.every((ch, idx) => sp.syllableChars![idx].includes(ch))
+            ) {
+              extraAllowed.add(optKey);
+            }
+          }
+        }
+        probabilities = sanitizeCandidateProbs(a.probabilities, Array.from(extraAllowed));
       }
       if (typeof a.confidence === 'number' && Number.isFinite(a.confidence)) {
         confidence = a.confidence;
@@ -1197,8 +1216,77 @@ export function parseOpenJevSpanResponse(
     }
 
     if (!chosen) continue;
-    if (!sp.alternatives.includes(chosen)) continue; // 0% hallucination guard
+    const chosenChars = [...chosen];
+    const inOriginalAlts = sp.alternatives.includes(chosen);
+    const matchesPhoneticSyllables =
+      !inOriginalAlts &&
+      Array.isArray(sp.syllableChars) &&
+      sp.syllableChars.length > 0 &&
+      chosenChars.length === sp.syllableChars.length &&
+      chosenChars.every((ch, idx) => sp.syllableChars![idx].includes(ch));
+    if (!inOriginalAlts && !matchesPhoneticSyllables) continue; // 0% hallucination guard
     if (chosen === sp.currentText) continue; // No-op
+
+    let chosenSegments: SpanSegmentBreakdownItem[] | undefined = sp.alternativeSegments?.[chosen];
+    if (
+      !chosenSegments &&
+      matchesPhoneticSyllables &&
+      Array.isArray(sp.syllableRaws) &&
+      sp.syllableRaws.length === chosenChars.length
+    ) {
+      chosenSegments = chosenChars.map((ch, idx) => {
+        const alts = sp.syllableChars?.[idx]
+          ? Array.from(new Set([ch, ...sp.syllableChars[idx]])).slice(0, 16)
+          : [ch];
+        return {
+          raw: sp.syllableRaws![idx],
+          text: ch,
+          isDictPhrase: false,
+          alternatives: alts,
+          ...(sp.syllableCanonicalRaws?.[idx]
+            ? { canonicalRaw: sp.syllableCanonicalRaws[idx] }
+            : {}),
+        };
+      });
+    } else if (
+      chosenSegments &&
+      Array.isArray(sp.syllableChars) &&
+      chosenChars.length === sp.syllableChars.length &&
+      chosenSegments.map((item) => item.text).join('') === chosen
+    ) {
+      let charCursor = 0;
+      let canAlignChars = true;
+      const enriched = chosenSegments.map((item) => {
+        const itemChars = [...item.text];
+        const startChar = charCursor;
+        charCursor += itemChars.length;
+        if (Array.isArray(item.alternatives) && item.alternatives.length > 0) {
+          return item;
+        }
+        if (itemChars.length === 1 && startChar < sp.syllableChars!.length) {
+          return {
+            ...item,
+            alternatives: Array.from(
+              new Set([item.text, ...sp.syllableChars![startChar]])
+            ).slice(0, 16),
+          };
+        }
+        if (itemChars.length >= 2) {
+          if (item.dictPhrases && item.dictPhrases.length > 0) {
+            return {
+              ...item,
+              alternatives: Array.from(new Set([item.text, ...item.dictPhrases])).slice(0, 16),
+            };
+          }
+          return item;
+        }
+        canAlignChars = false;
+        return item;
+      });
+      if (canAlignChars && charCursor === chosenChars.length) {
+        chosenSegments = enriched;
+      }
+    }
 
     // Skip if any segment inside the span is userLocked
     let anyLocked = false;
@@ -1234,7 +1322,7 @@ export function parseOpenJevSpanResponse(
     const brokenCheck = !sp.isOneDropSpan
       ? breaksVerifiedDictPhraseIntoNonDict(
           sp.alternativeSegments?.[sp.currentText],
-          sp.alternativeSegments?.[chosen],
+          chosenSegments,
           req.segments.slice(sp.startSegIndex, sp.endSegIndex + 1)
         )
       : { broken: false, allBrokenUncertain: false };
@@ -1275,7 +1363,7 @@ export function parseOpenJevSpanResponse(
       startSegIndex: sp.startSegIndex,
       endSegIndex: sp.endSegIndex,
       newText: chosen,
-      newSegments: sp.alternativeSegments?.[chosen],
+      newSegments: chosenSegments,
       reason: 'openjev-nbest-lattice',
       ...(confidence !== undefined ? { confidence: Math.round(confidence * 1000) / 1000 } : {}),
       ...(probabilities ? { probabilities } : {}),
@@ -1326,12 +1414,14 @@ export function applySpanPatchesToRequest(
   hasRichAlternatives: boolean;
   hasUnenrichedReplacement: boolean;
   appliedSpans: RescoreSpanPatch[];
+  origSegmentIndices: number[];
 } | null {
   if (!spanPatches || spanPatches.length === 0) return null;
   const nextSegments: RescoreSegmentInput[] = req.segments.map((s) => ({
     ...s,
     alternatives: [...s.alternatives],
   }));
+  const origSegmentIndices = req.segments.map((_, idx) => idx);
   const sorted = [...spanPatches].sort((a, b) => b.startSegIndex - a.startSegIndex);
   let lastTouchedStart = Infinity;
   const appliedSpans: RescoreSpanPatch[] = [];
@@ -1414,11 +1504,9 @@ export function applySpanPatchesToRequest(
       };
     });
 
-    nextSegments.splice(
-      sp.startSegIndex,
-      sp.endSegIndex - sp.startSegIndex + 1,
-      ...replacementSegs
-    );
+    const spliceCount = sp.endSegIndex - sp.startSegIndex + 1;
+    nextSegments.splice(sp.startSegIndex, spliceCount, ...replacementSegs);
+    origSegmentIndices.splice(sp.startSegIndex, spliceCount, ...replacementSegs.map(() => -1));
     lastTouchedStart = sp.startSegIndex;
     appliedSpans.push(sp);
   }
@@ -1443,6 +1531,7 @@ export function applySpanPatchesToRequest(
     hasRichAlternatives,
     hasUnenrichedReplacement,
     appliedSpans: appliedSpans.reverse(),
+    origSegmentIndices,
   };
 }
 

@@ -273,6 +273,12 @@ export interface RescoreSpanCandidate {
   isOneDropSpan?: boolean;
   /** Subset of `alternatives` originating from 1-key QWERTY adjacent-key typo recovery (uses stricter OpenJev confidence gate) */
   typoAlternatives?: string[];
+  /** Per-syllable valid single-character options from lexicon, preserving 0%-hallucination constraints for span beam search. */
+  syllableChars?: string[][];
+  /** Physical raw key string per syllable matching `syllableChars` length. */
+  syllableRaws?: string[];
+  /** Canonical 2-char syllable code per position (for Quanpin segment reconstruction). */
+  syllableCanonicalRaws?: string[];
 }
 
 export interface RescoreRequest {

@@ -214,11 +214,11 @@ object OpenJevPromptFormatter {
                 cut = extendEnd
             } else {
                 var back = cut - 1
-                while (back > 0 && isAsciiWordChar(suffix[back])) {
+                while (back >= 0 && isAsciiWordChar(suffix[back])) {
                     back--
                 }
-                if (back > 0) {
-                    cut = back
+                if (back >= 0) {
+                    cut = back + 1
                 }
             }
         }
@@ -566,6 +566,7 @@ object OpenJevPromptFormatter {
         // and boost focused spans to Top-12 options!
         val toScore = ArrayList<ParsedChoiceQuestion>(keptIndices.size)
         val skippedHealthy = ArrayList<ParsedChoiceQuestion>(questions.size - keptIndices.size)
+        // Never return fake `0.92` settled confidence on overflow high-suspicion items!
         for (i in questions.indices) {
             val q = questions[i]
             if (keptIndices.contains(i)) {
@@ -573,7 +574,19 @@ object OpenJevPromptFormatter {
                     if (q.id.startsWith("span:")) withOptionBudget(q, MAX_FOCUSED_SPAN_OPTIONS) else q
                 )
             } else {
-                skippedHealthy.add(q)
+                val isHealthy = if (q.id.startsWith("span:")) {
+                    val range = parseSegmentRange(q.id)
+                    val overlapsFlagged = range != null && range.any { it in flaggedSegIndices }
+                    !overlapsFlagged &&
+                        suspicions[i] < MIN_SPAN_SUSPICION &&
+                        effectiveScores[i] < MIN_SPAN_SUSPICION
+                } else {
+                    suspicions[i] < MIN_SLOT_SUSPICION &&
+                        effectiveScores[i] < MIN_SLOT_SUSPICION
+                }
+                if (isHealthy) {
+                    skippedHealthy.add(q)
+                }
             }
         }
 

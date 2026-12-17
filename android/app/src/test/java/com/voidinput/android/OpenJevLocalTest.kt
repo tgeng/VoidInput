@@ -936,5 +936,52 @@ class OpenJevLocalTest {
         assertTrue("Late high-surprisal bilingual slot `吗的/made` MUST be kept", keptIds.contains("seg-6"))
         assertFalse("Healthy low-surprisal early slot `衣服` should be skipped", keptIds.contains("seg-2"))
     }
+
+    @Test
+    fun highSuspicionOverflowItemsNeverReceiveFakeHealthyConfirmation() {
+        // Test budget under !isCommitted: maxSlots=3, maxSpans=2, maxTotal=5
+        val reqJson = """
+            {
+              "model": "qwen3-0.6b-q4",
+              "state": "Sentence: 甲乙丙好啊丁戊",
+              "questions": {
+                "seg-0": {"type":"choice","prefix":"","suffix":"乙丙好啊丁戊","current":"甲","options":["甲","假"]},
+                "seg-1": {"type":"choice","prefix":"甲","suffix":"丙好啊丁戊","current":"乙","options":["乙","以"]},
+                "seg-2": {"type":"choice","prefix":"甲乙","suffix":"好啊丁戊","current":"丙","options":["丙","饼"]},
+                "seg-3": {"type":"choice","prefix":"甲乙丙","suffix":"丁戊","current":"好啊","options":["好啊","号啊"]},
+                "seg-4": {"type":"choice","prefix":"甲乙丙好啊","suffix":"戊","current":"丁","options":["丁","顶"]},
+                "seg-5": {"type":"choice","prefix":"甲乙丙好啊丁","suffix":"","current":"戊","options":["戊","误"]},
+                "span:0..1": {"type":"choice","prefix":"","suffix":"丙好啊丁戊","current":"甲乙","options":["甲乙","假以"]},
+                "span:1..2": {"type":"choice","prefix":"甲","suffix":"好啊丁戊","current":"乙丙","options":["乙丙","以饼"]},
+                "span:4..5": {"type":"choice","prefix":"甲乙丙好啊","suffix":"","current":"丁戊","options":["丁戊","顶误"]}
+              }
+            }
+        """.trimIndent()
+        val parsed = OpenJevPromptFormatter.parseSystemOneRequest(reqJson)!!
+        val suspicions = DoubleArray(parsed.questions.size) { idx ->
+            when (parsed.questions[idx].id) {
+                "seg-0" -> 16.0
+                "seg-1" -> 15.0
+                "seg-2" -> 14.0
+                "seg-3" -> 2.1  // genuinely healthy low-suspicion overflow slot
+                "seg-4" -> 12.0 // high-suspicion overflow slot
+                "seg-5" -> 11.5 // high-suspicion overflow slot
+                "span:0..1" -> 15.0
+                "span:1..2" -> 14.0
+                "span:4..5" -> 11.0 // overflows maxSpans/maxTotal cleanly while staying high suspicion
+                else -> 5.0
+            }
+        }
+        val plan = OpenJevPromptFormatter.selectTriagedQuestions(parsed, suspicions, isCommitted = false)
+        val keptIds = plan.toScore.map { it.id }.toSet()
+        val skippedIds = plan.skippedHealthy.map { it.id }.toSet()
+        assertFalse(keptIds.contains("seg-4"))
+        assertFalse(keptIds.contains("seg-5"))
+        assertFalse(keptIds.contains("span:4..5"))
+        assertTrue("Healthy low-suspicion overflow slot `seg-3` should still be skipped-healthy", skippedIds.contains("seg-3"))
+        assertFalse("High-suspicion overflow slot `seg-4` must NOT emit 0.92 settled confirmation", skippedIds.contains("seg-4"))
+        assertFalse("High-suspicion overflow slot `seg-5` must NOT emit 0.92 settled confirmation", skippedIds.contains("seg-5"))
+        assertFalse("High-suspicion overflow span `span:4..5` must NOT emit 0.92 settled confirmation", skippedIds.contains("span:4..5"))
+    }
 }
 

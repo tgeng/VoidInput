@@ -106,6 +106,7 @@ if BaseModel is not None and Field is not None:
         glueLeft: bool = False
         glueRight: bool = False
         uncertain: bool = False
+        syllables: Optional[List[List[str]]] = None
 
     class SystemOneRequest(BaseModel):
         model: str = "openjev-local"
@@ -128,6 +129,7 @@ else:
         glueLeft: bool = False
         glueRight: bool = False
         uncertain: bool = False
+        syllables: Optional[List[List[str]]] = None
 
     @dataclass
     class SystemOneRequest:  # type: ignore[no-redef]
@@ -228,9 +230,18 @@ class BaseOpenJevEngine:
     MIN_QUESTIONS_FOR_TRIAGE: int = 4
     MIN_SLOT_SUSPICION: float = 7.2
     MIN_SPAN_SUSPICION: float = 8.5
-    MAX_TRIAGE_SLOTS: int = 6
-    MAX_TRIAGE_SPANS: int = 2
-    MAX_TRIAGE_TOTAL: int = 8
+    MAX_TRIAGE_SLOTS: int = 8
+    MAX_TRIAGE_SPANS: int = 3
+    MAX_TRIAGE_TOTAL: int = 10
+    SPAN_BEAM_MEAN_NLL_TRIGGER: float = 4.5
+    SPAN_BEAM_MAX_NORM_NLL_TRIGGER: float = 9.0
+    SPAN_BEAM_WIDTHS: tuple[int, ...] = (16, 16, 12, 8)
+    SPAN_BEAM_MAX_PER_STEM: int = 3
+    SPAN_BEAM_PRUNE_MARGIN: float = 7.0
+    SPAN_BEAM_TOP_FINAL: int = 12
+    SPAN_JUNK_MEAN_NLL: float = 5.5
+    SPAN_JUNK_MAX_NORM_NLL: float = 10.0
+    SPAN_JUNK_MIN_RAW_GAIN: float = 2.5
 
     def __init__(
         self,
@@ -249,6 +260,8 @@ class BaseOpenJevEngine:
         self.letter_token_ids: Dict[str, int] = {}
         self.yes_token_id: int = 0
         self.no_token_id: int = 0
+        self._char_token_cache: Dict[str, Optional[int]] = {}
+        self._prepare_meta_cache: Dict[int, tuple[int, str, int]] = {}
 
     def _init_readout_token_ids(self) -> None:
         # Pre-resolve single-token IDs for A..H for direct_letter mode
@@ -311,18 +324,56 @@ class BaseOpenJevEngine:
             lcp += 1
         return lcp
 
-    def _prepare_logprob_candidates(
+    @staticmethod
+    def _is_ascii_word_char(ch: str) -> bool:
+        return ch.isascii() and (ch.isalnum() or ch == "_")
+
+    @classmethod
+    def _trim_suffix_for_scoring(cls, suffix: str, max_units: int = 24) -> str:
+        """Keep a bounded local right-context window (<=12 CJK / <=24 ASCII chars) matching Android."""
+        if not suffix or max_units <= 0:
+            return ""
+        units = 0
+        cut = 0
+        n = len(suffix)
+        while cut < n:
+            w = 2 if ord(suffix[cut]) > 0x7F else 1
+            if units + w > max_units and cut > 0:
+                break
+            units += w
+            cut += 1
+        if cut >= n:
+            return suffix
+        if cls._is_ascii_word_char(suffix[cut - 1]) and cls._is_ascii_word_char(suffix[cut]):
+            extend_end = cut
+            while (
+                extend_end < n
+                and extend_end - cut <= 8
+                and cls._is_ascii_word_char(suffix[extend_end])
+            ):
+                extend_end += 1
+            if extend_end == n or not cls._is_ascii_word_char(suffix[extend_end]):
+                cut = extend_end
+            else:
+                back = cut - 1
+                while back >= 0 and cls._is_ascii_word_char(suffix[back]):
+                    back -= 1
+                if back >= 0:
+                    cut = back + 1
+        return suffix[:cut].rstrip()
+
+    def _prepare_logprob_candidates_with_meta(
         self,
         state: str,
         options: List[str],
         q: QuestionSpec,
-    ) -> tuple[List[List[int]], int]:
+    ) -> tuple[List[List[int]], int, tuple[str, int]]:
         raw_prefix = q.prefix or ""
         raw_suffix = q.suffix or ""
         prefix_had_space = bool(raw_prefix) and raw_prefix[-1].isspace()
         suffix_had_space = bool(raw_suffix) and raw_suffix[0].isspace()
         prefix = raw_prefix.rstrip()
-        suffix = raw_suffix.lstrip()
+        suffix = self._trim_suffix_for_scoring(raw_suffix.lstrip(), max_units=24)
         base_prefix_text = self._build_shared_context_prefix(state)
         max_tokens = max(128, self.n_ctx - 8)
 
@@ -342,23 +393,369 @@ class BaseOpenJevEngine:
                 out.append(self._tokenize(full_text, add_bos=True))
             return out
 
+        used_header = base_prefix_text
+        left_clipped = 0
         tokenized_opts = tokenize_all(base_prefix_text)
         # Safety clamp: if an unusually long input approaches n_ctx, gracefully drop header context
-        if max(len(t) for t in tokenized_opts) > max_tokens:
-            tokenized_opts = tokenize_all("用户输入：")
-        if max(len(t) for t in tokenized_opts) > max_tokens:
+        if tokenized_opts and max(len(t) for t in tokenized_opts) > max_tokens:
+            used_header = "用户输入："
+            tokenized_opts = tokenize_all(used_header)
+        if tokenized_opts and max(len(t) for t in tokenized_opts) > max_tokens:
             excess = max(len(t) for t in tokenized_opts) - max_tokens
             lcp_raw = self._longest_common_prefix(tokenized_opts)
             if lcp_raw > excess:
+                left_clipped = excess
                 tokenized_opts = [t[excess:] for t in tokenized_opts]
             else:
+                left_clipped = max_tokens
                 tokenized_opts = [t[-max_tokens:] for t in tokenized_opts]
 
         if not tokenized_opts:
-            return tokenized_opts, 0
+            return tokenized_opts, 0, (used_header, left_clipped)
         min_len = min(len(t) for t in tokenized_opts)
         lcp = min(self._longest_common_prefix(tokenized_opts), max(0, min_len - 1))
+        return tokenized_opts, lcp, (used_header, left_clipped)
+
+    def _prepare_logprob_candidates(
+        self,
+        state: str,
+        options: List[str],
+        q: QuestionSpec,
+    ) -> tuple[List[List[int]], int]:
+        tokenized_opts, lcp, meta = self._prepare_logprob_candidates_with_meta(state, options, q)
+        if len(self._prepare_meta_cache) > 64:
+            self._prepare_meta_cache.clear()
+        self._prepare_meta_cache[id(tokenized_opts)] = (len(tokenized_opts), meta[0], meta[1])
         return tokenized_opts, lcp
+
+    def _lookup_prepare_meta(self, tokenized_opts: List[List[int]]) -> Optional[tuple[str, int]]:
+        rec = self._prepare_meta_cache.get(id(tokenized_opts))
+        if rec is None or rec[0] != len(tokenized_opts):
+            return None
+        return rec[1], rec[2]
+
+    @staticmethod
+    def _extract_span_left_right(q: QuestionSpec) -> tuple[str, str]:
+        """Compute exact natural-spaced prefix/suffix fragments framing a Hanzi span candidate."""
+        raw_prefix = q.prefix or ""
+        raw_suffix = q.suffix or ""
+        prefix_had_space = bool(raw_prefix) and raw_prefix[-1].isspace()
+        suffix_had_space = bool(raw_suffix) and raw_suffix[0].isspace()
+        prefix = raw_prefix.rstrip()
+        suffix = raw_suffix.lstrip()
+        gl = bool(getattr(q, "glueLeft", False))
+        gr = bool(getattr(q, "glueRight", False))
+        left_with_sentinel = join_with_natural_space(
+            prefix,
+            "一",
+            "",
+            suffix_had_space=suffix_had_space,
+            prefix_had_space=prefix_had_space,
+            glue_left=gl,
+            glue_right=gr,
+        )
+        right_with_sentinel = join_with_natural_space(
+            "",
+            "一",
+            suffix,
+            suffix_had_space=suffix_had_space,
+            prefix_had_space=prefix_had_space,
+            glue_left=gl,
+            glue_right=gr,
+        )
+        return left_with_sentinel[:-1], right_with_sentinel[1:]
+
+    def _get_single_char_token_id(self, ch: str) -> Optional[int]:
+        """Resolve and cache a single-token vocab ID for a Hanzi character, or None if multi-token."""
+        if ch in self._char_token_cache:
+            return self._char_token_cache[ch]
+        toks = self._tokenize(ch, add_bos=False)
+        tid = toks[0] if len(toks) == 1 else None
+        self._char_token_cache[ch] = tid
+        return tid
+
+    def _detokenize_piece(self, tid: int) -> str:
+        return ""
+
+    def _prepare_span_beam_context(
+        self, state: str, q: QuestionSpec
+    ) -> Optional[tuple[List[int], List[List[tuple[str, int]]]]]:
+        """Build `left_tokens` and deduplicated per-syllable `(char, tid)` candidates for constrained beam search."""
+        syllables = getattr(q, "syllables", None)
+        if not syllables or len(syllables) < 2:
+            return None
+        syl_cands: List[List[tuple[str, int]]] = []
+        for ch_list in syllables:
+            items: List[tuple[str, int]] = []
+            seen_tid: set[int] = set()
+            for ch in ch_list:
+                tid = self._get_single_char_token_id(ch)
+                if tid is not None and tid not in seen_tid:
+                    seen_tid.add(tid)
+                    items.append((ch, tid))
+            if not items:
+                return None
+            syl_cands.append(items)
+
+        left_str, _ = self._extract_span_left_right(q)
+        max_tokens = max(128, self.n_ctx - 8)
+        prefix_header = self._build_shared_context_prefix(state)
+        left_toks = self._tokenize(f"{prefix_header}{left_str}", add_bos=True)
+        beam_headroom = len(syl_cands) * 16 + 16
+        if len(left_toks) + beam_headroom > max_tokens:
+            left_toks = self._tokenize(f"用户输入：{left_str}", add_bos=True)
+        if not left_toks or len(left_toks) + len(syl_cands) >= max_tokens:
+            return None
+        return left_toks, syl_cands
+
+    def _span_token_range(
+        self, state: str, q: QuestionSpec, opt: str, full_toks: List[int]
+    ) -> tuple[int, int]:
+        """Return `(span_start, span_end)` token indices covering `opt` inside `full_toks`."""
+        left_str, _ = self._extract_span_left_right(q)
+        prefix_header = self._build_shared_context_prefix(state)
+        full_left = self._tokenize(f"{prefix_header}{left_str}", add_bos=True)
+        if (
+            prefix_header != "用户输入："
+            and len(full_toks) >= len(full_left)
+            and full_toks[: min(len(full_left), 4)] == full_left[: min(len(full_left), 4)]
+        ):
+            used_header = prefix_header
+            left_toks = full_left
+        else:
+            used_header = "用户输入："
+            left_toks = self._tokenize(f"{used_header}{left_str}", add_bos=True)
+        left_opt_toks = self._tokenize(f"{used_header}{left_str}{opt}", add_bos=True)
+        min_hdr_match = min(max(1, len(left_toks) - 1), 3)
+        matched_prefix = self._longest_common_prefix([left_toks, full_toks])
+        if matched_prefix < min_hdr_match:
+            # Left-truncated prompt: prefix tokens no longer align with left_toks
+            return len(full_toks), len(full_toks)
+        span_start = max(1, matched_prefix)
+        span_end = min(len(full_toks), len(left_opt_toks))
+        if span_end <= span_start:
+            span_end = min(len(full_toks), span_start + 1)
+        return span_start, span_end
+
+    def _nll_stats_from_token_lps(
+        self, opt: str, full_toks: List[int], span_start: int, span_end: int, token_lps: Dict[int, float]
+    ) -> tuple[float, float]:
+        tok_nlls: List[float] = []
+        norm_nlls: List[float] = []
+        for pos in range(span_start, span_end):
+            lp = token_lps.get(pos)
+            if lp is None:
+                continue
+            val = -float(lp)
+            tok_nlls.append(val)
+            piece = self._detokenize_piece(full_toks[pos])
+            norm_nlls.append(self._normalize_token_surprisal(val, piece))
+        if not tok_nlls:
+            return 0.0, 0.0
+        char_len = max(1, len(opt))
+        return sum(tok_nlls) / char_len, max(norm_nlls)
+
+    def _should_trigger_span_beam(self, q: QuestionSpec, mean_nll: float, max_norm_nll: float) -> bool:
+        syllables = getattr(q, "syllables", None)
+        if not syllables or len(syllables) < 2:
+            return False
+        return (
+            max_norm_nll >= self.SPAN_BEAM_MAX_NORM_NLL_TRIGGER
+            or mean_nll >= self.SPAN_BEAM_MEAN_NLL_TRIGGER
+        )
+
+    def _maybe_abstain_junk_span(
+        self,
+        q: QuestionSpec,
+        options: List[str],
+        raw_scores: List[float],
+        mean_nll: float,
+        max_norm_nll: float,
+    ) -> Optional[Dict[str, Any]]:
+        """Guard Pass-1 against drifting `q.current` onto another high-NLL junk homophone."""
+        cur = q.current or ""
+        if not cur or cur not in options or len(options) <= 1:
+            return None
+        best_idx = max(range(len(raw_scores)), key=raw_scores.__getitem__)
+        if options[best_idx] == cur:
+            return None
+        if mean_nll < self.SPAN_JUNK_MEAN_NLL or max_norm_nll < self.SPAN_JUNK_MAX_NORM_NLL:
+            return None
+        cur_idx = options.index(cur)
+        if raw_scores[best_idx] - raw_scores[cur_idx] < self.SPAN_JUNK_MIN_RAW_GAIN:
+            # Keep `cur` as no-op answer, while preserving calibrated low confidence (< 0.85)
+            # so downstream stale-prefix cascade refresh can re-score once left context stabilizes.
+            probs_list = softmax_scores(raw_scores, temperature=1.0)
+            probs = {opt: round(float(p), 4) for opt, p in zip(options, probs_list)}
+            conf = min(0.49, round(float(probs_list[cur_idx]), 4))
+            return {
+                "type": "choice",
+                "answer": cur,
+                "confidence": conf,
+                "probabilities": probs,
+            }
+        return None
+
+    def _score_choice_sequences(
+        self,
+        tokenized_opts: List[List[int]],
+        lcp: int,
+        has_syllables: bool,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> tuple[List[float], List[Dict[int, float]]]:
+        raise NotImplementedError
+
+    def _ensure_span_token_lps(
+        self,
+        full_toks: List[int],
+        span_start: int,
+        span_end: int,
+        token_lps: Dict[int, float],
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Dict[int, float]:
+        return token_lps
+
+    def score_choice_logprob(
+        self,
+        state: str,
+        q: QuestionSpec,
+        temperature: float,
+        cancel_event: Optional[threading.Event] = None,
+        prepared: Optional[tuple[List[List[int]], int]] = None,
+        _allow_beam: bool = True,
+    ) -> Dict[str, Any]:
+        options = list(q.options)
+        if len(options) == 1:
+            return {
+                "type": "choice",
+                "answer": options[0],
+                "confidence": 1.0,
+                "probabilities": {options[0]: 1.0},
+            }
+
+        has_syllables = bool(getattr(q, "syllables", None))
+        tokenized_opts, lcp = (
+            prepared if prepared is not None else self._prepare_logprob_candidates(state, options, q)
+        )
+        meta_init = self._lookup_prepare_meta(tokenized_opts)
+        raw_scores, per_pos_lps = self._score_choice_sequences(
+            tokenized_opts, lcp, has_syllables, cancel_event
+        )
+
+        can_measure_nll = meta_init is None or meta_init[1] == 0
+        if has_syllables and can_measure_nll and raw_scores and len(tokenized_opts) == len(options):
+            best_idx = max(range(len(raw_scores)), key=raw_scores.__getitem__)
+            best_toks = tokenized_opts[best_idx]
+            s_start, s_end = self._span_token_range(state, q, options[best_idx], best_toks)
+            init_lps = per_pos_lps[best_idx] if best_idx < len(per_pos_lps) else {}
+            tok_lps = self._ensure_span_token_lps(
+                best_toks, s_start, s_end, init_lps, cancel_event=cancel_event
+            )
+            mean_nll, max_norm_nll = self._nll_stats_from_token_lps(
+                options[best_idx], best_toks, s_start, s_end, tok_lps
+            )
+            if _allow_beam and self._should_trigger_span_beam(q, mean_nll, max_norm_nll):
+                beams = self._beam_search_span(state, q, cancel_event=cancel_event)
+                extra_opts = [txt for _, txt in beams if txt and txt not in options]
+                if extra_opts:
+                    tokenized_extra, _, meta_extra = self._prepare_logprob_candidates_with_meta(
+                        state, extra_opts, q
+                    )
+                    can_reuse_init = False
+                    lcp_all = 0
+                    if (
+                        len(tokenized_extra) == len(extra_opts)
+                        and lcp > 0
+                        and meta_extra[1] == 0
+                        and (
+                            meta_init == meta_extra
+                            or (
+                                meta_init is None
+                                and len(tokenized_opts[0]) <= max(128, self.n_ctx - 8)
+                                and (
+                                    tokenized_opts[0][
+                                        : max(1, len(self._tokenize(meta_extra[0], add_bos=True)) - 1)
+                                    ]
+                                    == self._tokenize(meta_extra[0], add_bos=True)[:-1]
+                                )
+                            )
+                        )
+                    ):
+                        min_all_len = min(
+                            min(len(t) for t in tokenized_opts),
+                            min(len(t) for t in tokenized_extra),
+                        )
+                        lcp_all = min(
+                            lcp,
+                            self._longest_common_prefix([tokenized_opts[0]] + tokenized_extra),
+                            max(0, min_all_len - 1),
+                        )
+                        can_reuse_init = (
+                            lcp_all > 0
+                            and tokenized_opts[0][:lcp_all] == tokenized_extra[0][:lcp_all]
+                        )
+
+                    if can_reuse_init:
+                        if lcp_all == lcp:
+                            extra_scores, extra_pos_lps = self._score_choice_sequences(
+                                tokenized_extra, lcp_all, has_syllables, cancel_event
+                            )
+                            raw_scores = list(raw_scores) + extra_scores
+                            base_pos_lps = list(per_pos_lps) if per_pos_lps else [{} for _ in options]
+                            per_pos_lps = base_pos_lps + extra_pos_lps
+                        else:
+                            eval_toks = [tokenized_opts[0][:lcp]] + tokenized_extra
+                            eval_scores, eval_pos_lps = self._score_choice_sequences(
+                                eval_toks, lcp_all, has_syllables, cancel_event
+                            )
+                            shared_delta = eval_scores[0]
+                            raw_scores = [sc + shared_delta for sc in raw_scores] + eval_scores[1:]
+                            bridge_map = eval_pos_lps[0] if eval_pos_lps else {}
+                            base_pos_lps = (
+                                [{**bridge_map, **p} for p in per_pos_lps]
+                                if per_pos_lps
+                                else [dict(bridge_map) for _ in options]
+                            )
+                            per_pos_lps = base_pos_lps + eval_pos_lps[1:]
+
+                        options = list(options) + extra_opts
+                        tokenized_opts = list(tokenized_opts) + tokenized_extra
+                        best_idx = max(range(len(raw_scores)), key=raw_scores.__getitem__)
+                        best_toks = tokenized_opts[best_idx]
+                        s_start, s_end = self._span_token_range(state, q, options[best_idx], best_toks)
+                        post_lps = per_pos_lps[best_idx] if best_idx < len(per_pos_lps) else {}
+                        tok_lps = self._ensure_span_token_lps(
+                            best_toks, s_start, s_end, post_lps, cancel_event=cancel_event
+                        )
+                        mean_nll, max_norm_nll = self._nll_stats_from_token_lps(
+                            options[best_idx], best_toks, s_start, s_end, tok_lps
+                        )
+                    else:
+                        q_aug = QuestionSpec(
+                            type=q.type,
+                            instructions=q.instructions,
+                            options=list(options) + extra_opts,
+                            prefix=q.prefix,
+                            suffix=q.suffix,
+                            current=q.current,
+                            glueLeft=q.glueLeft,
+                            glueRight=q.glueRight,
+                            uncertain=q.uncertain,
+                            syllables=q.syllables,
+                        )
+                        return self.score_choice_logprob(
+                            state,
+                            q_aug,
+                            temperature,
+                            cancel_event=cancel_event,
+                            prepared=None,
+                            _allow_beam=False,
+                        )
+            abstained = self._maybe_abstain_junk_span(q, options, raw_scores, mean_nll, max_norm_nll)
+            if abstained is not None:
+                return abstained
+
+        return self._format_choice_result(options, raw_scores, temperature)
 
     @staticmethod
     def _check_cancelled(cancel_event: Optional[threading.Event]) -> None:
@@ -398,16 +795,6 @@ class BaseOpenJevEngine:
             "confidence": round(float(probs[best_idx]), 4),
             "probabilities": {opt: round(float(p), 4) for opt, p in zip(options, probs)},
         }
-
-    def score_choice_logprob(
-        self,
-        state: str,
-        q: QuestionSpec,
-        temperature: float,
-        cancel_event: Optional[threading.Event] = None,
-        prepared: Optional[tuple[List[List[int]], int]] = None,
-    ) -> Dict[str, Any]:
-        raise NotImplementedError
 
     def score_choice_direct_letter(
         self,
@@ -694,8 +1081,28 @@ class BaseOpenJevEngine:
                 mark_kept(i)
                 kept_spans += 1
 
-        skipped = [choice_items[i] for i in range(n) if i not in kept]
-        return kept, skipped
+        # Never return fake `0.92` settled confidence on overflow high-suspicion items!
+        skipped_healthy: List[tuple[int, str, QuestionSpec]] = []
+        for i in range(n):
+            if i in kept:
+                continue
+            qid_i = choice_items[i][1]
+            if qid_i.startswith("span:"):
+                sr = self._parse_seg_range(qid_i)
+                overlaps_flagged = sr is not None and any(s in flagged_segs for s in sr)
+                is_healthy = (
+                    not overlaps_flagged
+                    and suspicions[i] < self.MIN_SPAN_SUSPICION
+                    and effective_scores[i] < self.MIN_SPAN_SUSPICION
+                )
+            else:
+                is_healthy = (
+                    suspicions[i] < self.MIN_SLOT_SUSPICION
+                    and effective_scores[i] < self.MIN_SLOT_SUSPICION
+                )
+            if is_healthy:
+                skipped_healthy.append(choice_items[i])
+        return kept, skipped_healthy
 
     def evaluate(
         self,
@@ -837,7 +1244,141 @@ class OpenJevEngine(BaseOpenJevEngine):
         )
         self.n_ctx = int(self.llm.n_ctx())
         self._cached_tokens: List[int] = []
+        self._unified_kv_seqs: int = 0
+        self._beam_mem: Any = None
+        self._beam_batch: Any = None
+        self._n_vocab: int = 0
         self._init_readout_token_ids()
+        self._init_unified_kv_context(max_seqs=36)
+
+    def _init_unified_kv_context(self, max_seqs: int = 36) -> None:
+        """Enable unified multi-sequence KV sharing for batched phonetic beam search when supported."""
+        self._unified_kv_seqs = 0
+        self._beam_mem = None
+        self._beam_batch = None
+        try:
+            import llama_cpp
+            import llama_cpp._internals as li
+
+            required_funcs = (
+                "llama_memory_clear",
+                "llama_memory_seq_cp",
+                "llama_memory_seq_rm",
+                "llama_n_seq_max",
+                "llama_get_logits_ith",
+                "llama_decode",
+            )
+            if not all(hasattr(llama_cpp, fn) for fn in required_funcs):
+                return
+            if not hasattr(self.llm, "context_params") or not hasattr(self.llm, "_ctx") or not hasattr(self.llm, "_stack"):
+                return
+            field_names = {f[0] for f in getattr(self.llm.context_params, "_fields_", ())}
+            if "kv_unified" not in field_names or "n_seq_max" not in field_names:
+                return
+            if not hasattr(self.llm._ctx, "memory") or not hasattr(self.llm._ctx, "ctx"):
+                return
+            max_par = int(llama_cpp.llama_max_parallel_sequences()) if hasattr(llama_cpp, "llama_max_parallel_sequences") else max_seqs
+            n_seqs = min(max_seqs, max_par)
+            if n_seqs < 24:
+                return
+
+            orig_seq_max = int(self.llm.context_params.n_seq_max)
+            orig_kv_unified = bool(self.llm.context_params.kv_unified)
+            self.llm._ctx.close()
+            try:
+                self.llm.context_params.n_seq_max = n_seqs
+                self.llm.context_params.kv_unified = True
+                self.llm._ctx = self.llm._stack.enter_context(
+                    contextlib.closing(
+                        li.LlamaContext(
+                            model=self.llm._model,
+                            params=self.llm.context_params,
+                            verbose=False,
+                        )
+                    )
+                )
+                mem = getattr(self.llm._ctx, "memory", None)
+                ctx_handle = getattr(self.llm._ctx, "ctx", None)
+                actual_seqs = int(llama_cpp.llama_n_seq_max(ctx_handle)) if ctx_handle is not None else 0
+                if mem is None or actual_seqs < 24:
+                    raise RuntimeError("Unified KV context missing memory handle or sequence capacity")
+                actual_n_ctx = int(self.llm.n_ctx())
+                batch = li.LlamaBatch(
+                    n_tokens=max(actual_n_ctx, 512),
+                    embd=0,
+                    n_seq_max=n_seqs,
+                    verbose=False,
+                )
+                if hasattr(batch, "close"):
+                    batch = self.llm._stack.enter_context(contextlib.closing(batch))
+                self.n_ctx = actual_n_ctx
+                self.llm.n_tokens = 0
+                self._beam_mem = mem
+                self._beam_batch = batch
+                self._unified_kv_seqs = actual_seqs
+                self._n_vocab = int(self.llm.n_vocab())
+            except Exception:
+                self.llm.context_params.n_seq_max = orig_seq_max
+                self.llm.context_params.kv_unified = orig_kv_unified
+                if getattr(self.llm._ctx, "ctx", None) is None:
+                    self.llm._ctx = self.llm._stack.enter_context(
+                        contextlib.closing(
+                            li.LlamaContext(
+                                model=self.llm._model,
+                                params=self.llm.context_params,
+                                verbose=False,
+                            )
+                        )
+                    )
+                self.llm.n_tokens = 0
+                self._unified_kv_seqs = 0
+                self._beam_mem = None
+                self._beam_batch = None
+        except Exception:
+            self._unified_kv_seqs = 0
+            self._beam_mem = None
+            self._beam_batch = None
+
+    def _decode_unified_kv_tokens(
+        self,
+        seq_id: int,
+        tokens: List[int],
+        start_pos: int,
+        n_batch_cap: int,
+        logit_last_only: bool = True,
+    ) -> int:
+        """Decode `tokens` on unified KV sequence `seq_id` chunked by `n_batch_cap`. Returns last chunk length."""
+        import llama_cpp
+
+        if not tokens:
+            return 0
+        b = self._beam_batch.batch
+        ctx = self.llm._ctx.ctx
+        pos_cursor = start_pos
+        last_chunk_len = 0
+        for d_off in range(0, len(tokens), n_batch_cap):
+            sub = tokens[d_off : d_off + n_batch_cap]
+            b.n_tokens = len(sub)
+            is_final_chunk = (d_off + len(sub)) == len(tokens)
+            for idx, tid in enumerate(sub):
+                b.token[idx] = tid
+                b.pos[idx] = pos_cursor + idx
+                b.n_seq_id[idx] = 1
+                b.seq_id[idx][0] = seq_id
+                b.logits[idx] = (
+                    1 if (not logit_last_only or (is_final_chunk and idx == len(sub) - 1)) else 0
+                )
+            if llama_cpp.llama_decode(ctx, b) != 0:
+                raise RuntimeError(f"llama_decode failed on seq {seq_id} at pos {pos_cursor}")
+            pos_cursor += len(sub)
+            last_chunk_len = len(sub)
+        return last_chunk_len
+
+    def _detokenize_piece(self, tid: int) -> str:
+        try:
+            return self.llm.detokenize([tid]).decode("utf-8", errors="ignore")
+        except Exception:
+            return ""
 
     def _eval_llama_tokens(self, tokens: List[int]) -> None:
         """Evaluate tokens padded to >= 8 and a multiple of 4 so ggml CPU kernels stay uniform."""
@@ -874,44 +1415,421 @@ class OpenJevEngine(BaseOpenJevEngine):
         last_logits = self.llm.scores[len(tokens) - 1]
         return [float(last_logits[tid]) for tid in token_ids]
 
-    def _sum_logprobs_vectorized(self, scores_mat: Any, tokens: List[int], start_pos: int) -> float:
+    def _sum_logprobs_vectorized(
+        self,
+        scores_mat: Any,
+        tokens: List[int],
+        start_pos: int,
+        return_per_pos: bool = False,
+    ) -> Any:
         """Vectorized float64 log-softmax over only the scored token positions."""
         begin = max(1, start_pos)
         n = len(tokens)
         if begin >= n:
-            return 0.0
+            return (0.0, {}) if return_per_pos else 0.0
         rows = scores_mat[begin - 1 : n - 1].astype(np.float64, copy=False)
         targets = np.asarray(tokens[begin:n], dtype=np.int64)
         max_vals = np.max(rows, axis=1, keepdims=True)
         lse = max_vals[:, 0] + np.log(np.sum(np.exp(rows - max_vals), axis=1))
         chosen = rows[np.arange(len(targets)), targets]
-        return float(np.sum(chosen - lse))
+        lps = chosen - lse
+        total = float(np.sum(lps))
+        if not return_per_pos:
+            return total
+        per_pos = {begin + idx: float(val) for idx, val in enumerate(lps.tolist())}
+        return total, per_pos
 
-    def score_choice_logprob(
+    def _fill_prefix_span_token_lps(
+        self,
+        full_toks: List[int],
+        span_start: int,
+        span_end: int,
+        token_lps: Dict[int, float],
+    ) -> None:
+        """Backfill token logprobs inside `[span_start..span_end)` when options shared span prefix chars."""
+        missing = [p for p in range(max(1, span_start), min(len(full_toks), span_end)) if p not in token_lps]
+        if not missing:
+            return
+        max_pos = max(missing)
+        eval_seq = full_toks[:max_pos]
+        if not eval_seq:
+            return
+        eval_start = max(0, min(missing) - 1)
+        prev = self._cached_tokens
+        keep = 0
+        max_keep = min(len(prev), eval_start)
+        while keep < max_keep and prev[keep] == eval_seq[keep]:
+            keep += 1
+        self._cached_tokens = []
+        if keep > 0 and self.llm._ctx.kv_cache_seq_rm(0, keep, -1) is not False:
+            self.llm.n_tokens = keep
+            self._eval_llama_tokens(eval_seq[keep:])
+        else:
+            keep = 0
+            self.llm.reset()
+            self._eval_llama_tokens(eval_seq)
+        self._cached_tokens = list(eval_seq)
+        _, backfilled = self._sum_logprobs_vectorized(
+            self.llm.scores, full_toks[: max_pos + 1], max(1, keep + 1), return_per_pos=True
+        )
+        token_lps.update(backfilled)
+
+    def _beam_search_span(
         self,
         state: str,
         q: QuestionSpec,
-        temperature: float,
         cancel_event: Optional[threading.Event] = None,
-        prepared: Optional[tuple[List[List[int]], int]] = None,
-    ) -> Dict[str, Any]:
-        options = list(q.options)
-        if len(options) == 1:
-            return {
-                "type": "choice",
-                "answer": options[0],
-                "confidence": 1.0,
-                "probabilities": {options[0]: 1.0},
-            }
+    ) -> List[tuple[float, str]]:
+        """Constrained phonetic beam search over `q.syllables` using batched unified KV or seq-0 fallback."""
+        prep = self._prepare_span_beam_context(state, q)
+        if prep is None:
+            return []
+        left_toks, syl_cands = prep
+        L = len(syl_cands)
+        widths = self.SPAN_BEAM_WIDTHS
+        max_per_stem = self.SPAN_BEAM_MAX_PER_STEM
+        prune_margin = self.SPAN_BEAM_PRUNE_MARGIN
+        top_final = self.SPAN_BEAM_TOP_FINAL
 
-        tokenized_opts, lcp = (
-            prepared if prepared is not None else self._prepare_logprob_candidates(state, options, q)
-        )
+        n_batch_cap = min(max(self.n_ctx, 512), max(1, int(getattr(self.llm, "n_batch", 512))))
+        half_bank = self._unified_kv_seqs // 2
+        beam_step_cells = sum(min(widths[min(s, len(widths) - 1)], half_bank) for s in range(L)) if half_bank > 0 else 0
+
+        # Fast path: unified multi-sequence KV sharing (`llama_decode` batched across all active beams)
+        if (
+            self._unified_kv_seqs >= 32
+            and self._beam_mem is not None
+            and self._beam_batch is not None
+            and max(widths) <= min(half_bank, n_batch_cap)
+            and len(left_toks) + beam_step_cells + 4 <= self.n_ctx
+        ):
+            import llama_cpp
+
+            mem = self._beam_mem
+            b = self._beam_batch.batch
+            n_vocab = self._n_vocab or int(self.llm.n_vocab())
+            self._cached_tokens = []
+            try:
+                llama_cpp.llama_memory_clear(mem, True)
+                self.llm.n_tokens = 0
+                base_len = len(left_toks)
+                last_chunk_len = self._decode_unified_kv_tokens(
+                    seq_id=0,
+                    tokens=left_toks,
+                    start_pos=0,
+                    n_batch_cap=n_batch_cap,
+                    logit_last_only=True,
+                )
+
+                ptr0 = llama_cpp.llama_get_logits_ith(self.llm._ctx.ctx, last_chunk_len - 1)
+                row0 = np.ctypeslib.as_array(ptr0, shape=(n_vocab,)).astype(np.float64, copy=True)
+                mx0 = np.max(row0)
+                lse0 = mx0 + np.log(np.sum(np.exp(row0 - mx0)))
+                beams = sorted(
+                    [(float(row0[tid] - lse0), ch, [tid]) for ch, tid in syl_cands[0]],
+                    key=lambda x: x[0],
+                    reverse=True,
+                )[: min(widths[0], half_bank)]
+
+                for bi in range(1, len(beams)):
+                    llama_cpp.llama_memory_seq_cp(mem, 0, bi, 0, base_len)
+                active_seqs = list(range(len(beams)))
+                pos = base_len
+
+                for step in range(1, L):
+                    self._check_cancelled(cancel_event)
+                    b_cur = len(beams)
+                    b.n_tokens = b_cur
+                    for i in range(b_cur):
+                        b.token[i] = beams[i][2][-1]
+                        b.pos[i] = pos
+                        b.n_seq_id[i] = 1
+                        b.seq_id[i][0] = active_seqs[i]
+                        b.logits[i] = 1
+                    if llama_cpp.llama_decode(self.llm._ctx.ctx, b) != 0:
+                        raise RuntimeError(f"llama_decode failed on beam step {step}")
+                    pos += 1
+
+                    cands: List[tuple[float, str, List[int], int]] = []
+                    ct = syl_cands[step]
+                    tids_arr = np.asarray([tid for _, tid in ct], dtype=np.int64)
+                    for i in range(b_cur):
+                        ptr_i = llama_cpp.llama_get_logits_ith(self.llm._ctx.ctx, i)
+                        row = np.ctypeslib.as_array(ptr_i, shape=(n_vocab,)).astype(np.float64, copy=False)
+                        mx = np.max(row)
+                        rlse = mx + np.log(np.sum(np.exp(row - mx)))
+                        lps = row[tids_arr] - rlse
+                        sc_i, txt_i, tids_i = beams[i]
+                        stem_exts = [
+                            (sc_i + float(lps[k]), txt_i + ct[k][0], tids_i + [ct[k][1]], active_seqs[i])
+                            for k in range(len(ct))
+                        ]
+                        stem_exts.sort(key=lambda x: x[0], reverse=True)
+                        cands.extend(stem_exts[:max_per_stem])
+
+                    cands.sort(key=lambda x: x[0], reverse=True)
+                    if step == L - 1:
+                        return [(c[0], c[1]) for c in cands[:top_final]]
+
+                    w = min(widths[min(step, len(widths) - 1)], half_bank)
+                    best_sc = cands[0][0] if cands else -1e9
+                    kept = [c for c in cands[:w] if c[0] >= best_sc - prune_margin] or cands[:1]
+                    next_bank = half_bank if active_seqs[0] < half_bank else 0
+                    next_seqs = [next_bank + j for j in range(len(kept))]
+                    for j, c in enumerate(kept):
+                        llama_cpp.llama_memory_seq_cp(mem, c[3], next_seqs[j], 0, pos)
+                    for old_s in active_seqs:
+                        llama_cpp.llama_memory_seq_rm(mem, old_s, -1, -1)
+                    active_seqs = next_seqs
+                    beams = [(c[0], c[1], c[2]) for c in kept]
+
+                return [(b_item[0], b_item[1]) for b_item in beams[:top_final]]
+            finally:
+                llama_cpp.llama_memory_clear(mem, True)
+                self.llm.n_tokens = 0
+                self._cached_tokens = []
+
+        # Clean seq=0 fallback if unified KV is unavailable (always trims padding cleanly)
+        self._cached_tokens = []
+        self.llm.reset()
+        self._eval_llama_tokens(left_toks)
+        base_len = len(left_toks)
+        logits0 = self.llm.scores[base_len - 1].astype(np.float64, copy=False).copy()
+        if int(getattr(self.llm, "n_tokens", 0)) > base_len:
+            if self.llm._ctx.kv_cache_seq_rm(0, base_len, -1) is not False:
+                self.llm.n_tokens = base_len
+            else:
+                self.llm.reset()
+                self._eval_llama_tokens(left_toks)
+        mx0 = np.max(logits0)
+        logprobs0 = logits0 - (mx0 + np.log(np.sum(np.exp(logits0 - mx0))))
+        beams = sorted(
+            [(float(logprobs0[tid]), ch, [tid]) for ch, tid in syl_cands[0]],
+            key=lambda x: x[0],
+            reverse=True,
+        )[: widths[0]]
+        cur_kv = list(left_toks)
+        for step in range(1, L):
+            self._check_cancelled(cancel_event)
+            cands2: List[tuple[float, str, List[int]]] = []
+            beams.sort(key=lambda b_item: b_item[2])
+            for sc_i, txt_i, tids_i in beams:
+                self._check_cancelled(cancel_event)
+                target_full = left_toks + tids_i
+                keep = base_len
+                max_k = min(len(cur_kv), len(target_full))
+                while keep < max_k and cur_kv[keep] == target_full[keep]:
+                    keep += 1
+                if keep < int(getattr(self.llm, "n_tokens", 0)):
+                    if self.llm._ctx.kv_cache_seq_rm(0, keep, -1) is not False:
+                        self.llm.n_tokens = keep
+                    else:
+                        keep = 0
+                        self.llm.reset()
+                delta = target_full[keep:]
+                if delta:
+                    self._eval_llama_tokens(delta)
+                cur_kv = target_full
+                row = self.llm.scores[len(target_full) - 1].astype(np.float64, copy=False).copy()
+                if int(getattr(self.llm, "n_tokens", 0)) > len(target_full):
+                    if self.llm._ctx.kv_cache_seq_rm(0, len(target_full), -1) is not False:
+                        self.llm.n_tokens = len(target_full)
+                    else:
+                        self.llm.reset()
+                        cur_kv = []
+                mx = np.max(row)
+                rlse = mx + np.log(np.sum(np.exp(row - mx)))
+                ct = syl_cands[step]
+                tids_arr = np.asarray([tid for _, tid in ct], dtype=np.int64)
+                lps = row[tids_arr] - rlse
+                stem_exts = [
+                    (sc_i + float(lps[k]), txt_i + ct[k][0], tids_i + [ct[k][1]])
+                    for k in range(len(ct))
+                ]
+                stem_exts.sort(key=lambda x: x[0], reverse=True)
+                cands2.extend(stem_exts[:max_per_stem])
+            cands2.sort(key=lambda x: x[0], reverse=True)
+            if step == L - 1:
+                return [(c[0], c[1]) for c in cands2[:top_final]]
+            w = widths[min(step, len(widths) - 1)]
+            best_sc = cands2[0][0] if cands2 else -1e9
+            beams = [c for c in cands2[:w] if c[0] >= best_sc - prune_margin] or cands2[:1]
+        return [(b_item[0], b_item[1]) for b_item in beams[:top_final]]
+
+    def _score_choice_batched_unified_kv(
+        self,
+        tokenized_opts: List[List[int]],
+        lcp: int,
+        has_syllables: bool,
+        cancel_event: Optional[threading.Event],
+    ) -> tuple[List[float], List[Dict[int, float]]]:
+        """Score all candidate tails in parallel via unified multi-seq KV cache while keeping seq 0 cached."""
+        import llama_cpp
+
+        mem = self._beam_mem
+        b = self._beam_batch.batch
+        ctx = self.llm._ctx.ctx
+        n_vocab = self._n_vocab or int(self.llm.n_vocab())
+        n_batch_cap = min(max(self.n_ctx, 512), max(1, int(getattr(self.llm, "n_batch", 512))))
+        shared_prefix = tokenized_opts[0][:lcp]
+        per_pos_lps: List[Dict[int, float]] = [{} for _ in tokenized_opts] if has_syllables else []
+
+        prev = self._cached_tokens
+        keep = 0
+        max_k = min(len(prev), lcp - 1)
+        while keep < max_k and prev[keep] == shared_prefix[keep]:
+            keep += 1
+        self._cached_tokens = []
+        if keep > 0 and llama_cpp.llama_memory_seq_rm(mem, 0, keep, -1) is not False:
+            self.llm.n_tokens = keep
+        else:
+            keep = 0
+            llama_cpp.llama_memory_clear(mem, True)
+            self.llm.n_tokens = 0
+
+        delta = shared_prefix[keep:]
+        try:
+            last_chunk_len = self._decode_unified_kv_tokens(
+                seq_id=0,
+                tokens=delta,
+                start_pos=keep,
+                n_batch_cap=n_batch_cap,
+                logit_last_only=True,
+            )
+            ptr0 = llama_cpp.llama_get_logits_ith(ctx, last_chunk_len - 1)
+            pfx_row = np.ctypeslib.as_array(ptr0, shape=(n_vocab,)).astype(np.float64, copy=True)
+            mx0 = np.max(pfx_row)
+            pfx_lps = pfx_row - (mx0 + np.log(np.sum(np.exp(pfx_row - mx0))))
+            self._cached_tokens = list(shared_prefix)
+            self.llm.n_tokens = lcp
+            self._check_cancelled(cancel_event)
+
+            raw_scores: List[float] = []
+            for opt_idx, toks in enumerate(tokenized_opts):
+                if len(toks) > lcp:
+                    first_lp = float(pfx_lps[toks[lcp]])
+                    raw_scores.append(first_lp)
+                    if has_syllables:
+                        per_pos_lps[opt_idx][lcp] = first_lp
+                else:
+                    raw_scores.append(0.0)
+
+            multi = [i for i, t in enumerate(tokenized_opts) if len(t) - lcp > 1]
+            max_seqs = self._unified_kv_seqs - 1
+            kv_free_cells = max(1, self.n_ctx - lcp - 2)
+            tail_batch_budget = min(n_batch_cap, kv_free_cells)
+
+            def score_logit_row(idx_logit: int, opt_i: int, tgt_pos: int, tgt_tid: int) -> None:
+                ptr_l = llama_cpp.llama_get_logits_ith(ctx, idx_logit)
+                row = np.ctypeslib.as_array(ptr_l, shape=(n_vocab,)).astype(np.float64, copy=False)
+                mx = np.max(row)
+                lse = mx + np.log(np.sum(np.exp(row - mx)))
+                step_lp = float(row[tgt_tid] - lse)
+                raw_scores[opt_i] += step_lp
+                if has_syllables:
+                    per_pos_lps[opt_i][tgt_pos] = step_lp
+
+            i_cursor = 0
+            while i_cursor < len(multi):
+                self._check_cancelled(cancel_event)
+                next_i = multi[i_cursor]
+                next_need = max(0, len(tokenized_opts[next_i]) - lcp - 1)
+                if next_need > tail_batch_budget:
+                    # Single long option exceeding n_batch_cap / batch budget: chunk on seq 1
+                    tail = tokenized_opts[next_i][lcp:]
+                    llama_cpp.llama_memory_seq_rm(mem, 1, -1, -1)
+                    llama_cpp.llama_memory_seq_cp(mem, 0, 1, 0, lcp)
+                    try:
+                        feed = tail[:-1]
+                        for c_off in range(0, len(feed), n_batch_cap):
+                            self._check_cancelled(cancel_event)
+                            sub = feed[c_off : c_off + n_batch_cap]
+                            self._decode_unified_kv_tokens(
+                                seq_id=1,
+                                tokens=sub,
+                                start_pos=lcp + c_off,
+                                n_batch_cap=n_batch_cap,
+                                logit_last_only=False,
+                            )
+                            for s_idx in range(len(sub)):
+                                tgt_off = c_off + s_idx + 1
+                                score_logit_row(s_idx, next_i, lcp + tgt_off, tail[tgt_off])
+                    finally:
+                        llama_cpp.llama_memory_seq_rm(mem, 1, -1, -1)
+                    i_cursor += 1
+                    continue
+
+                chunk: List[int] = []
+                tok_budget = 0
+                while i_cursor < len(multi) and len(chunk) < max_seqs:
+                    opt_i = multi[i_cursor]
+                    need = max(0, len(tokenized_opts[opt_i]) - lcp - 1)
+                    if need > tail_batch_budget or tok_budget + need > tail_batch_budget:
+                        break
+                    chunk.append(opt_i)
+                    tok_budget += need
+                    i_cursor += 1
+                for s_offset, opt_i in enumerate(chunk):
+                    s_id = s_offset + 1
+                    llama_cpp.llama_memory_seq_rm(mem, s_id, -1, -1)
+                    llama_cpp.llama_memory_seq_cp(mem, 0, s_id, 0, lcp)
+                try:
+                    pos_i = 0
+                    out_slots: List[tuple[int, int, int, int]] = []
+                    for s_offset, opt_i in enumerate(chunk):
+                        s_id = s_offset + 1
+                        tail = tokenized_opts[opt_i][lcp:]
+                        for t_off, tid in enumerate(tail[:-1]):
+                            b.token[pos_i] = tid
+                            b.pos[pos_i] = lcp + t_off
+                            b.n_seq_id[pos_i] = 1
+                            b.seq_id[pos_i][0] = s_id
+                            b.logits[pos_i] = 1
+                            out_slots.append((pos_i, opt_i, lcp + t_off + 1, tail[t_off + 1]))
+                            pos_i += 1
+                    b.n_tokens = pos_i
+                    if llama_cpp.llama_decode(ctx, b) != 0:
+                        raise RuntimeError("llama_decode failed on batched multi-option tails")
+                    for idx_logit, opt_i, tgt_pos, tgt_tid in out_slots:
+                        score_logit_row(idx_logit, opt_i, tgt_pos, tgt_tid)
+                finally:
+                    for s_offset in range(len(chunk)):
+                        llama_cpp.llama_memory_seq_rm(mem, s_offset + 1, -1, -1)
+        except Exception as exc:
+            for s_id in range(1, self._unified_kv_seqs):
+                llama_cpp.llama_memory_seq_rm(mem, s_id, -1, -1)
+            if not isinstance(exc, RequestCancelledError):
+                llama_cpp.llama_memory_clear(mem, True)
+                self.llm.n_tokens = 0
+                self._cached_tokens = []
+            raise
+
+        return raw_scores, per_pos_lps
+
+    def _ensure_span_token_lps(
+        self,
+        full_toks: List[int],
+        span_start: int,
+        span_end: int,
+        token_lps: Dict[int, float],
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Dict[int, float]:
+        self._fill_prefix_span_token_lps(full_toks, span_start, span_end, token_lps)
+        return token_lps
+
+    def _score_choice_sequences(
+        self,
+        tokenized_opts: List[List[int]],
+        lcp: int,
+        has_syllables: bool,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> tuple[List[float], List[Dict[int, float]]]:
+        per_pos_lps: List[Dict[int, float]] = [{} for _ in tokenized_opts] if has_syllables else []
 
         if lcp == 0:
             raw_scores: List[float] = []
             kv_tokens: List[int] = []
-            for toks in tokenized_opts:
+            for opt_idx, toks in enumerate(tokenized_opts):
                 self._check_cancelled(cancel_event)
                 if len(toks) <= 1:
                     raw_scores.append(0.0)
@@ -921,9 +1839,23 @@ class OpenJevEngine(BaseOpenJevEngine):
                 inp = toks[:-1]
                 self._eval_llama_tokens(inp)
                 kv_tokens = list(inp)
-                raw_scores.append(self._sum_logprobs_vectorized(self.llm.scores, toks, 1))
+                if has_syllables:
+                    tot, pos_map = self._sum_logprobs_vectorized(self.llm.scores, toks, 1, return_per_pos=True)
+                    raw_scores.append(tot)
+                    per_pos_lps[opt_idx] = pos_map
+                else:
+                    raw_scores.append(self._sum_logprobs_vectorized(self.llm.scores, toks, 1))
             self._cached_tokens = kv_tokens
-            return self._format_choice_result(options, raw_scores, temperature)
+            return raw_scores, per_pos_lps
+
+        if (
+            self._unified_kv_seqs >= 24
+            and self._beam_mem is not None
+            and self._beam_batch is not None
+        ):
+            return self._score_choice_batched_unified_kv(
+                tokenized_opts, lcp, has_syllables, cancel_event
+            )
 
         # Reuse longest matching KV prefix from previous question/request when available,
         # stopping at <= lcp - 1 so prefix_last_logit at index lcp - 1 is freshly computed.
@@ -949,14 +1881,17 @@ class OpenJevEngine(BaseOpenJevEngine):
 
         raw_scores = []
         kv_tokens = shared_prefix
-        for toks in tokenized_opts:
+        for opt_idx, toks in enumerate(tokenized_opts):
             tail = toks[lcp:]
             if not tail:
                 raw_scores.append(0.0)
                 continue
 
             # First diverging token scored against saved prefix_last_logit
-            lp = log_softmax_at_index(prefix_last_logit, tail[0])
+            first_lp = log_softmax_at_index(prefix_last_logit, tail[0])
+            lp = first_lp
+            if has_syllables:
+                per_pos_lps[opt_idx][lcp] = first_lp
             # Remaining tail tokens scored against self.llm.scores[lcp .. len-2]
             if len(tail) > 1:
                 self._check_cancelled(cancel_event)
@@ -970,11 +1905,18 @@ class OpenJevEngine(BaseOpenJevEngine):
                     self.llm.reset()
                     self._eval_llama_tokens(inp)
                 kv_tokens = inp
-                lp += self._sum_logprobs_vectorized(self.llm.scores, toks, lcp + 1)
+                if has_syllables:
+                    tail_tot, tail_map = self._sum_logprobs_vectorized(
+                        self.llm.scores, toks, lcp + 1, return_per_pos=True
+                    )
+                    lp += tail_tot
+                    per_pos_lps[opt_idx].update(tail_map)
+                else:
+                    lp += self._sum_logprobs_vectorized(self.llm.scores, toks, lcp + 1)
             raw_scores.append(lp)
 
         self._cached_tokens = list(kv_tokens)
-        return self._format_choice_result(options, raw_scores, temperature)
+        return raw_scores, per_pos_lps
 
     def _audit_spans_surprisal(
         self,
@@ -1160,12 +2102,15 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
             return inner.embed_tokens.as_linear(hidden)
         return self.model.lm_head(hidden)
 
-    def _forward_last_logit(self, arr: Any, cache: Any = None) -> Any:
+    def _forward_batch_last_logit(self, arr: Any, cache: Any = None) -> Any:
         mx = self._mx
         if self._can_slice_last_logit():
             hidden = self.model.model(arr, cache=cache)[:, -1:, :]
-            return self._project_hidden(hidden)[0, 0, :].astype(mx.float32)
-        return self.model(arr, cache=cache)[0, -1, :].astype(mx.float32)
+            return self._project_hidden(hidden)[:, 0, :].astype(mx.float32)
+        return self.model(arr, cache=cache)[:, -1, :].astype(mx.float32)
+
+    def _forward_last_logit(self, arr: Any, cache: Any = None) -> Any:
+        return self._forward_batch_last_logit(arr, cache=cache)[0]
 
     def _forward_all_logits(self, arr: Any, cache: Any = None) -> Any:
         return self.model(arr, cache=cache)
@@ -1269,41 +2214,231 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
         chosen = mx.take_along_axis(rows, target_arr[:, None], axis=-1)[..., 0]
         return mx.sum(chosen - lse)
 
-    def score_choice_logprob(
+    def _detokenize_piece(self, tid: int) -> str:
+        try:
+            return str(self.tokenizer.decode([tid], skip_special_tokens=True))
+        except Exception:
+            return ""
+
+    def _eval_rows_logprobs(self, rows: Any, targets: List[int]) -> List[float]:
+        """Exact per-step float32 logprobs for `targets` over `rows`."""
+        mx = self._mx
+        target_arr = mx.array(targets, dtype=mx.int32)
+        lse = mx.logsumexp(rows, axis=-1)
+        chosen = mx.take_along_axis(rows, target_arr[:, None], axis=-1)[..., 0]
+        step_arr = chosen - lse
+        mx.eval(step_arr)
+        return [float(x) for x in step_arr.tolist()]
+
+    def _check_can_batch_mlx_kv(self, prefix_cache: Any, expected_len: int) -> bool:
+        kv_cls = self._kv_cache_cls
+        return (
+            kv_cls is not None
+            and bool(prefix_cache)
+            and expected_len > 0
+            and all(
+                type(c) is kv_cls
+                and getattr(c, "keys", None) is not None
+                and getattr(c, "values", None) is not None
+                and getattr(c, "offset", None) == expected_len
+                and getattr(c.keys, "ndim", 0) == 4
+                and c.keys.shape[0] == 1
+                and c.keys.shape[2] >= expected_len
+                and getattr(c.values, "ndim", 0) == 4
+                and c.values.shape[0] == 1
+                and c.values.shape[2] >= expected_len
+                for c in prefix_cache
+            )
+        )
+
+    def _replicate_mlx_batch_cache(self, prefix_cache: Any, prefix_len: int, batch_size: int) -> List[Any]:
+        mx = self._mx
+        kv_cls = self._kv_cache_cls
+        batch_cache = []
+        for c in prefix_cache:
+            bc = kv_cls()
+            bc.keys = mx.repeat(c.keys[:, :, :prefix_len, :], batch_size, axis=0)
+            bc.values = mx.repeat(c.values[:, :, :prefix_len, :], batch_size, axis=0)
+            bc.offset = prefix_len
+            batch_cache.append(bc)
+        return batch_cache
+
+    def _measure_mlx_option_token_lps(
+        self,
+        full_toks: List[int],
+        span_start: int,
+        span_end: int,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Dict[int, float]:
+        """Compute exact per-token logprobs for `[span_start..span_end)` without projecting full prefix."""
+        self._check_cancelled(cancel_event)
+        mx = self._mx
+        end_pos = min(len(full_toks), max(span_start + 1, span_end))
+        seq = full_toks[:end_pos]
+        if len(seq) < 2 or end_pos <= span_start:
+            return {}
+        sl_start = max(0, span_start - 1)
+        arr = mx.array([seq[:-1]], dtype=mx.int32)
+        if self._can_slice_last_logit():
+            hidden = self.model.model(arr, cache=None)[:, sl_start:, :]
+            rows = self._project_hidden(hidden)[0].astype(mx.float32)
+        else:
+            rows = self._forward_all_logits(arr)[0, sl_start:, :].astype(mx.float32)
+        step_vals = self._eval_rows_logprobs(rows, seq[sl_start + 1 :])
+        return {sl_start + 1 + idx: val for idx, val in enumerate(step_vals)}
+
+    def _beam_search_span(
         self,
         state: str,
         q: QuestionSpec,
-        temperature: float,
         cancel_event: Optional[threading.Event] = None,
-        prepared: Optional[tuple[List[List[int]], int]] = None,
-    ) -> Dict[str, Any]:
-        options = list(q.options)
-        if len(options) == 1:
-            return {
-                "type": "choice",
-                "answer": options[0],
-                "confidence": 1.0,
-                "probabilities": {options[0]: 1.0},
-            }
-
+    ) -> List[tuple[float, str]]:
+        """Constrained phonetic beam search over `q.syllables` on Apple Silicon MLX."""
+        prep = self._prepare_span_beam_context(state, q)
+        if prep is None:
+            return []
         mx = self._mx
-        tokenized_opts, lcp = (
-            prepared if prepared is not None else self._prepare_logprob_candidates(state, options, q)
+        left_toks, syl_cands = prep
+        L = len(syl_cands)
+        widths = self.SPAN_BEAM_WIDTHS
+        max_per_stem = self.SPAN_BEAM_MAX_PER_STEM
+        prune_margin = self.SPAN_BEAM_PRUNE_MARGIN
+        top_final = self.SPAN_BEAM_TOP_FINAL
+
+        prefix_cache, prefix_last_logit = self._ensure_prefix_cache(left_toks)
+        self._check_cancelled(cancel_event)
+        base_len = len(left_toks)
+        can_batch_kv = self._check_can_batch_mlx_kv(prefix_cache, base_len)
+
+        logprobs0 = prefix_last_logit - mx.logsumexp(prefix_last_logit, axis=-1)
+        first_tids = [tid for _, tid in syl_cands[0]]
+        first_lps_arr = logprobs0[mx.array(first_tids, dtype=mx.int32)]
+        mx.eval(first_lps_arr)
+        beams = sorted(
+            [(float(lp), ch, [tid]) for (ch, tid), lp in zip(syl_cands[0], first_lps_arr.tolist())],
+            key=lambda x: x[0],
+            reverse=True,
+        )[: widths[0]]
+
+        if can_batch_kv:
+            batch_cache = self._replicate_mlx_batch_cache(prefix_cache, base_len, len(beams))
+
+            try:
+                for step in range(1, L):
+                    self._check_cancelled(cancel_event)
+                    last_tids = [[b_item[2][-1]] for b_item in beams]
+                    step_logits = self._forward_batch_last_logit(
+                        mx.array(last_tids, dtype=mx.int32),
+                        cache=batch_cache,
+                    ).astype(mx.float32)
+                    step_lps = step_logits - mx.logsumexp(step_logits, axis=-1)[..., None]
+                    ct = syl_cands[step]
+                    ct_arr = mx.array([tid for _, tid in ct], dtype=mx.int32)
+                    cand_scores_arr = step_lps[:, ct_arr]
+                    mx.eval(cand_scores_arr)
+                    cand_scores_mat = cand_scores_arr.tolist()
+
+                    cands: List[tuple[float, str, List[int], int]] = []
+                    for i, (sc_i, txt_i, tids_i) in enumerate(beams):
+                        row_scores = cand_scores_mat[i]
+                        stem_exts = [
+                            (sc_i + float(row_scores[k]), txt_i + ct[k][0], tids_i + [ct[k][1]], i)
+                            for k in range(len(ct))
+                        ]
+                        stem_exts.sort(key=lambda x: x[0], reverse=True)
+                        cands.extend(stem_exts[:max_per_stem])
+
+                    cands.sort(key=lambda x: x[0], reverse=True)
+                    if step == L - 1:
+                        return [(c[0], c[1]) for c in cands[:top_final]]
+
+                    w = widths[min(step, len(widths) - 1)]
+                    best_sc = cands[0][0] if cands else -1e9
+                    kept = [c for c in cands[:w] if c[0] >= best_sc - prune_margin] or cands[:1]
+                    parent_idx_arr = mx.array([c[3] for c in kept], dtype=mx.int32)
+                    eval_tensors: List[Any] = []
+                    for bc in batch_cache:
+                        bc.keys = bc.keys[parent_idx_arr]
+                        bc.values = bc.values[parent_idx_arr]
+                        eval_tensors.extend((bc.keys, bc.values))
+                    if eval_tensors:
+                        mx.eval(*eval_tensors)
+                    beams = [(c[0], c[1], c[2]) for c in kept]
+            finally:
+                del batch_cache
+
+            return [(b_item[0], b_item[1]) for b_item in beams[:top_final]]
+
+        # Clean non-KVCache fallback
+        for step in range(1, L):
+            self._check_cancelled(cancel_event)
+            cands_fb: List[tuple[float, str, List[int]]] = []
+            ct = syl_cands[step]
+            ct_arr = mx.array([tid for _, tid in ct], dtype=mx.int32)
+            for sc_i, txt_i, tids_i in beams:
+                self._check_cancelled(cancel_event)
+                last_logit = self._forward_last_logit(
+                    mx.array([left_toks + tids_i], dtype=mx.int32)
+                ).astype(mx.float32)
+                row_lps = last_logit - mx.logsumexp(last_logit, axis=-1)
+                sel = row_lps[ct_arr]
+                mx.eval(sel)
+                stem_exts = [
+                    (sc_i + float(lp), txt_i + ct[k][0], tids_i + [ct[k][1]])
+                    for k, lp in enumerate(sel.tolist())
+                ]
+                stem_exts.sort(key=lambda x: x[0], reverse=True)
+                cands_fb.extend(stem_exts[:max_per_stem])
+            cands_fb.sort(key=lambda x: x[0], reverse=True)
+            if step == L - 1:
+                return [(c[0], c[1]) for c in cands_fb[:top_final]]
+            w = widths[min(step, len(widths) - 1)]
+            best_sc = cands_fb[0][0] if cands_fb else -1e9
+            beams = [c for c in cands_fb[:w] if c[0] >= best_sc - prune_margin] or cands_fb[:1]
+        return [(b_item[0], b_item[1]) for b_item in beams[:top_final]]
+
+    def _ensure_span_token_lps(
+        self,
+        full_toks: List[int],
+        span_start: int,
+        span_end: int,
+        token_lps: Dict[int, float],
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Dict[int, float]:
+        if all(pos in token_lps for pos in range(span_start, span_end)):
+            return token_lps
+        return self._measure_mlx_option_token_lps(
+            full_toks, span_start, span_end, cancel_event=cancel_event
         )
+
+    def _score_choice_sequences(
+        self,
+        tokenized_opts: List[List[int]],
+        lcp: int,
+        has_syllables: bool,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> tuple[List[float], List[Dict[int, float]]]:
+        mx = self._mx
+        per_pos_lps: List[Dict[int, float]] = [{} for _ in tokenized_opts] if has_syllables else []
 
         if lcp == 0:
             raw_scores: List[float] = []
-            for toks in tokenized_opts:
+            for opt_idx, toks in enumerate(tokenized_opts):
                 self._check_cancelled(cancel_event)
                 if len(toks) <= 1:
                     raw_scores.append(0.0)
                     continue
                 logits = self._forward_all_logits(mx.array([toks[:-1]], dtype=mx.int32))
                 rows = logits[0].astype(mx.float32)
-                lp_arr = self._sum_sequence_logprobs(rows, toks[1:])
-                mx.eval(lp_arr)
-                raw_scores.append(float(lp_arr.item()))
-            return self._format_choice_result(options, raw_scores, temperature)
+                if has_syllables:
+                    step_vals = self._eval_rows_logprobs(rows, toks[1:])
+                    raw_scores.append(sum(step_vals))
+                    per_pos_lps[opt_idx] = {1 + i: val for i, val in enumerate(step_vals)}
+                else:
+                    lp_arr = self._sum_sequence_logprobs(rows, toks[1:])
+                    mx.eval(lp_arr)
+                    raw_scores.append(float(lp_arr.item()))
+            return raw_scores, per_pos_lps
 
         # Reuse persistent cross-question / cross-request prefix KV cache cleanly.
         shared_prefix = tokenized_opts[0][:lcp]
@@ -1318,28 +2453,13 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
         multi_indices = [i for i, toks in enumerate(tokenized_opts) if len(toks) - lcp > 1]
         if not multi_indices:
             mx.eval(first_lps_arr)
-            raw_scores = [float(x) for x in first_lps_arr.tolist()]
-            return self._format_choice_result(options, raw_scores, temperature)
+            first_vals = [float(x) for x in first_lps_arr.tolist()]
+            if has_syllables:
+                for opt_idx, val in enumerate(first_vals):
+                    per_pos_lps[opt_idx][lcp] = val
+            return first_vals, per_pos_lps
 
-        kv_cls = self._kv_cache_cls
-        can_batch_kv = (
-            kv_cls is not None
-            and bool(prefix_cache)
-            and L > 0
-            and all(
-                type(c) is kv_cls
-                and getattr(c, "keys", None) is not None
-                and getattr(c, "values", None) is not None
-                and getattr(c, "offset", None) == L
-                and getattr(c.keys, "ndim", 0) == 4
-                and c.keys.shape[0] == 1
-                and c.keys.shape[2] >= L
-                and getattr(c.values, "ndim", 0) == 4
-                and c.values.shape[0] == 1
-                and c.values.shape[2] >= L
-                for c in prefix_cache
-            )
-        )
+        can_batch_kv = self._check_can_batch_mlx_kv(prefix_cache, L)
 
         if can_batch_kv:
             K = len(multi_indices)
@@ -1347,6 +2467,7 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
             batch_inputs: List[List[int]] = []
             targets: List[List[int]] = []
             mask: List[List[float]] = []
+            valid_lens: List[int] = []
             for idx in multi_indices:
                 tail = tokenized_opts[idx][lcp:]
                 feed = tail[:-1]
@@ -1355,14 +2476,9 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
                 batch_inputs.append(feed + [self._pad_token_id] * pad_len)
                 targets.append(tgt + [0] * pad_len)
                 mask.append([1.0] * len(tgt) + [0.0] * pad_len)
+                valid_lens.append(len(tgt))
 
-            batch_cache = []
-            for c in prefix_cache:
-                bc = kv_cls()
-                bc.keys = mx.repeat(c.keys[:, :, :L, :], K, axis=0)
-                bc.values = mx.repeat(c.values[:, :, :L, :], K, axis=0)
-                bc.offset = L
-                batch_cache.append(bc)
+            batch_cache = self._replicate_mlx_batch_cache(prefix_cache, L, K)
 
             tail_logits = self._forward_all_logits(
                 mx.array(batch_inputs, dtype=mx.int32),
@@ -1375,22 +2491,48 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
                 mx.array(targets, dtype=mx.int32)[..., None],
                 axis=-1,
             )[..., 0]
-            tail_sums = mx.sum(
-                (chosen - lse) * mx.array(mask, dtype=mx.float32),
-                axis=-1,
-            )
-            mx.eval(first_lps_arr, tail_sums)
+            step_lps_mat = (chosen - lse) * mx.array(mask, dtype=mx.float32)
+            tail_sums = mx.sum(step_lps_mat, axis=-1)
+            if has_syllables:
+                mx.eval(first_lps_arr, tail_sums, step_lps_mat)
+                step_mat_vals = step_lps_mat.tolist()
+            else:
+                mx.eval(first_lps_arr, tail_sums)
+                step_mat_vals = []
 
             raw_scores = [float(x) for x in first_lps_arr.tolist()]
+            if has_syllables:
+                for opt_idx, first_val in enumerate(raw_scores):
+                    per_pos_lps[opt_idx][lcp] = first_val
             tail_sum_vals = [float(x) for x in tail_sums.tolist()]
             for pos_in_multi, opt_idx in enumerate(multi_indices):
                 raw_scores[opt_idx] += tail_sum_vals[pos_in_multi]
-            del batch_cache, tail_logits, tail_logits_f32, lse, chosen, tail_sums
-            return self._format_choice_result(options, raw_scores, temperature)
+                if has_syllables:
+                    n_valid = valid_lens[pos_in_multi]
+                    row_vals = step_mat_vals[pos_in_multi]
+                    for step_off in range(n_valid):
+                        per_pos_lps[opt_idx][lcp + 1 + step_off] = float(row_vals[step_off])
+            del batch_cache, tail_logits, tail_logits_f32, lse, chosen, step_lps_mat, tail_sums
+            return raw_scores, per_pos_lps
 
         # Safe fallback for non-trimmable or non-KVCache models (RotatingKVCache / ArraysCache).
         mx.eval(first_lps_arr)
         raw_scores = [float(x) for x in first_lps_arr.tolist()]
+        if has_syllables:
+            for opt_idx, first_val in enumerate(raw_scores):
+                per_pos_lps[opt_idx][lcp] = first_val
+
+        def score_tail_rows(opt_idx: int, rows: Any, tail_targets: List[int]) -> None:
+            if has_syllables:
+                step_vals = self._eval_rows_logprobs(rows, tail_targets)
+                raw_scores[opt_idx] += sum(step_vals)
+                for step_off, val in enumerate(step_vals):
+                    per_pos_lps[opt_idx][lcp + 1 + step_off] = val
+            else:
+                tail_lp = self._sum_sequence_logprobs(rows, tail_targets)
+                mx.eval(tail_lp)
+                raw_scores[opt_idx] += float(tail_lp.item())
+
         trimmable = bool(prefix_cache) and self._can_trim_prompt_cache(prefix_cache)
         if trimmable:
             work_cache = prefix_cache
@@ -1406,9 +2548,7 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
                         cache=work_cache,
                     )
                     rows = tail_logits[0].astype(mx.float32)
-                    tail_lp = self._sum_sequence_logprobs(rows, tail[1:])
-                    mx.eval(tail_lp)
-                    raw_scores[opt_idx] += float(tail_lp.item())
+                    score_tail_rows(opt_idx, rows, tail[1:])
                     trimmed = (
                         self._trim_prompt_cache(work_cache, n_feed)
                         if self._can_trim_prompt_cache(work_cache)
@@ -1425,9 +2565,7 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
                 else:
                     cand_logits = self._forward_all_logits(mx.array([toks[:-1]], dtype=mx.int32))
                     rows = cand_logits[0, lcp:, :].astype(mx.float32)
-                    tail_lp = self._sum_sequence_logprobs(rows, tail[1:])
-                    mx.eval(tail_lp)
-                    raw_scores[opt_idx] += float(tail_lp.item())
+                    score_tail_rows(opt_idx, rows, tail[1:])
             if trimmable:
                 self._cached_tokens = list(shared_prefix)
                 self._cached_cache = work_cache
@@ -1439,11 +2577,9 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
                 tail = toks[lcp:]
                 cand_logits = self._forward_all_logits(mx.array([toks[:-1]], dtype=mx.int32))
                 rows = cand_logits[0, lcp:, :].astype(mx.float32)
-                tail_lp = self._sum_sequence_logprobs(rows, tail[1:])
-                mx.eval(tail_lp)
-                raw_scores[opt_idx] += float(tail_lp.item())
+                score_tail_rows(opt_idx, rows, tail[1:])
 
-        return self._format_choice_result(options, raw_scores, temperature)
+        return raw_scores, per_pos_lps
 
     def _tokenize_with_char_offsets(self, text: str) -> tuple[List[int], List[tuple[int, int]]]:
         """Return (tokens, [(start_char, end_char), ...]) using HF fast offset_mapping when available."""

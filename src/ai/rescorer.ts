@@ -6,6 +6,7 @@ import type {
   RescorePatch,
   RescoreRequest,
   RescoreResponse,
+  RescoreSpanCandidate,
   RescoreSpanPatch,
 } from '../shared/types';
 import { rescoreHeuristically } from './heuristic-rescorer';
@@ -36,6 +37,8 @@ const DEFAULT_OLLAMA_TIMEOUT_MS = 1200;
 const DEFAULT_HEALTH_TIMEOUT_MS = 2000;
 const DEFAULT_OLLAMA_COOLDOWN_MS = 30_000;
 const DEFAULT_OPENJEV_COOLDOWN_MS = 5_000;
+const OPENJEV_CASCADE_REFRESH_CONFIDENCE = 0.85;
+const MAX_OPENJEV_CASCADE_REFRESH_SPANS = 2;
 const MAX_OPENJEV_QUEUE_SIZE = 24;
 const OPENJEV_CONSECUTIVE_TIMEOUT_THRESHOLD = 3;
 
@@ -1064,6 +1067,163 @@ export class SemanticRescorer {
     };
   }
 
+  private static extractSpanAnswersMap(rawJson: unknown): Record<string, unknown> {
+    const obj = rawJson && typeof rawJson === 'object' ? (rawJson as Record<string, unknown>) : null;
+    return (
+      (obj?.answers && typeof obj.answers === 'object' ? (obj.answers as Record<string, unknown>) : null) ??
+      (obj?.results && typeof obj.results === 'object' ? (obj.results as Record<string, unknown>) : null) ??
+      obj ??
+      {}
+    );
+  }
+
+  private static resolveSpanAnswerConfidence(ansObj: unknown, wasSent: boolean): number {
+    if (!ansObj || typeof ansObj !== 'object') {
+      return wasSent ? 0.0 : 1.0;
+    }
+    const rec = ansObj as {
+      confidence?: unknown;
+      answer?: unknown;
+      choice?: unknown;
+      value?: unknown;
+      probabilities?: unknown;
+    };
+    if (typeof rec.confidence === 'number' && Number.isFinite(rec.confidence)) {
+      return rec.confidence;
+    }
+    const ans =
+      typeof rec.answer === 'string'
+        ? rec.answer
+        : typeof rec.choice === 'string'
+          ? rec.choice
+          : typeof rec.value === 'string'
+            ? rec.value
+            : null;
+    if (
+      ans &&
+      rec.probabilities &&
+      typeof rec.probabilities === 'object' &&
+      typeof (rec.probabilities as Record<string, unknown>)[ans] === 'number'
+    ) {
+      const p = (rec.probabilities as Record<string, number>)[ans];
+      if (Number.isFinite(p)) return p;
+    }
+    return 1.0;
+  }
+
+  /**
+   * When Pass-1 parallel span evaluation rewrites an upstream span (fixing dirty Layer-1 prefix)
+   * while a downstream span scored below `OPENJEV_CASCADE_REFRESH_CONFIDENCE`, re-score that
+   * uncertain downstream span once under the cleaned context before running Pass 2.
+   */
+  private async refreshStaleDownstreamSpans(
+    req: RescoreRequest,
+    spanData: unknown,
+    spanPatches: RescoreSpanPatch[],
+    sentQuestionIds: Set<string>,
+    baseUrl: string,
+    model: string,
+    minConfidence: number,
+    externalSignal?: AbortSignal
+  ): Promise<RescoreSpanPatch[] | { aborted: true }> {
+    const candidates = req.spanCandidates;
+    if (!candidates || candidates.length < 2 || spanPatches.length === 0) {
+      return spanPatches;
+    }
+
+    const earliestPatchedEnd = Math.min(...spanPatches.map((p) => p.endSegIndex));
+    const answers = SemanticRescorer.extractSpanAnswersMap(spanData);
+
+    const stalePool: Array<{ cand: RescoreSpanCandidate; conf: number }> = [];
+    for (const cand of candidates) {
+      if (cand.startSegIndex <= earliestPatchedEnd) continue;
+      const conf = SemanticRescorer.resolveSpanAnswerConfidence(
+        answers[cand.spanId],
+        sentQuestionIds.has(cand.spanId)
+      );
+      if (conf < OPENJEV_CASCADE_REFRESH_CONFIDENCE) {
+        stalePool.push({ cand, conf });
+      }
+    }
+    if (stalePool.length === 0) return spanPatches;
+
+    stalePool.sort((a, b) => a.conf - b.conf || a.cand.startSegIndex - b.cand.startSegIndex);
+    const selected = stalePool.slice(0, MAX_OPENJEV_CASCADE_REFRESH_SPANS).map((item) => item.cand);
+    const staleIds = new Set(selected.map((c) => c.spanId));
+    const cleanPatches = spanPatches.filter((p) => !staleIds.has(p.spanId));
+    if (cleanPatches.length === 0) return spanPatches;
+
+    const ctxApplied = applySpanPatchesToRequest(req, cleanPatches);
+    if (!ctxApplied) return spanPatches;
+
+    const reanchored: RescoreSpanCandidate[] = [];
+    const byId = new Map<string, RescoreSpanCandidate>();
+    for (const cand of selected) {
+      const newStart = ctxApplied.origSegmentIndices.indexOf(cand.startSegIndex);
+      const spanLen = cand.endSegIndex - cand.startSegIndex;
+      const newEnd = newStart >= 0 ? newStart + spanLen : -1;
+      if (newStart < 0 || newEnd >= ctxApplied.nextReq.segments.length) continue;
+      let contiguous = true;
+      for (let k = 0; k <= spanLen; k++) {
+        if (ctxApplied.origSegmentIndices[newStart + k] !== cand.startSegIndex + k) {
+          contiguous = false;
+          break;
+        }
+      }
+      if (!contiguous) continue;
+      reanchored.push({ ...cand, startSegIndex: newStart, endSegIndex: newEnd });
+      byId.set(cand.spanId, cand);
+    }
+    if (reanchored.length === 0) return spanPatches;
+
+    const refreshReq: RescoreRequest = { ...ctxApplied.nextReq, spanCandidates: reanchored };
+    const refreshPayload = buildOpenJevSpanRequest(refreshReq, model);
+    if (!refreshPayload) return spanPatches;
+    const sentRefreshIds = new Set(Object.keys(refreshPayload.questions));
+
+    const refreshPost = await this.postOpenJev(baseUrl, refreshPayload, externalSignal);
+    if (refreshPost === null) return spanPatches;
+    if ('aborted' in refreshPost && refreshPost.aborted) return { aborted: true };
+
+    const refreshed = parseOpenJevSpanResponse(refreshPost.data, refreshReq, minConfidence);
+    if (refreshed === null) return spanPatches;
+
+    const refreshedById = new Map<string, RescoreSpanPatch>();
+    for (const rp of refreshed) {
+      const origCand = byId.get(rp.spanId);
+      if (!origCand) continue;
+      refreshedById.set(rp.spanId, {
+        ...rp,
+        startSegIndex: origCand.startSegIndex,
+        endSegIndex: origCand.endSegIndex,
+      });
+    }
+
+    const rAnswers = SemanticRescorer.extractSpanAnswersMap(refreshPost.data);
+
+    const merged: RescoreSpanPatch[] = [];
+    for (const p of spanPatches) {
+      if (!sentRefreshIds.has(p.spanId)) {
+        merged.push(p);
+        continue;
+      }
+      const upd = refreshedById.get(p.spanId);
+      if (upd) {
+        merged.push(upd);
+        refreshedById.delete(p.spanId);
+      } else if (!(p.spanId in rAnswers)) {
+        // Answer missing or invalid -> keep original provisional patch
+        merged.push(p);
+      }
+      // Otherwise refreshed answer agreed with `currentText` -> drop provisional stale patch
+    }
+    for (const upd of refreshedById.values()) {
+      merged.push(upd);
+    }
+    merged.sort((a, b) => a.startSegIndex - b.startSegIndex);
+    return merged;
+  }
+
   private async executeOpenJevJob(
     req: RescoreRequest,
     bypassCooldown: boolean,
@@ -1091,9 +1251,21 @@ export class SemanticRescorer {
         const spanPost = await this.postOpenJev(baseUrl, spanPayload, externalSignal);
         if (spanPost === null) return null;
         if ('aborted' in spanPost && spanPost.aborted) return { aborted: true };
-        const spanPatches = parseOpenJevSpanResponse(spanPost.data, req, minConfidence);
-        if (spanPatches === null) return null;
-        if (spanPatches.length > 0) {
+        const rawSpanPatches = parseOpenJevSpanResponse(spanPost.data, req, minConfidence);
+        if (rawSpanPatches === null) return null;
+        if (rawSpanPatches.length > 0) {
+          const refreshed = await this.refreshStaleDownstreamSpans(
+            req,
+            spanPost.data,
+            rawSpanPatches,
+            new Set(Object.keys(spanPayload.questions)),
+            baseUrl,
+            model,
+            minConfidence,
+            externalSignal
+          );
+          if ('aborted' in refreshed) return refreshed;
+          const spanPatches = refreshed;
           // Chain Pass 2 immediately in-flight over rewritten segments when all replacements
           // carry pre-attached alternatives; otherwise let controller hydrate single-char options first.
           const applied = applySpanPatchesToRequest(req, spanPatches);

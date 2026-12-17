@@ -8891,14 +8891,13 @@ export class JointDecoder {
     const recordAlternativeSegments = (full: string, segs: SpanSegmentBreakdownItem[]): void => {
       const existing = alternativeSegments[full];
       if (!existing) {
+        attachSegmentAlternatives(segs);
         alternativeSegments[full] = segs;
         return;
       }
       if (countDictPhrases(segs) > countDictPhrases(existing)) {
+        attachSegmentAlternatives(segs);
         alternativeSegments[full] = segs;
-        if (seen.has(full)) {
-          attachSegmentAlternatives(segs);
-        }
       }
     };
 
@@ -9435,6 +9434,9 @@ export class JointDecoder {
 
       let rawAlts: string[];
       let alternativeSegments: Record<string, SpanSegmentBreakdownItem[]>;
+      const syllableChars: string[][] = [];
+      const syllableRaws: string[] = [];
+      const syllableCanonicalRaws: string[] = [];
       if (this.isQuanpin) {
         const sylRawSlices: string[] = [];
         let combinedCanon = '';
@@ -9443,6 +9445,17 @@ export class JointDecoder {
           if (!slices || !ws.canonicalRaw) return;
           sylRawSlices.push(...slices);
           combinedCanon += ws.canonicalRaw.toLowerCase();
+        }
+        for (let si = 0; si < sylRawSlices.length && si * 2 + 2 <= combinedCanon.length; si++) {
+          const canonSyl = combinedCanon.slice(si * 2, si * 2 + 2);
+          const chars = (this.getLexiconChars(canonSyl) ?? []).map((entry) => entry[0]);
+          if (chars.length === 0) {
+            syllableChars.length = 0;
+            break;
+          }
+          syllableRaws.push(sylRawSlices[si]);
+          syllableCanonicalRaws.push(canonSyl);
+          syllableChars.push(chars);
         }
         const nbest = this.generateDiverseNBestChinese(combinedCanon, currentText, 16);
         rawAlts = nbest.alternatives;
@@ -9470,6 +9483,19 @@ export class JointDecoder {
           }
         }
       } else {
+        const lowerCombined = combinedRaw.toLowerCase();
+        if (lowerCombined.length === charLen * 2) {
+          for (let ci = 0; ci < lowerCombined.length; ci += 2) {
+            const physSyl = lowerCombined.slice(ci, ci + 2);
+            const chars = (this.getLexiconChars(physSyl) ?? []).map((entry) => entry[0]);
+            if (chars.length === 0) {
+              syllableChars.length = 0;
+              break;
+            }
+            syllableRaws.push(combinedRaw.slice(ci, ci + 2));
+            syllableChars.push(chars);
+          }
+        }
         const nbest = this.generateDiverseNBestChinese(combinedRaw, currentText, 16);
         rawAlts = nbest.alternatives;
         alternativeSegments = nbest.alternativeSegments;
@@ -9491,6 +9517,8 @@ export class JointDecoder {
 
       const isMultiSeg = endIdx > startIdx;
       const priority = (hasUncertain ? 0 : 2) + (isMultiSeg ? 0 : 1);
+      const hasValidSyllables =
+        syllableChars.length === charLen && syllableRaws.length === charLen;
       rawSpans.push({
         priority,
         span: {
@@ -9502,6 +9530,10 @@ export class JointDecoder {
           alternatives,
           alternativeSegments,
           ...(typoTexts.length > 0 ? { typoAlternatives: typoTexts } : {}),
+          ...(hasValidSyllables ? { syllableChars, syllableRaws } : {}),
+          ...(hasValidSyllables && syllableCanonicalRaws.length === charLen
+            ? { syllableCanonicalRaws }
+            : {}),
         },
       });
     };

@@ -1338,6 +1338,335 @@ class SurprisalTriageTests(unittest.TestCase):
         self.assertIn("权力", eng.scored_qids)
         self.assertEqual(res["answers"]["seg-3"]["answer"], "权利")
 
+    def test_overflow_high_suspicion_items_never_emit_fake_092_settled_confirmation(self) -> None:
+        class _OverflowAuditEngine(OJ.BaseOpenJevEngine):
+            def __init__(self) -> None:
+                super().__init__("fake-overflow", n_ctx=512, triage_enabled=True)
+                self.MAX_TRIAGE_SLOTS = 2
+                self.MAX_TRIAGE_SPANS = 1
+                self.MAX_TRIAGE_TOTAL = 3
+                self.scored_qids: List[str] = []
+
+            def _tokenize(self, text: str, add_bos: bool = True) -> List[int]:
+                return ([1] if add_bos else []) + [100 + ord(c) for c in text]
+
+            def _tokenize_with_char_offsets(self, text: str) -> Tuple[List[int], List[Tuple[int, int]]]:
+                return self._tokenize(text, add_bos=True), [(0, 0)] + [(i, i + 1) for i in range(len(text))]
+
+            def _audit_spans_surprisal(
+                self, full_prompt: str, span_char_ranges: List[Tuple[int, int]], cancel_event: Any = None
+            ) -> Optional[List[float]]:
+                # Assign high surprisal to slots seg-0..seg-2 + span:0..2, low surprisal to seg-3
+                out: List[float] = []
+                for s, e in span_char_ranges:
+                    sub = full_prompt[s:e]
+                    out.append(1.8 if sub == "好啊" else 13.5)
+                return out
+
+            def _prepare_logprob_candidates(self, state: str, options: List[str], q: OJ.QuestionSpec):
+                return [[ord(ch) for ch in o] for o in options], 0
+
+            def _score_choice_sequences(self, tokenized_opts, lcp, has_syllables, cancel_event=None):
+                return [-1.0 - 0.1 * i for i in range(len(tokenized_opts))], [{} for _ in tokenized_opts]
+
+        eng = _OverflowAuditEngine()
+        req = OJ.SystemOneRequest(
+            state="Sentence: 甲乙丙好啊丁",
+            questions={
+                "seg-0": OJ.QuestionSpec(options=["甲", "假"], prefix="", suffix="乙丙好啊丁", current="甲"),
+                "seg-1": OJ.QuestionSpec(options=["乙", "以"], prefix="甲", suffix="丙好啊丁", current="乙"),
+                "seg-2": OJ.QuestionSpec(options=["丙", "饼"], prefix="甲乙", suffix="好啊丁", current="丙"),
+                "seg-3": OJ.QuestionSpec(options=["好啊", "号啊"], prefix="甲乙丙", suffix="丁", current="好啊"),
+                "seg-4": OJ.QuestionSpec(options=["丁", "顶"], prefix="甲乙丙好啊", suffix="", current="丁"),
+                "span:0..2": OJ.QuestionSpec(options=["甲乙丙", "假以饼"], prefix="", suffix="好啊丁", current="甲乙丙"),
+                "span:1..4": OJ.QuestionSpec(options=["乙丙好啊丁", "以饼好啊顶"], prefix="甲", suffix="", current="乙丙好啊丁"),
+            },
+        )
+        res = eng.evaluate(req)
+        ans = res["answers"]
+        # Healthy low-suspicion overflow slot `seg-3` IS settled at 0.92
+        self.assertIn("seg-3", ans)
+        self.assertEqual(ans["seg-3"]["confidence"], 0.92)
+        # Kept top-2 slots (`seg-0`, `seg-1`) + top-1 span (`span:0..2`) exhaust triage budget;
+        # all high-suspicion overflow items MUST be omitted cleanly rather than getting fake 0.92!
+        for qid in ("seg-2", "seg-4", "span:1..4"):
+            self.assertNotIn(qid, ans)
+
+
+class UniqueCharFakeTokenizer(FakeTokenizer):
+    """FakeTokenizer with collision-free char<->tid mapping and `decode()` for span beam tests."""
+
+    def __init__(self, initial_chars: str = "", pad_token_id: Optional[int] = 0) -> None:
+        super().__init__(pad_token_id=pad_token_id)
+        self._id_to_char: Dict[int, str] = {}
+        self._char_to_id: Dict[str, int] = {}
+        for ch in initial_chars:
+            self._alloc_char(ch)
+
+    def _alloc_char(self, ch: str) -> int:
+        if ch in self._char_to_id:
+            return self._char_to_id[ch]
+        tid = self._next_id
+        self._next_id += 1
+        self._char_to_id[ch] = tid
+        self._id_to_char[tid] = ch
+        return tid
+
+    def encode(self, text: str, add_special_tokens: bool = True) -> List[int]:
+        out: List[int] = [1] if add_special_tokens else []
+        if text in ("Yes", "No", "A", "B", "C", "D", "E", "F", "G", "H"):
+            tid = self._vocab.setdefault(text, self._next_id)
+            if tid == self._next_id:
+                self._next_id += 1
+            return out + [tid]
+        return out + [self._alloc_char(ch) for ch in text]
+
+    def decode(self, ids: List[int], skip_special_tokens: bool = True) -> str:
+        return "".join(self._id_to_char.get(int(t), "") for t in ids)
+
+
+class TestSpanBeamSearch(unittest.TestCase):
+    def test_trim_suffix_for_scoring_bounds_cjk_and_snaps_ascii_words(self) -> None:
+        self.assertEqual(OJ.BaseOpenJevEngine._trim_suffix_for_scoring("", 24), "")
+        cjk_long = "，汗滴禾下土，谁知盘中餐，粒粒皆辛苦。"
+        trimmed = OJ.BaseOpenJevEngine._trim_suffix_for_scoring(cjk_long, max_units=24)
+        self.assertEqual(trimmed, "，汗滴禾下土，谁知盘中餐")
+        ascii_edge = "a123456789012345678901 middleword tail"
+        snapped = OJ.BaseOpenJevEngine._trim_suffix_for_scoring(ascii_edge, max_units=24)
+        self.assertTrue(snapped.endswith("middleword") or not snapped.endswith("midd"))
+        self.assertEqual(OJ.BaseOpenJevEngine._trim_suffix_for_scoring("你" + "x" * 40, max_units=24), "你")
+        self.assertEqual(OJ.BaseOpenJevEngine._trim_suffix_for_scoring("你a你" + "x" * 40, max_units=24), "你a你")
+
+    def test_high_nll_span_triggers_mlx_beam_and_incremental_merge_matches_full_rescore(self) -> None:
+        model = FakeQwen3Model(tie_word_embeddings=True, vocab_size=256, seed=11)
+        tok = UniqueCharFakeTokenizer("用户输入：，出何日当务处合锄禾", pad_token_id=0)
+        # Boost logprobs for target span "锄禾" so both beam search and full rescore strongly prefer it,
+        # while forcing "出何"/"处合" to share LCP prefix > base LCP (exercising shared_delta bridge!).
+        target_tids = [tok.encode(ch, add_special_tokens=False)[0] for ch in "锄禾"]
+        # Seed weak initial options that share first char "出" so lcp_init > lcp_all!
+        opts = ["出何", "出合"]
+        syls = [["出", "处", "锄"], ["何", "合", "禾"]]
+        q = OJ.QuestionSpec(
+            type="choice",
+            options=opts,
+            prefix="",
+            suffix="，风",
+            current="出何",
+            syllables=syls,
+        )
+        with patched_fake_mlx(model, tok):
+            eng = OJ.MlxOpenJevEngine("fake/qwen3-beam", "qwen3-beam")
+            orig_forward_all = eng._forward_all_logits
+            orig_forward_last = eng._forward_last_logit
+            orig_forward_batch_last = eng._forward_batch_last_logit
+            measure_calls = 0
+            orig_measure = eng._measure_mlx_option_token_lps
+
+            def spy_measure(*args: Any, **kwargs: Any):
+                nonlocal measure_calls
+                measure_calls += 1
+                return orig_measure(*args, **kwargs)
+
+            def boosted_logits(logits: FakeArray) -> FakeArray:
+                arr = logits._data.copy()
+                # Make target chars '锄','禾' strongly probable everywhere, keeping '出','何','合' high NLL
+                arr[..., target_tids[0]] += 14.0
+                arr[..., target_tids[1]] += 14.0
+                return FakeArray(arr)
+
+            eng._forward_all_logits = lambda x, cache=None: boosted_logits(orig_forward_all(x, cache=cache))  # type: ignore[method-assign]
+            eng._forward_last_logit = lambda x, cache=None: boosted_logits(orig_forward_last(x, cache=cache))  # type: ignore[method-assign]
+            eng._forward_batch_last_logit = lambda x, cache=None: boosted_logits(orig_forward_batch_last(x, cache=cache))  # type: ignore[method-assign]
+            eng._measure_mlx_option_token_lps = spy_measure  # type: ignore[method-assign]
+
+            res_inc = eng.score_choice_logprob("Context: 诗", q, 1.0)
+            self.assertEqual(res_inc["answer"], "锄禾")
+            self.assertGreater(res_inc["confidence"], 0.99)
+            # In res_inc, initial options ["出何", "出合"] shared prefix token '出' (s_start < lcp_init -> 1 initial trace);
+            # resetting counter before q_full (options include "锄禾", so s_start == lcp -> 0 extra re-projections!).
+            measure_calls = 0
+
+            # Verify exact parity against scoring the augmented candidate set from scratch with _allow_beam=False
+            q_full = OJ.QuestionSpec(
+                type="choice",
+                options=list(res_inc["probabilities"].keys()),
+                prefix=q.prefix,
+                suffix=q.suffix,
+                current=q.current,
+                syllables=syls,
+            )
+            res_ref = eng.score_choice_logprob("Context: 诗", q_full, 1.0, _allow_beam=False)
+            self.assertEqual(measure_calls, 0)
+            self.assertEqual(res_inc["answer"], res_ref["answer"])
+            for k, v in res_ref["probabilities"].items():
+                self.assertLess(abs(res_inc["probabilities"][k] - v), 1e-4)
+
+    def test_header_drop_mismatch_falls_back_to_full_rescore_exact_parity(self) -> None:
+        model = FakeQwen3Model(tie_word_embeddings=True, vocab_size=256, seed=23)
+        tok = UniqueCharFakeTokenizer("用户输入：，今天金尽添文", pad_token_id=0)
+        # BPE-like 1-token vs 2-token split at n_ctx=136 (max_tokens=128) where initial options
+        # keep the long context header while beam candidate "尽添" drops it to "用户输入：".
+        orig_encode = tok.encode
+        t_jin_tok = tok._alloc_char("今")
+        t_kim_tok = tok._alloc_char("金")
+        t_jin2_tok = tok._alloc_char("尽")
+        t_tian2_tok = tok._alloc_char("添")
+
+        def bpe_encode(text: str, add_special_tokens: bool = True) -> List[int]:
+            toks = orig_encode(text, add_special_tokens=add_special_tokens)
+            # Collapse 2-char "今天"/"金天" -> single token so initial opts fit 128 tokens, while "尽添" stays 2 tokens (129 > 128)
+            jin_ch, tian_ch = tok._alloc_char("今"), tok._alloc_char("天")
+            kim_ch = tok._alloc_char("金")
+            out: List[int] = []
+            i = 0
+            while i < len(toks):
+                if i + 1 < len(toks) and toks[i] in (jin_ch, kim_ch) and toks[i + 1] == tian_ch:
+                    out.append(jin_ch if toks[i] == jin_ch else kim_ch)
+                    i += 2
+                else:
+                    out.append(toks[i])
+                    i += 1
+            return out
+
+        tok.encode = bpe_encode  # type: ignore[method-assign]
+        # `[上文: ` (5) + 114 '文' + `]\n用户输入：` (7) + BOS (1) + 1 merged token = 128 == max_tokens (fits),
+        # whereas 2-token "尽添" = 129 > max_tokens (drops header to "用户输入：").
+        long_state = "Context: " + "文" * 114
+        q = OJ.QuestionSpec(
+            type="choice",
+            options=["今天", "金天"],
+            prefix="",
+            suffix="",
+            current="今天",
+            syllables=[["今", "金", "尽"], ["天", "添"]],
+        )
+        with patched_fake_mlx(model, tok):
+            eng = OJ.MlxOpenJevEngine("fake/qwen3-c2", "qwen3-c2", n_ctx=136)
+            # Verify initial fits header while augmented ["尽添"] drops header
+            tok_init, _, meta_init = eng._prepare_logprob_candidates_with_meta(long_state, q.options, q)
+            tok_ext, _, meta_ext = eng._prepare_logprob_candidates_with_meta(long_state, ["尽添"], q)
+            self.assertNotEqual(meta_init[0], meta_ext[0])
+            self.assertLess(len(tok_ext[0]), len(tok_init[0]))
+
+            eng._beam_search_span = lambda *a, **kw: [(-5.0, "尽添")]  # type: ignore[method-assign]
+            orig_all = eng._forward_all_logits
+            orig_last = eng._forward_last_logit
+
+            def penalize_junk(logits: FakeArray) -> FakeArray:
+                arr = logits._data.copy()
+                arr.fill(-5.0)
+                arr[..., t_jin_tok] = -15.0
+                arr[..., t_kim_tok] = -16.0
+                arr[..., t_jin2_tok] = -22.0
+                arr[..., t_tian2_tok] = -22.0
+                return FakeArray(arr)
+
+            eng._forward_all_logits = lambda x, cache=None: penalize_junk(orig_all(x, cache=cache))  # type: ignore[method-assign]
+            eng._forward_last_logit = lambda x, cache=None: penalize_junk(orig_last(x, cache=cache))  # type: ignore[method-assign]
+
+            res_inc = eng.score_choice_logprob(long_state, q, 1.0)
+            q_ref = OJ.QuestionSpec(
+                type="choice",
+                options=["今天", "金天", "尽添"],
+                prefix="",
+                suffix="",
+                current="今天",
+                syllables=q.syllables,
+            )
+            res_ref = eng.score_choice_logprob(long_state, q_ref, 1.0, _allow_beam=False)
+            self.assertEqual(res_inc["answer"], res_ref["answer"])
+            self.assertNotEqual(res_inc["answer"], "尽添")
+            for k, v in res_ref["probabilities"].items():
+                self.assertLess(abs(res_inc["probabilities"][k] - v), 1e-4)
+
+    def test_left_truncated_prompt_span_token_range_safely_bypasses_corrupted_nll(self) -> None:
+        model = FakeQwen3Model(tie_word_embeddings=True, vocab_size=256, seed=29)
+        tok = UniqueCharFakeTokenizer("用户输入：甲乙丙", pad_token_id=0)
+        with patched_fake_mlx(model, tok):
+            eng = OJ.MlxOpenJevEngine("fake/qwen3-h4", "qwen3-h4", n_ctx=136)
+            q = OJ.QuestionSpec(type="choice", options=["甲乙", "假以"], prefix="丙" * 200, suffix="", current="甲乙")
+            # Left-truncated tokens do not start with `用户输入：...`
+            truncated_toks = [tok.encode("丙", add_special_tokens=False)[0]] * 120 + tok.encode("甲乙", add_special_tokens=False)
+            s, e = eng._span_token_range("", q, "甲乙", truncated_toks)
+            self.assertEqual((s, e), (len(truncated_toks), len(truncated_toks)))
+            mn, mx_n = eng._nll_stats_from_token_lps("甲乙", truncated_toks, s, e, {10: -99.0})
+            self.assertEqual((mn, mx_n), (0.0, 0.0))
+
+    def test_low_nll_healthy_span_skips_beam_search(self) -> None:
+        model = FakeQwen3Model(tie_word_embeddings=True, vocab_size=256, seed=17)
+        tok = UniqueCharFakeTokenizer("用户输入：，今天气", pad_token_id=0)
+        q = OJ.QuestionSpec(
+            type="choice",
+            options=["今天", "金天"],
+            prefix="",
+            suffix="气",
+            current="今天",
+            syllables=[["今", "金"], ["天", "添"]],
+        )
+        t_jin, t_tian = [tok.encode(ch, add_special_tokens=False)[0] for ch in "今天"]
+        with patched_fake_mlx(model, tok):
+            eng = OJ.MlxOpenJevEngine("fake/qwen3-skip", "qwen3-skip")
+            orig_all = eng._forward_all_logits
+            orig_last = eng._forward_last_logit
+
+            def boost_healthy(logits: FakeArray) -> FakeArray:
+                arr = logits._data.copy()
+                arr.fill(-20.0)
+                arr[..., t_jin] = 10.0
+                arr[..., t_tian] = 10.0
+                return FakeArray(arr)
+
+            eng._forward_all_logits = lambda x, cache=None: boost_healthy(orig_all(x, cache=cache))  # type: ignore[method-assign]
+            eng._forward_last_logit = lambda x, cache=None: boost_healthy(orig_last(x, cache=cache))  # type: ignore[method-assign]
+
+            beam_calls = 0
+            orig_beam = eng._beam_search_span
+
+            def spy_beam(*args: Any, **kwargs: Any):
+                nonlocal beam_calls
+                beam_calls += 1
+                return orig_beam(*args, **kwargs)
+
+            eng._beam_search_span = spy_beam  # type: ignore[method-assign]
+            res = eng.score_choice_logprob("Context: 日常", q, 1.0)
+            self.assertEqual(res["answer"], "今天")
+            self.assertEqual(beam_calls, 0)
+
+    def test_junk_span_abstains_instead_of_drifting_when_margin_is_small(self) -> None:
+        class _JunkAbstainEngine(OJ.BaseOpenJevEngine):
+            def __init__(self) -> None:
+                super().__init__("fake-junk", n_ctx=256, triage_enabled=False)
+
+            def _tokenize(self, text: str, add_bos: bool = True) -> List[int]:
+                return ([1] if add_bos else []) + [ord(c) for c in text]
+
+            def _detokenize_piece(self, tid: int) -> str:
+                return "" if tid == 1 else chr(tid)
+
+            def _score_choice_sequences(self, tokenized_opts, lcp, has_syllables, cancel_event=None):
+                # Force both candidates to have high NLL (11.0 >= 9.0 max_norm and >= 4.5 mean) and small gain (0.4 < 2.5)
+                scores = [-22.0, -21.6]
+                per_pos = []
+                for idx, toks in enumerate(tokenized_opts):
+                    per_pos.append({pos: (-11.0 if idx == 0 else -10.8) for pos in range(1, len(toks))})
+                return scores, per_pos
+
+            def _beam_search_span(self, state, q, cancel_event=None):
+                return []
+
+        eng = _JunkAbstainEngine()
+        q = OJ.QuestionSpec(
+            type="choice",
+            options=["甲乙", "假以"],
+            prefix="",
+            suffix="",
+            current="甲乙",
+            syllables=[["甲", "假"], ["乙", "以"]],
+        )
+        res = eng.score_choice_logprob("", q, 1.0)
+        self.assertEqual(res["answer"], "甲乙")
+        self.assertLess(res["confidence"], 0.85)
+
 
 if __name__ == "__main__":
     unittest.main()

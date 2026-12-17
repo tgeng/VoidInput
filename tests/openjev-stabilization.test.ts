@@ -1,11 +1,15 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  applySpanPatchesToRequest,
   buildOpenJevJointPairRequest,
+  buildOpenJevSpanRequest,
   getOpenJevTargetSlotBatches,
   parseOpenJevJointPairResponse,
+  parseOpenJevSpanResponse,
   type OpenJevSlotTelemetry,
 } from '../src/ai/openjev';
+import { JointDecoder } from '../src/core/decoder';
 import { clearOpenJevHealthCache, SemanticRescorer } from '../src/ai/rescorer';
 import { VoidInputController } from '../src/content/controller';
 import lexiconData from '../src/data/lexicon.generated.json';
@@ -490,5 +494,261 @@ describe('Speed-Invariant OpenJev Stabilization, Iterative Convergence & 2-Slot 
     });
     // Because user explicitly locked 'code', Stabilize MUST respect it!
     expect(taLock.value).toBe('我们 code 有很多');
+  });
+
+  it('builds per-syllable phonetic constraints, validates beam answers with 0% hallucination, and enriches Pass-2 alternatives', () => {
+    const dec = new JointDecoder(lexicon);
+    const segs = dec.decodeClause([{ kind: 'word', raw: 'iuheridhwu' }], { leftContext: '' });
+    const spans = dec.buildChineseSpanCandidates(segs);
+    expect(spans.length).toBeGreaterThan(0);
+    const sp0 = spans[0];
+    expect(sp0.syllableChars).toBeDefined();
+    expect(sp0.syllableChars!.length).toBe(5);
+    expect(sp0.syllableRaws).toEqual(['iu', 'he', 'ri', 'dh', 'wu']);
+    expect(sp0.syllableChars![0]).toContain('锄');
+    expect(sp0.syllableChars![1]).toContain('禾');
+
+    const req = makeReq(
+      segs.map((g) => ({
+        id: g.id,
+        raw: g.raw,
+        text: g.text,
+        alternatives: g.alternatives,
+        uncertain: g.uncertain,
+        userLocked: false,
+        lang: g.lang,
+      })),
+      { spanCandidates: spans }
+    );
+    const spanPayload = buildOpenJevSpanRequest(req, 'qwen3-1.7b')!;
+    const q0 = spanPayload.questions[sp0.spanId];
+    expect(q0.syllables).toEqual(sp0.syllableChars);
+
+    // Hallucinated out-of-syllable character MUST be rejected cleanly
+    const rejected = parseOpenJevSpanResponse(
+      { answers: { [sp0.spanId]: { answer: '胡编乱造字', confidence: 0.99 } } },
+      req,
+      0.55
+    );
+    expect(rejected).toEqual([]);
+
+    // Valid beam answer NOT in original 16 options MUST be accepted & expanded to 1-char segments with 16 alts
+    const accepted = parseOpenJevSpanResponse(
+      {
+        answers: {
+          [sp0.spanId]: {
+            answer: '锄禾日当午',
+            confidence: 0.995,
+            probabilities: { [sp0.currentText]: 0.005, 锄禾日当午: 0.995 },
+          },
+        },
+      },
+      req,
+      0.55
+    );
+    expect(accepted).not.toBeNull();
+    expect(accepted!.length).toBe(1);
+    expect(accepted![0].newText).toBe('锄禾日当午');
+    expect(accepted![0].newSegments!.length).toBe(5);
+    expect(accepted![0].newSegments![0].alternatives!.length).toBeGreaterThan(1);
+
+    const applied = applySpanPatchesToRequest(req, accepted!);
+    expect(applied).not.toBeNull();
+    expect(applied!.hasUnenrichedReplacement).toBe(false);
+
+    // Verify existing `alternativeSegments` without pre-attached `alternatives` (e.g. `谁知盘中餐` split)
+    // still get hydrated from `syllableChars` so `hasUnenrichedReplacement` remains false!
+    const altKey = '楚河日当午';
+    const spWithUnenrichedAlt = {
+      ...sp0,
+      alternatives: [sp0.currentText, altKey],
+      alternativeSegments: {
+        ...sp0.alternativeSegments,
+        [altKey]: [
+          { raw: 'iu', text: '楚' },
+          { raw: 'he', text: '河' },
+          { raw: 'ri', text: '日' },
+          { raw: 'dh', text: '当' },
+          { raw: 'wu', text: '午' },
+        ],
+      },
+    };
+    const reqPre = makeReq(req.segments, { spanCandidates: [spWithUnenrichedAlt] });
+    const parsedPre = parseOpenJevSpanResponse(
+      { answers: { [sp0.spanId]: { answer: altKey, confidence: 0.96 } } },
+      reqPre,
+      0.55
+    );
+    expect(parsedPre).not.toBeNull();
+    const appliedPre = applySpanPatchesToRequest(reqPre, parsedPre!);
+    expect(appliedPre).not.toBeNull();
+    expect(appliedPre!.hasUnenrichedReplacement).toBe(false);
+    expect(appliedPre!.nextReq.segments[0].alternatives.length).toBeGreaterThan(1);
+
+    // H2: multi-char item without `dictPhrases` must NOT fabricate singleton [text] (keep hasUnenrichedReplacement true)
+    const spMultiUnenriched = {
+      ...sp0,
+      alternatives: [sp0.currentText, '楚河日当午'],
+      alternativeSegments: {
+        ...sp0.alternativeSegments,
+        楚河日当午: [
+          { raw: 'iuhe', text: '楚河' },
+          { raw: 'ri', text: '日' },
+          { raw: 'dh', text: '当' },
+          { raw: 'wu', text: '午' },
+        ],
+      },
+    };
+    const reqMulti = makeReq(req.segments, { spanCandidates: [spMultiUnenriched] });
+    const parsedMulti = parseOpenJevSpanResponse(
+      { answers: { [sp0.spanId]: { answer: '楚河日当午', confidence: 0.96 } } },
+      reqMulti,
+      0.55
+    );
+    expect(parsedMulti).not.toBeNull();
+    const appliedMulti = applySpanPatchesToRequest(reqMulti, parsedMulti!);
+    expect(appliedMulti).not.toBeNull();
+    expect(appliedMulti!.hasUnenrichedReplacement).toBe(true);
+
+    // Decoder-retained `alternativeSegments` (including non-top-16 keys) MUST already carry real `alternatives`
+    for (const breakdown of Object.values(sp0.alternativeSegments ?? {})) {
+      for (const item of breakdown) {
+        expect(Array.isArray(item.alternatives) && item.alternatives.length > 0).toBe(true);
+      }
+    }
+  });
+
+  it('refreshes uncertain downstream Pass-1 spans after upstream span rewrites fix dirty left context', async () => {
+    const sawPrefixes: string[] = [];
+    const fetchMock = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      const qids = Object.keys(body.questions ?? {});
+      if (qids.includes('span:0..1') && qids.includes('span:3..4')) {
+        return {
+          ok: true,
+          json: async () => ({
+            answers: {
+              'span:0..1': { answer: '床前明月', confidence: 0.99, probabilities: { 创签名约: 0.01, 床前明月: 0.99 } },
+              'span:3..4': { answer: '一时地上', confidence: 0.78, probabilities: { 一是地上: 0.22, 一时地上: 0.78 } },
+            },
+          }),
+        };
+      }
+      if (qids.length === 1 && qids[0] === 'span:3..4') {
+        const refreshedPrefix = body.questions['span:3..4'].prefix;
+        sawPrefixes.push(refreshedPrefix);
+        return {
+          ok: true,
+          json: async () => ({
+            answers: {
+              'span:3..4': {
+                answer: '疑是地上',
+                confidence: 0.99,
+                probabilities: { 一是地上: 0.01, 疑是地上: 0.99 },
+              },
+            },
+          }),
+        };
+      }
+      // Pass 2 confirmation for remaining segments
+      const answers: Record<string, unknown> = {};
+      for (const k of qids) {
+        const cur = body.questions[k].current;
+        answers[k] = { answer: cur, confidence: 0.98, probabilities: { [cur]: 0.98 } };
+      }
+      return { ok: true, json: async () => ({ answers }) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const dec = new JointDecoder(lexicon);
+    const s0 = dec.decodeClause([{ kind: 'word', raw: 'ilqmmkyt' }], { leftContext: '' });
+    const req = makeReq(
+      [
+        makeSeg(0, 'ilqm', '创签', ['创签', '床前']),
+        makeSeg(1, 'mkyt', '名月', ['名月', '明月']),
+        makeSeg(2, ',', '，', ['，'], { lang: 'punct', uncertain: false }),
+        makeSeg(3, 'yiui', '一是', ['一是', '一时']),
+        makeSeg(4, 'diuh', '地上', ['地上']),
+      ],
+      {
+        spanCandidates: [
+          {
+            spanId: 'span:0..1',
+            startSegIndex: 0,
+            endSegIndex: 1,
+            raw: 'ilqmmkyt',
+            currentText: '创签名月',
+            alternatives: ['创签名月', '床前明月'],
+            syllableRaws: ['il', 'qm', 'mk', 'yt'],
+            syllableChars: [
+              ['创', '床'],
+              ['签', '前'],
+              ['名', '明'],
+              ['月'],
+            ],
+          },
+          {
+            spanId: 'span:3..4',
+            startSegIndex: 3,
+            endSegIndex: 4,
+            raw: 'yiuidiuh',
+            currentText: '一是地上',
+            alternatives: ['一是地上', '一时地上'],
+            syllableRaws: ['yi', 'ui', 'di', 'uh'],
+            syllableChars: [
+              ['一', '疑'],
+              ['是', '时'],
+              ['地'],
+              ['上'],
+            ],
+          },
+        ],
+      }
+    );
+    expect(s0.length).toBeGreaterThan(0);
+
+    const rescorer = new SemanticRescorer();
+    const res = await rescorer.rescore(req);
+    expect(sawPrefixes).toEqual(['床前明月，']);
+    expect(res.spanPatches?.find((s) => s.spanId === 'span:3..4')?.newText).toBe('疑是地上');
+
+    // H1: Downstream span omitted from `answers` by triage (wasSent=true -> conf=0.0) also triggers cascade refresh!
+    sawPrefixes.length = 0;
+    const omitMock = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      const qids = Object.keys(body.questions ?? {});
+      if (qids.includes('span:0..1') && qids.includes('span:3..4')) {
+        return {
+          ok: true,
+          json: async () => ({
+            answers: {
+              'span:0..1': { answer: '床前明月', confidence: 0.99, probabilities: { 创签名月: 0.01, 床前明月: 0.99 } },
+              // 'span:3..4' intentionally omitted (e.g., Stage-1 triage overflow)
+            },
+          }),
+        };
+      }
+      if (qids.length === 1 && qids[0] === 'span:3..4') {
+        sawPrefixes.push(body.questions['span:3..4'].prefix);
+        return {
+          ok: true,
+          json: async () => ({
+            answers: {
+              'span:3..4': { answer: '疑是地上', probabilities: { 一是地上: 0.02, 疑是地上: 0.98 } },
+            },
+          }),
+        };
+      }
+      const answers: Record<string, unknown> = {};
+      for (const k of qids) {
+        const cur = body.questions[k].current;
+        answers[k] = { answer: cur, confidence: 0.98, probabilities: { [cur]: 0.98 } };
+      }
+      return { ok: true, json: async () => ({ answers }) };
+    });
+    vi.stubGlobal('fetch', omitMock);
+    const resOmit = await new SemanticRescorer().rescore(req);
+    expect(sawPrefixes).toEqual(['床前明月，']);
+    expect(resOmit.spanPatches?.find((s) => s.spanId === 'span:3..4')?.newText).toBe('疑是地上');
   });
 });
