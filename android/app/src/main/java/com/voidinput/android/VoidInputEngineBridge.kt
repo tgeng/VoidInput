@@ -212,17 +212,28 @@ class VoidInputEngineBridge(private val context: Context) {
         val openjevEnabled = when (settings.openjevMode) {
             VoidInputPrefs.OPENJEV_MODE_LOCAL ->
                 OpenJevNative.isAvailable && LocalModelManager.resolveActiveModelFile(context, settings) != null
+            VoidInputPrefs.OPENJEV_MODE_NPU ->
+                OpenJevNpuCapabilities.hasTensorEdgeTpuVendorLibs() &&
+                    LocalModelManager.resolveActiveNpuModelFile(context, settings) != null
             VoidInputPrefs.OPENJEV_MODE_REMOTE -> settings.openjevUrl.isNotBlank()
             else -> false
         }
-        val openjevModel = if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
-            if (settings.localModelId == LocalModelManager.CUSTOM_MODEL_ID) {
-                File(settings.localModelPath).name.ifBlank { "local-gguf" }
-            } else {
-                settings.localModelId
+        val openjevModel = when (settings.openjevMode) {
+            VoidInputPrefs.OPENJEV_MODE_LOCAL -> {
+                if (settings.localModelId == LocalModelManager.CUSTOM_MODEL_ID) {
+                    File(settings.localModelPath).name.ifBlank { "local-gguf" }
+                } else {
+                    settings.localModelId
+                }
             }
-        } else {
-            settings.openjevModel
+            VoidInputPrefs.OPENJEV_MODE_NPU -> {
+                if (settings.npuModelId == LocalModelManager.CUSTOM_MODEL_ID) {
+                    File(settings.npuModelPath).name.ifBlank { "tensor-npu" }
+                } else {
+                    settings.npuModelId
+                }
+            }
+            else -> settings.openjevModel
         }
 
         return JSONObject().apply {

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import OrderedDict
 import contextlib
 from dataclasses import dataclass, field as dc_field
 import importlib.util
@@ -233,12 +234,15 @@ class BaseOpenJevEngine:
     MAX_TRIAGE_SLOTS: int = 8
     MAX_TRIAGE_SPANS: int = 3
     MAX_TRIAGE_TOTAL: int = 10
-    SPAN_BEAM_MEAN_NLL_TRIGGER: float = 4.5
+    SPAN_BEAM_MEAN_NLL_TRIGGER: float = 5.5
+    SPAN_BEAM_SHORT_MEAN_NLL_TRIGGER: float = 5.5
     SPAN_BEAM_MAX_NORM_NLL_TRIGGER: float = 9.0
     SPAN_BEAM_WIDTHS: tuple[int, ...] = (16, 16, 12, 8)
     SPAN_BEAM_MAX_PER_STEM: int = 3
     SPAN_BEAM_PRUNE_MARGIN: float = 7.0
-    SPAN_BEAM_TOP_FINAL: int = 12
+    SPAN_BEAM_FINAL_OUTPUT_MARGIN: float = 6.0
+    SPAN_BEAM_TOP_FINAL: int = 6
+    SPAN_BEAM_CACHE_MAX_ENTRIES: int = 64
     SPAN_JUNK_MEAN_NLL: float = 5.5
     SPAN_JUNK_MAX_NORM_NLL: float = 10.0
     SPAN_JUNK_MIN_RAW_GAIN: float = 2.5
@@ -262,6 +266,7 @@ class BaseOpenJevEngine:
         self.no_token_id: int = 0
         self._char_token_cache: Dict[str, Optional[int]] = {}
         self._prepare_meta_cache: Dict[int, tuple[int, str, int]] = {}
+        self._beam_result_cache: OrderedDict[tuple[Any, ...], List[tuple[float, str]]] = OrderedDict()
 
     def _init_readout_token_ids(self) -> None:
         # Pre-resolve single-token IDs for A..H for direct_letter mode
@@ -559,10 +564,63 @@ class BaseOpenJevEngine:
         syllables = getattr(q, "syllables", None)
         if not syllables or len(syllables) < 2:
             return False
+        mean_trigger = (
+            self.SPAN_BEAM_SHORT_MEAN_NLL_TRIGGER
+            if len(syllables) == 2
+            else self.SPAN_BEAM_MEAN_NLL_TRIGGER
+        )
         return (
             max_norm_nll >= self.SPAN_BEAM_MAX_NORM_NLL_TRIGGER
-            or mean_nll >= self.SPAN_BEAM_MEAN_NLL_TRIGGER
+            or mean_nll >= mean_trigger
         )
+
+    def _prune_final_beam_candidates(
+        self, cands: List[tuple[float, str]]
+    ) -> List[tuple[float, str]]:
+        """Prune low-probability beam tail beyond `SPAN_BEAM_FINAL_OUTPUT_MARGIN` of top-0
+        so Step-3 incremental rescoring skips dominated candidates (e.g. 14-nat losers)."""
+        if not cands:
+            return []
+        best_sc = cands[0][0]
+        cap = max(1, self.SPAN_BEAM_TOP_FINAL)
+        out = [cands[0]]
+        for item in cands[1:cap]:
+            if item[0] >= best_sc - self.SPAN_BEAM_FINAL_OUTPUT_MARGIN:
+                out.append(item)
+            else:
+                break
+        return out
+
+    @staticmethod
+    def _build_beam_cache_key(state: str, q: QuestionSpec) -> Optional[tuple[Any, ...]]:
+        syllables = getattr(q, "syllables", None)
+        if not syllables or len(syllables) < 2:
+            return None
+        return (
+            state,
+            q.prefix or "",
+            bool(getattr(q, "glueLeft", False)),
+            tuple(tuple(slot) for slot in syllables),
+        )
+
+    def _get_cached_beam_result(self, key: Optional[tuple[Any, ...]]) -> Optional[List[tuple[float, str]]]:
+        if key is None:
+            return None
+        cached = self._beam_result_cache.get(key)
+        if cached is not None:
+            self._beam_result_cache.move_to_end(key)
+            return list(cached)
+        return None
+
+    def _put_cached_beam_result(
+        self, key: Optional[tuple[Any, ...]], beams: List[tuple[float, str]]
+    ) -> None:
+        if key is None or not beams:
+            return
+        self._beam_result_cache[key] = list(beams)
+        self._beam_result_cache.move_to_end(key)
+        while len(self._beam_result_cache) > self.SPAN_BEAM_CACHE_MAX_ENTRIES:
+            self._beam_result_cache.popitem(last=False)
 
     def _maybe_abstain_junk_span(
         self,
@@ -655,7 +713,11 @@ class BaseOpenJevEngine:
                 options[best_idx], best_toks, s_start, s_end, tok_lps
             )
             if _allow_beam and self._should_trigger_span_beam(q, mean_nll, max_norm_nll):
-                beams = self._beam_search_span(state, q, cancel_event=cancel_event)
+                beam_key = self._build_beam_cache_key(state, q)
+                beams = self._get_cached_beam_result(beam_key)
+                if beams is None:
+                    beams = self._beam_search_span(state, q, cancel_event=cancel_event)
+                    self._put_cached_beam_result(beam_key, beams)
                 extra_opts = [txt for _, txt in beams if txt and txt not in options]
                 if extra_opts:
                     tokenized_extra, _, meta_extra = self._prepare_logprob_candidates_with_meta(
@@ -1569,7 +1631,7 @@ class OpenJevEngine(BaseOpenJevEngine):
 
                     cands.sort(key=lambda x: x[0], reverse=True)
                     if step == L - 1:
-                        return [(c[0], c[1]) for c in cands[:top_final]]
+                        return self._prune_final_beam_candidates([(c[0], c[1]) for c in cands[:top_final]])
 
                     w = min(widths[min(step, len(widths) - 1)], half_bank)
                     best_sc = cands[0][0] if cands else -1e9
@@ -1583,7 +1645,7 @@ class OpenJevEngine(BaseOpenJevEngine):
                     active_seqs = next_seqs
                     beams = [(c[0], c[1], c[2]) for c in kept]
 
-                return [(b_item[0], b_item[1]) for b_item in beams[:top_final]]
+                return self._prune_final_beam_candidates([(b_item[0], b_item[1]) for b_item in beams[:top_final]])
             finally:
                 llama_cpp.llama_memory_clear(mem, True)
                 self.llm.n_tokens = 0
@@ -1650,11 +1712,11 @@ class OpenJevEngine(BaseOpenJevEngine):
                 cands2.extend(stem_exts[:max_per_stem])
             cands2.sort(key=lambda x: x[0], reverse=True)
             if step == L - 1:
-                return [(c[0], c[1]) for c in cands2[:top_final]]
+                return self._prune_final_beam_candidates([(c[0], c[1]) for c in cands2[:top_final]])
             w = widths[min(step, len(widths) - 1)]
             best_sc = cands2[0][0] if cands2 else -1e9
             beams = [c for c in cands2[:w] if c[0] >= best_sc - prune_margin] or cands2[:1]
-        return [(b_item[0], b_item[1]) for b_item in beams[:top_final]]
+        return self._prune_final_beam_candidates([(b_item[0], b_item[1]) for b_item in beams[:top_final]])
 
     def _score_choice_batched_unified_kv(
         self,
@@ -2350,7 +2412,7 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
 
                     cands.sort(key=lambda x: x[0], reverse=True)
                     if step == L - 1:
-                        return [(c[0], c[1]) for c in cands[:top_final]]
+                        return self._prune_final_beam_candidates([(c[0], c[1]) for c in cands[:top_final]])
 
                     w = widths[min(step, len(widths) - 1)]
                     best_sc = cands[0][0] if cands else -1e9
@@ -2367,7 +2429,7 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
             finally:
                 del batch_cache
 
-            return [(b_item[0], b_item[1]) for b_item in beams[:top_final]]
+            return self._prune_final_beam_candidates([(b_item[0], b_item[1]) for b_item in beams[:top_final]])
 
         # Clean non-KVCache fallback
         for step in range(1, L):
@@ -2391,11 +2453,11 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
                 cands_fb.extend(stem_exts[:max_per_stem])
             cands_fb.sort(key=lambda x: x[0], reverse=True)
             if step == L - 1:
-                return [(c[0], c[1]) for c in cands_fb[:top_final]]
+                return self._prune_final_beam_candidates([(c[0], c[1]) for c in cands_fb[:top_final]])
             w = widths[min(step, len(widths) - 1)]
             best_sc = cands_fb[0][0] if cands_fb else -1e9
             beams = [c for c in cands_fb[:w] if c[0] >= best_sc - prune_margin] or cands_fb[:1]
-        return [(b_item[0], b_item[1]) for b_item in beams[:top_final]]
+        return self._prune_final_beam_candidates([(b_item[0], b_item[1]) for b_item in beams[:top_final]])
 
     def _ensure_span_token_lps(
         self,

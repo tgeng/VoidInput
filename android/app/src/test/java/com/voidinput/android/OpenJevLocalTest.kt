@@ -5,6 +5,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -982,6 +983,99 @@ class OpenJevLocalTest {
         assertFalse("High-suspicion overflow slot `seg-4` must NOT emit 0.92 settled confirmation", skippedIds.contains("seg-4"))
         assertFalse("High-suspicion overflow slot `seg-5` must NOT emit 0.92 settled confirmation", skippedIds.contains("seg-5"))
         assertFalse("High-suspicion overflow span `span:4..5` must NOT emit 0.92 settled confirmation", skippedIds.contains("span:4..5"))
+    }
+
+    @Test
+    fun parsesSyllablesBuildsNaturalBeamPrefixAndGatesJunkSpans() {
+        val reqJson = """
+            {
+              "model": "qwen3-1.7b-q4",
+              "state": "Context: 锄禾日当午，\n",
+              "questions": {
+                "span:0..2": {
+                  "type": "choice",
+                  "prefix": "1000",
+                  "suffix": "",
+                  "current": "出和日当五",
+                  "options": ["出和日当五", "出何日党务"],
+                  "syllables": [["出", "锄"], ["和", "禾"], ["日"], ["当"], ["五", "午"]]
+                }
+              }
+            }
+        """.trimIndent()
+        val parsed = OpenJevPromptFormatter.parseSystemOneRequest(reqJson)!!
+        assertEquals(1, parsed.questions.size)
+        val q = parsed.questions[0]
+        val syls = q.syllables
+        assertNotNull(syls)
+        assertEquals(5, syls!!.size)
+        assertEquals(listOf("出", "锄"), syls[0])
+
+        // Preserves natural ASCII -> CJK boundary space before the first Hanzi char!
+        val beamPrefix = OpenJevPromptFormatter.buildBeamPrefix(parsed.sharedHeader, q)
+        assertTrue("Expected natural space after ASCII prefix 1000, got: $beamPrefix", beamPrefix.endsWith("1000 "))
+
+        // NLL gating: healthy & topic-shift spans skip beam search; broken spans trigger beam search
+        assertFalse(OpenJevPromptFormatter.shouldTriggerSpanBeam(q, meanNll = 2.1, maxNormNll = 5.4))
+        assertFalse(OpenJevPromptFormatter.shouldTriggerSpanBeam(q, meanNll = 5.43, maxNormNll = 7.18))
+        assertTrue(OpenJevPromptFormatter.shouldTriggerSpanBeam(q, meanNll = 6.8, maxNormNll = 7.5))
+        assertTrue(OpenJevPromptFormatter.shouldTriggerSpanBeam(q, meanNll = 3.2, maxNormNll = 9.5))
+
+        // Short 2-char cold-start words (e.g. "好了" ~4.84 NLL) must NOT trigger unnecessary beam search
+        val shortQ = q.copy(
+            current = "好了",
+            options = listOf("好了", "好嘞"),
+            syllables = listOf(listOf("好", "号"), listOf("了", "乐")),
+        )
+        assertFalse(OpenJevPromptFormatter.shouldTriggerSpanBeam(shortQ, meanNll = 4.84, maxNormNll = 4.84))
+        assertFalse(OpenJevPromptFormatter.shouldTriggerSpanBeam(shortQ, meanNll = 6.5, maxNormNll = 6.5))
+        assertTrue(OpenJevPromptFormatter.shouldTriggerSpanBeam(shortQ, meanNll = 7.5, maxNormNll = 7.5))
+        assertTrue(OpenJevPromptFormatter.shouldTriggerSpanBeam(shortQ, meanNll = 4.0, maxNormNll = 9.2))
+
+        // Junk-span abstention prevents drifting `current` onto marginal high-NLL junk homophone
+        val abstained = OpenJevPromptFormatter.maybeAbstainJunkSpan(
+            question = q,
+            options = q.options,
+            rawScores = doubleArrayOf(-30.0, -28.5), // gain 1.5 < 2.5
+            meanNll = 6.0,
+            maxNormNll = 11.2,
+        )
+        assertNotNull(abstained)
+        assertEquals("出和日当五", abstained!!.answer)
+        assertTrue(abstained.confidence <= 0.49)
+
+        // Strong gain (>= 2.5) is NOT abstained!
+        val accepted = OpenJevPromptFormatter.maybeAbstainJunkSpan(
+            question = q,
+            options = listOf("出和日当五", "锄禾日当午"),
+            rawScores = doubleArrayOf(-30.0, -8.0),
+            meanNll = 6.0,
+            maxNormNll = 11.2,
+        )
+        assertNull(accepted)
+    }
+
+    @Test
+    fun beamResultLruCacheReusesIdenticalSpanAndEvictsOldest() {
+        OpenJevLocalEngine.clearBeamCache()
+        val syls = listOf(listOf("不", "补"), listOf("算"), listOf("跟"), listOf("手", "守"))
+        val key = OpenJevLocalEngine.buildBeamCacheKey("/models/qwen3.gguf", "用户输入：不过还是", syls)
+        assertNull(OpenJevLocalEngine.getCachedBeamResult(key))
+
+        OpenJevLocalEngine.putCachedBeamResult(key, listOf("不算跟手"))
+        assertEquals(listOf("不算跟手"), OpenJevLocalEngine.getCachedBeamResult(key))
+
+        // Different prefix or model must not collide
+        val otherKey = OpenJevLocalEngine.buildBeamCacheKey("/models/qwen3.gguf", "用户输入：其实", syls)
+        assertNull(OpenJevLocalEngine.getCachedBeamResult(otherKey))
+
+        // Inserting 40 more entries evicts oldest entries cleanly (cap = 32)
+        for (i in 0 until 40) {
+            OpenJevLocalEngine.putCachedBeamResult("k-$i", listOf("词$i"))
+        }
+        assertNull(OpenJevLocalEngine.getCachedBeamResult(key))
+        assertEquals(listOf("词39"), OpenJevLocalEngine.getCachedBeamResult("k-39"))
+        OpenJevLocalEngine.clearBeamCache()
     }
 }
 

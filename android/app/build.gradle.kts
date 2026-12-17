@@ -73,7 +73,9 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
         jniLibs {
-            useLegacyPackaging = false
+            // LiteRT-LM's NPU DispatchDelegate dlopens libLiteRtDispatch_GoogleTensor.so directly from
+            // context.applicationInfo.nativeLibraryDir (matching Google AI Edge Gallery's extractNativeLibs=true).
+            useLegacyPackaging = true
         }
     }
 }
@@ -102,6 +104,12 @@ dependencies {
     // In-process QuickJS runtime (16KB page-size aligned for Pixel 9/10/11 & Android 15/16)
     implementation("io.github.dokar3:quickjs-kt:1.0.15")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
+
+    // LiteRT-LM on-device LLM runtime + Google Tensor EdgeTPU NPU dispatch (16KB page-size aligned).
+    // litert-npu-runtime-google-tensor:2.4.1 matches litertlm-android:0.20.1's transitive litert:2.4.1 ABI
+    // and auto-merges <uses-native-library android:name="libedgetpu_litert.so" android:required="false"/>.
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.20.1")
+    implementation("com.google.ai.edge.litert:litert-npu-runtime-google-tensor:2.4.1")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")

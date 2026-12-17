@@ -56,6 +56,44 @@ object OpenJevLocalEngine {
     @Volatile
     private var loadedModelPath: String? = null
 
+    private const val BEAM_CACHE_MAX_ENTRIES = 32
+    private val beamCacheLock = Any()
+    private val beamResultCache = object : LinkedHashMap<String, List<String>>(BEAM_CACHE_MAX_ENTRIES, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<String>>?): Boolean {
+            return size > BEAM_CACHE_MAX_ENTRIES
+        }
+    }
+
+    internal fun buildBeamCacheKey(
+        modelPath: String,
+        beamPrefix: String,
+        syllables: List<List<String>>,
+    ): String {
+        val sb = StringBuilder(modelPath.length + beamPrefix.length + syllables.size * 8 + 8)
+        sb.append(modelPath).append('\u0000').append(beamPrefix).append('\u0000')
+        for (i in syllables.indices) {
+            if (i > 0) sb.append('|')
+            for (ch in syllables[i]) sb.append(ch)
+        }
+        return sb.toString()
+    }
+
+    internal fun getCachedBeamResult(key: String): List<String>? = synchronized(beamCacheLock) {
+        beamResultCache[key]
+    }
+
+    internal fun putCachedBeamResult(key: String, candidates: List<String>) {
+        synchronized(beamCacheLock) {
+            beamResultCache[key] = candidates
+        }
+    }
+
+    internal fun clearBeamCache() {
+        synchronized(beamCacheLock) {
+            beamResultCache.clear()
+        }
+    }
+
     fun isModelLoaded(): Boolean = nativeHandle != 0L
 
     fun scheduleIdleUnload() {
@@ -228,6 +266,9 @@ object OpenJevLocalEngine {
                         }
 
                     // Stage 2: Focused deep conditional-logprob rescore on suspicious questions only
+                    // Cap phonetic beam search to at most 1 span per pass to avoid overlapping-span
+                    // double-beam latency & thermal spikes (preferring the first/longest suspicious span).
+                    var beamUsedThisPass = false
                     for (question in questionsToScore) {
                         if ((!isCommitted && capturedEpoch != pendingCancelEpoch.get()) ||
                             OpenJevNative.nativeGetCurrentGen(handle) != expectedGen
@@ -245,26 +286,162 @@ object OpenJevLocalEngine {
                             continue
                         }
 
-                        val (prefix, tails) = OpenJevPromptFormatter.buildPromptCandidates(
-                            sharedHeader = parsed.sharedHeader,
-                            question = question,
-                        )
-                        val rawScores = OpenJevNative.nativeScoreCandidates(
-                            handle = handle,
-                            prefix = prefix,
-                            tails = tails,
-                            expectedGen = expectedGen,
-                        ) ?: return@withContext null
+                        val syls = question.syllables
+                        if (syls != null && syls.size in 2..12) {
+                            // Cap initial Layer-1 span candidates so long spans spend tokens on
+                            // phonetic beam search when needed instead of scoring 12 junk lattices.
+                            val initBudget = if (syls.size == 2) {
+                                OpenJevPromptFormatter.MAX_BEAM_INIT_SHORT_SPAN_OPTIONS
+                            } else {
+                                OpenJevPromptFormatter.MAX_BEAM_INIT_SPAN_OPTIONS
+                            }
+                            val initQuestion = OpenJevPromptFormatter.withOptionBudget(question, initBudget)
+                            val (initPrefix, initTails) = OpenJevPromptFormatter.buildPromptCandidates(
+                                sharedHeader = parsed.sharedHeader,
+                                question = initQuestion,
+                            )
+                            val beamPrefix = OpenJevPromptFormatter.buildBeamPrefix(
+                                sharedHeader = parsed.sharedHeader,
+                                question = initQuestion,
+                            )
+                            val packed = OpenJevNative.nativeScoreCandidatesWithSpanStats(
+                                handle = handle,
+                                prefix = initPrefix,
+                                beamPrefix = beamPrefix,
+                                tails = initTails,
+                                optTexts = initQuestion.options.toTypedArray(),
+                                expectedGen = expectedGen,
+                            ) ?: return@withContext null
 
-                        if (rawScores.size != question.options.size) {
-                            return@withContext null
+                            val nOpts = initQuestion.options.size
+                            if (packed.size != nOpts + 3) {
+                                return@withContext null
+                            }
+                            var activeOptions = initQuestion.options
+                            var activeScores = packed.copyOfRange(0, nOpts)
+                            var meanNll = packed[nOpts]
+                            var maxNormNll = packed[nOpts + 1]
+                            val initBpLcp = packed[nOpts + 2]
+
+                            val beamCacheKey = buildBeamCacheKey(modelPath, beamPrefix, syls)
+                            val cachedBeam = getCachedBeamResult(beamCacheKey)
+                            val allowBeamNow = cachedBeam != null || (!beamUsedThisPass && (isCommitted || syls.size <= 5))
+                            if (allowBeamNow && OpenJevPromptFormatter.shouldTriggerSpanBeam(initQuestion, meanNll, maxNormNll)) {
+                                val beamCands: List<String> = if (cachedBeam != null) {
+                                    cachedBeam
+                                } else {
+                                    beamUsedThisPass = true
+                                    val sylArrays = Array(syls.size) { i -> syls[i].toTypedArray() }
+                                    val fresh = OpenJevNative.nativePhoneticBeamSearch(
+                                        handle = handle,
+                                        beamPrefix = beamPrefix,
+                                        syllables = sylArrays,
+                                        topFinal = OpenJevPromptFormatter.SPAN_BEAM_TOP_FINAL,
+                                        expectedGen = expectedGen,
+                                    ) ?: return@withContext null
+                                    val freshList = fresh.toList()
+                                    putCachedBeamResult(beamCacheKey, freshList)
+                                    freshList
+                                }
+
+                                val extraOpts = beamCands.filter { it.isNotEmpty() && !activeOptions.contains(it) }
+                                if (extraOpts.isNotEmpty()) {
+                                    // Fast incremental scoring: score ONLY the new beam candidates when
+                                    // both calls anchor at the exact same `beamPrefix` token boundary.
+                                    var incrementalMerged = false
+                                    if (initBpLcp > 0.0) {
+                                        val extraQuestion = initQuestion.copy(options = extraOpts)
+                                        val (extraPrefix, extraTails) = OpenJevPromptFormatter.buildPromptCandidates(
+                                            sharedHeader = parsed.sharedHeader,
+                                            question = extraQuestion,
+                                        )
+                                        val extraPacked = OpenJevNative.nativeScoreCandidatesWithSpanStats(
+                                            handle = handle,
+                                            prefix = extraPrefix,
+                                            beamPrefix = beamPrefix,
+                                            tails = extraTails,
+                                            optTexts = extraOpts.toTypedArray(),
+                                            expectedGen = expectedGen,
+                                        ) ?: return@withContext null
+
+                                        val nExtra = extraOpts.size
+                                        if (extraPacked.size == nExtra + 3 && extraPacked[nExtra + 2] == initBpLcp) {
+                                            val extraScores = extraPacked.copyOfRange(0, nExtra)
+                                            var initBest = Double.NEGATIVE_INFINITY
+                                            for (s in activeScores) if (s > initBest) initBest = s
+                                            var extraBest = Double.NEGATIVE_INFINITY
+                                            for (s in extraScores) if (s > extraBest) extraBest = s
+
+                                            activeOptions = activeOptions + extraOpts
+                                            activeScores = activeScores + extraScores
+                                            if (extraBest > initBest) {
+                                                meanNll = extraPacked[nExtra]
+                                                maxNormNll = extraPacked[nExtra + 1]
+                                            }
+                                            incrementalMerged = true
+                                        }
+                                    }
+
+                                    if (!incrementalMerged) {
+                                        val mergedOptions = activeOptions + extraOpts
+                                        val mergedQuestion = initQuestion.copy(options = mergedOptions)
+                                        val (mergedPrefix, mergedTails) = OpenJevPromptFormatter.buildPromptCandidates(
+                                            sharedHeader = parsed.sharedHeader,
+                                            question = mergedQuestion,
+                                        )
+                                        val mergedPacked = OpenJevNative.nativeScoreCandidatesWithSpanStats(
+                                            handle = handle,
+                                            prefix = mergedPrefix,
+                                            beamPrefix = beamPrefix,
+                                            tails = mergedTails,
+                                            optTexts = mergedOptions.toTypedArray(),
+                                            expectedGen = expectedGen,
+                                        ) ?: return@withContext null
+
+                                        if (mergedPacked.size == mergedOptions.size + 3) {
+                                            activeOptions = mergedOptions
+                                            activeScores = mergedPacked.copyOfRange(0, mergedOptions.size)
+                                            meanNll = mergedPacked[mergedOptions.size]
+                                            maxNormNll = mergedPacked[mergedOptions.size + 1]
+                                        }
+                                    }
+                                }
+                            }
+
+                            val abstained = OpenJevPromptFormatter.maybeAbstainJunkSpan(
+                                question = initQuestion,
+                                options = activeOptions,
+                                rawScores = activeScores,
+                                meanNll = meanNll,
+                                maxNormNll = maxNormNll,
+                            )
+                            resultsById[question.id] = abstained ?: OpenJevPromptFormatter.scoresToChoiceResult(
+                                options = activeOptions,
+                                logprobs = activeScores,
+                                temperature = parsed.temperature,
+                            )
+                        } else {
+                            val (prefix, tails) = OpenJevPromptFormatter.buildPromptCandidates(
+                                sharedHeader = parsed.sharedHeader,
+                                question = question,
+                            )
+                            val rawScores = OpenJevNative.nativeScoreCandidates(
+                                handle = handle,
+                                prefix = prefix,
+                                tails = tails,
+                                expectedGen = expectedGen,
+                            ) ?: return@withContext null
+
+                            if (rawScores.size != question.options.size) {
+                                return@withContext null
+                            }
+
+                            resultsById[question.id] = OpenJevPromptFormatter.scoresToChoiceResult(
+                                options = question.options,
+                                logprobs = rawScores,
+                                temperature = parsed.temperature,
+                            )
                         }
-
-                        resultsById[question.id] = OpenJevPromptFormatter.scoresToChoiceResult(
-                            options = question.options,
-                            logprobs = rawScores,
-                            temperature = parsed.temperature,
-                        )
                     }
 
                     val orderedAnswers = LinkedHashMap<String, OpenJevPromptFormatter.ChoiceResult>(parsed.originalOrderIds.size)
@@ -412,7 +589,7 @@ object OpenJevLocalEngine {
         }
 
         val cores = Runtime.getRuntime().availableProcessors()
-        val threads = (cores / 2).coerceIn(2, 4)
+        val threads = if (cores >= 6) 4 else (cores / 2).coerceIn(2, 4)
         val handle = OpenJevNative.nativeLoadModel(
             modelPath = modelPath,
             nCtx = 1536,
@@ -428,6 +605,7 @@ object OpenJevLocalEngine {
     }
 
     private fun releaseHandleOnWorker() {
+        clearBeamCache()
         val toFree: Long
         synchronized(handleGate) {
             toFree = nativeHandle

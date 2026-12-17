@@ -112,6 +112,8 @@ data class VoidInputAndroidSettings(
     val openjevMode: String = VoidInputPrefs.OPENJEV_MODE_OFF,
     val localModelId: String = LocalModelManager.DEFAULT_MODEL_ID,
     val localModelPath: String = "",
+    val npuModelId: String = LocalModelManager.DEFAULT_NPU_MODEL_ID,
+    val npuModelPath: String = "",
     val openjevUrl: String = "",
     val openjevModel: String = "qwen2.5-0.5b",
     val inputScheme: String = "xiaohe",
@@ -126,7 +128,7 @@ class VoidInputPrefs(context: Context) {
         val openjevUrl = prefs.getString(KEY_OPENJEV_URL, "")?.trim().orEmpty()
         val savedMode = prefs.getString(KEY_OPENJEV_MODE, null)?.trim()
         val openjevMode = when (savedMode) {
-            OPENJEV_MODE_LOCAL, OPENJEV_MODE_REMOTE, OPENJEV_MODE_OFF -> savedMode
+            OPENJEV_MODE_LOCAL, OPENJEV_MODE_NPU, OPENJEV_MODE_REMOTE, OPENJEV_MODE_OFF -> savedMode
             else -> when {
                 openjevUrl.isNotBlank() -> OPENJEV_MODE_REMOTE
                 LocalModelManager.hasAnyDownloadedModel(appContext) -> OPENJEV_MODE_LOCAL
@@ -138,6 +140,11 @@ class VoidInputPrefs(context: Context) {
             ?.ifEmpty { LocalModelManager.DEFAULT_MODEL_ID }
             ?: LocalModelManager.DEFAULT_MODEL_ID
         val localModelPath = prefs.getString(KEY_LOCAL_MODEL_PATH, "")?.trim().orEmpty()
+        val npuModelId = prefs.getString(KEY_NPU_MODEL_ID, LocalModelManager.DEFAULT_NPU_MODEL_ID)
+            ?.trim()
+            ?.ifEmpty { LocalModelManager.DEFAULT_NPU_MODEL_ID }
+            ?: LocalModelManager.DEFAULT_NPU_MODEL_ID
+        val npuModelPath = prefs.getString(KEY_NPU_MODEL_PATH, "")?.trim().orEmpty()
 
         return VoidInputAndroidSettings(
             showXiaoheHints = prefs.getBoolean(KEY_XIAOHE_HINTS, true),
@@ -150,6 +157,8 @@ class VoidInputPrefs(context: Context) {
             openjevMode = openjevMode,
             localModelId = localModelId,
             localModelPath = localModelPath,
+            npuModelId = npuModelId,
+            npuModelPath = npuModelPath,
             openjevUrl = openjevUrl,
             openjevModel = prefs.getString(KEY_OPENJEV_MODEL, "qwen2.5-0.5b")?.trim()
                 ?.ifEmpty { "qwen2.5-0.5b" } ?: "qwen2.5-0.5b",
@@ -159,7 +168,7 @@ class VoidInputPrefs(context: Context) {
 
     fun saveSettings(settings: VoidInputAndroidSettings) {
         val normalizedMode = when (settings.openjevMode) {
-            OPENJEV_MODE_LOCAL, OPENJEV_MODE_REMOTE, OPENJEV_MODE_OFF -> settings.openjevMode
+            OPENJEV_MODE_LOCAL, OPENJEV_MODE_NPU, OPENJEV_MODE_REMOTE, OPENJEV_MODE_OFF -> settings.openjevMode
             else -> OPENJEV_MODE_OFF
         }
         prefs.edit()
@@ -176,6 +185,11 @@ class VoidInputPrefs(context: Context) {
                 settings.localModelId.trim().ifEmpty { LocalModelManager.DEFAULT_MODEL_ID }
             )
             .putString(KEY_LOCAL_MODEL_PATH, settings.localModelPath.trim())
+            .putString(
+                KEY_NPU_MODEL_ID,
+                settings.npuModelId.trim().ifEmpty { LocalModelManager.DEFAULT_NPU_MODEL_ID }
+            )
+            .putString(KEY_NPU_MODEL_PATH, settings.npuModelPath.trim())
             .putString(KEY_OPENJEV_URL, settings.openjevUrl.trim())
             .putString(KEY_OPENJEV_MODEL, settings.openjevModel.trim().ifEmpty { "qwen2.5-0.5b" })
             .putString(KEY_INPUT_SCHEME, settings.inputScheme)
@@ -264,6 +278,7 @@ class VoidInputPrefs(context: Context) {
 
     companion object {
         const val OPENJEV_MODE_LOCAL = "local"
+        const val OPENJEV_MODE_NPU = "npu"
         const val OPENJEV_MODE_REMOTE = "remote"
         const val OPENJEV_MODE_OFF = "off"
 
@@ -281,6 +296,8 @@ class VoidInputPrefs(context: Context) {
         private const val KEY_OPENJEV_MODE = "openjev_mode"
         private const val KEY_LOCAL_MODEL_ID = "local_model_id"
         private const val KEY_LOCAL_MODEL_PATH = "local_model_path"
+        private const val KEY_NPU_MODEL_ID = "npu_model_id"
+        private const val KEY_NPU_MODEL_PATH = "npu_model_path"
         private const val KEY_OPENJEV_URL = "openjev_url"
         private const val KEY_OPENJEV_MODEL = "openjev_model"
         private const val KEY_INPUT_SCHEME = "input_scheme"

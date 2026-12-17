@@ -1667,6 +1667,78 @@ class TestSpanBeamSearch(unittest.TestCase):
         self.assertEqual(res["answer"], "甲乙")
         self.assertLess(res["confidence"], 0.85)
 
+    def test_beam_gating_margin_pruning_and_lru_cache(self) -> None:
+        class _CacheSpyEngine(OJ.BaseOpenJevEngine):
+            def __init__(self) -> None:
+                super().__init__("fake-cache", n_ctx=256, triage_enabled=False)
+                self.beam_calls = 0
+
+            def _tokenize(self, text: str, add_bos: bool = True) -> List[int]:
+                return ([1] if add_bos else []) + [ord(c) for c in text]
+
+            def _detokenize_piece(self, tid: int) -> str:
+                return "" if tid == 1 else chr(tid)
+
+            def _score_choice_sequences(self, tokenized_opts, lcp, has_syllables, cancel_event=None):
+                scores = []
+                per_pos = []
+                for toks in tokenized_opts:
+                    # High NLL for "出和", low NLL for "锄禾"
+                    txt = "".join(chr(t) for t in toks if t != 1)
+                    if "锄禾" in txt:
+                        scores.append(-2.0)
+                        per_pos.append({pos: -1.0 for pos in range(1, len(toks))})
+                    else:
+                        scores.append(-22.0)
+                        per_pos.append({pos: -11.0 for pos in range(1, len(toks))})
+                return scores, per_pos
+
+            def _beam_search_span(self, state, q, cancel_event=None):
+                self.beam_calls += 1
+                return self._prune_final_beam_candidates([(-0.6, "锄禾"), (-14.8, "除和")])
+
+        eng = _CacheSpyEngine()
+        # 1. Short 2-char cold-start ("好了" ~4.84) & topic-shift ("还是非常的慢" ~5.43) skip beam
+        q2 = OJ.QuestionSpec(type="choice", options=["好了", "好嘞"], syllables=[["好"], ["了", "嘞"]])
+        q5 = OJ.QuestionSpec(type="choice", options=["还是非常的", "还似非长的"], syllables=[["还"], ["是"], ["非"], ["常"], ["的"]])
+        self.assertFalse(eng._should_trigger_span_beam(q2, mean_nll=4.84, max_norm_nll=4.84))
+        self.assertTrue(eng._should_trigger_span_beam(q2, mean_nll=5.6, max_norm_nll=5.6))
+        self.assertFalse(eng._should_trigger_span_beam(q5, mean_nll=5.43, max_norm_nll=7.18))
+        self.assertTrue(eng._should_trigger_span_beam(q5, mean_nll=5.6, max_norm_nll=7.5))
+        self.assertTrue(eng._should_trigger_span_beam(q5, mean_nll=3.5, max_norm_nll=9.2))
+
+        # 2. Final output margin pruning drops 14-nat loser, keeps close ties up to cap
+        pruned_decisive = eng._prune_final_beam_candidates([(-0.6, "汗滴禾下土"), (-14.8, "汗滴禾下兔")])
+        self.assertEqual([t for _, t in pruned_decisive], ["汗滴禾下土"])
+        pruned_close = eng._prune_final_beam_candidates([(-10.0 - i * 0.5, f"词{i}") for i in range(10)])
+        self.assertEqual(len(pruned_close), eng.SPAN_BEAM_TOP_FINAL)
+
+        # 3. Repeated scoring with identical (state, prefix, syllables) hits beam LRU cache (0ms!)
+        q_beam = OJ.QuestionSpec(
+            type="choice",
+            options=["出和", "处合"],
+            prefix="",
+            suffix="",
+            current="出和",
+            syllables=[["出", "处", "锄"], ["和", "合", "禾"]],
+        )
+        res1 = eng.score_choice_logprob("Context: 诗", q_beam, 1.0)
+        self.assertEqual(res1["answer"], "锄禾")
+        self.assertEqual(eng.beam_calls, 1)
+
+        # Second call (e.g. after pressing '。') reuses cached beam candidates without re-running beam search!
+        q_beam_punct = OJ.QuestionSpec(
+            type="choice",
+            options=["出和", "处合"],
+            prefix="",
+            suffix="。",
+            current="出和",
+            syllables=[["出", "处", "锄"], ["和", "合", "禾"]],
+        )
+        res2 = eng.score_choice_logprob("Context: 诗", q_beam_punct, 1.0)
+        self.assertEqual(res2["answer"], "锄禾")
+        self.assertEqual(eng.beam_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

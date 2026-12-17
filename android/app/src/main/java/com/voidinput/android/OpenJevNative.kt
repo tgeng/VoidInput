@@ -30,6 +30,25 @@ object OpenJevNative {
     ): DoubleArray?
 
     @JvmStatic
+    external fun nativeScoreCandidatesWithSpanStats(
+        handle: Long,
+        prefix: String,
+        beamPrefix: String,
+        tails: Array<String>,
+        optTexts: Array<String>,
+        expectedGen: Long,
+    ): DoubleArray?
+
+    @JvmStatic
+    external fun nativePhoneticBeamSearch(
+        handle: Long,
+        beamPrefix: String,
+        syllables: Array<Array<String>>,
+        topFinal: Int,
+        expectedGen: Long,
+    ): Array<String>?
+
+    @JvmStatic
     external fun nativeAuditSpans(
         handle: Long,
         fullPrompt: String,

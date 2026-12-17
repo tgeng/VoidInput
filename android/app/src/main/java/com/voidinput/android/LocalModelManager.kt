@@ -23,6 +23,11 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
+enum class ModelFormat {
+    GGUF,
+    LITERTLM,
+}
+
 data class LocalModelPreset(
     val id: String,
     val displayName: String,
@@ -31,6 +36,7 @@ data class LocalModelPreset(
     val expectedBytes: Long,
     val badge: String,
     val description: String,
+    val format: ModelFormat = ModelFormat.GGUF,
 )
 
 enum class DownloadStatus {
@@ -71,7 +77,31 @@ data class ModelImportState(
  */
 object LocalModelManager {
     const val DEFAULT_MODEL_ID = "qwen3-0.6b-q4"
+    const val DEFAULT_NPU_MODEL_ID = "gemma4-e2b-it-tensor-g6"
     const val CUSTOM_MODEL_ID = "custom"
+
+    val NPU_PRESETS: List<LocalModelPreset> = listOf(
+        LocalModelPreset(
+            id = "gemma4-e2b-it-tensor-g6",
+            displayName = "Gemma 4 E2B-IT (Tensor G6 NPU)",
+            fileName = "gemma-4-E2B-it_Google_Tensor_G6.litertlm",
+            url = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it_Google_Tensor_G6.litertlm",
+            expectedBytes = 3_453_960_202L,
+            badge = "推荐 · 中文最强",
+            description = "约 3.29 GB · Google 官方 Tensor G6 AOT 编译（Apache-2.0），支持中英混输与古诗同音纠错",
+            format = ModelFormat.LITERTLM,
+        ),
+        LocalModelPreset(
+            id = "gemma3-1b-it-tensor-g6-int8",
+            displayName = "Gemma 3 1B-IT (Tensor G6 NPU · int8)",
+            fileName = "Gemma3-1B-IT_int8_aot_ekv4096_G6.litertlm",
+            url = "https://huggingface.co/litert-community/Gemma3-1B-IT-Tensor-NPU/resolve/main/Gemma3-1B-IT_int8_aot_ekv4096_G6.litertlm",
+            expectedBytes = 2_110_160_272L,
+            badge = "轻量 · 快速加载",
+            description = "约 2.01 GB · 社区 Tensor G6 int8 编译包，体积较小、加载更快",
+            format = ModelFormat.LITERTLM,
+        ),
+    )
 
     val PRESETS: List<LocalModelPreset> = listOf(
         LocalModelPreset(
@@ -137,6 +167,11 @@ object LocalModelManager {
         }
     }
 
+    fun isValidModelFile(file: File, format: ModelFormat): Boolean = when (format) {
+        ModelFormat.GGUF -> isValidGgufFile(file)
+        ModelFormat.LITERTLM -> OpenJevNpuCapabilities.isValidLiteRtLmFile(file)
+    }
+
     fun modelsDir(context: Context): File {
         return File(context.applicationContext.filesDir, "models").apply {
             if (!exists()) mkdirs()
@@ -145,14 +180,24 @@ object LocalModelManager {
 
     fun findPreset(id: String): LocalModelPreset? = PRESETS.firstOrNull { it.id == id }
 
+    fun findNpuPreset(id: String): LocalModelPreset? = NPU_PRESETS.firstOrNull { it.id == id }
+
+    fun findAnyPreset(id: String): LocalModelPreset? = findPreset(id) ?: findNpuPreset(id)
+
     fun getPresetFile(context: Context, presetId: String): File? {
         val preset = findPreset(presetId) ?: return null
         val file = File(modelsDir(context), preset.fileName)
         return if (isValidGgufFile(file)) file else null
     }
 
+    fun getNpuPresetFile(context: Context, presetId: String): File? {
+        val preset = findNpuPreset(presetId) ?: return null
+        val file = File(modelsDir(context), preset.fileName)
+        return if (OpenJevNpuCapabilities.isValidLiteRtLmFile(file)) file else null
+    }
+
     fun getPresetPartBytes(context: Context, presetId: String): Long {
-        val preset = findPreset(presetId) ?: return 0L
+        val preset = findAnyPreset(presetId) ?: return 0L
         val part = File(modelsDir(context), "${preset.fileName}.part")
         return if (part.isFile) part.length() else 0L
     }
@@ -163,6 +208,14 @@ object LocalModelManager {
             if (isValidGgufFile(custom)) return custom
         }
         return getPresetFile(context, settings.localModelId)
+    }
+
+    fun resolveActiveNpuModelFile(context: Context, settings: VoidInputAndroidSettings): File? {
+        if (settings.npuModelId == CUSTOM_MODEL_ID || settings.npuModelPath.isNotBlank()) {
+            val custom = File(settings.npuModelPath)
+            if (OpenJevNpuCapabilities.isValidLiteRtLmFile(custom)) return custom
+        }
+        return getNpuPresetFile(context, settings.npuModelId)
     }
 
     fun hasAnyDownloadedModel(context: Context): Boolean {
@@ -201,16 +254,77 @@ object LocalModelManager {
             activeDownloadJob = managerScope.launch {
                 val ok = downloadPreset(appCtx, preset)
                 if (ok) {
-                    OpenJevLocalEngine.unloadAndAwait()
-                    val prefs = VoidInputPrefs(appCtx)
-                    val current = prefs.loadSettings()
-                    prefs.saveSettings(
-                        current.copy(
-                            openjevMode = VoidInputPrefs.OPENJEV_MODE_LOCAL,
-                            localModelId = preset.id,
-                            localModelPath = "",
+                    if (preset.format == ModelFormat.LITERTLM) {
+                        OpenJevLocalEngine.unloadAndAwait()
+                        OpenJevNpuEngine.unloadAndAwait()
+                        val prefs = VoidInputPrefs(appCtx)
+                        val current = prefs.loadSettings()
+                        prefs.saveSettings(
+                            current.copy(
+                                openjevMode = VoidInputPrefs.OPENJEV_MODE_NPU,
+                                npuModelId = preset.id,
+                                npuModelPath = "",
+                            )
                         )
-                    )
+                    } else {
+                        OpenJevNpuEngine.unloadAndAwait()
+                        OpenJevLocalEngine.unloadAndAwait()
+                        val prefs = VoidInputPrefs(appCtx)
+                        val current = prefs.loadSettings()
+                        prefs.saveSettings(
+                            current.copy(
+                                openjevMode = VoidInputPrefs.OPENJEV_MODE_LOCAL,
+                                localModelId = preset.id,
+                                localModelPath = "",
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun startImportNpuFromUri(context: Context, uri: Uri) {
+        val appCtx = context.applicationContext
+        synchronized(transferLock) {
+            if (activeDownloadJob?.isActive == true) return
+            _importState.value = ModelImportState(
+                status = ImportStatus.IMPORTING,
+                message = "正在校验并导入 .litertlm NPU 模型...",
+            )
+            activeDownloadJob = managerScope.launch {
+                try {
+                    val result = importNpuModelFromUri(appCtx, uri)
+                    result.onSuccess { destFile ->
+                        OpenJevLocalEngine.unloadAndAwait()
+                        OpenJevNpuEngine.unloadAndAwait()
+                        val prefs = VoidInputPrefs(appCtx)
+                        val current = prefs.loadSettings()
+                        prefs.saveSettings(
+                            current.copy(
+                                openjevMode = VoidInputPrefs.OPENJEV_MODE_NPU,
+                                npuModelId = CUSTOM_MODEL_ID,
+                                npuModelPath = destFile.absolutePath,
+                            )
+                        )
+                        _importState.value = ModelImportState(
+                            status = ImportStatus.COMPLETED,
+                            message = "✅ 已导入 ${destFile.name} (${formatBytes(destFile.length())})",
+                            importedFileName = destFile.name,
+                            importedBytes = destFile.length(),
+                        )
+                    }.onFailure { err ->
+                        _importState.value = ModelImportState(
+                            status = ImportStatus.ERROR,
+                            message = "⚠ ${err.message ?: "导入失败"}",
+                        )
+                    }
+                } finally {
+                    synchronized(transferLock) {
+                        if (activeDownloadJob === coroutineContext[Job]) {
+                            activeDownloadJob = null
+                        }
+                    }
                 }
             }
         }
@@ -278,7 +392,7 @@ object LocalModelManager {
                 val finalFile = File(dir, preset.fileName)
                 val partFile = File(dir, "${preset.fileName}.part")
 
-                if (isValidGgufFile(finalFile)) {
+                if (isValidModelFile(finalFile, preset.format)) {
                     _downloadState.value = ModelDownloadState(
                         status = DownloadStatus.COMPLETED,
                         activeModelId = preset.id,
@@ -395,12 +509,13 @@ object LocalModelManager {
                         percent = 100,
                     )
 
-                    if (!isValidGgufFile(partFile)) {
+                    if (!isValidModelFile(partFile, preset.format)) {
                         partFile.delete()
+                        val fmtLabel = if (preset.format == ModelFormat.LITERTLM) "LITERTLM" else "GGUF"
                         _downloadState.value = ModelDownloadState(
                             status = DownloadStatus.ERROR,
                             activeModelId = preset.id,
-                            errorMessage = "文件校验失败：不是有效的 GGUF 格式",
+                            errorMessage = "文件校验失败：不是有效的 $fmtLabel 格式",
                         )
                         return@withContext false
                     }
@@ -523,15 +638,91 @@ object LocalModelManager {
         }
     }
 
+    suspend fun importNpuModelFromUri(context: Context, uri: Uri): Result<File> =
+        withContext(Dispatchers.IO) {
+            try {
+                val appCtx = context.applicationContext
+                val displayName = resolveDisplayName(appCtx, uri)
+                val dir = modelsDir(appCtx)
+                appCtx.contentResolver.openInputStream(uri)?.use { input ->
+                    importNpuModelFromStream(input, dir, displayName)
+                } ?: Result.failure(IllegalStateException("无法读取所选文件"))
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    internal suspend fun importNpuModelFromStream(
+        input: InputStream,
+        dir: File,
+        rawDisplayName: String,
+    ): Result<File> = withContext(Dispatchers.IO) {
+        if (!dir.exists()) dir.mkdirs()
+        val safeName = sanitizeLiteRtLmFileName(rawDisplayName)
+        val partFile = File(dir, "$safeName.import.part")
+        val destFile = File(dir, safeName)
+        var renamed = false
+        try {
+            val header = ByteArray(8)
+            val firstRead = readFullyUpTo(input, header)
+            if (firstRead < 8 || !OpenJevNpuCapabilities.isValidLiteRtLmMagic(header)) {
+                return@withContext Result.failure(
+                    IllegalArgumentException("所选文件不是有效的 .litertlm 模型（缺少 LITERTLM 文件头）")
+                )
+            }
+
+            val buffer = ByteArray(64 * 1024)
+            FileOutputStream(partFile, false).use { output ->
+                output.write(header, 0, firstRead)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    if (read > 0) output.write(buffer, 0, read)
+                }
+                output.flush()
+            }
+
+            if (!OpenJevNpuCapabilities.isValidLiteRtLmFile(partFile)) {
+                return@withContext Result.failure(
+                    IllegalArgumentException("导入的 NPU 模型文件损坏或大小异常")
+                )
+            }
+
+            if (destFile.exists()) {
+                destFile.delete()
+            }
+            if (!partFile.renameTo(destFile)) {
+                return@withContext Result.failure(IllegalStateException("保存导入模型失败"))
+            }
+            renamed = true
+            Result.success(destFile)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            if (!renamed && partFile.exists()) {
+                partFile.delete()
+            }
+        }
+    }
+
     suspend fun deletePresetModel(context: Context, presetId: String): Boolean {
-        val preset = findPreset(presetId) ?: return false
+        val preset = findAnyPreset(presetId) ?: return false
         val dir = modelsDir(context)
         val finalFile = File(dir, preset.fileName)
         val partFile = File(dir, "${preset.fileName}.part")
         if (activeDownloadJob != null && _downloadState.value.activeModelId == presetId) {
             cancelDownload()
         }
-        OpenJevLocalEngine.unloadAndAwait()
+        if (preset.format == ModelFormat.LITERTLM) {
+            OpenJevNpuEngine.unloadAndAwait()
+        } else {
+            OpenJevLocalEngine.unloadAndAwait()
+        }
         val deletedFinal = if (finalFile.exists()) finalFile.delete() else true
         if (partFile.exists()) partFile.delete()
         if (_downloadState.value.activeModelId == presetId) {
@@ -545,6 +736,7 @@ object LocalModelManager {
         val target = File(path)
         val modelsRoot = modelsDir(context).canonicalFile
         OpenJevLocalEngine.unloadAndAwait()
+        OpenJevNpuEngine.unloadAndAwait()
         return try {
             val canonicalTarget = target.canonicalFile
             if (canonicalTarget.parentFile == modelsRoot && canonicalTarget.exists()) {
@@ -610,6 +802,16 @@ object LocalModelManager {
             .trim('.')
             .ifBlank { "imported-model" }
         return if (base.endsWith(".gguf", ignoreCase = true)) base else "$base.gguf"
+    }
+
+    private fun sanitizeLiteRtLmFileName(rawName: String): String {
+        val base = rawName
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .trim('.')
+            .ifBlank { "imported-npu-model" }
+        return if (base.endsWith(".litertlm", ignoreCase = true)) base else "$base.litertlm"
     }
 
     private fun readFullyUpTo(input: java.io.InputStream, buf: ByteArray): Int {

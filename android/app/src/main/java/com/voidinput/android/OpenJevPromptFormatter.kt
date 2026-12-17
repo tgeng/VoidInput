@@ -13,10 +13,19 @@ object OpenJevPromptFormatter {
     private val HALFWIDTH_SPACED_RIGHT_PUNCT = setOf(',', '.', '?', '!', ':', ';', ')')
     internal const val MAX_LOCAL_OPTIONS = 8
     internal const val MAX_FOCUSED_SPAN_OPTIONS = 12
+    internal const val MAX_BEAM_INIT_SPAN_OPTIONS = 4
+    internal const val MAX_BEAM_INIT_SHORT_SPAN_OPTIONS = 6
     internal const val LOCAL_SUFFIX_MAX_UNITS = 16
     internal const val MIN_QUESTIONS_FOR_TRIAGE = 4
     internal const val MIN_SLOT_SUSPICION = 7.2
     internal const val MIN_SPAN_SUSPICION = 8.5
+    internal const val SPAN_BEAM_MEAN_NLL_TRIGGER = 6.5
+    internal const val SPAN_BEAM_SHORT_MEAN_NLL_TRIGGER = 7.2
+    internal const val SPAN_BEAM_MAX_NORM_NLL_TRIGGER = 9.0
+    internal const val SPAN_BEAM_TOP_FINAL = 2
+    internal const val SPAN_JUNK_MEAN_NLL = 5.5
+    internal const val SPAN_JUNK_MAX_NORM_NLL = 10.0
+    internal const val SPAN_JUNK_MIN_RAW_GAIN = 2.5
 
     data class ParsedChoiceQuestion(
         val id: String,
@@ -32,6 +41,7 @@ object OpenJevPromptFormatter {
         val rawSuffix: String = suffix,
         val fullOptions: List<String> = options,
         val isHighPriority: Boolean = false,
+        val syllables: List<List<String>>? = null,
     )
 
     data class AuditSpanInput(
@@ -298,6 +308,7 @@ object OpenJevPromptFormatter {
             val glueLeft = qObj.optBoolean("glueLeft", false)
             val glueRight = qObj.optBoolean("glueRight", false)
             val isHighPriority = qObj.optBoolean("uncertain", false)
+            val syllables = parseSyllablesArray(qObj.optJSONArray("syllables"))
 
             parsedQuestions.add(
                 ParsedChoiceQuestion(
@@ -314,6 +325,7 @@ object OpenJevPromptFormatter {
                     rawSuffix = rawSuffix.trimStart(),
                     fullOptions = rawOptions,
                     isHighPriority = isHighPriority,
+                    syllables = syllables,
                 )
             )
             originalIds.add(qid)
@@ -359,6 +371,100 @@ object OpenJevPromptFormatter {
             }
         }
         return sharedPrefix to tails
+    }
+
+    private fun parseSyllablesArray(arr: org.json.JSONArray?): List<List<String>>? {
+        if (arr == null || arr.length() < 2) return null
+        val out = ArrayList<List<String>>(arr.length())
+        for (i in 0 until arr.length()) {
+            val inner = arr.optJSONArray(i) ?: return null
+            val chars = ArrayList<String>(inner.length())
+            for (k in 0 until inner.length()) {
+                if (!inner.isNull(k)) {
+                    val ch = inner.optString(k, "")
+                    if (ch.isNotEmpty()) chars.add(ch)
+                }
+            }
+            if (chars.isEmpty()) return null
+            out.add(chars)
+        }
+        return out
+    }
+
+    /**
+     * Build the exact prompt string right before the first Hanzi character of [question],
+     * preserving natural ASCII/CJK spacing (e.g. `"用户输入：1000 "` before `"大卡..."`).
+     */
+    fun buildBeamPrefix(
+        sharedHeader: String,
+        question: ParsedChoiceQuestion,
+    ): String {
+        val leftWithSentinel = joinWithNaturalSpace(
+            prefix = question.prefix,
+            option = "一",
+            suffix = "",
+            suffixHadSpace = question.suffixHadSpace,
+            prefixHadSpace = question.prefixHadSpace,
+            glueLeft = question.glueLeft,
+            glueRight = question.glueRight,
+        )
+        val leftPart = if (leftWithSentinel.endsWith("一")) {
+            leftWithSentinel.dropLast(1)
+        } else {
+            question.prefix
+        }
+        return sharedHeader + leftPart
+    }
+
+    fun shouldTriggerSpanBeam(
+        question: ParsedChoiceQuestion,
+        meanNll: Double,
+        maxNormNll: Double,
+    ): Boolean {
+        val syls = question.syllables ?: return false
+        if (syls.size < 2 || syls.size > 12) return false
+        // Short 2-char cold-start words (e.g. "好了") naturally have ~4.8 mean NLL;
+        // require a stricter mean threshold for L == 2 so healthy 2-char words skip beam search.
+        val meanTrigger = if (syls.size == 2) {
+            SPAN_BEAM_SHORT_MEAN_NLL_TRIGGER
+        } else {
+            SPAN_BEAM_MEAN_NLL_TRIGGER
+        }
+        return maxNormNll >= SPAN_BEAM_MAX_NORM_NLL_TRIGGER ||
+            meanNll >= meanTrigger
+    }
+
+    /**
+     * Guard Pass-1 against drifting `question.current` onto another high-NLL junk homophone
+     * when even the best candidate remains high-perplexity and only beats `current` marginally.
+     */
+    fun maybeAbstainJunkSpan(
+        question: ParsedChoiceQuestion,
+        options: List<String>,
+        rawScores: DoubleArray,
+        meanNll: Double,
+        maxNormNll: Double,
+    ): ChoiceResult? {
+        val cur = question.current
+        if (cur.isEmpty() || options.size <= 1 || rawScores.size != options.size) return null
+        val curIdx = options.indexOf(cur)
+        if (curIdx < 0) return null
+        var bestIdx = 0
+        for (i in 1 until rawScores.size) {
+            if (rawScores[i] > rawScores[bestIdx]) bestIdx = i
+        }
+        if (bestIdx == curIdx) return null
+        if (meanNll < SPAN_JUNK_MEAN_NLL || maxNormNll < SPAN_JUNK_MAX_NORM_NLL) return null
+        if (rawScores[bestIdx] - rawScores[curIdx] < SPAN_JUNK_MIN_RAW_GAIN) {
+            val base = scoresToChoiceResult(options, rawScores, temperature = 1.0)
+            val curProb = base.probabilities[cur] ?: 0.0
+            return ChoiceResult(
+                answer = cur,
+                confidence = minOf(0.49, curProb),
+                probabilities = base.probabilities,
+            )
+        }
+        return null
     }
 
     /**
