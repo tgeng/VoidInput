@@ -118,6 +118,10 @@ class VoidInputImeService :
     private var lastTextTapAtMs: Long = 0L
     private var lastTapCandidatesStart: Int = -1
     private var lastTapCandidatesEnd: Int = -1
+    private var latestKnownSelStart: Int = -1
+    private var latestKnownSelEnd: Int = -1
+    private var latestKnownCandidatesStart: Int = -1
+    private var latestKnownCandidatesEnd: Int = -1
     private var pendingCursorCatcherForTap: Boolean = false
 
     private val prefsChangeListener =
@@ -384,6 +388,8 @@ class VoidInputImeService :
         if (clearLastTap) {
             lastTextTapSelStart = -1
             lastTextTapAtMs = 0L
+            lastTapCandidatesStart = -1
+            lastTapCandidatesEnd = -1
         }
         val changed = uiState.postTrackpadArmed ||
             uiState.trackpadCatcherX != null ||
@@ -998,6 +1004,12 @@ class VoidInputImeService :
         )
 
         val now = SystemClock.uptimeMillis()
+        if (newSelStart >= 0) {
+            latestKnownSelStart = newSelStart
+            latestKnownSelEnd = newSelEnd
+        }
+        latestKnownCandidatesStart = candidatesStart
+        latestKnownCandidatesEnd = candidatesEnd
 
         // While Spacebar trackpad is active, live caret servo probing intentionally moves the host
         // caret via ic.setSelection(); never let async selection callbacks arm tap catchers or open Honeycomb!
@@ -1131,10 +1143,64 @@ class VoidInputImeService :
         }
     }
 
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun onViewClicked(focusChanged: Boolean) {
+        super.onViewClicked(focusChanged)
+        armCatcherForSamePositionTap(focusChanged = focusChanged)
+    }
+
+    override fun onShowInputRequested(flags: Int, configChange: Boolean): Boolean {
+        val shouldShow = super.onShowInputRequested(flags, configChange)
+        // WebViews / Chrome / Compose custom editors often skip the deprecated onViewClicked()
+        // callback on same-position taps, but still invoke IMM.showSoftInput() when the user taps
+        // an already-focused input while the IME is visible. Use focusChanged = true so field
+        // switches within START_INPUT_GRACE_MS never spuriously arm the pill.
+        if (!configChange && isInputViewShown) {
+            armCatcherForSamePositionTap(focusChanged = true)
+        }
+        return shouldShow
+    }
+
+    private fun armCatcherForSamePositionTap(focusChanged: Boolean) {
+        val now = SystemClock.uptimeMillis()
+        val hasSelectedText = try {
+            !currentInputConnection?.getSelectedText(0).isNullOrEmpty()
+        } catch (_: Throwable) {
+            false
+        }
+        if (!SelectionTapGuard.shouldArmCatcherOnViewClick(
+                modeActive = uiState.mode != ActivationMode.BYPASSED,
+                engineReady = engine.isInitialized,
+                isApplyingEngineEdit = isApplyingEngineEdit,
+                trackpadActive = uiState.trackpadActive,
+                reselectActive = uiState.reselectActive,
+                hasSelectedText = hasSelectedText,
+                focusChanged = focusChanged,
+                nowMs = now,
+                inputStartedAtMs = inputStartedAtMs,
+            )
+        ) {
+            return
+        }
+        // NOTE: Do NOT mutate lastTextTapSelStart / lastTextTapAtMs here!
+        // When a single tap moves the cursor, Android fires both onViewClicked/onShowInputRequested
+        // and onUpdateSelection() within a few ms; touching lastTextTap* here would cause
+        // onUpdateSelection() to misclassify that single tap as DOUBLE_TAP_COLLAPSED.
+        requestRichCursorUpdates()
+        armCursorCatcher(durationMs = 3500L)
+        if (!hasValidCursorCoordinates() && uiState.mode == ActivationMode.ACTIVE) {
+            scheduleFallbackStripRefresh(delayMs = if (uiState.fallbackCandidateMode) 55L else 150L)
+        }
+    }
+
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
         OpenJevLocalEngine.cancelIdleUnload()
         inputStartedAtMs = SystemClock.uptimeMillis()
+        latestKnownSelStart = attribute?.initialSelStart ?: -1
+        latestKnownSelEnd = attribute?.initialSelEnd ?: -1
+        latestKnownCandidatesStart = -1
+        latestKnownCandidatesEnd = -1
         selectionReselectJob?.cancel()
         midSentenceReconcileJob?.cancel()
         midSentencePreBefore = null
@@ -3405,7 +3471,15 @@ class VoidInputImeService :
             caretAnchorX: Float?,
             caretAnchorY: Float?,
         ) {
-            var resolvedSelStart = lastTextTapSelStart
+            var resolvedSelStart = when {
+                lastTextTapSelStart >= 0 -> lastTextTapSelStart
+                latestKnownSelStart >= 0 && latestKnownSelStart == latestKnownSelEnd -> latestKnownSelStart
+                else -> -1
+            }
+            val resolvedCandidatesStart =
+                if (lastTapCandidatesStart >= 0) lastTapCandidatesStart else latestKnownCandidatesStart
+            val resolvedCandidatesEnd =
+                if (lastTapCandidatesEnd > lastTapCandidatesStart) lastTapCandidatesEnd else latestKnownCandidatesEnd
             var resolvedAnchorX = caretAnchorX ?: tapX
             var resolvedAnchorY = caretAnchorY ?: tapY
 
@@ -3476,8 +3550,8 @@ class VoidInputImeService :
             openHoneycombAtCurrentCursor(
                 allowEndFallback = true,
                 knownSelStart = resolvedSelStart,
-                knownCandidatesStart = lastTapCandidatesStart,
-                knownCandidatesEnd = lastTapCandidatesEnd,
+                knownCandidatesStart = resolvedCandidatesStart,
+                knownCandidatesEnd = resolvedCandidatesEnd,
                 overrideAnchorX = resolvedAnchorX,
                 overrideAnchorY = resolvedAnchorY,
             )
@@ -4057,6 +4131,29 @@ internal object SelectionTapGuard {
         } else {
             SelectionTapAction.SINGLE_TAP
         }
+    }
+
+    /**
+     * Returns true when an explicit user click on the host input view (`onViewClicked`) should
+     * arm the cursor-catcher `⬡` micro-pill / fallback strip — including when the tap lands right
+     * at the existing cursor position so `onUpdateSelection` does not fire or is a no-op.
+     */
+    fun shouldArmCatcherOnViewClick(
+        modeActive: Boolean,
+        engineReady: Boolean,
+        isApplyingEngineEdit: Boolean,
+        trackpadActive: Boolean,
+        reselectActive: Boolean,
+        hasSelectedText: Boolean,
+        focusChanged: Boolean,
+        nowMs: Long,
+        inputStartedAtMs: Long,
+    ): Boolean {
+        if (!modeActive || !engineReady || isApplyingEngineEdit) return false
+        if (trackpadActive || reselectActive || hasSelectedText) return false
+        // Avoid popping the pill the instant an unfocused field first receives focus to begin typing.
+        if (focusChanged && (nowMs - inputStartedAtMs) < START_INPUT_GRACE_MS) return false
+        return true
     }
 
     fun shouldTriggerTapReselect(

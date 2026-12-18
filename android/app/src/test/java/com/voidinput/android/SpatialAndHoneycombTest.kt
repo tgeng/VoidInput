@@ -2305,6 +2305,135 @@ class SpatialAndHoneycombTest {
         // Very narrow fallback (320dp): dynamically caps to 24dp (>= MIN_CENTER_GAP_DP)
         assertEquals(24f, wideLayout.resolveCenterGapDp(screenWidthDp = 320), 1e-4f)
     }
+
+    @Test
+    fun samePositionViewClickArmsCursorCatcherSafely() {
+        // Tapping right on the current cursor inside an already-focused field (focusChanged = false)
+        // must arm the candidate pill even right after typing or without selection movement.
+        assertTrue(
+            SelectionTapGuard.shouldArmCatcherOnViewClick(
+                modeActive = true,
+                engineReady = true,
+                isApplyingEngineEdit = false,
+                trackpadActive = false,
+                reselectActive = false,
+                hasSelectedText = false,
+                focusChanged = false,
+                nowMs = 1050L,
+                inputStartedAtMs = 1000L,
+            ),
+        )
+
+        // Fresh focus tap (focusChanged = true) during the onStartInput grace window must NOT pop up the pill.
+        assertFalse(
+            SelectionTapGuard.shouldArmCatcherOnViewClick(
+                modeActive = true,
+                engineReady = true,
+                isApplyingEngineEdit = false,
+                trackpadActive = false,
+                reselectActive = false,
+                hasSelectedText = false,
+                focusChanged = true,
+                nowMs = 1100L,
+                inputStartedAtMs = 1000L,
+            ),
+        )
+
+        // After the initial focus grace window, even a focusChanged=true view click is allowed.
+        assertTrue(
+            SelectionTapGuard.shouldArmCatcherOnViewClick(
+                modeActive = true,
+                engineReady = true,
+                isApplyingEngineEdit = false,
+                trackpadActive = false,
+                reselectActive = false,
+                hasSelectedText = false,
+                focusChanged = true,
+                nowMs = 1400L,
+                inputStartedAtMs = 1000L,
+            ),
+        )
+
+        // Guard flags: bypassed mode, uninitialized engine, internal edit, trackpad, active Honeycomb, or text selection.
+        assertFalse(
+            SelectionTapGuard.shouldArmCatcherOnViewClick(
+                modeActive = false,
+                engineReady = true,
+                isApplyingEngineEdit = false,
+                trackpadActive = false,
+                reselectActive = false,
+                hasSelectedText = false,
+                focusChanged = false,
+                nowMs = 2000L,
+                inputStartedAtMs = 1000L,
+            ),
+        )
+        assertFalse(
+            SelectionTapGuard.shouldArmCatcherOnViewClick(
+                modeActive = true,
+                engineReady = false,
+                isApplyingEngineEdit = false,
+                trackpadActive = false,
+                reselectActive = false,
+                hasSelectedText = false,
+                focusChanged = false,
+                nowMs = 2000L,
+                inputStartedAtMs = 1000L,
+            ),
+        )
+        assertFalse(
+            SelectionTapGuard.shouldArmCatcherOnViewClick(
+                modeActive = true,
+                engineReady = true,
+                isApplyingEngineEdit = true,
+                trackpadActive = false,
+                reselectActive = false,
+                hasSelectedText = false,
+                focusChanged = false,
+                nowMs = 2000L,
+                inputStartedAtMs = 1000L,
+            ),
+        )
+        assertFalse(
+            SelectionTapGuard.shouldArmCatcherOnViewClick(
+                modeActive = true,
+                engineReady = true,
+                isApplyingEngineEdit = false,
+                trackpadActive = true,
+                reselectActive = false,
+                hasSelectedText = false,
+                focusChanged = false,
+                nowMs = 2000L,
+                inputStartedAtMs = 1000L,
+            ),
+        )
+        assertFalse(
+            SelectionTapGuard.shouldArmCatcherOnViewClick(
+                modeActive = true,
+                engineReady = true,
+                isApplyingEngineEdit = false,
+                trackpadActive = false,
+                reselectActive = true,
+                hasSelectedText = false,
+                focusChanged = false,
+                nowMs = 2000L,
+                inputStartedAtMs = 1000L,
+            ),
+        )
+        assertFalse(
+            SelectionTapGuard.shouldArmCatcherOnViewClick(
+                modeActive = true,
+                engineReady = true,
+                isApplyingEngineEdit = false,
+                trackpadActive = false,
+                reselectActive = false,
+                hasSelectedText = true,
+                focusChanged = false,
+                nowMs = 2000L,
+                inputStartedAtMs = 1000L,
+            ),
+        )
+    }
 }
 
 
