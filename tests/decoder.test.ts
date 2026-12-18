@@ -3556,5 +3556,27 @@ describe('OOV English Decoding, Whole-Word ReselectBar Recovery, and aj->an Alia
       expect(learned.toLearn).toEqual([]);
       expect(learned.rejected).toEqual([]);
     });
+
+    it('never leaks raw ASCII pinyin (e.g. zhei for empty vw) as a zh candidate inside Shuangpin clauses', () => {
+      const decoder = new JointDecoder(fullLexicon);
+      const leakedPinyins = ['zhei', 'den', 'nun', 'kei', 'rua', 'chua'];
+      for (const raw of ['wovwge', 'vwxqhlle', 'jibfvw', 'wodfge', 'wonyge', 'wokwge', 'worxge', 'woixge']) {
+        const segs = decoder.decodeClause([{ kind: 'word', raw }]);
+        const text = renderSegmentsWithSpans(segs).text;
+        for (const py of leakedPinyins) {
+          expect(text, `raw=${raw} leaked pinyin ${py}`).not.toContain(py);
+        }
+        for (const seg of segs) {
+          if (seg.lang === 'zh') {
+            for (const py of leakedPinyins) {
+              expect(seg.text, `raw=${raw} zh seg leaked ${py}`).not.toBe(py);
+              expect(seg.alternatives, `raw=${raw} zh alts leaked ${py}`).not.toContain(py);
+            }
+          }
+        }
+      }
+      // Valid `gw` still decodes cleanly to `给`
+      expect(renderSegmentsWithSpans(decoder.decodeClause([{ kind: 'word', raw: 'gwwo' }])).text).toBe('给我');
+    });
   });
 });

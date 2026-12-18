@@ -1003,7 +1003,14 @@ private fun VoidInputSetupScreen(
                                         scope.launch {
                                             val res = OpenJevNpuEngine.runSelfTest(cfg)
                                             npuTesting = false
-                                            npuTestStatus = if (res.ok) "✅ ${res.summary}" else "⚠ ${res.summary}"
+                                            npuTestStatus = when {
+                                                !res.ok -> "⚠ ${res.summary}"
+                                                res.summary.contains("nonCpuFull=0") && !res.summary.contains("nonCpuFull=1") ->
+                                                    "⚠ 未命中 NPU，已回退 CPU（端侧 ODC 编译仅允许系统白名单或离线 AOT 模型；日常建议切回本地 GGUF Qwen3-0.6B）\n${res.summary}"
+                                                res.summary.contains("nonCpuFull=0") ->
+                                                    "⚠ 部分子图回退 CPU，请留意以下详情：\n${res.summary}"
+                                                else -> "✅ ${res.summary}"
+                                            }
                                         }
                                     },
                                 ) {
@@ -1020,6 +1027,11 @@ private fun VoidInputSetupScreen(
                             Text(
                                 text = npuTestStatus,
                                 style = MaterialTheme.typography.bodySmall,
+                                color = if (npuTestStatus.startsWith("⚠")) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
                             )
                         }
 

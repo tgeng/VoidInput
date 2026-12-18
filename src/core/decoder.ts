@@ -1403,10 +1403,9 @@ export class JointDecoder {
 
   private getZhCandidatesForSlice(lowerSlice: string): ScoredCandidate[] {
     if (lowerSlice.length === 2) {
-      const chars = this.getZhCharCandidates(lowerSlice);
-      if (chars.length > 0) return chars;
-      const pyFallback = this.adapter.getPinyinList(lowerSlice)?.[0];
-      return pyFallback ? [{ text: pyFallback, score: 2.0 }] : [];
+      // Never synthesize an ASCII pinyin string (e.g. "zhei" for empty `vw`) as a `zh` candidate;
+      // returning [] lets spatial/1-key neighbor correction resolve the true Hanzi instead of leaking pinyin.
+      return this.getZhCharCandidates(lowerSlice);
     }
     if (lowerSlice.length >= 4 && lowerSlice.length % 2 === 0) {
       const phrases = [...this.getZhPhraseCandidates(lowerSlice)];
@@ -2198,13 +2197,7 @@ export class JointDecoder {
       // 1. Single 2-key Xiaohe syllable
       if (pos + 2 <= evenLen && !crossesAnyPrior(pos, pos + 2)) {
         const code2 = lower.slice(pos, pos + 2);
-        let effectiveCharCands = this.getZhCharCandidates(code2);
-        if (effectiveCharCands.length === 0) {
-          const pyFallback = this.adapter.getPinyinList(code2)?.[0];
-          if (pyFallback) {
-            effectiveCharCands = [{ text: pyFallback, score: 2.0 }];
-          }
-        }
+        const effectiveCharCands = this.getZhCharCandidates(code2);
         if (effectiveCharCands.length > 0) {
           matchedZhAtPos = true;
           const joinPenalty = pos > 0 ? -0.9 : 0;
