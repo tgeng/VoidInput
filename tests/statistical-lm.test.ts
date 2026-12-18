@@ -20,6 +20,7 @@ import {
 } from '../src/core/bigram';
 import { JointDecoder, renderSegmentsWithSpans } from '../src/core/decoder';
 import { decodeClauseWithSpatialModel, type TouchKeyDistribution } from '../src/core/spatial-decoder';
+import { UserLexicon } from '../src/core/user-lexicon';
 import type { LexiconData } from '../src/shared/types';
 // @ts-expect-error ESM helper script without .d.ts
 import { buildAndroidLmBin, lookupBinaryLm } from '../scripts/build-android-lm-bin.mjs';
@@ -665,6 +666,63 @@ describe('Statistical Chinese Bigram/Trigram LM, BOS-2, Native mmap Parity & Spa
     );
     expect(faLSe.segments.map((s) => s.text).join('')).toBe('l');
     expect(faLSe.segments[0]?.lang).toBe('en');
+  });
+
+  it('preserves and recovers UserLexicon OOV English words under spatial touch ambiguity (tplink != 铁路宁)', () => {
+    const userLex = new UserLexicon(undefined, 'xiaohe');
+    userLex.recordSelection('tplink', 'tplink');
+    userLex.recordSelection('goodtogo', 'goodtogo');
+    userLex.recordSelection('gw', 'gw');
+    const decoder = new JointDecoder(lexicon, userLex, { pinyinScheme: 'xiaohe', touchMode: true });
+
+    const exactDist = (s: string, overrides: Record<number, TouchKeyDistribution> = {}): TouchKeyDistribution[] =>
+      s.split('').map((key, idx) => overrides[idx] ?? [{ key, logProb: 0 }]);
+
+    // 1. Direct tap on `tplink` with neighbor `u` probability must NOT be hijacked to `铁路宁` (`tplunk`)
+    for (const uLp of [-0.05, -0.5, -2.0]) {
+      const res = decodeClauseWithSpatialModel(
+        decoder,
+        lexicon,
+        [{ kind: 'word', raw: 'tplink' }],
+        exactDist('tplink', { 3: [{ key: 'i', logProb: 0 }, { key: 'u', logProb: uLp }] })
+      );
+      expect(res.segments.map((s) => s.text).join('')).toBe('tplink');
+    }
+
+    // 2. 1-key spatial slip `tplunk` (u=0, i=-0.5) recovers to `tplink` both standalone and glued to Chinese
+    const slipped = decodeClauseWithSpatialModel(
+      decoder,
+      lexicon,
+      [{ kind: 'word', raw: 'tplunk' }],
+      exactDist('tplunk', { 3: [{ key: 'u', logProb: 0 }, { key: 'i', logProb: -0.5 }] })
+    );
+    expect(slipped.segments.map((s) => s.text).join('')).toBe('tplink');
+
+    const gluedSlipped = decodeClauseWithSpatialModel(
+      decoder,
+      lexicon,
+      [{ kind: 'word', raw: 'biruuotplunk' }],
+      exactDist('biruuotplunk', { 9: [{ key: 'u', logProb: 0 }, { key: 'i', logProb: -0.5 }] })
+    );
+    expect(renderSegmentsWithSpans(gluedSlipped.segments).text).toBe('比如说 tplink');
+
+    // 3. Learned compound OOV English word is not split by missing-space recovery
+    const compound = decodeClauseWithSpatialModel(
+      decoder,
+      lexicon,
+      [{ kind: 'word', raw: 'goodtogo' }],
+      exactDist('goodtogo')
+    );
+    expect(renderSegmentsWithSpans(compound.segments).text).toBe('goodtogo');
+
+    // 4. Learned 2-letter legal Xiaohe code (`gw`) does not hijack adjacent Chinese tap (`ge` -> `个`)
+    const geTap = decodeClauseWithSpatialModel(
+      decoder,
+      lexicon,
+      [{ kind: 'word', raw: 'ge' }],
+      exactDist('ge', { 1: [{ key: 'e', logProb: 0 }, { key: 'w', logProb: -0.5 }] })
+    );
+    expect(geTap.segments[0]?.lang).toBe('zh');
   });
 });
 

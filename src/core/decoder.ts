@@ -5310,13 +5310,21 @@ export class JointDecoder {
             !hasUpper &&
             !illegalXiaohe &&
             !(isHotword && exact?.isCustomHotword);
-          const effectiveFreq = exact
+          const baseEffectiveFreq = exact
             ? suppressScraped2Letter
               ? Math.min(exact.baseFreq > 0 ? exact.baseFreq : zhTopFreq - 2.0, zhTopFreq - 1.5)
               : useLowFreq3BaseScore
                 ? baseFreq
                 : exact.freq
-            : 16.0 + this.userLexicon.getUnigramBoost(sub, learnedEn!.text);
+            : 16.0;
+          const canApplyStrongLearned =
+            Boolean(learnedEn) &&
+            !suppressScraped2Letter &&
+            (edgeLen >= 3 || illegalXiaohe || hasUpper);
+          const effectiveFreq = canApplyStrongLearned
+            ? Math.max(baseEffectiveFreq, 16.0) +
+              this.userLexicon.getUnigramBoost(sub, learnedEn!.text)
+            : baseEffectiveFreq;
           const edgeScore = effectiveFreq - EN_BASELINE + illegalBonus + lengthBonus + capBonus;
           const { displayText, extraAlts, secondScore } =
             this.resolveEnglishCandidatePresentation(

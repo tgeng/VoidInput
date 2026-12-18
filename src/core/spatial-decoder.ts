@@ -11,6 +11,7 @@ import {
 } from './bigram';
 import type { ShuangpinAdapter } from './shuangpin';
 import { getQuanpinIndex, type QuanpinIndex } from './quanpin';
+import type { UserLexicon } from './user-lexicon';
 import { preserveUserCasing } from '../shared/constants';
 import type { DecodedSegment, LexiconData } from '../shared/types';
 
@@ -357,9 +358,34 @@ function generateQuanpinSpatialHypotheses(
  * Generate plausible English word hypotheses by substituting 1 or 2 uncertain touch
  * positions with high-probability spatial neighbor keys and probing the English lexicon.
  */
+function lookupLearnedEnglish(
+  userLexicon: UserLexicon | null | undefined,
+  lower: string
+): { text: string; count: number; boost: number } | null {
+  if (!userLexicon || !lower || !/^[a-z0-9_.'/-]+$/i.test(lower)) return null;
+  const learned = userLexicon.getLearnedCandidates(lower);
+  if (learned.length === 0) return null;
+  let bestEn: { text: string; count: number } | null = null;
+  let bestZhWeight = -Infinity;
+  for (const item of learned) {
+    if (/[\u4e00-\u9fff]/.test(item.text)) {
+      if (item.count > bestZhWeight) bestZhWeight = item.count;
+    } else if (!bestEn && /^[A-Za-z0-9_.'/-]+$/.test(item.text)) {
+      bestEn = item;
+    }
+  }
+  if (!bestEn || bestZhWeight >= bestEn.count) return null;
+  return {
+    text: bestEn.text,
+    count: bestEn.count,
+    boost: userLexicon.getUnigramBoost(lower, bestEn.text),
+  };
+}
+
 function generateEnglishSpatialHypotheses(
   dists: TouchKeyDistribution[],
-  lexicon: LexiconData
+  lexicon: LexiconData,
+  userLexicon?: UserLexicon | null
 ): SpatialHypothesis[] {
   const len = dists.length;
   if (len < 2 || len > 16) return [];
@@ -375,10 +401,18 @@ function generateEnglishSpatialHypotheses(
 
   const considerWord = (candidateLower: string, spatialLp: number) => {
     const entry = lexicon.english[candidateLower];
-    if (!entry) return;
+    const learnedEn =
+      candidateLower.length >= 3 || spatialLp === 0
+        ? lookupLearnedEnglish(userLexicon, candidateLower)
+        : null;
+    if (!entry && !learnedEn) return;
     const rawWithCase = preserveUserCasing(nearestRaw, candidateLower);
     const existing = results.get(candidateLower);
-    const priorBonus = entry[1] * 1.15;
+    const baseFreq = entry ? entry[1] : 15.5;
+    const effectiveFreq = learnedEn
+      ? Math.max(baseFreq, candidateLower.length >= 3 ? 15.5 : baseFreq) + learnedEn.boost
+      : baseFreq;
+    const priorBonus = effectiveFreq * 1.15;
     if (!existing || spatialLp > existing.spatialLogProb) {
       results.set(candidateLower, {
         raw: rawWithCase,
@@ -566,7 +600,8 @@ function scoreDecodedSegments(
     blockedRight: boolean;
     isSpatialSlip?: boolean;
   },
-  quanpin: QuanpinIndex | null = null
+  quanpin: QuanpinIndex | null = null,
+  userLexicon?: UserLexicon | null
 ): number {
   let score = 0;
   let prevZhText = initialLeftZh ? initialLeftZh.slice(-2) : '';
@@ -596,6 +631,7 @@ function scoreDecodedSegments(
     if (seg.lang === 'en') {
       const lowerRaw = seg.raw.toLowerCase();
       const entry = lexicon.english[seg.text.toLowerCase()] ?? lexicon.english[lowerRaw];
+      const learnedEn = lookupLearnedEnglish(userLexicon, lowerRaw);
       const leftGlueRaw = segIdx === 0 && !seg.spaceBefore ? (gluedAscii?.leftRaw ?? '') : '';
       const rightGlueRaw =
         segIdx === segments.length - 1 && !gluedAscii?.blockedRight
@@ -678,11 +714,20 @@ function scoreDecodedSegments(
         // Short English token glued to a non-standalone fragment that doesn't form a valid combined
         // word (e.g. "fal"+"we", "ex"+"an"+"ple") must not outscore valid combined repairs.
         score += 1.0;
-      } else if (entry) {
-        // Scale valid dictionary English words proportionally to keystroke coverage so long exact
-        // words (e.g. "disassembly", 11 chars) never lose to fragmented 1-char Chinese + short EN!
+      } else if (entry || learnedEn) {
+        // Scale valid dictionary & user-learned English words proportionally to keystroke coverage so
+        // long exact words (e.g. "disassembly", "tplink") never lose to fragmented Chinese + short EN!
         const lenBonus = Math.min(seg.raw.length, 14) * 2.75;
-        score += 2.0 + lenBonus + entry[1] * 1.15 + seg.confidence * 2.0;
+        const canApplyStrongLearned =
+          Boolean(learnedEn) &&
+          (lowerRaw.length >= 3 || adapter.hasIllegalPair(lowerRaw) || seg.raw !== lowerRaw);
+        const baseFreq = entry ? entry[1] : 15.5;
+        const effectiveFreq = canApplyStrongLearned
+          ? Math.max(baseFreq, 15.5) + learnedEn!.boost
+          : entry
+            ? entry[1] + (learnedEn?.boost ?? 0)
+            : 1.0 + (learnedEn?.boost ?? 0);
+        score += 2.0 + lenBonus + effectiveFreq * 1.15 + seg.confidence * 2.0;
       } else {
         score += seg.raw.length <= 4 ? 1.0 : -4.0 - (seg.raw.length - 4) * 1.2;
       }
@@ -703,10 +748,14 @@ function scoreDecodedSegments(
       : charLen >= 2
         ? (adapter.toCanonicalSequence(rawLower) ?? rawLower)
         : (adapter.toCanonicalPair(rawLower) ?? rawLower);
+    const zhUserPhraseBoost =
+      charLen >= 2 && userLexicon
+        ? userLexicon.getUnigramBoost(canonRaw, seg.text, 'xiaohe')
+        : 0;
     if (charLen >= 2) {
       const phraseList = lexicon.phrases[canonRaw];
       const matched = phraseList?.find(([p]) => p === seg.text);
-      const freq = matched ? matched[1] : 4.5;
+      const freq = (matched ? matched[1] : 4.5) + zhUserPhraseBoost;
       // Multi-char phrases strongly dominate broken 1-char / 1+2 coincidences (e.g. 输入法 vs 术+突发)
       const longPhraseBonus = charLen >= 3 ? (charLen - 2) * 5.0 : 0;
       const quanpinCoverageBonus =
@@ -724,7 +773,10 @@ function scoreDecodedSegments(
       const bg = scoreChineseBigram(prevZhText, seg.text);
       const tg = scoreChineseTrigram(prev2ZhText, prevZhText, seg.text);
       const bos2 = zhSegIndex === 1 ? scoreChineseBos2(prevZhText, seg.text) : 0;
-      score += bg * 1.4 + tg * 1.2 + bos2 * 1.1;
+      const userBg = userLexicon
+        ? userLexicon.getBigramBoost(prevZhText, canonRaw, seg.text, 'xiaohe')
+        : 0;
+      score += bg * 1.4 + tg * 1.2 + bos2 * 1.1 + userBg * 1.1;
       // Penalize unrelated 1-char Chinese salad (e.g. "地+萨+颂+恶") that lacks any phrase or bigram cohesion
       if (charLen === 1 && [...prevZhText].length === 1 && bg <= 0.1 && tg <= 0.1) {
         score -= 3.2;
@@ -842,10 +894,13 @@ export function decodeClauseWithSpatialModel(
     options.preferEnglishAfterSpace || prevNonSpaceSeg?.lang === 'en'
   );
 
+  const userLexicon = decoder.getUserLexicon();
+  const targetLower = targetTok.raw.toLowerCase();
   // Check if missing-Space / accidental b,n,v-for-Space English split recovery applies
-  const exactEnEntry = lexicon.english[targetTok.raw.toLowerCase()];
+  const exactEnEntry = lexicon.english[targetLower];
+  const exactLearnedEn = lookupLearnedEnglish(userLexicon, targetLower);
   const enSplitHyps =
-    effectiveOptions.touchMode && (!exactEnEntry || exactEnEntry[1] < 6.5)
+    effectiveOptions.touchMode && !exactLearnedEn && (!exactEnEntry || exactEnEntry[1] < 6.5)
       ? generateEnglishSpaceSplitHypotheses(targetTok.raw, lexicon, preferEnSplit)
       : [];
 
@@ -888,7 +943,7 @@ export function decodeClauseWithSpatialModel(
     }
 
     // 2. Whole-token English spatial search
-    for (const h of generateEnglishSpatialHypotheses(normDists, lexicon).slice(0, 5)) {
+    for (const h of generateEnglishSpatialHypotheses(normDists, lexicon, userLexicon).slice(0, 5)) {
       if (!candidateMap.has(h.raw) || h.spatialLogProb > candidateMap.get(h.raw)!.spatialLogProb) {
         candidateMap.set(h.raw, h);
       }
@@ -898,7 +953,8 @@ export function decodeClauseWithSpatialModel(
     // Never run when token starts with uppercase; when uppercase appears mid-token, Chinese prefix
     // must end strictly at or before the first uppercase character.
     const isExactLongEnWord =
-      targetTok.raw.length >= 5 && lexicon.english[targetTok.raw.toLowerCase()] !== undefined;
+      targetTok.raw.length >= 5 &&
+      (lexicon.english[targetLower] !== undefined || exactLearnedEn !== null);
     if (!targetStartsUpper && normDists.length >= 6 && !isExactLongEnWord) {
       const minSplit = Math.max(2, normDists.length - (isQuanpin ? 14 : 16));
       const startSplit = isQuanpin ? minSplit : minSplit % 2 === 0 ? minSplit : minSplit + 1;
@@ -906,7 +962,7 @@ export function decodeClauseWithSpatialModel(
       const maxSplit =
         firstUpperIdx > 0 ? Math.min(normDists.length - 2, firstUpperIdx) : normDists.length - 2;
       for (let split = startSplit; split <= maxSplit; split += splitStep) {
-        const enSuffix = generateEnglishSpatialHypotheses(normDists.slice(split), lexicon);
+        const enSuffix = generateEnglishSpatialHypotheses(normDists.slice(split), lexicon, userLexicon);
         if (enSuffix.length === 0) continue;
         const zhPrefix = isQuanpin && quanpin
           ? generateQuanpinSpatialHypotheses(
@@ -1007,7 +1063,7 @@ export function decodeClauseWithSpatialModel(
       rightRaw: trailingRawGlue,
       blockedRight,
       isSpatialSlip,
-    }, quanpin);
+    }, quanpin, userLexicon);
     const trailingSeg = segs[segs.length - 1];
     const spatialLambda = trailingSeg?.lang === 'en' ? 2.4 : SPATIAL_LAMBDA;
     const jointScore = lmScore + spatialLambda * hyp.spatialLogProb;
