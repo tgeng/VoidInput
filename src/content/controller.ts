@@ -9,7 +9,9 @@ import {
 } from '../ai/openjev';
 import {
   applySurvivingPinsToSynthesizedSegments,
+  extractTypedReadingsFromSegments,
   splitReplacementAroundPins,
+  type TypedCharReading,
 } from '../core/pinned-replacement';
 import {
   JointDecoder,
@@ -2242,6 +2244,35 @@ export class VoidInputController {
       }
     }
     return pins;
+  }
+
+  private collectAllBlockTypedReadings(
+    host: HTMLElement,
+    block: HTMLElement | null,
+    blockText: string
+  ): Map<number, TypedCharReading> {
+    const readings = new Map<number, TypedCharReading>();
+    const lex = this.decoder.getLexiconData();
+    const hist = this.clauseHistory.get(host) ?? [];
+    for (const c of hist) {
+      if ((c.blockElement ?? null) !== block) continue;
+      if (!this.ensureClauseSyncedWithDom(c, blockText, false)) continue;
+      for (const { absOffset, reading } of extractTypedReadingsFromSegments(
+        c.segments,
+        c.spans,
+        c.anchorOffset,
+        this.decoder,
+        lex
+      )) {
+        if (
+          absOffset >= 0 &&
+          blockText.slice(absOffset, absOffset + reading.ch.length) === reading.ch
+        ) {
+          readings.set(absOffset, reading);
+        }
+      }
+    }
+    return readings;
   }
 
   private recordSurvivingClausePins(
@@ -11137,6 +11168,7 @@ export class VoidInputController {
     }
 
     const pins = this.collectAllBlockUserPins(host, block, blockText);
+    const typedReadings = this.collectAllBlockTypedReadings(host, block, blockText);
     const mergedSegs = applySurvivingPinsToSynthesizedSegments(
       synth.segments,
       synth.spans,
@@ -11144,7 +11176,8 @@ export class VoidInputController {
       pins,
       this.decoder,
       this.decoder.getLexiconData(),
-      (baseId, idx) => `${baseId}_p${idx}_${++this.nextClauseSeq}`
+      (baseId, idx) => `${baseId}_p${idx}_${++this.nextClauseSeq}`,
+      typedReadings
     );
     const rendered = renderSegmentsWithSpans(mergedSegs, this.settings.autoSpaceCjkLatin);
     if (rendered.text !== synth.renderedText) return;
@@ -11278,6 +11311,11 @@ export class VoidInputController {
       clause.blockElement ?? null,
       norm
     );
+    const typedReadings = this.collectAllBlockTypedReadings(
+      clause.element,
+      clause.blockElement ?? null,
+      norm
+    );
     const lex = this.decoder.getLexiconData();
 
     const synthSide = (
@@ -11299,7 +11337,8 @@ export class VoidInputController {
         pins,
         this.decoder,
         lex,
-        (baseId, idx) => `${baseId}_ms${idx}_${++this.nextClauseSeq}`
+        (baseId, idx) => `${baseId}_ms${idx}_${++this.nextClauseSeq}`,
+        typedReadings
       );
     };
 

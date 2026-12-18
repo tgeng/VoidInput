@@ -2285,6 +2285,99 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(lowList.indexOf(lowLast)).toBeGreaterThanOrEqual(0);
     expect(lowList.indexOf(lowLast)).toBeLessThan(lowList.indexOf(lowMid));
   });
+
+  it('preserves originally typed polyphone reading (觉 typed as jiao/jn, not jue/jt) across mid-sentence edits, reconcile, Quanpin, and long history', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, null, { openjevEnabled: false, inputScheme: 'xiaohe' });
+
+    const assertJiaoNotJue = (snap: ReturnType<AndroidVoidInputEngine['openReselectForCommittedText']>, expectedGroup: string) => {
+      expect(snap.reselectActive).toBe(true);
+      expect(snap.reselectCenterText).toBe('觉');
+      const labels = snap.reselectOptions.map((o) => o.text);
+      const zhOpts = snap.reselectOptions.filter((o) => !o.isCurrent && /^[\u4e00-\u9fff]$/.test(o.text));
+      expect(zhOpts.length).toBeGreaterThan(0);
+      expect(zhOpts[0].groupId).toBe(expectedGroup);
+      expect(labels.some((t) => ['教', '叫', '交', '脚', '饺'].includes(t))).toBe(true);
+      for (const forbidden of ['决', '绝', '掘', '爵']) {
+        expect(labels).not.toContain(forbidden);
+      }
+    };
+
+    const typeWoYaoJueAsJn = (leftCtx = '') => {
+      for (const ch of 'woycjn') engine.onLetter(ch, leftCtx);
+      const opened = engine.openReselect(2, true);
+      const opt = opened.reselectOptions.find((o) => o.text === '觉');
+      expect(opt).toBeDefined();
+      engine.selectCandidate(opt!.index);
+    };
+
+    // 1. Mid-sentence backspace + reconcileMidSentenceWindow (`我要觉。` -> `我觉。`)
+    engine.reset();
+    typeWoYaoJueAsJn();
+    engine.onPunctuation('。');
+    engine.reconcileMidSentenceWindow('我', '觉。', '我要', 20);
+    assertJiaoNotJue(engine.openReselectForCommittedText('我', '觉。'), 'zh:jn');
+
+    // 2. Delete leading char of `睡觉。` -> `觉。` (both without and with reconcileMidSentenceWindow)
+    engine.reset();
+    for (const ch of 'uvjn') engine.onLetter(ch);
+    engine.onPunctuation('。');
+    assertJiaoNotJue(engine.openReselectForCommittedText('', '觉。'), 'zh:jn');
+    engine.reconcileMidSentenceWindow('', '觉。', '睡', 20);
+    assertJiaoNotJue(engine.openReselectForCommittedText('', '觉。'), 'zh:jn');
+
+    // 3. Mid-sentence insertion + reconcileMidSentenceWindow (`我要觉` -> `我要去觉`)
+    engine.reset();
+    typeWoYaoJueAsJn();
+    engine.clearComposingKeepHistory();
+    engine.reconcileMidSentenceWindow('我要去', '觉', undefined, 20);
+    assertJiaoNotJue(engine.openReselectForCommittedText('我要去', '觉'), 'zh:jn');
+
+    // 4. Editing an earlier clause several clauses away updates downstream leftContext
+    engine.reset();
+    for (const ch of 'tauode') engine.onLetter(ch, '');
+    let left = engine.onPunctuation(',', '').commitText ?? '';
+    for (let i = 0; i < 4; i++) {
+      for (const ch of 'hc') engine.onLetter(ch, left);
+      left += engine.onSpace(left).commitText ?? '';
+    }
+    typeWoYaoJueAsJn(left);
+    const full = left + (engine.onPunctuation('。', left).commitText ?? '');
+    const deIdx = full.indexOf('的');
+    const editSnap = engine.openReselectForCommittedText(full.slice(0, deIdx), full.slice(deIdx));
+    const deOpt = editSnap.reselectOptions.find((o) => o.text === '得');
+    expect(deOpt).toBeDefined();
+    engine.selectCandidate(deOpt!.index);
+    const fullEdited = `${full.slice(0, deIdx)}得${full.slice(deIdx + 1)}`;
+    const jIdx = fullEdited.indexOf('觉');
+    assertJiaoNotJue(
+      engine.openReselectForCommittedText(fullEdited.slice(0, jIdx), fullEdited.slice(jIdx)),
+      'zh:jn'
+    );
+
+    // 5. Long paragraph (>20 spaces) does not evict original typed reading
+    engine.reset();
+    typeWoYaoJueAsJn();
+    engine.onPunctuation('，');
+    for (let i = 0; i < 25; i++) {
+      for (const ch of 'hcde') engine.onLetter(ch);
+      engine.onSpace('');
+    }
+    assertJiaoNotJue(engine.openReselectForCommittedText('我要', '觉，'), 'zh:jn');
+
+    // 6. Safety: previously typing `我觉得` (jt) must NOT pollute unrelated pasted `我睡觉` (jn)
+    engine.reset();
+    for (const ch of 'wojtde') engine.onLetter(ch);
+    engine.onPunctuation('。');
+    assertJiaoNotJue(engine.openReselectForCommittedText('我睡', '觉'), 'zh:jn');
+
+    // 7. Quanpin: `shuijiao。` -> delete `睡` -> `觉。` keeps `zh:jiao`
+    engine.updateSettings({ inputScheme: 'quanpin' });
+    engine.reset();
+    for (const ch of 'shuijiao') engine.onLetter(ch);
+    engine.onPunctuation('。');
+    assertJiaoNotJue(engine.openReselectForCommittedText('', '觉。'), 'zh:jiao');
+  });
 });
 
 

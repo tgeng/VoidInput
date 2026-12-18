@@ -282,10 +282,90 @@ export function splitReplacementAroundPins(
   };
 }
 
+export interface TypedCharReading {
+  ch: string;
+  /** Physical syllable typed by the user (e.g. `jn` in Xiaohe, `jiao` in Quanpin). */
+  raw: string;
+  /** Canonical 2-char Xiaohe code (e.g. `jn` for `jiao`). */
+  canonicalRaw: string;
+}
+
 /**
- * Migrate surviving user-pinned characters (by absolute UTF-16 offset in the post-edit
- * block/sentence text) onto a newly synthesized CJK clause, splitting any multi-char
- * synthesized segment around its pinned characters so neighbors stay unlocked for OpenJev.
+ * Extract per-character original typed readings from non-synthesized Chinese segments,
+ * returning absolute UTF-16 offsets relative to the containing document/block text.
+ */
+export function extractTypedReadingsFromSegments(
+  segments: ReadonlyArray<DecodedSegment>,
+  spans: ReadonlyArray<RenderedSpan>,
+  anchorOffset: number,
+  decoder: JointDecoder | null,
+  lexicon: LexiconData | null
+): Array<{ absOffset: number; reading: TypedCharReading }> {
+  const out: Array<{ absOffset: number; reading: TypedCharReading }> = [];
+  if (!decoder) return out;
+  const isQuanpin = decoder.getPinyinScheme() === 'quanpin';
+  const adapter = decoder.getShuangpinAdapter();
+  const quanpin = isQuanpin ? getQuanpinIndex() : null;
+
+  for (let i = 0; i < segments.length && i < spans.length; i++) {
+    const seg = segments[i];
+    const sp = spans[i];
+    if (!seg || !sp || seg.lang !== 'zh' || seg.synthesizedFromDom || seg.isOneDrop) continue;
+    const chars = [...seg.text];
+    if (chars.length === 0) continue;
+
+    if (isQuanpin && quanpin) {
+      const physSyls =
+        seg.syllables && seg.syllables.length === chars.length
+          ? seg.syllables
+          : quanpin.alignSyllablesForText(seg.raw.toLowerCase(), seg.text, lexicon)?.syllables;
+      const canonRaw =
+        seg.canonicalRaw && seg.canonicalRaw.length === chars.length * 2
+          ? seg.canonicalRaw.toLowerCase()
+          : physSyls
+            ? physSyls.map((s) => quanpin.toCanonicalSyllable(s.toLowerCase()) ?? '').join('')
+            : '';
+      if (canonRaw.length !== chars.length * 2) continue;
+      let off = anchorOffset + sp.start;
+      for (let ci = 0; ci < chars.length; ci++) {
+        const ch = chars[ci];
+        const c2 = canonRaw.slice(ci * 2, ci * 2 + 2);
+        const rawSyl = (
+          physSyls?.[ci] ??
+          quanpin.fromCanonicalSyllable(c2) ??
+          c2
+        ).toLowerCase();
+        if (c2.length === 2 && quanpin.isValidSyllable(rawSyl)) {
+          out.push({ absOffset: off, reading: { ch, raw: rawSyl, canonicalRaw: c2 } });
+        }
+        off += ch.length;
+      }
+    } else {
+      const rl = seg.raw.toLowerCase();
+      if (rl.length !== chars.length * 2 || !adapter.isCodeString(rl) || adapter.hasIllegalPair(rl)) {
+        continue;
+      }
+      let off = anchorOffset + sp.start;
+      for (let ci = 0; ci < chars.length; ci++) {
+        const ch = chars[ci];
+        const pair = rl.slice(ci * 2, ci * 2 + 2);
+        const canon = adapter.toCanonicalPair(pair) ?? pair;
+        if (canon.length === 2) {
+          out.push({ absOffset: off, reading: { ch, raw: pair, canonicalRaw: canon } });
+        }
+        off += ch.length;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Migrate surviving user-pinned characters (and optionally surviving original typed readings)
+ * by absolute UTF-16 offset in the post-edit block/sentence text onto a newly synthesized CJK
+ * clause, splitting any multi-char synthesized segment around partial pins or partial typed
+ * readings so neighbors stay unlocked for OpenJev and polyphones (e.g. `觉` typed as `jiao`)
+ * never silently revert to their most common guessed reading (`jue`).
  */
 export function applySurvivingPinsToSynthesizedSegments(
   segments: DecodedSegment[],
@@ -294,7 +374,8 @@ export function applySurvivingPinsToSynthesizedSegments(
   survivingPins: ReadonlyMap<number, string>,
   decoder: JointDecoder | null,
   lexicon: LexiconData | null,
-  nextId: (baseSegId: string, charIndex: number) => string
+  nextId: (baseSegId: string, charIndex: number) => string,
+  survivingTypedReadings?: ReadonlyMap<number, TypedCharReading>
 ): DecodedSegment[] {
   const isQuanpin = decoder?.getPinyinScheme() === 'quanpin';
   const adapter = decoder?.getShuangpinAdapter();
@@ -311,16 +392,21 @@ export function applySurvivingPinsToSynthesizedSegments(
 
     const chars = [...seg.text];
     const pinnedInSeg = new Map<number, string>();
+    const typedInSeg = new Map<number, TypedCharReading>();
     let segStartOffset = anchorOffset + sp.start;
     for (let ci = 0; ci < chars.length; ci++) {
       const ch = chars[ci];
       if (survivingPins.get(segStartOffset) === ch) {
         pinnedInSeg.set(ci, ch);
       }
+      const typed = survivingTypedReadings?.get(segStartOffset);
+      if (typed && typed.ch === ch) {
+        typedInSeg.set(ci, typed);
+      }
       segStartOffset += ch.length;
     }
 
-    if (pinnedInSeg.size === 0) {
+    if (pinnedInSeg.size === 0 && typedInSeg.size === 0) {
       out.push({
         ...seg,
         userLocked: false,
@@ -339,12 +425,69 @@ export function applySurvivingPinsToSynthesizedSegments(
         !quanpin!.canonicalizeSequenceForText(rawLower, seg.text, lexicon)) &&
       isValidTwoCharCanon;
 
-    if (pinnedInSeg.size === chars.length || chars.length < 2) {
-      const pinRec: Record<number, string> = {};
-      for (const [ci, ch] of pinnedInSeg) {
-        pinRec[ci] = ch;
-      }
-      if (isQuanpin && quanpin && !seg.canonicalRaw && isSynthCanonInQuanpin) {
+    const allPinnedOrNone = pinnedInSeg.size === 0 || pinnedInSeg.size === chars.length;
+    const allTypedOrNone = typedInSeg.size === 0 || typedInSeg.size === chars.length;
+
+    if (chars.length < 2 || (allPinnedOrNone && allTypedOrNone)) {
+      const isAllPinned = pinnedInSeg.size === chars.length;
+      const isAllTyped = typedInSeg.size === chars.length;
+      const pinRec: Record<number, string> | undefined = isAllPinned
+        ? Object.fromEntries(Array.from(pinnedInSeg.entries()))
+        : undefined;
+
+      if (isAllTyped) {
+        const typedSyls = chars.map((_, ci) => typedInSeg.get(ci)!.raw);
+        const typedCanon = chars.map((_, ci) => typedInSeg.get(ci)!.canonicalRaw).join('');
+        const nextRaw = typedSyls.join('');
+        const prevCanon = (
+          seg.canonicalRaw ||
+          (isSynthCanonInQuanpin
+            ? rawLower
+            : !isQuanpin && adapter && rawLower.length === chars.length * 2
+              ? chars
+                  .map((_, ci) => {
+                    const p = rawLower.slice(ci * 2, ci * 2 + 2);
+                    return adapter.toCanonicalPair(p) ?? p;
+                  })
+                  .join('')
+              : '')
+        ).toLowerCase();
+        const readingChanged = typedCanon !== prevCanon;
+        const rebuiltAlts = readingChanged
+          ? Array.from(
+              new Set([
+                seg.text,
+                ...(chars.length === 1
+                  ? (lexicon?.chars[typedCanon] ?? []).slice(0, 12).map(([c]) => c)
+                  : (lexicon?.phrases[typedCanon] ?? []).slice(0, 10).map(([w]) => w)),
+                nextRaw,
+              ])
+            )
+          : seg.alternatives;
+        out.push({
+          ...seg,
+          raw: nextRaw,
+          canonicalRaw:
+            isQuanpin || typedCanon !== nextRaw.toLowerCase() ? typedCanon : undefined,
+          syllables: isQuanpin ? typedSyls : undefined,
+          alternatives: rebuiltAlts,
+          selectedIndex: readingChanged ? 0 : seg.selectedIndex,
+          isDictPhrase: readingChanged && chars.length === 1 ? false : seg.isDictPhrase,
+          dictPhrases: readingChanged ? undefined : seg.dictPhrases,
+          userLocked: isAllPinned,
+          synthesizedFromDom: undefined,
+          pinnedChars: pinRec,
+          ...(readingChanged
+            ? {
+                aiResolved: false,
+                aiPass2Verified: false,
+                aiConfidence: undefined,
+                aiHadRightContext: undefined,
+                aiRightContextLen: undefined,
+              }
+            : {}),
+        });
+      } else if (isQuanpin && quanpin && !seg.canonicalRaw && isSynthCanonInQuanpin) {
         const mappedSyls = chars.map((_, ci) => {
           const canonSyl = rawLower.slice(ci * 2, ci * 2 + 2);
           return quanpin.fromCanonicalSyllable(canonSyl) ?? canonSyl;
@@ -354,22 +497,22 @@ export function applySurvivingPinsToSynthesizedSegments(
           raw: mappedSyls.join(''),
           canonicalRaw: rawLower,
           syllables: mappedSyls,
-          userLocked: true,
-          synthesizedFromDom: undefined,
+          userLocked: isAllPinned,
+          synthesizedFromDom: isAllPinned ? undefined : seg.synthesizedFromDom,
           pinnedChars: pinRec,
         });
       } else {
         out.push({
           ...seg,
-          userLocked: true,
-          synthesizedFromDom: undefined,
+          userLocked: isAllPinned,
+          synthesizedFromDom: isAllPinned ? undefined : seg.synthesizedFromDom,
           pinnedChars: pinRec,
         });
       }
       continue;
     }
 
-    // Partial pin inside a multi-char synthesized segment: split into per-char segments
+    // Partial pin or partial typed reading inside a multi-char synthesized segment: split into per-char segments
     const canonRaw = (
       seg.canonicalRaw ||
       (isSynthCanonInQuanpin
@@ -381,14 +524,14 @@ export function applySurvivingPinsToSynthesizedSegments(
     ).toLowerCase();
 
     if (canonRaw.length !== chars.length * 2) {
-      const pinRec: Record<number, string> = {};
-      for (const [ci, ch] of pinnedInSeg) {
-        pinRec[ci] = ch;
-      }
+      const isAllPinned = pinnedInSeg.size > 0;
+      const pinRec: Record<number, string> | undefined = isAllPinned
+        ? Object.fromEntries(Array.from(pinnedInSeg.entries()))
+        : undefined;
       out.push({
         ...seg,
-        userLocked: true,
-        synthesizedFromDom: undefined,
+        userLocked: isAllPinned,
+        synthesizedFromDom: isAllPinned ? undefined : seg.synthesizedFromDom,
         pinnedChars: pinRec,
       });
       continue;
@@ -403,18 +546,21 @@ export function applySurvivingPinsToSynthesizedSegments(
 
     for (let ci = 0; ci < chars.length; ci++) {
       const ch = chars[ci];
+      const typed = typedInSeg.get(ci);
       const rawPair = canonRaw.slice(ci * 2, ci * 2 + 2);
-      const canonSyl =
-        !isQuanpin && adapter
+      const canonSyl = typed
+        ? typed.canonicalRaw
+        : !isQuanpin && adapter
           ? adapter.toCanonicalPair(rawPair) ?? rawPair
           : rawPair;
-      const sylRaw =
-        physSyls?.[ci] ??
-        (isQuanpin && quanpin
-          ? quanpin.fromCanonicalSyllable(canonSyl) ?? canonSyl
-          : seg.raw.length === chars.length * 2
-            ? seg.raw.slice(ci * 2, ci * 2 + 2)
-            : rawPair);
+      const sylRaw = typed
+        ? typed.raw
+        : physSyls?.[ci] ??
+          (isQuanpin && quanpin
+            ? quanpin.fromCanonicalSyllable(canonSyl) ?? canonSyl
+            : seg.raw.length === chars.length * 2
+              ? seg.raw.slice(ci * 2, ci * 2 + 2)
+              : rawPair);
       const charEntries = lexicon?.chars[canonSyl] ?? [];
       const charAlts = Array.from(
         new Set([ch, ...charEntries.slice(0, 12).map(([c]) => c), sylRaw])
@@ -433,7 +579,7 @@ export function applySurvivingPinsToSynthesizedSegments(
         suppressedSpaceBefore: ci === 0 ? seg.suppressedSpaceBefore : false,
         isDictPhrase: false,
         dictPhrases: undefined,
-        synthesizedFromDom: undefined,
+        synthesizedFromDom: isPinned || typed ? undefined : seg.synthesizedFromDom,
         canonicalRaw:
           isQuanpin || canonSyl !== sylRaw.toLowerCase() ? canonSyl : undefined,
         syllables: isQuanpin ? [sylRaw] : undefined,

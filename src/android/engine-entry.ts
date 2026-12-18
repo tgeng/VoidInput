@@ -15,7 +15,9 @@ import {
 } from '../ai/openjev';
 import {
   applySurvivingPinsToSynthesizedSegments,
+  extractTypedReadingsFromSegments,
   splitReplacementAroundPins,
+  type TypedCharReading,
 } from '../core/pinned-replacement';
 import {
   JointDecoder,
@@ -418,7 +420,7 @@ function upsertAndroidAiOverride(overrides: AiSpanOverride[], next: AiSpanOverri
  * + Bayesian SpatialTouchDecoder + Honeycomb Radial Reselect support.
  */
 export class AndroidVoidInputEngine {
-  private static readonly MAX_COMMITTED_HISTORY = 20;
+  private static readonly MAX_COMMITTED_HISTORY = 80;
   /** Time window after a 2-key Shuangpin Chinese char lands where single Backspace deletes only the final (restoring initial ghostKey) */
   private static readonly ZH_FINAL_BACKSPACE_WINDOW_MS = 1200;
 
@@ -2252,6 +2254,170 @@ export class AndroidVoidInputEngine {
   }
 
   /**
+   * Recover original user-typed per-character Chinese readings (e.g. `觉` typed as `jn`/`jiao`)
+   * inside `[winStart..winEnd)` from non-synthesized `committedHistory` records, surviving both
+   * verbatim matches, `preCombined`-mapped deletions, and single-edit mid-clause mutations so
+   * polyphones never silently revert to `pinyin-pro`'s default reading (`jue`).
+   */
+  private collectSurvivingTypedReadings(
+    combined: string,
+    winStart: number,
+    winEnd: number,
+    preCombined?: string,
+    delStart = 0,
+    delEnd = 0,
+    extraSourceRecs: ReadonlyArray<{ rec: CommittedClauseRecord; startOffset: number }> = []
+  ): Map<number, TypedCharReading> {
+    const readings = new Map<number, TypedCharReading>();
+    const scores = new Map<number, number>();
+    if (!this.decoder || winEnd <= winStart) return readings;
+    const normCombined = combined.replace(/\u00A0/g, ' ');
+    const normPre = preCombined !== undefined ? preCombined.replace(/\u00A0/g, ' ') : undefined;
+
+    const put = (
+      absOffset: number,
+      reading: TypedCharReading,
+      score: number,
+      wasFromPre: boolean
+    ): void => {
+      let targetOffset = absOffset;
+      if (wasFromPre && normPre !== undefined && delEnd > delStart) {
+        if (absOffset >= delEnd) {
+          targetOffset = absOffset - (delEnd - delStart);
+        } else if (absOffset >= delStart) {
+          return;
+        }
+      }
+      if (targetOffset < winStart || targetOffset >= winEnd) return;
+      if (normCombined.slice(targetOffset, targetOffset + reading.ch.length) !== reading.ch) return;
+      const prevScore = scores.get(targetOffset) ?? -1;
+      if (score > prevScore) {
+        scores.set(targetOffset, score);
+        readings.set(targetOffset, reading);
+      }
+    };
+
+    for (const { rec, startOffset } of extraSourceRecs) {
+      for (const item of extractTypedReadingsFromSegments(
+        rec.segments,
+        rec.spans,
+        startOffset,
+        this.decoder,
+        this.lexicon
+      )) {
+        put(item.absOffset, item.reading, 3, false);
+      }
+    }
+
+    for (let h = this.committedHistory.length - 1; h >= 0; h--) {
+      const rec = this.committedHistory[h];
+      const recText = rec.renderedText.replace(/\u00A0/g, ' ');
+      if (!recText) continue;
+      if (!rec.segments.some((s) => s.lang === 'zh' && !s.synthesizedFromDom)) continue;
+
+      const relItems = extractTypedReadingsFromSegments(
+        rec.segments,
+        rec.spans,
+        0,
+        this.decoder,
+        this.lexicon
+      );
+      if (relItems.length === 0) continue;
+
+      const recLeft = rec.leftContext.replace(/\u00A0/g, ' ');
+      const recTrailing = (rec.trailingContext ?? '').replace(/\u00A0/g, ' ');
+
+      // 1. Exact record match inside `combined` (score 3)
+      let exactMatchedInWindow = false;
+      let pos = normCombined.indexOf(recText);
+      while (pos >= 0) {
+        if (pos + recText.length > winStart && pos < winEnd) {
+          const domPrefix = normCombined.slice(Math.max(0, pos - 40), pos);
+          const tailLen = Math.min(recLeft.length, domPrefix.length);
+          const prefixOk =
+            recText.length >= 2
+              ? tailLen < 2 || domPrefix.endsWith(recLeft.slice(-tailLen))
+              : tailLen >= 1 && domPrefix.endsWith(recLeft.slice(-tailLen));
+          if (prefixOk) {
+            exactMatchedInWindow = true;
+            for (const item of relItems) {
+              put(pos + item.absOffset, item.reading, 3, false);
+            }
+          }
+        }
+        pos = normCombined.indexOf(recText, pos + 1);
+      }
+
+      // 2. Exact record match inside `preCombined` mapped across `[delStart, delEnd)` (score 2)
+      if (!exactMatchedInWindow && normPre !== undefined && delEnd > delStart) {
+        const preWinEnd = winEnd + (delEnd - delStart);
+        let prePos = normPre.indexOf(recText);
+        while (prePos >= 0) {
+          if (prePos + recText.length > winStart && prePos < preWinEnd) {
+            for (const item of relItems) {
+              put(prePos + item.absOffset, item.reading, 2, true);
+            }
+          }
+          prePos = normPre.indexOf(recText, prePos + 1);
+        }
+      }
+
+      // 3. Partial / single-edit alignment inside `[winStart..winEnd)` when `rec` was edited
+      //    in place (e.g. `睡觉。` -> `觉。`, `我要觉` -> `我要去觉`) without `preCombined` (score 1)
+      if (!exactMatchedInWindow) {
+        const recFull = `${recLeft}${recText}${rec.trailingSuffix}${recTrailing}`;
+        for (const item of relItems) {
+          const ch = item.reading.ch;
+          const ri = item.absOffset;
+          const recPos = recLeft.length + ri;
+          const recPrefix = recText.slice(0, ri);
+          const recSuffix = recText.slice(ri + ch.length);
+          let tPos = normCombined.indexOf(ch, winStart);
+          while (tPos >= 0 && tPos < winEnd) {
+            if ((scores.get(tPos) ?? -1) < 1) {
+              const leftNeighborMatch =
+                tPos > 0 && recPos > 0 && normCombined[tPos - 1] === recFull[recPos - 1];
+              const rightNeighborMatch =
+                tPos + ch.length < normCombined.length &&
+                recPos + ch.length < recFull.length &&
+                normCombined[tPos + ch.length] === recFull[recPos + ch.length];
+              const leftGapMatch =
+                recPrefix.length >= 2 &&
+                normCombined
+                  .slice(Math.max(0, tPos - recPrefix.length - 4), tPos)
+                  .includes(recPrefix);
+              const rightGapMatch =
+                recSuffix.length >= 2 &&
+                normCombined
+                  .slice(tPos + ch.length, tPos + ch.length + recSuffix.length + 4)
+                  .includes(recSuffix);
+              const soleRemainingMatch =
+                recText.length >= 2 &&
+                tPos === 0 &&
+                tPos + ch.length === normCombined.length &&
+                recLeft.length === 0 &&
+                rec.trailingSuffix.length === 0 &&
+                recTrailing.length === 0;
+              if (
+                leftNeighborMatch ||
+                rightNeighborMatch ||
+                leftGapMatch ||
+                rightGapMatch ||
+                soleRemainingMatch
+              ) {
+                put(tPos, item.reading, 1, false);
+              }
+            }
+            tPos = normCombined.indexOf(ch, tPos + 1);
+          }
+        }
+      }
+    }
+
+    return readings;
+  }
+
+  /**
    * Reconcile a mid-sentence native edit (Backspace when composing is empty, OR mid-sentence
    * retype commit) into a sentence-scoped CJK window (`<= maxWindowChars`, stopping at sentence
    * punctuation / newline), preserving ALL surviving `userLocked` pins from overlapping
@@ -2364,6 +2530,15 @@ export class AndroidVoidInputEngine {
       delEnd,
       extraPinSources
     );
+    const typedReadings = this.collectSurvivingTypedReadings(
+      combined,
+      winStart,
+      winEnd,
+      preCombined,
+      delStart,
+      delEnd,
+      extraPinSources
+    );
 
     let finalSegments: DecodedSegment[] = [];
     if (
@@ -2401,7 +2576,8 @@ export class AndroidVoidInputEngine {
               pins,
               this.decoder,
               this.lexicon,
-              (baseId, ci) => `${baseId}_ml${ci}_${++this.requestCounter}`
+              (baseId, ci) => `${baseId}_ml${ci}_${++this.requestCounter}`,
+              typedReadings
             )
           : [];
         const rightPinned = rightSide
@@ -2412,7 +2588,8 @@ export class AndroidVoidInputEngine {
               pins,
               this.decoder,
               this.lexicon,
-              (baseId, ci) => `${baseId}_mr${ci}_${++this.requestCounter}`
+              (baseId, ci) => `${baseId}_mr${ci}_${++this.requestCounter}`,
+              typedReadings
             )
           : [];
         const midSegs = cloneSegments(bestAnchorRec.rec.segments);
@@ -2433,7 +2610,8 @@ export class AndroidVoidInputEngine {
         pins,
         this.decoder,
         this.lexicon,
-        (baseId, ci) => `${baseId}_ms${ci}_${++this.requestCounter}`
+        (baseId, ci) => `${baseId}_ms${ci}_${++this.requestCounter}`,
+        typedReadings
       ).map((s, idx) => ({ ...s, id: `seg-${idx}` }));
     }
 
@@ -3694,15 +3872,37 @@ export class AndroidVoidInputEngine {
       return null;
     };
 
-    // Pass 1: Match recently committed VoidInput clauses (prefer records carrying userLocked pins,
-    // then longest match, tie-breaking newest) so manually selected characters NEVER lose their locks!
+    // Pass 1: Match recently committed VoidInput clauses (prefer records whose target segment
+    // carries exact user-typed keystrokes over DOM-synthesized guesses, then userLocked pins,
+    // then exact left-context prefix, then longest match, tie-breaking newest).
     let bestHistMatch: {
       rec: CommittedClauseRecord;
       startPos: number;
       resolved: { segIdx: number; charOffset: number };
+      targetIsTyped: boolean;
       hasLocks: boolean;
       exactPrefix: boolean;
     } | null = null;
+
+    const isBetterHistMatch = (
+      cand: {
+        targetIsTyped: boolean;
+        hasLocks: boolean;
+        exactPrefix: boolean;
+        len: number;
+      },
+      cur: {
+        targetIsTyped: boolean;
+        hasLocks: boolean;
+        exactPrefix: boolean;
+        len: number;
+      }
+    ): boolean => {
+      if (cand.exactPrefix !== cur.exactPrefix) return cand.exactPrefix;
+      if (cand.targetIsTyped !== cur.targetIsTyped) return cand.targetIsTyped;
+      if (cand.hasLocks !== cur.hasLocks) return cand.hasLocks;
+      return cand.len > cur.len;
+    };
 
     for (let h = this.committedHistory.length - 1; h >= 0; h--) {
       const rec = this.committedHistory[h];
@@ -3711,16 +3911,6 @@ export class AndroidVoidInputEngine {
       const needleNorm = needle.replace(/\u00A0/g, ' ');
       const recLeftNorm = rec.leftContext.replace(/\u00A0/g, ' ');
       const recHasLocks = rec.segments.some((s) => this.isSegUserPinned(s));
-      if (bestHistMatch) {
-        if (bestHistMatch.hasLocks && !recHasLocks) continue;
-        if (
-          bestHistMatch.hasLocks === recHasLocks &&
-          bestHistMatch.exactPrefix &&
-          needleNorm.length <= bestHistMatch.rec.renderedText.length
-        ) {
-          continue;
-        }
-      }
 
       let searchFrom = 0;
       while (searchFrom <= combinedNorm.length - needleNorm.length) {
@@ -3735,7 +3925,13 @@ export class AndroidVoidInputEngine {
             -Math.min(recLeftNorm.length, domPrefix.length)
           );
           const domLeftTail = domPrefix.slice(-recLeftTail.length);
-          if (recLeftTail.length >= 2 && domLeftTail !== recLeftTail) {
+          const prefixMatches = recLeftTail.length < 2 || domLeftTail === recLeftTail;
+          const allowRelaxedPrefix =
+            !prefixMatches &&
+            needleNorm.length >= 3 &&
+            combinedNorm.indexOf(needleNorm) === pos &&
+            combinedNorm.lastIndexOf(needleNorm) === pos;
+          if (!prefixMatches && !allowRelaxedPrefix) {
             searchFrom = pos + 1;
             continue;
           }
@@ -3746,8 +3942,34 @@ export class AndroidVoidInputEngine {
             !preferRight
           );
           if (resolved) {
-            bestHistMatch = { rec, startPos: pos, resolved, hasLocks: recHasLocks, exactPrefix: true };
-            break;
+            const targetIsTyped = !rec.segments[resolved.segIdx]?.synthesizedFromDom;
+            if (
+              !bestHistMatch ||
+              isBetterHistMatch(
+                {
+                  targetIsTyped,
+                  hasLocks: recHasLocks,
+                  exactPrefix: prefixMatches,
+                  len: needleNorm.length,
+                },
+                {
+                  targetIsTyped: bestHistMatch.targetIsTyped,
+                  hasLocks: bestHistMatch.hasLocks,
+                  exactPrefix: bestHistMatch.exactPrefix,
+                  len: bestHistMatch.rec.renderedText.length,
+                }
+              )
+            ) {
+              bestHistMatch = {
+                rec,
+                startPos: pos,
+                resolved,
+                targetIsTyped,
+                hasLocks: recHasLocks,
+                exactPrefix: prefixMatches,
+              };
+            }
+            if (prefixMatches) break;
           }
         }
         searchFrom = pos + 1;
@@ -3777,6 +3999,11 @@ export class AndroidVoidInputEngine {
         );
         if (resolved) {
           const survivingPins = this.collectSurvivingCommittedPins(combined);
+          const survivingTypedReadings = this.collectSurvivingTypedReadings(
+            combined,
+            synth.anchorOffset,
+            synth.anchorOffset + synth.renderedText.length
+          );
           const migrated = applySurvivingPinsToSynthesizedSegments(
             synth.segments,
             synth.spans,
@@ -3784,7 +4011,8 @@ export class AndroidVoidInputEngine {
             survivingPins,
             this.decoder,
             this.lexicon,
-            (baseId, ci) => `${baseId}_sp${ci}_${++this.requestCounter}`
+            (baseId, ci) => `${baseId}_sp${ci}_${++this.requestCounter}`,
+            survivingTypedReadings
           );
           // Re-align spans if partial pins split any synthesized multi-char word segment
           const migratedRendered = renderSegmentsWithSpans(
@@ -4349,6 +4577,7 @@ export class AndroidVoidInputEngine {
       let rescoreId: number | undefined;
       let targetRec: CommittedClauseRecord;
       if (target.historyRef) {
+        const oldRecText = target.historyRef.renderedText;
         target.historyRef.segments = nextSegments;
         target.historyRef.spans = rendered.spans;
         target.historyRef.renderedText = rendered.text;
@@ -4356,6 +4585,21 @@ export class AndroidVoidInputEngine {
         target.historyRef.fixpointSession = null;
         target.historyRef.lastOpenJevReq = null;
         target.historyRef.isPropagationTarget = false;
+        if (rendered.text !== oldRecText && oldRecText.length >= 2) {
+          const recIdx = this.committedHistory.indexOf(target.historyRef);
+          if (recIdx >= 0) {
+            for (let j = recIdx + 1; j < this.committedHistory.length; j++) {
+              const later = this.committedHistory[j];
+              const lpos = later.leftContext.lastIndexOf(oldRecText);
+              if (lpos >= 0) {
+                later.leftContext =
+                  later.leftContext.slice(0, lpos) +
+                  rendered.text +
+                  later.leftContext.slice(lpos + oldRecText.length);
+              }
+            }
+          }
+        }
         if (target.leftContextForClause !== undefined) {
           target.historyRef.leftContext = target.leftContextForClause;
         }
