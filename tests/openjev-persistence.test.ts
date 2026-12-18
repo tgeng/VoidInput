@@ -5566,5 +5566,196 @@ describe('Scraped English casing protection, OpenJev Pass 2 gatekeeping & aiOver
         clearOpenJevHealthCache();
       }
     });
+
+    it('Chrome transport: sends CANCEL_RESCORE on keystroke advance, bypasses 450ms defer after contenteditable commit, caps active maxIterations=2, and collapses commit Clean-Base into 1 pass', async () => {
+      const origChrome = (globalThis as unknown as { chrome?: unknown }).chrome;
+      const sentMsgs: Array<{ type: string; payload?: unknown }> = [];
+      let hangNextRescore = true;
+      let stallResolve = null as ((v: RescoreResponse) => void) | null;
+      const receivedReqs: RescoreRequest[] = [];
+
+      const mockChrome = {
+        runtime: {
+          sendMessage: vi.fn(async (msg: { type: string; payload?: unknown }) => {
+            sentMsgs.push(msg);
+            if (msg.type === 'CANCEL_RESCORE') {
+              return { ok: true };
+            }
+            if (msg.type === 'RESCORE_CLAUSE') {
+              const req = msg.payload as RescoreRequest;
+              receivedReqs.push(req);
+              if (hangNextRescore) {
+                hangNextRescore = false;
+                return await new Promise<RescoreResponse>((resolve) => {
+                  stallResolve = resolve;
+                });
+              }
+              const patches: RescoreResponse['patches'] = [];
+              const confirmations: NonNullable<RescoreResponse['confirmations']> = [];
+              for (const s of req.segments) {
+                if (s.raw === 'zo' && s.text !== '做') {
+                  patches.push({ segmentId: s.id, newText: '做', confidence: 0.99 });
+                } else {
+                  confirmations.push({ segmentId: s.id, text: s.text, confidence: 0.96 });
+                }
+              }
+              return {
+                requestId: req.requestId,
+                backendUsed: 'openjev',
+                latencyMs: 5,
+                patches,
+                confirmations,
+                ...(req.stabilizeMode ? { stabilized: true } : {}),
+              } satisfies RescoreResponse;
+            }
+            return undefined;
+          }),
+          onMessage: { addListener: vi.fn(), removeListener: vi.fn() },
+        },
+        storage: {
+          local: {
+            get: vi.fn(async () => ({})),
+            set: vi.fn(async () => {}),
+          },
+          onChanged: { addListener: vi.fn(), removeListener: vi.fn() },
+        },
+      };
+      (globalThis as unknown as { chrome: unknown }).chrome = mockChrome;
+
+      const ce = document.createElement('div');
+      ce.setAttribute('contenteditable', 'true');
+      document.body.appendChild(ce);
+      const ctrl = new VoidInputController({
+        doc: document,
+        lexicon,
+        // Keep default 450ms idlePatchWindowMs and default 420ms stabilizeDelayMs!
+        settings: {
+          defaultActive: true,
+          pinyinScheme: 'xiaohe',
+          aiBackend: 'openjev',
+          openjevUrl: 'http://127.0.0.1:8765',
+          rescoreDelayMs: 10,
+        },
+      });
+      await ctrl.init();
+
+      try {
+        ce.focus();
+        ce.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+
+        // 1. Type 'zo', wait for RESCORE_CLAUSE to hang, then keep typing 'jbtm' -> must preempt & emit CANCEL_RESCORE!
+        typeString(ce, 'zo');
+        await waitFor(() => receivedReqs.length === 1);
+        expect(receivedReqs[0].maxIterations).toBe(2); // Active lightweight cap
+
+        typeString(ce, 'jbtm');
+        await waitFor(() => sentMsgs.some((m) => m.type === 'CANCEL_RESCORE'));
+        expect(sentMsgs.filter((m) => m.type === 'CANCEL_RESCORE')).toHaveLength(1);
+
+        // Queue unblocks immediately without waiting for hanging Request #1 -> Request #2 runs!
+        await waitFor(() => receivedReqs.length >= 2);
+        const midPauseClause = ctrl.getActiveClause()!;
+        await waitFor(() => Boolean(midPauseClause.segments[0]?.aiPass2Verified), 60, 15);
+        expect(midPauseClause.hadIntermediateAiRescore).toBeFalsy();
+
+        // 2. Keep typing 'hdbu.' (forces hadIntermediateAiRescore=true then commits via '.'!).
+        // Even with default 450ms idlePatchWindowMs + default 420ms stabilizeDelayMs,
+        // commit MUST collapse into 1 direct Clean-Base Stabilize pass and patch DOM fast (<200ms)!
+        const reqsBeforeCommit = receivedReqs.length;
+        const tCommitStart = Date.now();
+        typeString(ce, 'zohdbu.');
+        await waitFor(() => receivedReqs.length > reqsBeforeCommit && ctrl.getActiveClause() === null);
+        await waitFor(() => {
+          const tracked = ctrl.getTrackedClauses(ce);
+          return Boolean(tracked.some((c) => c.stabilizedAtRevision === c.revision));
+        });
+        const elapsedMs = Date.now() - tCommitStart;
+        expect(elapsedMs).toBeLessThan(260);
+
+        const commitReqs = receivedReqs.slice(reqsBeforeCommit);
+        expect(commitReqs.length).toBe(1);
+        expect(commitReqs[0].stabilizeMode).toBe(true);
+        expect(commitReqs[0].maxIterations).toBeUndefined();
+        expect(ce.textContent).toContain('做');
+      } finally {
+        stallResolve?.({ requestId: 'hang', backendUsed: 'openjev', latencyMs: 0, patches: [] });
+        ctrl.destroy();
+        ce.remove();
+        (globalThis as unknown as { chrome?: unknown }).chrome = origChrome;
+      }
+    });
+
+    it('aiBackend=auto fallback (Chrome builtin/heuristic) never activates OpenJev direct cleanBase or drops trailing patches on commit', async () => {
+      const origChrome = (globalThis as unknown as { chrome?: unknown }).chrome;
+      const sentReqs: RescoreRequest[] = [];
+      (globalThis as unknown as { chrome: unknown }).chrome = {
+        runtime: {
+          sendMessage: vi.fn(async (msg: { type: string; payload?: unknown }) => {
+            if (msg.type === 'RESCORE_CLAUSE') {
+              const req = msg.payload as RescoreRequest;
+              sentReqs.push(req);
+              const patches: Array<{ segmentId: string; newText: string; confidence: number }> = [];
+              const unpatchedZo = req.segments.find((s) => s.raw === 'zo' && s.text !== '做');
+              if (unpatchedZo) {
+                patches.push({ segmentId: unpatchedZo.id, newText: '做', confidence: 0.9 });
+              }
+              const unpatchedTa = req.segments.find((s) => s.raw === 'ta' && s.text !== '她');
+              if (unpatchedTa) {
+                patches.push({ segmentId: unpatchedTa.id, newText: '她', confidence: 0.9 });
+              }
+              return {
+                requestId: req.requestId,
+                backendUsed: 'heuristic',
+                latencyMs: 2,
+                patches,
+              } satisfies RescoreResponse;
+            }
+            return { ok: true };
+          }),
+          onMessage: { addListener: vi.fn(), removeListener: vi.fn() },
+        },
+        storage: {
+          local: { get: vi.fn(async () => ({})), set: vi.fn(async () => {}) },
+          onChanged: { addListener: vi.fn(), removeListener: vi.fn() },
+        },
+      };
+
+      const ce = document.createElement('div');
+      ce.setAttribute('contenteditable', 'true');
+      document.body.appendChild(ce);
+      const ctrl = new VoidInputController({
+        doc: document,
+        lexicon,
+        idlePatchWindowMs: 5,
+        settings: {
+          defaultActive: true,
+          pinyinScheme: 'xiaohe',
+          aiBackend: 'auto',
+          openjevUrl: 'http://127.0.0.1:8765',
+          rescoreDelayMs: 10,
+        },
+      });
+      await ctrl.init();
+      try {
+        ce.focus();
+        ce.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+        typeString(ce, 'zo');
+        await waitFor(() => sentReqs.length >= 1 && ce.textContent === '做');
+        expect(ce.textContent).toBe('做');
+
+        const reqsBeforeCommit = sentReqs.length;
+        typeString(ce, 'ta.');
+        await waitFor(() => sentReqs.length > reqsBeforeCommit && ctrl.getActiveClause() === null);
+        await waitFor(() => ce.textContent === '做她。');
+        expect(ce.textContent).toBe('做她。');
+        const commitReqs = sentReqs.slice(reqsBeforeCommit);
+        expect(commitReqs.length).toBeGreaterThanOrEqual(1);
+        expect(commitReqs.every((r) => !r.stabilizeMode)).toBe(true);
+      } finally {
+        ctrl.destroy();
+        ce.remove();
+        (globalThis as unknown as { chrome?: unknown }).chrome = origChrome;
+      }
+    });
   });
 });

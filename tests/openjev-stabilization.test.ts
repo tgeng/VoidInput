@@ -751,4 +751,262 @@ describe('Speed-Invariant OpenJev Stabilization, Iterative Convergence & 2-Slot 
     expect(sawPrefixes).toEqual(['床前明月，']);
     expect(resOmit.spanPatches?.find((s) => s.spanId === 'span:3..4')?.newText).toBe('疑是地上');
   });
+
+  it('skips redundant Pass-2 on Pass-1 beam/single-dict verified slots and prunes Iter 2+ neighbors outside +-2 or high confidence', async () => {
+    clearOpenJevHealthCache();
+
+    // 1. Unchanged Pass-1 single-segment dict phrase (>=0.97) + beam_searched span (>=0.985) skip Pass 2 completely
+    const callsUnchanged: string[][] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          questions: Record<string, { current?: string; options: string[] }>;
+        };
+        callsUnchanged.push(Object.keys(body.questions));
+        return {
+          ok: true,
+          json: async () => ({
+            answers: {
+              'span:0': {
+                answer: '讨论',
+                confidence: 0.982,
+                probabilities: { 讨论: 0.982, 套论: 0.018 },
+              },
+              'span:1..2': {
+                answer: '千里',
+                beam_searched: true,
+                confidence: 0.991,
+                probabilities: { 千里: 0.991, 前力: 0.009 },
+              },
+            },
+          }),
+        };
+      })
+    );
+
+    const unchangedReq = makeReq(
+      [
+        makeSeg(0, 'tbly', '讨论', ['讨论', '套论'], { isDictPhrase: true, uncertain: true }),
+        makeSeg(1, 'qm', '千', ['千', '前']),
+        makeSeg(2, 'li', '里', ['里', '力']),
+      ],
+      {
+        stabilizeMode: true,
+        spanCandidates: [
+          {
+            spanId: 'span:0',
+            startSegIndex: 0,
+            endSegIndex: 0,
+            raw: 'tbly',
+            currentText: '讨论',
+            alternatives: ['讨论', '套论'],
+          },
+          {
+            spanId: 'span:1..2',
+            startSegIndex: 1,
+            endSegIndex: 2,
+            raw: 'qmli',
+            currentText: '千里',
+            alternatives: ['千里', '前力'],
+            syllableRaws: ['qm', 'li'],
+            syllableChars: [['千', '前'], ['里', '力']],
+          },
+        ],
+      }
+    );
+    const unchangedRes = await new SemanticRescorer().rescore(unchangedReq);
+    expect(callsUnchanged).toEqual([['span:0', 'span:1..2']]);
+    expect(unchangedRes.iterationsRun).toBe(0);
+    expect(unchangedRes.confirmations).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ segmentId: 'seg-0', text: '讨论' }),
+        expect.objectContaining({ segmentId: 'seg-1', text: '千' }),
+        expect.objectContaining({ segmentId: 'seg-2', text: '里' }),
+      ])
+    );
+
+    // 2. Patched Pass-1 beam_searched span (>=0.985) sets beamSearched:true & skips Pass-2 on beam segments
+    const patchedCalls: string[][] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          questions: Record<string, { current?: string; options: string[] }>;
+        };
+        const qKeys = Object.keys(body.questions);
+        patchedCalls.push(qKeys);
+        if (qKeys.includes('span:0..1')) {
+          return {
+            ok: true,
+            json: async () => ({
+              answers: {
+                'span:0..1': {
+                  answer: '万里',
+                  beam_searched: true,
+                  confidence: 0.992,
+                  probabilities: { 万里: 0.992, 万力: 0.008 },
+                },
+              },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            answers: {
+              'seg-2': { answer: '雪', confidence: 0.97, probabilities: { 雪: 0.97, 学: 0.03 } },
+            },
+          }),
+        };
+      })
+    );
+    const patchedReq = makeReq(
+      [
+        makeSeg(0, 'wj', '万', ['万', '晚']),
+        makeSeg(1, 'li', '力', ['力', '里']),
+        makeSeg(2, 'xt', '学', ['学', '雪']),
+      ],
+      {
+        stabilizeMode: true,
+        spanCandidates: [
+          {
+            spanId: 'span:0..1',
+            startSegIndex: 0,
+            endSegIndex: 1,
+            raw: 'wjli',
+            currentText: '万力',
+            alternatives: ['万力', '玩历'],
+            syllableRaws: ['wj', 'li'],
+            syllableChars: [['万', '晚'], ['力', '里', '利']],
+          },
+        ],
+      }
+    );
+    const patchedRes = await new SemanticRescorer().rescore(patchedReq);
+    expect(patchedRes.spanPatches?.[0]?.beamSearched).toBe(true);
+    expect(patchedCalls).toEqual([['span:0..1'], ['seg-2']]);
+    expect(patchedRes.confirmations).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ segmentId: 'seg-0', text: '万' }),
+        expect.objectContaining({ segmentId: 'seg-1', text: '里' }),
+      ])
+    );
+
+    // 3. Iter 2 neighbor pruning skips dist>=3 & confident (!uncertain) neighbors (>=0.96 dist1, >=0.92 dist2)
+    const iterCalls: string[][] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          questions: Record<string, { current?: string; prefix?: string }>;
+        };
+        const qKeys = Object.keys(body.questions);
+        iterCalls.push(qKeys);
+        const answers: Record<string, unknown> = {};
+        for (const k of qKeys) {
+          if (k === 'seg-3') {
+            answers[k] = { answer: '试', confidence: 0.91, probabilities: { 试: 0.91, 是: 0.09 } };
+          } else if (k === 'seg-1') {
+            answers[k] = { answer: '甲', confidence: 0.94, probabilities: { 甲: 0.94, 假: 0.06 } };
+          } else if (k === 'seg-2') {
+            answers[k] = { answer: '乙', confidence: 0.98, probabilities: { 乙: 0.98, 以: 0.02 } };
+          } else if (k === 'seg-4') {
+            answers[k] = { answer: '丙', confidence: 0.85, probabilities: { 丙: 0.85, 饼: 0.15 } };
+          } else if (k === 'seg-5') {
+            answers[k] = { answer: '丁', confidence: 0.91, probabilities: { 丁: 0.91, 顶: 0.09 } };
+          } else if (k === 'seg-0') {
+            answers[k] = { answer: '首', confidence: 0.80, probabilities: { 首: 0.80, 手: 0.20 } };
+          }
+        }
+        return { ok: true, json: async () => ({ answers }) };
+      })
+    );
+    const pruneReq = makeReq(
+      [
+        makeSeg(0, 'uz', '首', ['首', '手'], { uncertain: false }), // dist 3 from seg-3 -> outside +-2
+        makeSeg(1, 'jx', '甲', ['甲', '假'], { uncertain: false }), // dist 2, 0.94 >= 0.92 -> skipped
+        makeSeg(2, 'yi', '乙', ['乙', '以'], { uncertain: false }), // dist 1, 0.98 >= 0.96 -> skipped
+        makeSeg(3, 'ui', '是', ['是', '试'], { uncertain: true }),  // flipped!
+        makeSeg(4, 'bk', '丙', ['丙', '饼'], { uncertain: false }), // dist 1, 0.85 < 0.96 -> kept
+        makeSeg(5, 'dk', '丁', ['丁', '顶'], { uncertain: false }), // dist 2, 0.91 < 0.92 -> kept
+      ],
+      { stabilizeMode: true, maxIterations: 2 }
+    );
+    await new SemanticRescorer().rescore(pruneReq);
+    expect(iterCalls.length).toBeGreaterThanOrEqual(2);
+    expect(iterCalls[1]).toEqual(['seg-4', 'seg-5']);
+
+    // 4. Fail-closed Pass-1 skip guards:
+    // (a) answer without explicit confidence/probabilities must NOT fabricate 1.0 or skip Pass 2
+    // (b) single-segment dict phrase with >10 options truncated on Pass-1 wire must NOT skip Pass 2
+    const twelveAlts = [
+      '讨论', '套论', '逃论', '涛论', '陶论', '淘论',
+      '滔论', '韬论', '绦论', '鼗论', '饕论', '讨伦',
+    ];
+    const failClosedCalls: string[][] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          questions: Record<string, { current?: string; options: string[] }>;
+        };
+        const qKeys = Object.keys(body.questions);
+        failClosedCalls.push(qKeys);
+        if (qKeys.some((k) => k.startsWith('span:'))) {
+          return {
+            ok: true,
+            json: async () => ({
+              answers: {
+                'span:0': { type: 'choice', answer: '设计' }, // missing confidence/probabilities!
+                'span:1': {
+                  answer: '讨论',
+                  confidence: 0.99,
+                  probabilities: { 讨论: 0.99, 套论: 0.01 },
+                },
+              },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            answers: {
+              'seg-0': { answer: '设计', confidence: 0.95, probabilities: { 设计: 0.95, 涉及: 0.05 } },
+              'seg-1': { answer: '讨论', confidence: 0.96, probabilities: { 讨论: 0.96, 饕论: 0.04 } },
+            },
+          }),
+        };
+      })
+    );
+    const failClosedReq = makeReq(
+      [
+        makeSeg(0, 'uexi', '设计', ['设计', '涉及'], { isDictPhrase: true, uncertain: true }),
+        makeSeg(1, 'tbly', '讨论', twelveAlts, { isDictPhrase: true, uncertain: true }),
+      ],
+      {
+        stabilizeMode: true,
+        spanCandidates: [
+          {
+            spanId: 'span:0',
+            startSegIndex: 0,
+            endSegIndex: 0,
+            raw: 'uexi',
+            currentText: '设计',
+            alternatives: ['设计', '涉及'],
+          },
+          {
+            spanId: 'span:1',
+            startSegIndex: 1,
+            endSegIndex: 1,
+            raw: 'tbly',
+            currentText: '讨论',
+            alternatives: twelveAlts,
+          },
+        ],
+      }
+    );
+    await new SemanticRescorer().rescore(failClosedReq);
+    expect(failClosedCalls).toEqual([['span:0', 'span:1'], ['seg-0', 'seg-1']]);
+  });
 });

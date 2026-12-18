@@ -30,6 +30,8 @@ import { getAmbiguousSegments } from './prompt';
 export { isSettledAiSegment, mergeCandidateProbs, sanitizeCandidateProbs, sortAlternativesByAiProbs };
 
 const MAX_OPENJEV_OPTIONS = 16;
+export const MAX_OPENJEV_WIRE_SLOT_OPTIONS = 16;
+const MAX_OPENJEV_WIRE_SPAN_OPTIONS = 10;
 const MAX_OPENJEV_SLOTS = 16;
 const MAX_STATE_SUMMARY_LEN = 200;
 const MAX_STATE_LEFT_LEN = 240;
@@ -206,6 +208,7 @@ export interface OpenJevChoiceAnswer {
   value?: string;
   confidence?: number;
   probabilities?: Record<string, number>;
+  beam_searched?: boolean;
 }
 
 export function cleanOptionsForSlot(
@@ -366,11 +369,32 @@ export interface OpenJevTargetSlot {
   options: string[];
 }
 
+export function capWireScoringOptions(
+  options: string[],
+  mustKeep: ReadonlyArray<string | undefined>,
+  maxCount: number
+): string[] {
+  if (options.length <= maxCount) return options;
+  const chosen = new Set<string>();
+  for (const item of mustKeep) {
+    if (item && options.includes(item) && chosen.size < maxCount) {
+      chosen.add(item);
+    }
+  }
+  for (const opt of options) {
+    if (chosen.size >= maxCount) break;
+    chosen.add(opt);
+  }
+  return options.filter((o) => chosen.has(o));
+}
+
 export interface OpenJevTargetSlotOptions {
   /** When true, ignore prior streaming `aiPass2Verified`/`isSettledAiSegment` skip checks */
   ignoreSettled?: boolean;
   /** Optional whitelist of segment indices (used for neighbor-focused Iterations 2..3) */
   targetIndexSet?: ReadonlySet<number>;
+  /** Optional indices already verified at high confidence by Pass 1 (skip redundant Pass 2) */
+  skipIndices?: ReadonlySet<number>;
   /** Optional hard cap on returned slots (defaults to MAX_OPENJEV_SLOTS; pass Infinity for full-sentence batching) */
   maxSlots?: number;
 }
@@ -389,6 +413,7 @@ export function getOpenJevTargetSlots(
 ): OpenJevTargetSlot[] {
   const ignoreSettled = Boolean(slotOptions?.ignoreSettled ?? req.stabilizeMode);
   const targetIndexSet = slotOptions?.targetIndexSet;
+  const skipIndices = slotOptions?.skipIndices;
   const maxSlots = slotOptions?.maxSlots ?? MAX_OPENJEV_SLOTS;
 
   const uncertainIds = new Set(
@@ -405,6 +430,7 @@ export function getOpenJevTargetSlots(
   const hasTrailingRight = hasMeaningfulTrailingContext(req.trailingContext);
 
   for (let i = 0; i < req.segments.length; i++) {
+    if (skipIndices?.has(i)) continue;
     if (targetIndexSet && !targetIndexSet.has(i)) continue;
     const seg = req.segments[i];
     const hasCjkAlts = seg.alternatives.some((a) => CJK_RE.test(a));
@@ -417,7 +443,12 @@ export function getOpenJevTargetSlots(
       req.trailingContext,
       i
     );
-    const options = cleanOptionsForSlot(seg, scheme, { allowRawAscii: glueLeft || glueRight });
+    const fullCleanOptions = cleanOptionsForSlot(seg, scheme, { allowRawAscii: glueLeft || glueRight });
+    const options = capWireScoringOptions(
+      fullCleanOptions,
+      [seg.text, glueLeft || glueRight ? seg.raw : undefined],
+      MAX_OPENJEV_WIRE_SLOT_OPTIONS
+    );
     if (options.length < 2) continue;
 
     const hasFollowingContentSeg = req.segments
@@ -736,12 +767,14 @@ export function parseOpenJevResponseDetailed(
     let confidence: number | undefined;
     let currentProb: number | undefined;
     let probabilities: Record<string, number> | undefined;
+    let beamSearched = false;
 
     if (typeof rawAnswer === 'string') {
       chosen = rawAnswer;
       sawAnyValidAnswerObj = true;
     } else if (rawAnswer && typeof rawAnswer === 'object') {
       const a = rawAnswer as OpenJevChoiceAnswer;
+      beamSearched = a.beam_searched === true;
       const candidate =
         typeof a.answer === 'string'
           ? a.answer
@@ -1059,9 +1092,15 @@ export function buildOpenJevSpanRequest(
       fullPrefix.length > 0 && ASCII_WORD_RE.test(fullPrefix[fullPrefix.length - 1]);
     const suffixHasAsciiHead = suffix.length > 0 && ASCII_WORD_RE.test(suffix[0]);
 
-    const opts = Array.from(new Set(sp.alternatives.filter(Boolean))).slice(0, MAX_OPENJEV_OPTIONS);
+    const dedupedSpanOpts = Array.from(new Set(sp.alternatives.filter(Boolean)));
+    const asciiEscapeOpts = dedupedSpanOpts.filter((o) => /^[\x00-\x7F]+$/.test(o));
+    const opts = capWireScoringOptions(
+      dedupedSpanOpts,
+      [sp.currentText, ...(sp.typoAlternatives ?? []), ...asciiEscapeOpts],
+      MAX_OPENJEV_WIRE_SPAN_OPTIONS
+    );
     if (sp.currentText && !opts.includes(sp.currentText)) {
-      if (opts.length >= MAX_OPENJEV_OPTIONS) opts[opts.length - 1] = sp.currentText;
+      if (opts.length >= MAX_OPENJEV_WIRE_SPAN_OPTIONS) opts[opts.length - 1] = sp.currentText;
       else opts.push(sp.currentText);
     }
     if (opts.length < 2) continue;
@@ -1172,12 +1211,14 @@ export function parseOpenJevSpanResponse(
     let confidence: number | undefined;
     let currentProb: number | undefined;
     let probabilities: Record<string, number> | undefined;
+    let beamSearched = false;
 
     if (typeof rawAnswer === 'string') {
       chosen = rawAnswer;
       sawAnyValidAnswerObj = true;
     } else if (rawAnswer && typeof rawAnswer === 'object') {
       const a = rawAnswer as OpenJevChoiceAnswer;
+      beamSearched = a.beam_searched === true;
       const candidate =
         typeof a.answer === 'string'
           ? a.answer
@@ -1365,6 +1406,7 @@ export function parseOpenJevSpanResponse(
       newText: chosen,
       newSegments: chosenSegments,
       reason: 'openjev-nbest-lattice',
+      ...(beamSearched ? { beamSearched: true } : {}),
       ...(confidence !== undefined ? { confidence: Math.round(confidence * 1000) / 1000 } : {}),
       ...(probabilities ? { probabilities } : {}),
     });
@@ -1415,8 +1457,10 @@ export function applySpanPatchesToRequest(
   hasUnenrichedReplacement: boolean;
   appliedSpans: RescoreSpanPatch[];
   origSegmentIndices: number[];
+  beamVerifiedIndices: Set<number>;
 } | null {
   if (!spanPatches || spanPatches.length === 0) return null;
+  const scheme: InputSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
   const nextSegments: RescoreSegmentInput[] = req.segments.map((s) => ({
     ...s,
     alternatives: [...s.alternatives],
@@ -1425,6 +1469,10 @@ export function applySpanPatchesToRequest(
   const sorted = [...spanPatches].sort((a, b) => b.startSegIndex - a.startSegIndex);
   let lastTouchedStart = Infinity;
   const appliedSpans: RescoreSpanPatch[] = [];
+  const beamVerifiedSet = new WeakSet<RescoreSegmentInput>();
+  const oneDropSpanIds = new Set(
+    (req.spanCandidates ?? []).filter((c) => c.isOneDropSpan).map((c) => c.spanId)
+  );
   let hasRichAlternatives = false;
   let hasUnenrichedReplacement = false;
 
@@ -1483,7 +1531,7 @@ export function applySpanPatchesToRequest(
         (items.length === 1 &&
           sp.startSegIndex === sp.endSegIndex &&
           nextSegments[sp.startSegIndex]?.lang === 'punct');
-      return {
+      const segObj: RescoreSegmentInput = {
         id: 'tmp',
         raw: item.raw,
         text: item.text,
@@ -1502,6 +1550,17 @@ export function applySpanPatchesToRequest(
         ...(item.isOneDrop ? { isOneDrop: true } : {}),
         ...(item.canonicalRaw ? { canonicalRaw: item.canonicalRaw } : {}),
       };
+      if (
+        sp.beamSearched &&
+        !oneDropSpanIds.has(sp.spanId) &&
+        (sp.confidence ?? 0) >= 0.985 &&
+        segObj.lang === 'zh' &&
+        !segObj.isOneDrop &&
+        !isBilingualHomographRaw(segObj.raw, scheme)
+      ) {
+        beamVerifiedSet.add(segObj);
+      }
+      return segObj;
     });
 
     const spliceCount = sp.endSegIndex - sp.startSegIndex + 1;
@@ -1513,8 +1572,12 @@ export function applySpanPatchesToRequest(
 
   if (appliedSpans.length === 0) return null;
 
+  const beamVerifiedIndices = new Set<number>();
   for (let i = 0; i < nextSegments.length; i++) {
     nextSegments[i].id = `seg-${i}`;
+    if (beamVerifiedSet.has(nextSegments[i])) {
+      beamVerifiedIndices.add(i);
+    }
     if (nextSegments[i].aiResolved && !nextSegments[i].aiPass2Verified) {
       const rightLen = countRightNonPunctChars(nextSegments, i);
       nextSegments[i].aiHadRightContext = rightLen > 0;
@@ -1532,6 +1595,7 @@ export function applySpanPatchesToRequest(
     hasUnenrichedReplacement,
     appliedSpans: appliedSpans.reverse(),
     origSegmentIndices,
+    beamVerifiedIndices,
   };
 }
 
@@ -1715,7 +1779,7 @@ export function buildOpenJevJointPairRequest(
     const aAmbiguous = probA !== undefined && (probA < 0.85 || marginA < 0.45);
     const bAmbiguous = probB !== undefined && (probB < 0.85 || marginB < 0.45);
     const coupledLowConfidence =
-      aAmbiguous && bAmbiguous && Math.min(probA!, probB!) < 0.82;
+      aAmbiguous && bAmbiguous && Math.min(probA!, probB!) < 0.80 && Math.max(probA!, probB!) < 0.90;
 
     if (!isOscillating && !coupledLowConfidence) continue;
 

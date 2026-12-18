@@ -9,6 +9,7 @@ import type {
 
 export type RuntimeMessage =
   | { type: 'RESCORE_CLAUSE'; payload: RescoreRequest }
+  | { type: 'CANCEL_RESCORE'; payload?: { clauseId?: string } }
   | {
       type: 'GET_BACKEND_STATUS';
       payload?: {
@@ -45,6 +46,7 @@ export interface DebugLogSnapshot {
 
 export type RuntimeResponseMap = {
   RESCORE_CLAUSE: RescoreResponse;
+  CANCEL_RESCORE: { ok: boolean };
   GET_BACKEND_STATUS: BackendHealthStatus;
   GET_TAB_IME_STATE: TabImeStateSnapshot;
   TOGGLE_TAB_IME_STATE: TabImeStateSnapshot;

@@ -56,9 +56,16 @@ export function clearInFlightRescores(): void {
 
 const HANDLED_MESSAGE_TYPES = new Set<RuntimeMessage['type']>([
   'RESCORE_CLAUSE',
+  'CANCEL_RESCORE',
   'GET_BACKEND_STATUS',
   'SETTINGS_UPDATED',
 ]);
+
+function getSenderScopePrefix(sender?: chrome.runtime.MessageSender): string {
+  const tabPart = typeof sender?.tab?.id === 'number' ? sender.tab.id : 'default';
+  const framePart = typeof sender?.frameId === 'number' ? sender.frameId : 0;
+  return `${tabPart}:${framePart}:`;
+}
 
 function isHandledRuntimeMessage(msg: unknown): msg is RuntimeMessage {
   if (!msg || typeof msg !== 'object') return false;
@@ -85,6 +92,7 @@ export async function handleRuntimeMessage(
   sender?: chrome.runtime.MessageSender
 ): Promise<
   | RuntimeResponseMap['RESCORE_CLAUSE']
+  | RuntimeResponseMap['CANCEL_RESCORE']
   | RuntimeResponseMap['GET_BACKEND_STATUS']
   | RuntimeResponseMap['SETTINGS_UPDATED']
   | null
@@ -92,15 +100,14 @@ export async function handleRuntimeMessage(
   switch (message.type) {
     case 'RESCORE_CLAUSE': {
       const clauseId = message.payload.clauseId;
-      const clauseKey = clauseId
-        ? `${typeof sender?.tab?.id === 'number' ? sender.tab.id : 'default'}:${typeof sender?.frameId === 'number' ? sender.frameId : 0}:${clauseId}`
-        : null;
+      const clauseKey = clauseId ? `${getSenderScopePrefix(sender)}${clauseId}` : null;
       let controller: AbortController | undefined;
       if (clauseKey) {
         const prev = inFlightByClauseKey.get(clauseKey);
         if (prev) {
           prev.abort();
         }
+        rescorer.cancelOpenJevByKey(clauseKey);
         controller = new AbortController();
         inFlightByClauseKey.set(clauseKey, controller);
       }
@@ -145,6 +152,29 @@ export async function handleRuntimeMessage(
           inFlightByClauseKey.delete(clauseKey);
         }
       }
+    }
+
+    case 'CANCEL_RESCORE': {
+      const clauseId = message.payload?.clauseId;
+      const prefix = getSenderScopePrefix(sender);
+      if (clauseId) {
+        const clauseKey = `${prefix}${clauseId}`;
+        const prev = inFlightByClauseKey.get(clauseKey);
+        if (prev) {
+          inFlightByClauseKey.delete(clauseKey);
+          prev.abort();
+        }
+        rescorer.cancelOpenJevByKey(clauseKey);
+      } else {
+        for (const [k, ctrl] of Array.from(inFlightByClauseKey.entries())) {
+          if (k.startsWith(prefix)) {
+            inFlightByClauseKey.delete(k);
+            ctrl.abort();
+          }
+        }
+        rescorer.cancelOpenJevByPrefix(prefix);
+      }
+      return { ok: true };
     }
 
     case 'GET_BACKEND_STATUS': {

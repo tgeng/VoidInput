@@ -378,7 +378,8 @@ class BaseOpenJevEngine:
         prefix_had_space = bool(raw_prefix) and raw_prefix[-1].isspace()
         suffix_had_space = bool(raw_suffix) and raw_suffix[0].isspace()
         prefix = raw_prefix.rstrip()
-        suffix = self._trim_suffix_for_scoring(raw_suffix.lstrip(), max_units=24)
+        suffix_units = 18 if getattr(q, "syllables", None) else 14
+        suffix = self._trim_suffix_for_scoring(raw_suffix.lstrip(), max_units=suffix_units)
         base_prefix_text = self._build_shared_context_prefix(state)
         max_tokens = max(128, self.n_ctx - 8)
 
@@ -681,6 +682,7 @@ class BaseOpenJevEngine:
         cancel_event: Optional[threading.Event] = None,
         prepared: Optional[tuple[List[List[int]], int]] = None,
         _allow_beam: bool = True,
+        _beam_searched: bool = False,
     ) -> Dict[str, Any]:
         options = list(q.options)
         if len(options) == 1:
@@ -691,6 +693,7 @@ class BaseOpenJevEngine:
                 "probabilities": {options[0]: 1.0},
             }
 
+        beam_searched = _beam_searched
         has_syllables = bool(getattr(q, "syllables", None))
         tokenized_opts, lcp = (
             prepared if prepared is not None else self._prepare_logprob_candidates(state, options, q)
@@ -718,6 +721,8 @@ class BaseOpenJevEngine:
                 if beams is None:
                     beams = self._beam_search_span(state, q, cancel_event=cancel_event)
                     self._put_cached_beam_result(beam_key, beams)
+                if beams:
+                    beam_searched = True
                 extra_opts = [txt for _, txt in beams if txt and txt not in options]
                 if extra_opts:
                     tokenized_extra, _, meta_extra = self._prepare_logprob_candidates_with_meta(
@@ -812,12 +817,16 @@ class BaseOpenJevEngine:
                             cancel_event=cancel_event,
                             prepared=None,
                             _allow_beam=False,
+                            _beam_searched=True,
                         )
             abstained = self._maybe_abstain_junk_span(q, options, raw_scores, mean_nll, max_norm_nll)
             if abstained is not None:
                 return abstained
 
-        return self._format_choice_result(options, raw_scores, temperature)
+        result = self._format_choice_result(options, raw_scores, temperature)
+        if beam_searched and isinstance(result, dict):
+            result["beam_searched"] = True
+        return result
 
     @staticmethod
     def _check_cancelled(cancel_event: Optional[threading.Event]) -> None:
@@ -2561,6 +2570,7 @@ class MlxOpenJevEngine(BaseOpenJevEngine):
             else:
                 mx.eval(first_lps_arr, tail_sums)
                 step_mat_vals = []
+            self._check_cancelled(cancel_event)
 
             raw_scores = [float(x) for x in first_lps_arr.tolist()]
             if has_syllables:

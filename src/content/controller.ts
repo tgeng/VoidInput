@@ -159,6 +159,8 @@ export interface ActiveClause {
   lastEvaluatedContextSig?: string;
   /** Distinct context signatures already evaluated along cross-clause propagation chains */
   seenPropagationSigs?: Set<string>;
+  /** Rendered text at which Pass-1 Chinese span boundaries were verified with zero patches */
+  spanBoundariesSettledText?: string;
   /** True while a newly committed clause is awaiting its initial commit rescore timer */
   commitRescorePending?: boolean;
 }
@@ -201,6 +203,7 @@ function resetClauseFixedPointState(clause: ActiveClause): void {
   clause.crossClauseRetryCount = undefined;
   clause.lastEvaluatedContextSig = undefined;
   clause.seenPropagationSigs?.clear();
+  clause.spanBoundariesSettledText = undefined;
 }
 
 function normalizeTailPrefix(trailing?: string): string {
@@ -649,7 +652,7 @@ export interface VoidInputControllerOptions {
   lexiconUrl?: string;
   settings?: Partial<VoidInputSettings>;
   /** Optional custom Layer 2 transport (defaults to chrome.runtime.sendMessage -> local heuristic) */
-  rescoreTransport?: (req: RescoreRequest) => Promise<RescoreResponse>;
+  rescoreTransport?: (req: RescoreRequest, signal?: AbortSignal) => Promise<RescoreResponse>;
   /** Idle window threshold before applying Layer 2 DOM patches (default 450ms) */
   idlePatchWindowMs?: number;
   /** Debounce delay before flushing manual-edit self-learning for a clause (default 1500ms) */
@@ -985,7 +988,10 @@ export class VoidInputController {
   private readonly caretIndicator: CaretIndicator;
   private readonly reselectBar: ReselectBar;
   private readonly editorAdapter = new EditorAdapter();
-  private readonly customTransport?: (req: RescoreRequest) => Promise<RescoreResponse>;
+  private readonly customTransport?: (
+    req: RescoreRequest,
+    signal?: AbortSignal
+  ) => Promise<RescoreResponse>;
   private readonly idlePatchWindowMs: number;
   private readonly learningFlushDelayMs: number;
   private readonly initialSettingsOverride?: Partial<VoidInputSettings>;
@@ -1005,6 +1011,8 @@ export class VoidInputController {
   private previewSession: ReselectPreviewSession | null = null;
 
   private lastKeystrokeAt = 0;
+  private keystrokeSeq = 0;
+  private commitActionSeq = 0;
   private lastZhSyllableLandedAt = 0;
   private activeClauseJustTyped = false;
   private lastNavWasVertical = false;
@@ -1072,6 +1080,13 @@ export class VoidInputController {
   private rescoreQueueInFlight = false;
   private rescoreQueueCurrentClause: ActiveClause | null = null;
   private rescoreQueueEpoch = 0;
+  private activeRescoreDispatch: {
+    clause: ActiveClause;
+    revision: number;
+    clauseId: string;
+    abortController: AbortController;
+    requestSentViaChrome: boolean;
+  } | null = null;
   private readonly deferredCrossClauseRetries = new Map<
     ActiveClause,
     { baseRev: number; tailRaw: string; maxIterations?: number }
@@ -5027,7 +5042,10 @@ export class VoidInputController {
         continue;
       }
 
-      const hasSpanCands = this.decoder.buildChineseSpanCandidates(c1.segments).length > 0;
+      const skipSpanDueToSettled =
+        c1.spanBoundariesSettledText === c1.renderedText && !midLineInserted;
+      const hasSpanCands =
+        !skipSpanDueToSettled && this.decoder.buildChineseSpanCandidates(c1.segments).length > 0;
       const hasRetryableSeg = c1.segments.some((s, idx) => {
         if (s.userLocked || s.lang === 'punct' || s.lang === 'raw') return false;
         const hasChoice =
@@ -5093,9 +5111,11 @@ export class VoidInputController {
         if (awaitingPass2Polish) {
           this.pendingPass2PolishRev.delete(c1);
         }
-        const latestHasSpanCands = awaitingPass2Polish
-          ? false
-          : this.decoder.buildChineseSpanCandidates(c1.segments).length > 0;
+        const latestHasSpanCands =
+          awaitingPass2Polish ||
+          (c1.spanBoundariesSettledText === c1.renderedText && !midLineInserted)
+            ? false
+            : this.decoder.buildChineseSpanCandidates(c1.segments).length > 0;
         const nextRev = ++c1.revision;
         this.enqueueLayer2Rescore(c1, nextRev, !latestHasSpanCands, false, false, false, 0, 3);
       }, Math.min(20, this.settings.rescoreDelayMs));
@@ -5206,6 +5226,7 @@ export class VoidInputController {
 
   private handleLetterKey(el: HTMLElement, key: string): void {
     this.lastKeystrokeAt = Date.now();
+    this.keystrokeSeq += 1;
     this.lastNavWasVertical = false;
     this.reselectBar.hide();
 
@@ -5505,6 +5526,7 @@ export class VoidInputController {
 
   private handleSpaceKey(el: HTMLElement): void {
     this.lastKeystrokeAt = Date.now();
+    this.keystrokeSeq += 1;
     this.lastZhSyllableLandedAt = 0;
     const clause = this.activeClause;
     if (!clause || clause.element !== el) return;
@@ -5677,21 +5699,9 @@ export class VoidInputController {
           forceMidStabilize = rescoreTargetClause !== clause;
         }
         if (forceMidStabilize || this.clauseHasLayer2Targets(rescoreTargetClause)) {
-          const targetRev = rescoreTargetClause.revision;
-          rescoreTargetClause.commitRescorePending = true;
-          setTimeout(() => {
-            rescoreTargetClause.commitRescorePending = false;
-            if (this.mounted) {
-              this.enqueueLayer2Rescore(
-                rescoreTargetClause,
-                targetRev,
-                false,
-                false,
-                false,
-                forceMidStabilize
-              );
-            }
-          }, Math.min(20, this.settings.rescoreDelayMs));
+          this.scheduleCommitLayer2Rescore(rescoreTargetClause, forceMidStabilize, false);
+        } else {
+          this.commitActionSeq = this.keystrokeSeq;
         }
         return;
       }
@@ -6140,14 +6150,7 @@ export class VoidInputController {
         clearTimeout(this.rescoreTimer);
         this.rescoreTimer = null;
       }
-      if (this.clauseHasLayer2Targets(clause)) {
-        const finishedRev = clause.revision;
-        setTimeout(() => {
-          if (this.mounted) {
-            this.enqueueLayer2Rescore(clause, finishedRev);
-          }
-        }, Math.min(20, this.settings.rescoreDelayMs));
-      }
+      this.scheduleCommitLayer2Rescore(clause, false, true);
     }
   }
 
@@ -6198,14 +6201,7 @@ export class VoidInputController {
       }
       this.activeClause = null;
       this.activeClauseJustTyped = false;
-      if (this.clauseHasLayer2Targets(finished)) {
-        const finishedRev = finished.revision;
-        setTimeout(() => {
-          if (this.mounted) {
-            this.enqueueLayer2Rescore(finished, finishedRev);
-          }
-        }, Math.min(20, this.settings.rescoreDelayMs));
-      }
+      this.scheduleCommitLayer2Rescore(finished, false, true);
       return;
     }
 
@@ -6261,14 +6257,7 @@ export class VoidInputController {
     if (ok) {
       this.recordClauseInHistory(clause);
       this.maybeRetryPrecedingUncertainClauses(clause, false);
-      if (this.clauseHasLayer2Targets(clause)) {
-        const finishedRev = clause.revision;
-        setTimeout(() => {
-          if (this.mounted) {
-            this.enqueueLayer2Rescore(clause, finishedRev);
-          }
-        }, Math.min(20, this.settings.rescoreDelayMs));
-      }
+      this.scheduleCommitLayer2Rescore(clause, false, true);
     }
   }
 
@@ -6299,6 +6288,8 @@ export class VoidInputController {
     this.clearQuanpinGhostSettle();
     const prevZhLandedAt = this.lastZhSyllableLandedAt;
     this.lastZhSyllableLandedAt = 0;
+    this.lastKeystrokeAt = Date.now();
+    this.keystrokeSeq += 1;
 
     const host = this.editorAdapter.getHostElement(el);
     if (this.handleNativeNonCollapsedSelectionDelete(host)) {
@@ -6327,6 +6318,8 @@ export class VoidInputController {
 
     if (!this.isCaretAtActiveClauseEnd(el) || clause.tokens.length === 0) {
       this.commitActiveClause();
+      this.lastKeystrokeAt = Date.now();
+      this.keystrokeSeq += 1;
       const prePos = this.editorAdapter.getTextAndCaret(host);
       const preBlock = this.editorAdapter.getActiveBlock(host);
       if (prePos && prePos.caretOffset > 0) {
@@ -6487,6 +6480,13 @@ export class VoidInputController {
       }
       if (clause.tokens.length === 0) {
         this.pendingPatches.delete(clause);
+        if (this.activeRescoreDispatch?.clause === clause) {
+          this.activeRescoreDispatch.abortController.abort();
+          if (this.activeRescoreDispatch.requestSentViaChrome) {
+            this.sendCancelRescore(this.activeRescoreDispatch.clauseId);
+          }
+          this.activeRescoreDispatch = null;
+        }
         if (!clause.ghostKey) {
           this.activeClause = null;
         }
@@ -6729,6 +6729,8 @@ export class VoidInputController {
     const canUsePrecomputed = Boolean(precomputed) && !hadPending;
 
     clause.revision += 1;
+    clause.spanBoundariesSettledText = undefined;
+    this.abortActiveRescoreIfStale(clause);
     if (this.stabilizeTimer !== null) {
       clearTimeout(this.stabilizeTimer);
       this.stabilizeTimer = null;
@@ -7190,26 +7192,18 @@ export class VoidInputController {
       rescoreCommitted = this.reconcileCommittedMidSentenceClause(committed);
       forceCommittedMidStabilize = rescoreCommitted !== committed;
     }
+    let triggeredDirectCleanBase = false;
     if (forceCommittedMidStabilize || this.clauseHasLayer2Targets(rescoreCommitted)) {
-      const targetRev = rescoreCommitted.revision;
-      rescoreCommitted.commitRescorePending = true;
-      setTimeout(() => {
-        rescoreCommitted.commitRescorePending = false;
-        if (this.mounted) {
-          this.enqueueLayer2Rescore(
-            rescoreCommitted,
-            targetRev,
-            false,
-            false,
-            false,
-            forceCommittedMidStabilize
-          );
-        }
-      }, Math.min(20, this.settings.rescoreDelayMs));
+      triggeredDirectCleanBase = this.scheduleCommitLayer2Rescore(
+        rescoreCommitted,
+        forceCommittedMidStabilize,
+        false
+      );
+    } else {
+      this.commitActionSeq = this.keystrokeSeq;
     }
-    // If this committed clause experienced mid-sentence streaming AI overrides before finishing,
-    // schedule a background Clean-Base Stabilize sweep so fast typing and slow typing converge identically.
     if (
+      !triggeredDirectCleanBase &&
       committed.hadIntermediateAiRescore &&
       committed.stabilizedAtRevision !== committed.revision &&
       this.isOpenJevLikelyActive() &&
@@ -7221,11 +7215,86 @@ export class VoidInputController {
       const timer = setTimeout(() => {
         this.followUpTimers.delete(timer);
         if (!this.mounted || !this.isClauseTracked(committed)) return;
-        if (committed.revision !== targetRev || committed.stabilizedAtRevision === targetRev) return;
+        if (committed.revision !== targetRev || committed.stabilizedAtRevision === targetRev) {
+          return;
+        }
         this.enqueueLayer2Rescore(committed, targetRev, false, false, true);
       }, delay);
       this.followUpTimers.add(timer);
     }
+  }
+
+  private scheduleCommitLayer2Rescore(
+    clause: ActiveClause,
+    forceMidStabilize = false,
+    allowFollowUp = false
+  ): boolean {
+    this.commitActionSeq = this.keystrokeSeq;
+    if (!forceMidStabilize && !this.clauseHasLayer2Targets(clause)) {
+      return false;
+    }
+
+    const openjevConfirmed =
+      this.settings.aiBackend === 'openjev' || this.lastBackendUsed === 'openjev';
+    const hasOpenJevHistory =
+      clause.hadIntermediateAiRescore || clause.aiOverrides.some((ov) => ov.pass2Verified);
+    const useDirectCleanBase =
+      !this.customTransport &&
+      !forceMidStabilize &&
+      openjevConfirmed &&
+      hasOpenJevHistory &&
+      clause.stabilizedAtRevision !== clause.revision &&
+      clause.segments.length >= 2;
+
+    const targetRev = clause.revision;
+    clause.commitRescorePending = true;
+    const timer = setTimeout(() => {
+      this.followUpTimers.delete(timer);
+      clause.commitRescorePending = false;
+      if (!this.mounted || !this.isClauseTracked(clause) || clause.revision !== targetRev) {
+        return;
+      }
+      this.enqueueLayer2Rescore(
+        clause,
+        targetRev,
+        false,
+        useDirectCleanBase ? false : allowFollowUp,
+        useDirectCleanBase,
+        forceMidStabilize
+      );
+    }, Math.min(20, this.settings.rescoreDelayMs));
+    this.followUpTimers.add(timer);
+    return useDirectCleanBase;
+  }
+
+  private sendCancelRescore(clauseId: string): void {
+    if (!clauseId || this.customTransport) return;
+    if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+      const msg: RuntimeMessage = { type: 'CANCEL_RESCORE', payload: { clauseId } };
+      try {
+        void chrome.runtime.sendMessage(msg).catch(() => {});
+      } catch {
+        // Ignore closed extension channel
+      }
+    }
+  }
+
+  private abortActiveRescoreIfStale(clause: ActiveClause): void {
+    const active = this.activeRescoreDispatch;
+    if (
+      !active ||
+      active.clause !== clause ||
+      clause.revision === active.revision ||
+      active.abortController.signal.aborted
+    ) {
+      return;
+    }
+    if (!active.requestSentViaChrome) {
+      return;
+    }
+    active.abortController.abort();
+    this.activeRescoreDispatch = null;
+    this.sendCancelRescore(active.clauseId);
   }
 
   private isOpenJevLikelyActive(): boolean {
@@ -7241,6 +7310,14 @@ export class VoidInputController {
     this.rescoreJobQueue.length = 0;
     this.rescoreQueueCurrentClause = null;
     this.deferredCrossClauseRetries.clear();
+    if (this.activeRescoreDispatch) {
+      const active = this.activeRescoreDispatch;
+      active.abortController.abort();
+      if (active.requestSentViaChrome) {
+        this.sendCancelRescore(active.clauseId);
+      }
+      this.activeRescoreDispatch = null;
+    }
   }
 
   private enqueueLayer2Rescore(
@@ -7278,6 +7355,19 @@ export class VoidInputController {
       propagationDepth,
       ...(maxIterations !== undefined ? { maxIterations } : {}),
     };
+    if (
+      this.activeRescoreDispatch &&
+      this.activeRescoreDispatch.clause === clause &&
+      this.activeRescoreDispatch.revision !== targetRevision &&
+      !this.activeRescoreDispatch.abortController.signal.aborted
+    ) {
+      const superseded = this.activeRescoreDispatch;
+      superseded.abortController.abort();
+      this.activeRescoreDispatch = null;
+      if (superseded.requestSentViaChrome) {
+        this.sendCancelRescore(superseded.clauseId);
+      }
+    }
     const existingIdx = this.rescoreJobQueue.findIndex((item) => item.clause === clause);
     if (existingIdx >= 0) {
       const prevMaxIter = this.rescoreJobQueue[existingIdx].maxIterations;
@@ -7810,6 +7900,14 @@ export class VoidInputController {
       clause.stabilizedAtRevision = clause.revision;
       clause.hadIntermediateAiRescore = false;
       clause.lastAiRescoreRawLen = getTokenStreamText(clause.tokens).length;
+      if (
+        (!res.spanPatches || res.spanPatches.length === 0) &&
+        !nextSegments.some(
+          (s) => s.lang === 'zh' && !s.userLocked && ((s.aiConfidence ?? 0) < 0.9 || s.uncertain)
+        )
+      ) {
+        clause.spanBoundariesSettledText = clause.renderedText;
+      }
       recordEvaluatedContextSig(
         clause,
         evalLeftContext,
@@ -7821,7 +7919,36 @@ export class VoidInputController {
       return;
     }
 
-    // Converged text differs from stale slow-typing text -> atomically reconcile DOM once!
+    // Converged text differs from stale slow-typing text -> defer if user is mid-typing/pending flush, otherwise apply!
+    const typingCheck = this.shouldDeferPatchForTyping(clause, Date.now());
+    const hasPendingCeFlush =
+      isContentEditableElement(clause.element) &&
+      (this.editorAdapter.isAsyncFlushPending(clause.element) ||
+        this.editorAdapter.isFrameworkMicrotaskPending(clause.element));
+    if (typingCheck.defer || hasPendingCeFlush) {
+      const retryWait = hasPendingCeFlush
+        ? Math.max(10, typingCheck.waitMs)
+        : Math.max(10, typingCheck.waitMs + 10);
+      const timer = setTimeout(() => {
+        this.followUpTimers.delete(timer);
+        if (!this.mounted || !this.isClauseTracked(clause) || clause.revision !== targetRevision) {
+          return;
+        }
+        this.applyStabilizedCleanBaseResponse(
+          clause,
+          cleanBase,
+          res,
+          targetRevision,
+          minConfidence,
+          evalLeftContext,
+          evalTrailingContext,
+          propagationDepth
+        );
+      }, retryWait);
+      this.followUpTimers.add(timer);
+      return;
+    }
+
     const currentBlock = this.editorAdapter.getActiveBlock(clause.element);
     const isInClauseBlock =
       !clause.blockElement || (clause.blockElement ?? null) === currentBlock;
@@ -7853,6 +7980,14 @@ export class VoidInputController {
       clause.stabilizedAtRevision = clause.revision;
       clause.hadIntermediateAiRescore = false;
       clause.lastAiRescoreRawLen = getTokenStreamText(clause.tokens).length;
+      if (
+        (!res.spanPatches || res.spanPatches.length === 0) &&
+        !nextSegments.some(
+          (s) => s.lang === 'zh' && !s.userLocked && ((s.aiConfidence ?? 0) < 0.9 || s.uncertain)
+        )
+      ) {
+        clause.spanBoundariesSettledText = clause.renderedText;
+      }
       recordEvaluatedContextSig(
         clause,
         evalLeftContext,
@@ -7860,6 +7995,37 @@ export class VoidInputController {
         evalTrailingContext,
         propagationDepth
       );
+      if (clause !== this.activeClause) {
+        const hasUnchainedSpans = Boolean(res.spanPatches?.length && !res.pass2Chained);
+        if (hasUnchainedSpans) {
+          clause.revision += 1;
+          const pass2Rev = clause.revision;
+          this.pendingPass2PolishRev.set(clause, pass2Rev);
+          const timer = setTimeout(() => {
+            this.followUpTimers.delete(timer);
+            if (this.pendingPass2PolishRev.get(clause) === pass2Rev) {
+              this.pendingPass2PolishRev.delete(clause);
+            }
+            if (this.mounted && clause.revision === pass2Rev) {
+              this.enqueueLayer2Rescore(
+                clause,
+                pass2Rev,
+                true,
+                true,
+                false,
+                true,
+                propagationDepth
+              );
+            }
+          }, 30);
+          this.followUpTimers.add(timer);
+        } else if (propagationDepth + 1 <= MAX_CROSS_CLAUSE_PROPAGATION_DEPTH) {
+          this.propagateAdjacentSentenceClauses(clause, {
+            fromUserEdit: false,
+            propagationDepth: propagationDepth + 1,
+          });
+        }
+      }
     }
   }
 
@@ -7971,6 +8137,13 @@ export class VoidInputController {
     const minConfidence =
       this.settings.openjevMinConfidence ?? DEFAULT_SETTINGS.openjevMinConfidence;
 
+    const effectiveMaxIterations =
+      maxIterations !== undefined
+        ? maxIterations
+        : clause === this.activeClause && !stabilizeCleanBase && !forceStabilizeMode
+          ? 2
+          : undefined;
+
     const req: RescoreRequest = {
       requestId: `req_${Date.now()}_${targetRevision}`,
       ...(clause.id ? { clauseId: clause.id } : {}),
@@ -8028,7 +8201,7 @@ export class VoidInputController {
       ...(spanCandidates && spanCandidates.length > 0 ? { spanCandidates } : {}),
       ...(skipSpanResegment ? { skipSpanResegment: true } : {}),
       ...(useStabilizeMode ? { stabilizeMode: true } : {}),
-      ...(maxIterations !== undefined && !useStabilizeMode ? { maxIterations } : {}),
+      ...(effectiveMaxIterations !== undefined ? { maxIterations: effectiveMaxIterations } : {}),
       settings: {
         aiBackend: this.settings.aiBackend,
         openjevUrl: this.settings.openjevUrl,
@@ -8040,7 +8213,7 @@ export class VoidInputController {
       },
     };
 
-    const res = await this.dispatchRescoreRequest(req);
+    const res = await this.dispatchRescoreRequest(req, clause, targetRevision);
     if (!res || res.aborted || !this.isClauseTracked(clause)) return;
 
     this.lastBackendUsed = res.backendUsed;
@@ -8055,7 +8228,11 @@ export class VoidInputController {
     // Clean-Base Stabilize response path: apply in memory against cleanBase only when the
     // OpenJev rescorer actually executed a stabilize convergence pass (res.stabilized === true).
     if (cleanBase) {
-      if (res.backendUsed === 'openjev' && res.stabilized === true && clause.revision === targetRevision) {
+      if (
+        res.backendUsed === 'openjev' &&
+        res.stabilized === true &&
+        clause.revision === targetRevision
+      ) {
         this.applyStabilizedCleanBaseResponse(
           clause,
           cleanBase,
@@ -8065,6 +8242,22 @@ export class VoidInputController {
           leftContext,
           trailingContext,
           propagationDepth
+        );
+      } else if (
+        res.backendUsed !== 'openjev' &&
+        clause.revision === targetRevision &&
+        !skipSpanResegment
+      ) {
+        // OpenJev went offline/timed out while stabilizing against cleanBase; fall back once against live segments.
+        void this.executeLayer2Rescore(
+          clause,
+          targetRevision,
+          skipSpanResegment,
+          allowFollowUp,
+          false,
+          forceStabilizeMode,
+          propagationDepth,
+          maxIterations
         );
       }
       return;
@@ -8124,6 +8317,17 @@ export class VoidInputController {
           );
           if (marked || persisted || probsUpdated) {
             this.updateHighlightsForElement(clause.element);
+          }
+          if (
+            !skipSpanResegment &&
+            spanCandidates &&
+            spanCandidates.length > 0 &&
+            spanPatchCount === 0 &&
+            !clause.segments.some(
+              (s) => s.lang === 'zh' && !s.userLocked && ((s.aiConfidence ?? 0) < 0.9 || s.uncertain)
+            )
+          ) {
+            clause.spanBoundariesSettledText = clause.renderedText;
           }
           recordEvaluatedContextSig(
             clause,
@@ -8968,17 +9172,25 @@ export class VoidInputController {
       return { defer: false, waitMs: 0 };
     }
     if (isContentEditableElement(clause.element)) {
+      if (
+        this.collapsedDeleteReconcilers.has(clause.element) ||
+        this.midSentenceDeleteTimers.has(clause.element)
+      ) {
+        return { defer: true, waitMs: 40 };
+      }
       if (this.editorAdapter.isAsyncFlushPending(clause.element)) {
         return { defer: true, waitMs: Math.max(20, this.idlePatchWindowMs) };
       }
+      const isBurstAfterCommit =
+        this.activeElement === clause.element &&
+        (this.activeClause !== null || this.keystrokeSeq > this.commitActionSeq);
       if (this.editorAdapter.isFrameworkMicrotaskPending(clause.element)) {
-        const sinceAnyKey =
-          this.activeElement === clause.element ? now - this.lastKeystrokeAt : Infinity;
+        const sinceAnyKey = isBurstAfterCommit ? now - this.lastKeystrokeAt : Infinity;
         const waitMs =
           sinceAnyKey < this.idlePatchWindowMs ? this.idlePatchWindowMs - sinceAnyKey : 1;
         return { defer: true, waitMs };
       }
-      if (this.activeElement === clause.element) {
+      if (isBurstAfterCommit) {
         const sinceAnyKey = now - this.lastKeystrokeAt;
         if (sinceAnyKey < this.idlePatchWindowMs) {
           return { defer: true, waitMs: this.idlePatchWindowMs - sinceAnyKey };
@@ -9031,33 +9243,126 @@ export class VoidInputController {
     }, delayMs <= 2 ? 0 : Math.max(10, delayMs));
   }
 
-  private async dispatchRescoreRequest(req: RescoreRequest): Promise<RescoreResponse | null> {
-    if (this.customTransport) {
-      return this.customTransport(req);
+  private raceWithAbortSignal<T>(
+    promise: Promise<T>,
+    signal: AbortSignal,
+    requestId: string
+  ): Promise<T | RescoreResponse> {
+    if (signal.aborted) {
+      return Promise.resolve({
+        requestId,
+        backendUsed: 'openjev',
+        latencyMs: 0,
+        patches: [],
+        aborted: true,
+      });
+    }
+    return new Promise<T | RescoreResponse>((resolve, reject) => {
+      const onAbort = () => {
+        resolve({
+          requestId,
+          backendUsed: 'openjev',
+          latencyMs: 0,
+          patches: [],
+          aborted: true,
+        });
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (val) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(val);
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          if (signal.aborted) {
+            onAbort();
+          } else {
+            reject(err);
+          }
+        }
+      );
+    });
+  }
+
+  private async dispatchRescoreRequest(
+    req: RescoreRequest,
+    clause?: ActiveClause,
+    targetRevision?: number
+  ): Promise<RescoreResponse | null> {
+    const abortController = new AbortController();
+    const requestSentViaChrome = !this.customTransport;
+    let activeEntry: typeof this.activeRescoreDispatch = null;
+    if (clause && targetRevision !== undefined) {
+      activeEntry = {
+        clause,
+        revision: targetRevision,
+        clauseId: req.clauseId ?? clause.id ?? req.requestId,
+        abortController,
+        requestSentViaChrome,
+      };
+      this.activeRescoreDispatch = activeEntry;
     }
 
-    if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
-      try {
-        const msg: RuntimeMessage = { type: 'RESCORE_CLAUSE', payload: req };
-        const resp = (await chrome.runtime.sendMessage(msg)) as RescoreResponse | undefined;
-        if (resp && Array.isArray(resp.patches)) {
-          return resp;
+    try {
+      if (this.customTransport) {
+        return await this.raceWithAbortSignal(
+          this.customTransport(req, abortController.signal),
+          abortController.signal,
+          req.requestId
+        );
+      }
+
+      if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+        try {
+          const msg: RuntimeMessage = { type: 'RESCORE_CLAUSE', payload: req };
+          const resp = (await this.raceWithAbortSignal(
+            chrome.runtime.sendMessage(msg) as Promise<RescoreResponse | undefined>,
+            abortController.signal,
+            req.requestId
+          )) as RescoreResponse | undefined;
+          if (resp && Array.isArray(resp.patches)) {
+            return resp;
+          }
+        } catch {
+          if (abortController.signal.aborted) {
+            return {
+              requestId: req.requestId,
+              backendUsed: 'openjev',
+              latencyMs: 0,
+              patches: [],
+              aborted: true,
+            };
+          }
+          // Fall through to local heuristic rescorer
         }
-      } catch {
-        // Fall through to local heuristic rescorer
+      }
+
+      if (abortController.signal.aborted) {
+        return {
+          requestId: req.requestId,
+          backendUsed: 'openjev',
+          latencyMs: 0,
+          patches: [],
+          aborted: true,
+        };
+      }
+
+      const t0 = performance.now();
+      const patches = rescoreHeuristically(req, {
+        englishLexicon: this.decoder.getEnglishLexicon(),
+      });
+      return {
+        requestId: req.requestId,
+        backendUsed: 'heuristic',
+        latencyMs: Math.round(performance.now() - t0),
+        patches,
+      };
+    } finally {
+      if (activeEntry && this.activeRescoreDispatch === activeEntry) {
+        this.activeRescoreDispatch = null;
       }
     }
-
-    const t0 = performance.now();
-    const patches = rescoreHeuristically(req, {
-      englishLexicon: this.decoder.getEnglishLexicon(),
-    });
-    return {
-      requestId: req.requestId,
-      backendUsed: 'heuristic',
-      latencyMs: Math.round(performance.now() - t0),
-      patches,
-    };
   }
 
   private applyPendingQueueItem(item: {
@@ -11180,6 +11485,16 @@ export class VoidInputController {
     for (const adj of targets) {
       if (this.previewSession?.clause === adj) continue;
 
+      const srcEnd = sourceClause.anchorOffset + sourceClause.renderedLength;
+      const adjEnd = adj.anchorOffset + adj.renderedLength;
+      const isUpstream = adjEnd <= sourceClause.anchorOffset;
+      const charGap = isUpstream
+        ? sourceClause.anchorOffset - adjEnd
+        : Math.max(0, adj.anchorOffset - srcEnd);
+      if (!options.fromUserEdit && isUpstream && charGap >= 24) {
+        continue;
+      }
+
       const queuedIdx = this.rescoreJobQueue.findIndex((j) => j.clause === adj);
       const hasActiveTimer = Boolean(
         adj.commitRescorePending || (adj === this.activeClause && this.rescoreTimer !== null)
@@ -11200,6 +11515,7 @@ export class VoidInputController {
 
       const ranges = computeSegmentStreamRanges(adj.tokens, adj.segments);
       let hasEligible = false;
+      const preservedIndices = new Set<number>();
       const prevMeta = adj.segments.map((seg) => ({
         pinnedChars: seg.pinnedChars,
         aiResolved: seg.aiResolved,
@@ -11217,6 +11533,17 @@ export class VoidInputController {
         }
         if (options.fromUserEdit) {
           seg.aiResolved = false;
+        }
+        const preserveHighConf =
+          !options.fromUserEdit &&
+          seg.aiPass2Verified === true &&
+          (seg.aiConfidence ?? 0) >= 0.95 &&
+          !seg.uncertain &&
+          !isBilingualHomographRaw(seg.raw, this.settings.pinyinScheme) &&
+          ((seg.isDictPhrase === true && [...seg.text].length >= 2) || charGap > 12);
+        if (preserveHighConf) {
+          preservedIndices.add(i);
+          continue;
         }
         seg.aiPass2Verified = false;
         seg.aiConfidence = undefined;
@@ -11240,9 +11567,13 @@ export class VoidInputController {
         }
       }
 
-      const spanCands = this.decoder.buildChineseSpanCandidates(adj.segments, undefined, {
-        allowSingleDictPhrase: true,
-      });
+      const skipSettledSpan =
+        !options.fromUserEdit && adj.spanBoundariesSettledText === adj.renderedText;
+      const spanCands = skipSettledSpan
+        ? []
+        : this.decoder.buildChineseSpanCandidates(adj.segments, undefined, {
+            allowSingleDictPhrase: true,
+          });
       if (!hasEligible && spanCands.length === 0) {
         for (let i = 0; i < adj.segments.length; i++) {
           const seg = adj.segments[i];
@@ -11258,6 +11589,7 @@ export class VoidInputController {
       }
 
       for (let i = 0; i < adj.segments.length; i++) {
+        if (preservedIndices.has(i)) continue;
         const r = ranges?.[i];
         if (!r) continue;
         for (const ov of adj.aiOverrides) {
@@ -11270,6 +11602,7 @@ export class VoidInputController {
       }
 
       const hasSpanCands = spanCands.length > 0;
+      const autoPropMaxIter = !options.fromUserEdit ? (propDepth >= 2 ? 1 : 2) : undefined;
       if (options.fromUserEdit && queuedIdx >= 0) {
         this.rescoreJobQueue[queuedIdx] = {
           ...this.rescoreJobQueue[queuedIdx],
@@ -11278,6 +11611,7 @@ export class VoidInputController {
           stabilizeCleanBase: false,
           forceStabilizeMode: true,
           propagationDepth: propDepth,
+          ...(autoPropMaxIter !== undefined ? { maxIterations: autoPropMaxIter } : {}),
         };
         adj.stabilizedAtRevision = undefined;
         scheduled += 1;
@@ -11313,7 +11647,8 @@ export class VoidInputController {
             false,
             false,
             true,
-            propDepth
+            propDepth,
+            autoPropMaxIter
           );
         }, Math.max(5, waitMs));
         this.followUpTimers.add(timer);
@@ -11352,6 +11687,7 @@ export class VoidInputController {
 
     const req: RescoreRequest = {
       requestId: `req_${Date.now()}_${targetRevision}`,
+      ...(clause.id ? { clauseId: clause.id } : {}),
       pageSummary: this.hotwords.pageSummary,
       domainKind: this.hotwords.domainKind,
       leftContext,
@@ -11396,7 +11732,7 @@ export class VoidInputController {
       },
     };
 
-    const res = await this.dispatchRescoreRequest(req);
+    const res = await this.dispatchRescoreRequest(req, clause, targetRevision);
     if (!res || res.aborted || !this.mounted || !this.isClauseTracked(clause)) return true;
     this.lastBackendUsed = res.backendUsed;
     this.lastLatencyMs = res.latencyMs;

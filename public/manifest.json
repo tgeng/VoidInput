@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "忘筌 · VoidInput",
   "short_name": "忘筌",
-  "version": "0.10.16",
+  "version": "0.10.17",
   "description": "得鱼而忘筌 — 零选词框多方案双拼与英文语义混输 Chrome 扩展，结合网页热词感知与端侧小模型异步自愈。",
   "permissions": [
     "storage",

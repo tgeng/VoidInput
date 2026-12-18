@@ -335,6 +335,8 @@ export interface RescoreSpanPatch {
   newText: string;
   newSegments?: SpanSegmentBreakdownItem[];
   reason?: string;
+  /** True when phonetic beam search (`scripts/openjev-server.py`) verified this span candidate */
+  beamSearched?: boolean;
   confidence?: number;
   probabilities?: Record<string, number>;
 }

@@ -2978,5 +2978,107 @@ describe('>=5-char ALL-CAPS stopword exclusion & silent casing-only EN ambiguity
       rescorer.dispose();
       shortRescorer.dispose();
     });
+
+    it('CANCEL_RESCORE aborts only matching scoped clause in service-worker without poisoning OpenJev health', async () => {
+      clearInFlightRescores();
+      clearOpenJevHealthCache();
+      swRescorer.resetNegativeCache();
+
+      const abortedIds: string[] = [];
+      let fetchCount = 0;
+      globalThis.fetch = vi.fn((_url: string, init?: RequestInit) => {
+        const idx = ++fetchCount;
+        const body = JSON.parse(String(init?.body ?? '{}')) as { state?: string };
+        const stateTag = `${idx}:${body.state ?? ''}`;
+        const sig = init?.signal;
+        return new Promise<Response>((resolve, reject) => {
+          if (stateTag.includes('hang')) {
+            sig?.addEventListener(
+              'abort',
+              () => {
+                abortedIds.push(stateTag);
+                reject(new DOMException('Aborted', 'AbortError'));
+              },
+              { once: true }
+            );
+          } else {
+            resolve({
+              ok: true,
+              json: async () => ({
+                answers: {
+                  s0: { type: 'choice', answer: '字', confidence: 0.93, probabilities: { 资: 0.04, 字: 0.93 } },
+                },
+              }),
+            } as unknown as Response);
+          }
+        });
+      }) as unknown as typeof fetch;
+
+      const hangReq = makeRequest(
+        [
+          {
+            id: 's0',
+            raw: 'zi',
+            text: '资',
+            alternatives: ['资', '字', '自', '子'],
+            uncertain: true,
+            userLocked: false,
+            lang: 'zh',
+          },
+        ],
+        {
+          requestId: 'hang-1',
+          clauseId: 'clause_shared',
+          leftContext: 'hang',
+          settings: { ...DEFAULT_SETTINGS, aiBackend: 'openjev', openjevUrl: 'http://127.0.0.1:8765' },
+        }
+      );
+      const otherTabReq = makeRequest(
+        [
+          {
+            id: 's0',
+            raw: 'zi',
+            text: '资',
+            alternatives: ['资', '字', '自', '子'],
+            uncertain: true,
+            userLocked: false,
+            lang: 'zh',
+          },
+        ],
+        {
+          requestId: 'ok-tab10',
+          clauseId: 'clause_shared',
+          leftContext: 'fast',
+          settings: { ...DEFAULT_SETTINGS, aiBackend: 'openjev', openjevUrl: 'http://127.0.0.1:8765' },
+        }
+      );
+
+      const pTab9Hang = handleRuntimeMessage(
+        { type: 'RESCORE_CLAUSE', payload: hangReq },
+        { tab: { id: 9 }, frameId: 0 } as chrome.runtime.MessageSender
+      ) as Promise<RescoreResponse | null>;
+      const pTab10Ok = handleRuntimeMessage(
+        { type: 'RESCORE_CLAUSE', payload: otherTabReq },
+        { tab: { id: 10 }, frameId: 0 } as chrome.runtime.MessageSender
+      ) as Promise<RescoreResponse | null>;
+
+      await new Promise((r) => setTimeout(r, 15));
+      const cancelAck = await handleRuntimeMessage(
+        { type: 'CANCEL_RESCORE', payload: { clauseId: 'clause_shared' } },
+        { tab: { id: 9 }, frameId: 0 } as chrome.runtime.MessageSender
+      );
+      expect(cancelAck).toEqual({ ok: true });
+
+      const [resTab9, resTab10] = await Promise.all([pTab9Hang, pTab10Ok]);
+      expect(resTab9?.aborted).toBe(true);
+      expect(abortedIds.length).toBe(1);
+      expect(resTab10?.aborted).toBeUndefined();
+      expect(resTab10?.patches).toEqual([
+        expect.objectContaining({ segmentId: 's0', newText: '字' }),
+      ]);
+      // Cancellation must NOT blacklist OpenJev cooldown
+      const healthRes = await swRescorer.rescore(otherTabReq);
+      expect(healthRes.backendUsed).toBe('openjev');
+    });
   });
 });

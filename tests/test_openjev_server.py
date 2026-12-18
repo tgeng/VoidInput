@@ -1738,6 +1738,45 @@ class TestSpanBeamSearch(unittest.TestCase):
         res2 = eng.score_choice_logprob("Context: 诗", q_beam_punct, 1.0)
         self.assertEqual(res2["answer"], "锄禾")
         self.assertEqual(eng.beam_calls, 1)
+        self.assertTrue(res1.get("beam_searched"))
+        self.assertTrue(res2.get("beam_searched"))
+
+        # 4. Suffix windows trim cleanly to 14 units (7 CJK) for regular slots and 18 units (9 CJK) for spans,
+        # while direct _trim_suffix_for_scoring retains 24-unit default.
+        long_suf = "一二三四五六七八九十甲乙丙"
+        self.assertEqual(
+            OJ.BaseOpenJevEngine._trim_suffix_for_scoring(long_suf),
+            "一二三四五六七八九十甲乙",
+        )
+        q_reg = OJ.QuestionSpec(options=["左", "做"], prefix="你", suffix=long_suf, current="左")
+        q_sp = OJ.QuestionSpec(
+            options=["一二", "乙二"],
+            prefix="你",
+            suffix=long_suf,
+            current="一二",
+            syllables=[["一", "乙"], ["二"]],
+        )
+        reg_toks, _, _ = eng._prepare_logprob_candidates_with_meta("", q_reg.options, q_reg)
+        sp_toks, _, _ = eng._prepare_logprob_candidates_with_meta("", q_sp.options, q_sp)
+        reg_str = "".join(eng._detokenize_piece(t) for t in reg_toks[0])
+        sp_str = "".join(eng._detokenize_piece(t) for t in sp_toks[0])
+        self.assertIn("一二三四五六七", reg_str)
+        self.assertNotIn("八", reg_str)
+        self.assertIn("一二三四五六七八九", sp_str)
+        self.assertNotIn("十", sp_str)
+
+        # 5. Skipped/empty beam search (returning []) must NOT emit beam_searched=True
+        eng._beam_search_span = lambda state, q, cancel_event=None: []  # type: ignore[method-assign]
+        q_empty_beam = OJ.QuestionSpec(
+            type="choice",
+            options=["出和", "处合"],
+            prefix="",
+            suffix="",
+            current="出和",
+            syllables=[["出", "处"], ["和", "合"]],
+        )
+        res_empty = eng.score_choice_logprob("Context: 空束", q_empty_beam, 1.0)
+        self.assertFalse(res_empty.get("beam_searched", False))
 
 
 if __name__ == "__main__":

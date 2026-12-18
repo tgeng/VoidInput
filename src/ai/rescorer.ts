@@ -1,7 +1,8 @@
-import { DEFAULT_SETTINGS } from '../shared/constants';
+import { DEFAULT_SETTINGS, isBilingualHomographRaw } from '../shared/constants';
 import type {
   AIBackendUsed,
   BackendHealthStatus,
+  InputSchemeId,
   RescoreConfirmation,
   RescorePatch,
   RescoreRequest,
@@ -11,13 +12,17 @@ import type {
 } from '../shared/types';
 import { rescoreHeuristically } from './heuristic-rescorer';
 import {
+  MAX_OPENJEV_WIRE_SLOT_OPTIONS,
   applyPatchesToRequestInMemory,
   applySpanPatchesToRequest,
   buildOpenJevJointPairRequest,
   buildOpenJevRequestForSlots,
   buildOpenJevSpanRequest,
+  capWireScoringOptions,
+  cleanOptionsForSlot,
   getOpenJevTargetSlotBatches,
   getOpenJevTargetSlots,
+  getSlotBoundaryAsciiGlue,
   mergeCandidateProbs,
   parseOpenJevJointPairResponse,
   parseOpenJevResponseDetailed,
@@ -437,7 +442,7 @@ export class SemanticRescorer {
   private chromeSessionApi: ChromeLanguageModelAPI | null = null;
   private readonly openJevQueue: QueuedOpenJevJob[] = [];
   private openJevInFlight = false;
-  private readonly activeOpenJevAborts = new Set<AbortController>();
+  private readonly activeOpenJevJobs = new Map<AbortController, string>();
   private disposed = false;
 
   constructor(options: SemanticRescorerOptions = {}) {
@@ -453,18 +458,36 @@ export class SemanticRescorer {
     clearOpenJevHealthCache();
   }
 
-  cancelQueuedOpenJev(abortInFlight = false): void {
-    while (this.openJevQueue.length > 0) {
-      const dropped = this.openJevQueue.shift()!;
-      dropped.abortCleanup?.();
-      dropped.resolve({ aborted: true });
+  private cancelOpenJevMatching(predicate: (key: string) => boolean, abortInFlight = true): void {
+    for (let i = this.openJevQueue.length - 1; i >= 0; i--) {
+      if (predicate(this.openJevQueue[i].queueKey)) {
+        const dropped = this.openJevQueue.splice(i, 1)[0];
+        dropped.abortCleanup?.();
+        dropped.resolve({ aborted: true });
+      }
     }
     if (abortInFlight) {
-      for (const ctrl of this.activeOpenJevAborts) {
-        ctrl.abort();
+      for (const [ctrl, key] of Array.from(this.activeOpenJevJobs.entries())) {
+        if (predicate(key)) {
+          this.activeOpenJevJobs.delete(ctrl);
+          ctrl.abort();
+        }
       }
-      this.activeOpenJevAborts.clear();
     }
+  }
+
+  cancelQueuedOpenJev(abortInFlight = false): void {
+    this.cancelOpenJevMatching(() => true, abortInFlight);
+  }
+
+  cancelOpenJevByKey(queueKey: string): void {
+    if (!queueKey) return;
+    this.cancelOpenJevMatching((key) => key === queueKey, true);
+  }
+
+  cancelOpenJevByPrefix(prefix: string): void {
+    if (!prefix) return;
+    this.cancelOpenJevMatching((key) => key.startsWith(prefix), true);
   }
 
   private disposeChromeSession(): void {
@@ -620,13 +643,14 @@ export class SemanticRescorer {
   private async postOpenJev(
     baseUrl: string,
     payload: unknown,
-    externalSignal?: AbortSignal
+    externalSignal?: AbortSignal,
+    queueKey?: string
   ): Promise<{ aborted?: false; data: unknown } | { aborted: true } | null> {
     if (externalSignal?.aborted) {
       return { aborted: true };
     }
     const controller = new AbortController();
-    this.activeOpenJevAborts.add(controller);
+    this.activeOpenJevJobs.set(controller, queueKey ?? '');
     const onAbort = () => controller.abort();
     externalSignal?.addEventListener('abort', onAbort, { once: true });
     try {
@@ -675,7 +699,7 @@ export class SemanticRescorer {
       markOpenJevOffline(baseUrl, this.openjevCooldownMs);
       return null;
     } finally {
-      this.activeOpenJevAborts.delete(controller);
+      this.activeOpenJevJobs.delete(controller);
       externalSignal?.removeEventListener('abort', onAbort);
     }
   }
@@ -756,7 +780,8 @@ export class SemanticRescorer {
         job.req,
         job.bypassCooldown,
         job.broadenToMultiAlt,
-        job.externalSignal
+        job.externalSignal,
+        job.queueKey
       )
         .then((res) => job.resolve(res))
         .catch(() => job.resolve(null))
@@ -784,7 +809,10 @@ export class SemanticRescorer {
     model: string,
     minConfidence: number,
     broadenToMultiAlt: boolean,
-    externalSignal?: AbortSignal
+    externalSignal?: AbortSignal,
+    queueKey?: string,
+    skipPass2Indices?: ReadonlySet<number>,
+    preConfirmedSegs?: ReadonlyArray<RescoreConfirmation>
   ): Promise<
     | {
         aborted?: false;
@@ -799,6 +827,13 @@ export class SemanticRescorer {
   > {
     const isStabilize = Boolean(baseReq.stabilizeMode);
     const maxIterations = Math.max(1, Math.min(4, baseReq.maxIterations ?? (isStabilize ? 3 : 1)));
+    const scheme: InputSchemeId = baseReq.settings?.pinyinScheme ?? 'xiaohe';
+    const preConfirmedMap = new Map<string, RescoreConfirmation>();
+    if (preConfirmedSegs) {
+      for (const c of preConfirmedSegs) {
+        preConfirmedMap.set(c.segmentId, c);
+      }
+    }
 
     let workingReq: RescoreRequest = {
       ...baseReq,
@@ -833,9 +868,15 @@ export class SemanticRescorer {
     // Iteration 1: full-sentence batched evaluation (chunked into <=16-slot batches)
     const initialBatches = getOpenJevTargetSlotBatches(workingReq, broadenToMultiAlt, {
       ignoreSettled: isStabilize,
+      skipIndices: skipPass2Indices,
     });
     if (initialBatches.length === 0) {
-      return { patches: [], confirmations: [], iterationsRun: 0, jointPairsEvaluated: 0 };
+      return {
+        patches: [],
+        confirmations: preConfirmedSegs ? [...preConfirmedSegs] : [],
+        iterationsRun: 0,
+        jointPairsEvaluated: 0,
+      };
     }
 
     iterationsRun = 1;
@@ -852,7 +893,7 @@ export class SemanticRescorer {
       const payload = buildOpenJevRequestForSlots(workingReq, model, batchSlots);
       if (!payload) continue;
 
-      const post = await this.postOpenJev(baseUrl, payload, externalSignal);
+      const post = await this.postOpenJev(baseUrl, payload, externalSignal, queueKey);
       if (post === null) {
         if (!sawAnySuccessfulBatch) return null;
         break;
@@ -896,21 +937,48 @@ export class SemanticRescorer {
       return { patches: [], confirmations: [], iterationsRun: 0, jointPairsEvaluated: 0 };
     }
 
-    // Iterations 2..maxIterations: neighbor-window propagation with 2-cycle oscillation guard
+    // Iterations 2..maxIterations: neighbor-window propagation (±2 radius) with high-conf & 2-cycle guards
     let prevChanged = iter1Changed;
     while (prevChanged.size > 0 && iterationsRun < maxIterations) {
-      const neighborIndexSet = new Set<number>();
+      const minDistByIdx = new Map<number, number>();
       for (const cIdx of prevChanged) {
-        const lo = Math.max(0, cIdx - 3);
-        const hi = Math.min(workingReq.segments.length - 1, cIdx + 3);
+        const lo = Math.max(0, cIdx - 2);
+        const hi = Math.min(workingReq.segments.length - 1, cIdx + 2);
         for (let k = lo; k <= hi; k++) {
           if (k === cIdx) continue; // Only re-evaluate neighbors whose prefix/suffix actually changed
-          const segK = workingReq.segments[k];
-          if (segK.userLocked || segK.lang === 'raw' || oscillatingSlotIds.has(segK.id)) {
-            continue;
+          const dist = Math.abs(k - cIdx);
+          const prevDist = minDistByIdx.get(k);
+          if (prevDist === undefined || dist < prevDist) {
+            minDistByIdx.set(k, dist);
           }
-          neighborIndexSet.add(k);
         }
+      }
+      const neighborIndexSet = new Set<number>();
+      for (const [k, dist] of minDistByIdx) {
+        const segK = workingReq.segments[k];
+        if (!segK || segK.userLocked || segK.lang === 'raw' || oscillatingSlotIds.has(segK.id)) {
+          continue;
+        }
+        const tel = telemetryMap.get(segK.id);
+        const preConf = preConfirmedMap.get(segK.id);
+        const skipThreshold = dist === 1 ? 0.96 : 0.92;
+        if (
+          tel &&
+          tel.top1Prob !== undefined &&
+          !segK.uncertain &&
+          !isBilingualHomographRaw(segK.raw, scheme) &&
+          tel.top1Prob >= skipThreshold
+        ) {
+          continue;
+        }
+        if (
+          preConf &&
+          preConf.confidence >= 0.985 &&
+          !isBilingualHomographRaw(segK.raw, scheme)
+        ) {
+          continue;
+        }
+        neighborIndexSet.add(k);
       }
       if (neighborIndexSet.size === 0) break;
 
@@ -933,7 +1001,7 @@ export class SemanticRescorer {
         const payload = buildOpenJevRequestForSlots(workingReq, model, batchSlots);
         if (!payload) continue;
 
-        const post = await this.postOpenJev(baseUrl, payload, externalSignal);
+        const post = await this.postOpenJev(baseUrl, payload, externalSignal, queueKey);
         if (post === null) {
           batchFailed = true;
           break;
@@ -994,7 +1062,12 @@ export class SemanticRescorer {
         oscillatingSlotIds
       );
       if (jointBuilt) {
-        const jointPost = await this.postOpenJev(baseUrl, jointBuilt.payload, externalSignal);
+        const jointPost = await this.postOpenJev(
+          baseUrl,
+          jointBuilt.payload,
+          externalSignal,
+          queueKey
+        );
         if (jointPost && 'aborted' in jointPost && jointPost.aborted) {
           return { aborted: true };
         }
@@ -1054,6 +1127,11 @@ export class SemanticRescorer {
             confidence: conf,
             ...(segProbs ? { probabilities: segProbs } : {}),
           });
+        } else {
+          const preConf = preConfirmedMap.get(seg.id);
+          if (preConf && preConf.text === seg.text) {
+            finalConfirmations.push(preConf);
+          }
         }
       }
     }
@@ -1077,9 +1155,9 @@ export class SemanticRescorer {
     );
   }
 
-  private static resolveSpanAnswerConfidence(ansObj: unknown, wasSent: boolean): number {
+  private static resolveOptionalSpanConfidence(ansObj: unknown): number | undefined {
     if (!ansObj || typeof ansObj !== 'object') {
-      return wasSent ? 0.0 : 1.0;
+      return undefined;
     }
     const rec = ansObj as {
       confidence?: unknown;
@@ -1108,7 +1186,123 @@ export class SemanticRescorer {
       const p = (rec.probabilities as Record<string, number>)[ans];
       if (Number.isFinite(p)) return p;
     }
+    return undefined;
+  }
+
+  private static resolveSpanAnswerConfidence(ansObj: unknown, wasSent: boolean): number {
+    const explicit = SemanticRescorer.resolveOptionalSpanConfidence(ansObj);
+    if (explicit !== undefined) {
+      return explicit;
+    }
+    if (!ansObj || typeof ansObj !== 'object') {
+      return wasSent ? 0.0 : 1.0;
+    }
     return 1.0;
+  }
+
+  private static collectVerifiedPass1Slots(
+    req: RescoreRequest,
+    spanData: unknown,
+    sentQuestionOptions: ReadonlyMap<string, ReadonlyArray<string>>
+  ): { skipIndices: Set<number>; confirmations: RescoreConfirmation[] } {
+    const skipIndices = new Set<number>();
+    const confirmations: RescoreConfirmation[] = [];
+    const candidates = req.spanCandidates;
+    if (!candidates || candidates.length === 0) {
+      return { skipIndices, confirmations };
+    }
+
+    const scheme: InputSchemeId = req.settings?.pinyinScheme ?? 'xiaohe';
+    const answers = SemanticRescorer.extractSpanAnswersMap(spanData);
+    const verifiedConfByIndex = new Map<number, number>();
+
+    for (const cand of candidates) {
+      const sentOpts = sentQuestionOptions.get(cand.spanId);
+      if (!sentOpts || cand.isOneDropSpan) continue;
+      const ansObj = answers[cand.spanId];
+      if (!ansObj || typeof ansObj !== 'object') continue;
+      const rec = ansObj as {
+        answer?: unknown;
+        choice?: unknown;
+        value?: unknown;
+        beam_searched?: unknown;
+      };
+      const chosen =
+        typeof rec.answer === 'string'
+          ? rec.answer
+          : typeof rec.choice === 'string'
+            ? rec.choice
+            : typeof rec.value === 'string'
+              ? rec.value
+              : null;
+      if (!chosen || chosen !== cand.currentText) continue;
+
+      // Fail closed when Pass-1 confidence is absent rather than trusting default 1.0
+      const conf = SemanticRescorer.resolveOptionalSpanConfidence(ansObj);
+      if (conf === undefined) continue;
+      const isBeamVerified = rec.beam_searched === true && conf >= 0.985;
+
+      let isSingleDictCovered = false;
+      if (!isBeamVerified && cand.startSegIndex === cand.endSegIndex && conf >= 0.97) {
+        const singleSeg = req.segments[cand.startSegIndex];
+        if (
+          singleSeg &&
+          !singleSeg.userLocked &&
+          singleSeg.lang === 'zh' &&
+          singleSeg.isDictPhrase === true &&
+          [...singleSeg.text].length >= 2 &&
+          !singleSeg.isOneDrop &&
+          !isBilingualHomographRaw(singleSeg.raw, scheme)
+        ) {
+          const { glueLeft, glueRight } = getSlotBoundaryAsciiGlue(
+            req.segments,
+            req.leftContext,
+            req.trailingContext,
+            cand.startSegIndex
+          );
+          const cappedOpts = capWireScoringOptions(
+            cleanOptionsForSlot(singleSeg, scheme, { allowRawAscii: glueLeft || glueRight }),
+            [singleSeg.text, glueLeft || glueRight ? singleSeg.raw : undefined],
+            MAX_OPENJEV_WIRE_SLOT_OPTIONS
+          );
+          if (cappedOpts.every((opt) => sentOpts.includes(opt))) {
+            isSingleDictCovered = true;
+          }
+        }
+      }
+
+      if (!isBeamVerified && !isSingleDictCovered) continue;
+
+      for (let k = cand.startSegIndex; k <= cand.endSegIndex; k++) {
+        const seg = req.segments[k];
+        if (
+          !seg ||
+          seg.userLocked ||
+          seg.lang !== 'zh' ||
+          seg.isOneDrop ||
+          isBilingualHomographRaw(seg.raw, scheme)
+        ) {
+          continue;
+        }
+        const prev = verifiedConfByIndex.get(k);
+        if (prev === undefined || conf > prev) {
+          verifiedConfByIndex.set(k, conf);
+        }
+      }
+    }
+
+    for (const [idx, conf] of verifiedConfByIndex) {
+      const seg = req.segments[idx];
+      if (!seg) continue;
+      skipIndices.add(idx);
+      confirmations.push({
+        segmentId: seg.id,
+        text: seg.text,
+        confidence: Math.round(conf * 1000) / 1000,
+      });
+    }
+
+    return { skipIndices, confirmations };
   }
 
   /**
@@ -1124,7 +1318,8 @@ export class SemanticRescorer {
     baseUrl: string,
     model: string,
     minConfidence: number,
-    externalSignal?: AbortSignal
+    externalSignal?: AbortSignal,
+    queueKey?: string
   ): Promise<RescoreSpanPatch[] | { aborted: true }> {
     const candidates = req.spanCandidates;
     if (!candidates || candidates.length < 2 || spanPatches.length === 0) {
@@ -1181,7 +1376,7 @@ export class SemanticRescorer {
     if (!refreshPayload) return spanPatches;
     const sentRefreshIds = new Set(Object.keys(refreshPayload.questions));
 
-    const refreshPost = await this.postOpenJev(baseUrl, refreshPayload, externalSignal);
+    const refreshPost = await this.postOpenJev(baseUrl, refreshPayload, externalSignal, queueKey);
     if (refreshPost === null) return spanPatches;
     if ('aborted' in refreshPost && refreshPost.aborted) return { aborted: true };
 
@@ -1228,7 +1423,8 @@ export class SemanticRescorer {
     req: RescoreRequest,
     bypassCooldown: boolean,
     broadenToMultiAlt: boolean,
-    externalSignal?: AbortSignal
+    externalSignal?: AbortSignal,
+    queueKey?: string
   ): Promise<OpenJevRunResult> {
     if (externalSignal?.aborted) return { aborted: true };
     if (typeof fetch !== 'function') return null;
@@ -1244,11 +1440,18 @@ export class SemanticRescorer {
       return null;
     }
 
+    let pass1SkipIndices: ReadonlySet<number> | undefined;
+    let pass1PreConfirmed: ReadonlyArray<RescoreConfirmation> | undefined;
+
     // Pass 1: Cross-boundary N-Best Chinese lattice re-segmentation (fixes e.g. 颠覆纸条是 -> 点复制调试)
     if (!req.skipSpanResegment && req.spanCandidates && req.spanCandidates.length > 0) {
       const spanPayload = buildOpenJevSpanRequest(req, model);
       if (spanPayload) {
-        const spanPost = await this.postOpenJev(baseUrl, spanPayload, externalSignal);
+        const sentQuestionOptions = new Map<string, ReadonlyArray<string>>(
+          Object.entries(spanPayload.questions).map(([id, q]) => [id, q.options])
+        );
+        const sentSpanIds = new Set(sentQuestionOptions.keys());
+        const spanPost = await this.postOpenJev(baseUrl, spanPayload, externalSignal, queueKey);
         if (spanPost === null) return null;
         if ('aborted' in spanPost && spanPost.aborted) return { aborted: true };
         const rawSpanPatches = parseOpenJevSpanResponse(spanPost.data, req, minConfidence);
@@ -1258,11 +1461,12 @@ export class SemanticRescorer {
             req,
             spanPost.data,
             rawSpanPatches,
-            new Set(Object.keys(spanPayload.questions)),
+            sentSpanIds,
             baseUrl,
             model,
             minConfidence,
-            externalSignal
+            externalSignal,
+            queueKey
           );
           if ('aborted' in refreshed) return refreshed;
           const spanPatches = refreshed;
@@ -1271,19 +1475,37 @@ export class SemanticRescorer {
           const applied = applySpanPatchesToRequest(req, spanPatches);
           if (applied) {
             if (!applied.hasUnenrichedReplacement) {
+              const beamPreConfirmed: RescoreConfirmation[] = [];
+              for (const idx of applied.beamVerifiedIndices) {
+                const seg = applied.nextReq.segments[idx];
+                if (seg) {
+                  beamPreConfirmed.push({
+                    segmentId: seg.id,
+                    text: seg.text,
+                    confidence: seg.aiConfidence ?? 0.985,
+                  });
+                }
+              }
               const pass2Res = await this.runIterativeOpenJevPass2(
                 applied.nextReq,
                 baseUrl,
                 model,
                 minConfidence,
                 broadenToMultiAlt,
-                externalSignal
+                externalSignal,
+                queueKey,
+                applied.beamVerifiedIndices.size > 0 ? applied.beamVerifiedIndices : undefined,
+                beamPreConfirmed.length > 0 ? beamPreConfirmed : undefined
               );
               if (pass2Res !== null) {
                 if ('aborted' in pass2Res && pass2Res.aborted) {
                   return { aborted: true };
                 }
-                if (pass2Res.iterationsRun > 0) {
+                if (
+                  pass2Res.iterationsRun > 0 ||
+                  pass2Res.confirmations.length > 0 ||
+                  applied.hasRichAlternatives
+                ) {
                   return {
                     patches: pass2Res.patches,
                     spanPatches: applied.appliedSpans,
@@ -1295,17 +1517,6 @@ export class SemanticRescorer {
                     ...(req.stabilizeMode ? { stabilized: true } : {}),
                     iterationsRun: pass2Res.iterationsRun,
                     jointPairsEvaluated: pass2Res.jointPairsEvaluated,
-                  };
-                }
-                if (applied.hasRichAlternatives) {
-                  return {
-                    patches: [],
-                    spanPatches: applied.appliedSpans,
-                    confirmations: [],
-                    pass2Chained: true,
-                    ...(req.stabilizeMode ? { stabilized: true } : {}),
-                    iterationsRun: 0,
-                    jointPairsEvaluated: 0,
                   };
                 }
               }
@@ -1325,6 +1536,16 @@ export class SemanticRescorer {
               ...(req.stabilizeMode ? { stabilized: true } : {}),
             };
           }
+        } else {
+          const verified = SemanticRescorer.collectVerifiedPass1Slots(
+            req,
+            spanPost.data,
+            sentQuestionOptions
+          );
+          if (verified.skipIndices.size > 0) {
+            pass1SkipIndices = verified.skipIndices;
+            pass1PreConfirmed = verified.confirmations;
+          }
         }
       }
     }
@@ -1336,7 +1557,10 @@ export class SemanticRescorer {
       model,
       minConfidence,
       broadenToMultiAlt,
-      externalSignal
+      externalSignal,
+      queueKey,
+      pass1SkipIndices,
+      pass1PreConfirmed
     );
     if (pass2Res === null) return null;
     if ('aborted' in pass2Res && pass2Res.aborted) return { aborted: true };
