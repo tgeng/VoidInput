@@ -74,6 +74,8 @@ class LiteRtSystemOneEngine {
     bool is_non_cpu_fully_accel = false;
     bool is_fully_accel = false;
     int64_t owner_load_ms = 0;
+    mutable double ema_run_us = 0.0;
+    mutable int32_t run_count = 0;
     std::vector<TensorSpec> inputs;
     std::vector<TensorSpec> outputs;
     std::unordered_map<std::string, size_t> input_by_name;
@@ -2098,18 +2100,31 @@ class LiteRtSystemOneEngine {
   }
 
   // ---- Signature selection & execution ----
+  size_t MinPrefillWorth(const SignatureInfo& sig) const {
+    if (!sig.is_non_cpu_fully_accel) return 16;
+    if (decode_sig_index_ >= 0 && static_cast<size_t>(decode_sig_index_) < main_sigs_.size()) {
+      const auto& dec = main_sigs_[decode_sig_index_];
+      if (dec.ema_run_us > 100.0 && sig.ema_run_us > 100.0) {
+        return std::clamp<size_t>(
+            static_cast<size_t>(std::ceil(sig.ema_run_us / dec.ema_run_us)),
+            2,
+            static_cast<size_t>(std::max<int32_t>(2, sig.seq_len)));
+      }
+    }
+    // Cold-start prior before both decode & prefill EMA timings are observed:
+    // L=16 -> 2, L=32 -> 2, L=64 -> 4, L=128 -> 8.
+    return std::clamp<size_t>(static_cast<size_t>((sig.seq_len + 15) / 16), 2, 8);
+  }
+
   int ChoosePrefillSigForFullLogits(size_t needed_len) const {
     if (needed_len <= 1) return -1;
-    // On CPU-only fallback, prefer decode for very short tails when smallest prefill bucket is large
-    // (e.g., 128) to avoid excessive padded compute. On NPU, matrix-matrix prefill is parallel so
-    // prefer prefill for >= 3 tokens.
     int best = -1;
     for (int idx : prefill_sig_indices_) {
       const auto& s = main_sigs_[idx];
       if (!s.has_logits || s.logits_seq_len < s.seq_len) continue;
-      const size_t min_prefill_worth = s.is_non_cpu_fully_accel ? 2 : 16;
+      const size_t min_prefill_worth = MinPrefillWorth(s);
       if (static_cast<size_t>(s.seq_len) >= needed_len) {
-        if (needed_len >= min_prefill_worth || static_cast<size_t>(s.seq_len) <= needed_len * 2) {
+        if (needed_len >= min_prefill_worth) {
           return idx;
         }
         return -1;
@@ -2124,9 +2139,9 @@ class LiteRtSystemOneEngine {
     int best = -1;
     for (int idx : prefill_sig_indices_) {
       const auto& s = main_sigs_[idx];
-      const size_t min_prefill_worth = s.is_non_cpu_fully_accel ? 2 : 16;
+      const size_t min_prefill_worth = MinPrefillWorth(s);
       if (static_cast<size_t>(s.seq_len) >= needed_len) {
-        if (needed_len >= min_prefill_worth || static_cast<size_t>(s.seq_len) <= needed_len * 2) {
+        if (needed_len >= min_prefill_worth) {
           return idx;
         }
         return -1;
@@ -2188,6 +2203,12 @@ class LiteRtSystemOneEngine {
         VI_NPU_LOGE("LiteRtRunCompiledModel(%s) failed: %s", sig.key.c_str(), api_.StatusString(st).c_str());
       }
       return false;
+    }
+    if (dt_us > 0) {
+      sig.run_count += 1;
+      sig.ema_run_us = (sig.run_count <= 2)
+                           ? static_cast<double>(dt_us)
+                           : (0.7 * sig.ema_run_us + 0.3 * static_cast<double>(dt_us));
     }
     return !IsCancelled(expected_gen);
   }
@@ -2614,13 +2635,19 @@ class LiteRtSystemOneEngine {
               if (batch_toks == max_pf_len) break;
             }
           }
-          if (batch.size() == 1) {
-            const size_t idx = batch[0];
-            if (!ScoreCandidateTailTransient(
-                    tokenized[idx], lcp, span_end_toks[idx], expected_gen, scores[idx],
-                    with_span_stats ? &span_nll_sums[idx] : nullptr,
-                    with_span_stats ? &span_max_norm_nlls[idx] : nullptr)) {
-              return false;
+          const int chosen_pf = ChoosePackedPrefillSig(batch_toks);
+          const bool worth_packing =
+              batch.size() >= 2 &&
+              chosen_pf >= 0 &&
+              batch_toks >= MinPrefillWorth(main_sigs_[chosen_pf]);
+          if (!worth_packing) {
+            for (size_t idx : batch) {
+              if (!ScoreCandidateTailTransient(
+                      tokenized[idx], lcp, span_end_toks[idx], expected_gen, scores[idx],
+                      with_span_stats ? &span_nll_sums[idx] : nullptr,
+                      with_span_stats ? &span_max_norm_nlls[idx] : nullptr)) {
+                return false;
+              }
             }
           } else {
             if (!ScorePackedCandidateBatch(
@@ -2718,7 +2745,10 @@ class LiteRtSystemOneEngine {
     }
     double sum_exp = 0.0;
     for (int32_t i = 0; i < n_vocab; ++i) {
-      sum_exp += std::exp(static_cast<double>(logits[i] - max_val));
+      const float diff = logits[i] - max_val;
+      if (diff > -22.0f) {
+        sum_exp += static_cast<double>(std::exp(diff));
+      }
     }
     return static_cast<double>(max_val) + std::log(sum_exp > 0.0 ? sum_exp : 1.0);
   }
