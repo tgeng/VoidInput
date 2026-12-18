@@ -117,15 +117,20 @@ object LocalModelManager {
             displayName = "Qwen3-0.6B (System-1 Direct LiteRT · w4/w8)",
             fileName = "qwen3-0.6b-tensor-g6",
             url = "$QWEN3_0_6B_LITERT_BASE_URL/model_decode_aot_g6.tflite",
-            expectedBytes = 1_018_911_200L,
+            expectedBytes = 1_443_431_984L,
             badge = "System-1 · AOT NPU",
-            description = "约 0.95 GB · Tensor G6 离线 AOT（INT4 OCTAV + INT8 lm_head，cache=512，prefill_64 + decode，bf16 + burst + extensive）",
+            description = "约 1.34 GB · Tensor G6 离线 AOT（INT4 OCTAV + INT8 lm_head，cache=512，prefill_16 + prefill_32 + decode，bf16 + burst + extensive）",
             format = ModelFormat.LITERT_DIRECT,
             bundleFiles = listOf(
                 ModelBundleFile(
-                    fileName = "model_prefill_64_aot_g6.tflite",
-                    url = "$QWEN3_0_6B_LITERT_BASE_URL/model_prefill_64_aot_g6.tflite",
-                    expectedBytes = 427_074_240L,
+                    fileName = "model_prefill_16_aot_g6.tflite",
+                    url = "$QWEN3_0_6B_LITERT_BASE_URL/model_prefill_16_aot_g6.tflite",
+                    expectedBytes = 423_414_656L,
+                ),
+                ModelBundleFile(
+                    fileName = "model_prefill_32_aot_g6.tflite",
+                    url = "$QWEN3_0_6B_LITERT_BASE_URL/model_prefill_32_aot_g6.tflite",
+                    expectedBytes = 428_180_368L,
                 ),
                 ModelBundleFile(
                     fileName = "model_decode_aot_g6.tflite",

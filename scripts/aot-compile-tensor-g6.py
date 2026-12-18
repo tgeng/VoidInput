@@ -9,7 +9,8 @@ Key verified findings on Qwen3-0.6B + Tensor_G6:
       * INT8 (`cache=1280`): `decode` minimal ~11.9 GiB / moderate ~12.52 GiB / extensive ~13.10 GiB;
         `prefill_32` moderate ~15.44 GiB; `prefill_128` needs >16 GiB.
       * INT4 OCTAV + INT8 `lm_head` (`cache=512`, `--enable-4bit-compilation`):
-        `decode` extensive ~10.47 GiB (421 MB); `prefill_64` extensive ~12.37 GiB (427 MB).
+        `decode` extensive ~10.47 GiB (421 MB); `prefill_16` extensive ~11.46 GiB (423 MB);
+        `prefill_32` extensive ~11.91 GiB (428 MB); `prefill_64` extensive ~12.37 GiB (427 MB).
   - Use `--truncation-type=bfloat16`, `--performance-mode=burst`, and `--sharding-intensity=extensive`.
   - Do NOT enable `--google_tensor_enable_large_model_support=true` (triggers an INTERNAL
     crash in `compiler_worker` on Qwen3-0.6B).
