@@ -1181,7 +1181,7 @@ class LiteRtSystemOneEngine {
       AttachTomlOpaqueOption(
           opts,
           "google_tensor",
-          "performance_mode = 5\nsharding_intensity = 2\nfloat_truncation_type = 2\nenable_four_bit_compilation = true\n");
+          "performance_mode = 5\nsharding_intensity = 2\nfloat_truncation_type = 2\n");
     }
     if ((accels & litert::kLiteRtHwAcceleratorCpu) != 0) {
       AttachTomlOpaqueOption(opts, "cpu_options", "num_threads = 4\n");
