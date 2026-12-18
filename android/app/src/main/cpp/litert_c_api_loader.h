@@ -238,6 +238,7 @@ struct LiteRtApi {
   LiteRtStatus (*GetTensorBufferSize)(LiteRtTensorBuffer, size_t*) = nullptr;
   LiteRtStatus (*GetTensorBufferPackedSize)(LiteRtTensorBuffer, size_t*) = nullptr;
   LiteRtStatus (*GetTensorBufferTensorType)(LiteRtTensorBuffer, LiteRtRankedTensorType*) = nullptr;
+  LiteRtStatus (*GetTensorBufferType)(LiteRtTensorBuffer, LiteRtTensorBufferType*) = nullptr;
   LiteRtStatus (*LockTensorBuffer)(LiteRtTensorBuffer, void**, LiteRtTensorBufferLockMode) = nullptr;
   LiteRtStatus (*UnlockTensorBuffer)(LiteRtTensorBuffer) = nullptr;
   LiteRtStatus (*ClearTensorBuffer)(LiteRtTensorBuffer) = nullptr;
@@ -304,6 +305,7 @@ struct LiteRtApi {
     ok &= resolve(GetTensorBufferSize, "LiteRtGetTensorBufferSize");
     ok &= resolve(GetTensorBufferPackedSize, "LiteRtGetTensorBufferPackedSize");
     ok &= resolve(GetTensorBufferTensorType, "LiteRtGetTensorBufferTensorType");
+    ok &= resolve(GetTensorBufferType, "LiteRtGetTensorBufferType", false);
     ok &= resolve(LockTensorBuffer, "LiteRtLockTensorBuffer");
     ok &= resolve(UnlockTensorBuffer, "LiteRtUnlockTensorBuffer");
     ok &= resolve(ClearTensorBuffer, "LiteRtClearTensorBuffer", false);

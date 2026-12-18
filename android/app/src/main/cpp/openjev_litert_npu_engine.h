@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -291,6 +292,7 @@ class LiteRtSystemOneEngine {
     total_load_ms_ = ElapsedMs(t_load_start);
     loaded_ = true;
     VI_NPU_LOGI("Loaded LiteRT System-1 engine: %s", GetBackendInfoUnlocked().c_str());
+    LogTensorDiagnostics();
     return true;
   }
 
@@ -396,6 +398,7 @@ class LiteRtSystemOneEngine {
     }
 
     ActiveGenGuard gen_guard(this, expected_gen);
+    prof_ = {};
 
     // Reuse cached KV prefix up to `first_audit_tok - 1` so we still obtain logits at `first_audit_tok - 1`.
     const size_t max_reusable = first_audit_tok - 1;
@@ -420,12 +423,12 @@ class LiteRtSystemOneEngine {
           return false;
         }
         // Read logits for every position in this chunk predicting next token.
-        std::vector<float> logits_buf;
-        if (!ReadOutputLogits(sig, chunk, logits_buf)) return false;
+        if (!ReadOutputLogits(sig, chunk, logits_scratch_)) return false;
+        const auto t_lse = std::chrono::steady_clock::now();
         for (size_t k = 0; k < chunk; ++k) {
           const size_t next_idx = offset + k + 1;
           if (next_idx >= first_audit_tok && next_idx < tokens.size()) {
-            const float* row = logits_buf.data() + k * static_cast<size_t>(vocab_size_);
+            const float* row = logits_scratch_.data() + k * static_cast<size_t>(vocab_size_);
             const double lp = LogSoftmaxAt(row, vocab_size_, tokens[next_idx]);
             const double raw_nll = std::max(0.0, -lp);
             surprisal[next_idx] = NormalizeTokenSurprisal(raw_nll, tokens[next_idx]);
@@ -433,9 +436,10 @@ class LiteRtSystemOneEngine {
         }
         // Cache base_logprobs from the very last token of the full prompt!
         if (offset + chunk == tokens.size()) {
-          const float* last_row = logits_buf.data() + (chunk - 1) * static_cast<size_t>(vocab_size_);
+          const float* last_row = logits_scratch_.data() + (chunk - 1) * static_cast<size_t>(vocab_size_);
           ComputeLogSoftmax(last_row, vocab_size_, base_logprobs_);
         }
+        prof_.lse_us += ElapsedUs(t_lse);
         offset += chunk;
       } else {
         // Fallback when prefill signature lacks full per-position logits:
@@ -455,19 +459,20 @@ class LiteRtSystemOneEngine {
         }
 
         // Single-token decode step at `offset`.
-        std::vector<float> row_logits;
-        if (!RunDecodeAndCommit(tokens[offset], offset, expected_gen, &row_logits)) {
+        if (!RunDecodeAndCommit(tokens[offset], offset, expected_gen, &logits_scratch_)) {
           return false;
         }
+        const auto t_lse = std::chrono::steady_clock::now();
         const size_t next_idx = offset + 1;
         if (next_idx >= first_audit_tok && next_idx < tokens.size()) {
-          const double lp = LogSoftmaxAt(row_logits.data(), vocab_size_, tokens[next_idx]);
+          const double lp = LogSoftmaxAt(logits_scratch_.data(), vocab_size_, tokens[next_idx]);
           const double raw_nll = std::max(0.0, -lp);
           surprisal[next_idx] = NormalizeTokenSurprisal(raw_nll, tokens[next_idx]);
         }
         if (offset + 1 == tokens.size()) {
-          ComputeLogSoftmax(row_logits.data(), vocab_size_, base_logprobs_);
+          ComputeLogSoftmax(logits_scratch_.data(), vocab_size_, base_logprobs_);
         }
+        prof_.lse_us += ElapsedUs(t_lse);
         offset += 1;
       }
     }
@@ -496,8 +501,9 @@ class LiteRtSystemOneEngine {
       }
       out_suspicions[q] = own_max + 0.50 * next_tok_surp;
     }
-    VI_NPU_LOGI("AuditSpans(toks=%zu, spans=%zu) -> %lldms",
-                tokens.size(), n_spans, static_cast<long long>(ElapsedMs(t_start)));
+    VI_NPU_LOGI("AuditSpans(toks=%zu, spans=%zu) -> %lldms [%s]",
+                tokens.size(), n_spans, static_cast<long long>(ElapsedMs(t_start)),
+                FormatProf(prof_).c_str());
     return true;
   }
 
@@ -511,13 +517,15 @@ class LiteRtSystemOneEngine {
     const auto t_start = std::chrono::steady_clock::now();
     std::vector<std::string> empty_opts;
     std::vector<double> packed;
+    StepProf call_prof{};
     if (!ScoreCandidatesInternal(prefix, "", tails, empty_opts, /*with_span_stats=*/false,
-                                 expected_gen, packed)) {
+                                 expected_gen, packed, &call_prof)) {
       return false;
     }
     out_scores = std::move(packed);
-    VI_NPU_LOGI("ScoreCandidates(n=%zu) -> %lldms",
-                tails.size(), static_cast<long long>(ElapsedMs(t_start)));
+    VI_NPU_LOGI("ScoreCandidates(n=%zu) -> %lldms [%s]",
+                tails.size(), static_cast<long long>(ElapsedMs(t_start)),
+                FormatProf(call_prof).c_str());
     return true;
   }
 
@@ -532,11 +540,13 @@ class LiteRtSystemOneEngine {
                                     int64_t expected_gen,
                                     std::vector<double>& out_packed) {
     const auto t_start = std::chrono::steady_clock::now();
+    StepProf call_prof{};
     const bool ok = ScoreCandidatesInternal(prefix, beam_prefix, tails, opt_texts, /*with_span_stats=*/true,
-                                            expected_gen, out_packed);
+                                            expected_gen, out_packed, &call_prof);
     if (ok) {
-      VI_NPU_LOGI("ScoreCandidatesWithSpanStats(n=%zu) -> %lldms",
-                  tails.size(), static_cast<long long>(ElapsedMs(t_start)));
+      VI_NPU_LOGI("ScoreCandidatesWithSpanStats(n=%zu) -> %lldms [%s]",
+                  tails.size(), static_cast<long long>(ElapsedMs(t_start)),
+                  FormatProf(call_prof).c_str());
     }
     return ok;
   }
@@ -592,6 +602,7 @@ class LiteRtSystemOneEngine {
     }
 
     ActiveGenGuard gen_guard(this, expected_gen);
+    prof_ = {};
 
     // Warm prefix KV cache up to `base_len` and obtain `base_logprobs_` at `base_len - 1`.
     if (!EnsureWarmPrefix(left_tokens, expected_gen)) {
@@ -608,9 +619,16 @@ class LiteRtSystemOneEngine {
       double score = 0.0;
       std::string text;
       int32_t last_tid = -1;
-      // KV slices for tokens placed at positions [base_len .. base_len + trail.size() - 1].
+      // Token sequence placed at positions [base_len .. base_len + token_ids.size() - 1].
+      std::vector<int32_t> token_ids;
+      // KV slices for tokens placed at positions [base_len .. base_len + trail.size() - 1]
+      // (used only on non-packed decode fallback).
       std::vector<TokenKvSlice> trail;
     };
+
+    const int max_pf_idx = FindMaxPackedPrefillSig();
+    const size_t max_pf_len = (max_pf_idx >= 0) ? static_cast<size_t>(main_sigs_[max_pf_idx].seq_len) : 0;
+    const bool use_packed_beam = (max_pf_len >= 4 && max_pf_len >= L);
 
     // Step 0: O(1) directly from warmed `base_logprobs_` (0 forward passes!).
     std::vector<BeamItem> beams;
@@ -619,7 +637,7 @@ class LiteRtSystemOneEngine {
       const double sc = (c.tid >= 0 && static_cast<size_t>(c.tid) < base_logprobs_.size())
                             ? static_cast<double>(base_logprobs_[static_cast<size_t>(c.tid)])
                             : -1e9;
-      beams.push_back(BeamItem{sc, c.ch, c.tid, {}});
+      beams.push_back(BeamItem{sc, c.ch, c.tid, {c.tid}, {}});
     }
     std::sort(beams.begin(), beams.end(),
               [](const BeamItem& a, const BeamItem& b) { return a.score > b.score; });
@@ -633,54 +651,129 @@ class LiteRtSystemOneEngine {
       beams.resize(keep0);
     }
 
-    // Steps 1 .. L - 1: single-token NPU `decode` per surviving beam.
+    // Steps 1 .. L - 1: Tree-Attention packed prefill (1 NPU pass per step when fitting `prefill_32`,
+    // zero KV scatter/capture!) or single-token decode fallback per surviving beam.
     // Note: prefix slots [0 .. base_len - 1] remain completely untouched in `kv_cache`!
+    std::vector<int32_t> slot_tokens;
+    std::vector<int32_t> slot_pos;
+    std::vector<int32_t> slot_group_start;
+    std::vector<size_t> row_indices;
     for (size_t step = 1; step < L; ++step) {
       if (IsCancelled(expected_gen)) return false;
 
-      const size_t pos = base_len + step - 1;
       std::vector<BeamItem> next_cands;
       next_cands.reserve(beams.size() * static_cast<size_t>(kMaxPerStem));
 
-      for (auto& b : beams) {
-        if (IsCancelled(expected_gen)) return false;
+      if (use_packed_beam) {
+        const size_t max_beams_per_batch = std::max<size_t>(1, max_pf_len / step);
+        for (size_t b_start = 0; b_start < beams.size(); b_start += max_beams_per_batch) {
+          if (IsCancelled(expected_gen)) return false;
+          const size_t b_end = std::min(beams.size(), b_start + max_beams_per_batch);
+          const size_t count = b_end - b_start;
+          const size_t total_valid = count * step;
 
-        // Restore this beam's short KV trail into slots [base_len .. pos - 1].
-        for (size_t t = 0; t < b.trail.size(); ++t) {
-          ScatterSavedTokenSlice(b.trail[t], base_len + t);
-        }
-
-        // Run single-token `decode` at `pos` WITHOUT mutating `cached_tokens_`.
-        std::vector<float> logits;
-        TokenKvSlice new_slice;
-        const bool need_slice = (step + 1 < L);
-        if (!RunDecodeTransient(b.last_tid, pos, expected_gen, logits,
-                                need_slice ? &new_slice : nullptr)) {
-          return false;
-        }
-
-        const double lse = ComputeLogSumExp(logits.data(), vocab_size_);
-        std::vector<BeamItem> stem_exts;
-        stem_exts.reserve(syl_cands[step].size());
-        for (const auto& c : syl_cands[step]) {
-          const double lp = (c.tid >= 0 && c.tid < vocab_size_)
-                                ? (static_cast<double>(logits[c.tid]) - lse)
-                                : -1e9;
-          BeamItem ext;
-          ext.score = b.score + lp;
-          ext.text = b.text + c.ch;
-          ext.last_tid = c.tid;
-          if (need_slice) {
-            ext.trail = b.trail;
-            ext.trail.push_back(new_slice);
+          slot_tokens.resize(total_valid);
+          slot_pos.resize(total_valid);
+          slot_group_start.resize(total_valid);
+          row_indices.resize(count);
+          for (size_t bi = 0; bi < count; ++bi) {
+            const auto& b = beams[b_start + bi];
+            const size_t g_start = bi * step;
+            for (size_t k = 0; k < step; ++k) {
+              slot_tokens[g_start + k] = b.token_ids[k];
+              slot_pos[g_start + k] = static_cast<int32_t>(base_len + k);
+              slot_group_start[g_start + k] = static_cast<int32_t>(g_start);
+            }
+            row_indices[bi] = g_start + step - 1;
           }
-          stem_exts.push_back(std::move(ext));
+
+          const int pf_idx = ChoosePackedPrefillSig(total_valid);
+          if (pf_idx < 0) return false;
+          const auto& sig = main_sigs_[pf_idx];
+          if (!RunPackedTransientPrefill(sig, slot_tokens.data(), slot_pos.data(),
+                                         slot_group_start.data(), total_valid, base_len,
+                                         expected_gen)) {
+            return false;
+          }
+          if (!ReadOutputLogitsRows(sig, row_indices, logits_scratch_)) {
+            return false;
+          }
+
+          for (size_t bi = 0; bi < count; ++bi) {
+            const auto& b = beams[b_start + bi];
+            const float* row = logits_scratch_.data() + bi * static_cast<size_t>(vocab_size_);
+            const auto t_lse = std::chrono::steady_clock::now();
+            const double lse = ComputeLogSumExp(row, vocab_size_);
+            prof_.lse_us += ElapsedUs(t_lse);
+
+            std::vector<BeamItem> stem_exts;
+            stem_exts.reserve(syl_cands[step].size());
+            const bool need_toks = (step + 1 < L);
+            for (const auto& c : syl_cands[step]) {
+              const double lp = (c.tid >= 0 && c.tid < vocab_size_)
+                                    ? (static_cast<double>(row[c.tid]) - lse)
+                                    : -1e9;
+              BeamItem ext;
+              ext.score = b.score + lp;
+              ext.text = b.text + c.ch;
+              ext.last_tid = c.tid;
+              if (need_toks) {
+                ext.token_ids = b.token_ids;
+                ext.token_ids.push_back(c.tid);
+              }
+              stem_exts.push_back(std::move(ext));
+            }
+            std::sort(stem_exts.begin(), stem_exts.end(),
+                      [](const BeamItem& a, const BeamItem& c) { return a.score > c.score; });
+            const size_t take = std::min<size_t>(stem_exts.size(), static_cast<size_t>(kMaxPerStem));
+            for (size_t k = 0; k < take; ++k) {
+              next_cands.push_back(std::move(stem_exts[k]));
+            }
+          }
         }
-        std::sort(stem_exts.begin(), stem_exts.end(),
-                  [](const BeamItem& a, const BeamItem& c) { return a.score > c.score; });
-        const size_t take = std::min<size_t>(stem_exts.size(), static_cast<size_t>(kMaxPerStem));
-        for (size_t k = 0; k < take; ++k) {
-          next_cands.push_back(std::move(stem_exts[k]));
+      } else {
+        const size_t pos = base_len + step - 1;
+        for (auto& b : beams) {
+          if (IsCancelled(expected_gen)) return false;
+
+          // Restore this beam's short KV trail into slots [base_len .. pos - 1].
+          for (size_t t = 0; t < b.trail.size(); ++t) {
+            ScatterSavedTokenSlice(b.trail[t], base_len + t);
+          }
+
+          // Run single-token `decode` at `pos` WITHOUT mutating `cached_tokens_`.
+          TokenKvSlice new_slice;
+          const bool need_slice = (step + 1 < L);
+          if (!RunDecodeTransient(b.last_tid, pos, expected_gen, logits_scratch_,
+                                  need_slice ? &new_slice : nullptr)) {
+            return false;
+          }
+
+          const auto t_lse = std::chrono::steady_clock::now();
+          const double lse = ComputeLogSumExp(logits_scratch_.data(), vocab_size_);
+          prof_.lse_us += ElapsedUs(t_lse);
+          std::vector<BeamItem> stem_exts;
+          stem_exts.reserve(syl_cands[step].size());
+          for (const auto& c : syl_cands[step]) {
+            const double lp = (c.tid >= 0 && c.tid < vocab_size_)
+                                  ? (static_cast<double>(logits_scratch_[c.tid]) - lse)
+                                  : -1e9;
+            BeamItem ext;
+            ext.score = b.score + lp;
+            ext.text = b.text + c.ch;
+            ext.last_tid = c.tid;
+            if (need_slice) {
+              ext.trail = b.trail;
+              ext.trail.push_back(new_slice);
+            }
+            stem_exts.push_back(std::move(ext));
+          }
+          std::sort(stem_exts.begin(), stem_exts.end(),
+                    [](const BeamItem& a, const BeamItem& c) { return a.score > c.score; });
+          const size_t take = std::min<size_t>(stem_exts.size(), static_cast<size_t>(kMaxPerStem));
+          for (size_t k = 0; k < take; ++k) {
+            next_cands.push_back(std::move(stem_exts[k]));
+          }
         }
       }
 
@@ -700,8 +793,9 @@ class LiteRtSystemOneEngine {
             out_results.push_back(next_cands[i].text);
           }
         }
-        VI_NPU_LOGI("PhoneticBeamSearch(L=%zu, out=%zu) -> %lldms",
-                    L, out_results.size(), static_cast<long long>(ElapsedMs(t_start)));
+        VI_NPU_LOGI("PhoneticBeamSearch(L=%zu, out=%zu, packed=%d) -> %lldms [%s]",
+                    L, out_results.size(), use_packed_beam ? 1 : 0,
+                    static_cast<long long>(ElapsedMs(t_start)), FormatProf(prof_).c_str());
         return true;
       }
 
@@ -725,8 +819,9 @@ class LiteRtSystemOneEngine {
     for (size_t i = 0; i < out_n; ++i) {
       out_results.push_back(beams[i].text);
     }
-    VI_NPU_LOGI("PhoneticBeamSearch(L=%zu, out=%zu) -> %lldms",
-                L, out_results.size(), static_cast<long long>(ElapsedMs(t_start)));
+    VI_NPU_LOGI("PhoneticBeamSearch(L=%zu, out=%zu, packed=%d) -> %lldms [%s]",
+                L, out_results.size(), use_packed_beam ? 1 : 0,
+                static_cast<long long>(ElapsedMs(t_start)), FormatProf(prof_).c_str());
     return true;
   }
 
@@ -740,10 +835,102 @@ class LiteRtSystemOneEngine {
     int64_t load_ms = 0;
   };
 
+  struct StepProf {
+    int32_t n_prefill = 0;
+    int32_t n_decode = 0;
+    int32_t n_packed = 0;
+    int64_t emb_us = 0;
+    int64_t mask_us = 0;
+    int64_t run_pf_us = 0;
+    int64_t run_dec_us = 0;
+    int64_t read_logits_us = 0;
+    int64_t scatter_us = 0;
+    int64_t lse_us = 0;
+  };
+
   static int64_t ElapsedMs(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now() - start)
         .count();
+  }
+
+  static int64_t ElapsedUs(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now() - start)
+        .count();
+  }
+
+  static std::string FormatProf(const StepProf& p) {
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+                  "pf=%d dec=%d pack=%d runPf=%.1f runDec=%.1f emb=%.1f mask=%.1f logits=%.1f scatter=%.1f lse=%.1f",
+                  p.n_prefill, p.n_decode, p.n_packed,
+                  p.run_pf_us / 1000.0, p.run_dec_us / 1000.0,
+                  p.emb_us / 1000.0, p.mask_us / 1000.0,
+                  p.read_logits_us / 1000.0, p.scatter_us / 1000.0,
+                  p.lse_us / 1000.0);
+    return std::string(buf);
+  }
+
+  static const char* ElemTypeName(litert::LiteRtElementType t) {
+    switch (t) {
+      case litert::kLiteRtElementTypeFloat32: return "fp32";
+      case litert::kLiteRtElementTypeFloat16: return "fp16";
+      case litert::kLiteRtElementTypeBFloat16: return "bf16";
+      case litert::kLiteRtElementTypeInt8: return "i8";
+      case litert::kLiteRtElementTypeUInt8: return "u8";
+      case litert::kLiteRtElementTypeInt16: return "i16";
+      case litert::kLiteRtElementTypeInt32: return "i32";
+      default: return "other";
+    }
+  }
+
+  std::string BufTypeName(litert::LiteRtTensorBuffer buf) const {
+    if (!buf || !api_.GetTensorBufferType) return "?";
+    litert::LiteRtTensorBufferType bt = litert::kLiteRtTensorBufferTypeUnknown;
+    if (api_.GetTensorBufferType(buf, &bt) != litert::kLiteRtStatusOk) return "err";
+    switch (static_cast<int>(bt)) {
+      case 0: return "unknown";
+      case 1: return "host";
+      case 2: return "ahwb";
+      default: return "bt(" + std::to_string(static_cast<int>(bt)) + ")";
+    }
+  }
+
+  void LogTensorDiagnostics() const {
+    if (!kv_meta_.empty() && !kv_cache_k_bufs_.empty() && !kv_cache_v_bufs_.empty()) {
+      const auto& m = kv_meta_[0];
+      const auto& dec = main_sigs_[decode_sig_index_];
+      const size_t k_bytes = dec.inputs[dec.input_kv_k_idx[0]].byte_size;
+      const size_t v_bytes = dec.inputs[dec.input_kv_v_idx[0]].byte_size;
+      const double total_mb = static_cast<double>(num_layers_) * (k_bytes + v_bytes) / (1024.0 * 1024.0);
+      VI_NPU_LOGI("Diag KV: H=%d D=%d S=%d k=%s(ts=%d,%s) v=%s(ts=%d,%s) total=%.1fMB",
+                  m.num_heads, m.head_dim, m.cache_len,
+                  ElemTypeName(m.k_dtype), m.k_ts_idx, BufTypeName(kv_cache_k_bufs_[0]).c_str(),
+                  ElemTypeName(m.v_dtype), m.v_ts_idx, BufTypeName(kv_cache_v_bufs_[0]).c_str(),
+                  total_mb);
+    }
+    auto log_sig = [&](const SignatureInfo& s) {
+      const std::string emb_bt = (s.input_embeddings_idx >= 0) ? BufTypeName(s.input_buffers[s.input_embeddings_idx]) : "-";
+      const std::string mask_bt = (s.input_mask_idx >= 0) ? BufTypeName(s.input_buffers[s.input_mask_idx]) : "-";
+      const std::string log_bt = (s.output_logits_idx >= 0) ? BufTypeName(s.output_buffers[s.output_logits_idx]) : "-";
+      const char* log_dt = (s.output_logits_idx >= 0) ? ElemTypeName(s.outputs[s.output_logits_idx].type.element_type) : "-";
+      const double log_mb = (s.output_logits_idx >= 0) ? (s.outputs[s.output_logits_idx].byte_size / (1024.0 * 1024.0)) : 0.0;
+      const std::string kv_out_bt = (!s.output_kv_k_idx.empty() && s.output_kv_k_idx[0] >= 0)
+                                        ? BufTypeName(s.output_buffers[s.output_kv_k_idx[0]])
+                                        : "-";
+      VI_NPU_LOGI("Diag sig=%s L=%d emb=%s mask=%s logits=%s(%.1fMB,%s) kvOut=%s",
+                  s.key.c_str(), s.seq_len, emb_bt.c_str(), mask_bt.c_str(),
+                  log_dt, log_mb, log_bt.c_str(), kv_out_bt.c_str());
+    };
+    if (decode_sig_index_ >= 0) log_sig(main_sigs_[decode_sig_index_]);
+    for (int idx : prefill_sig_indices_) log_sig(main_sigs_[idx]);
+    std::ostringstream emb_ss;
+    for (const auto& kv : emb_prefill_sigs_) {
+      if (emb_ss.tellp() > 0) emb_ss << ",";
+      emb_ss << kv.first;
+    }
+    VI_NPU_LOGI("Diag emb: decode=%d prefillLens=[%s]", emb_decode_sig_, emb_ss.str().c_str());
   }
 
   struct ActiveGenGuard {
@@ -1502,24 +1689,58 @@ class LiteRtSystemOneEngine {
     }
   }
 
-  bool ReadOutputLogits(const SignatureInfo& sig, size_t valid_len, std::vector<float>& out_logits) {
-    if (sig.output_logits_idx < 0) return false;
+  bool ReadOutputLogitsSlice(const SignatureInfo& sig,
+                             size_t start_row,
+                             size_t num_rows,
+                             std::vector<float>& out_logits) {
+    if (sig.output_logits_idx < 0 || num_rows == 0) return false;
+    const auto t0 = std::chrono::steady_clock::now();
     const auto& buf = sig.output_buffers[sig.output_logits_idx];
-    const size_t need_floats = valid_len * static_cast<size_t>(vocab_size_);
+    const size_t v = static_cast<size_t>(vocab_size_);
+    const size_t need_floats = num_rows * v;
     out_logits.resize(need_floats);
     void* ptr = nullptr;
     if (api_.LockTensorBuffer(buf, &ptr, litert::kLiteRtTensorBufferLockModeRead) != litert::kLiteRtStatusOk) {
       return false;
     }
-    std::memcpy(out_logits.data(), ptr, need_floats * sizeof(float));
+    const auto* src = static_cast<const float*>(ptr) + start_row * v;
+    std::memcpy(out_logits.data(), src, need_floats * sizeof(float));
     api_.UnlockTensorBuffer(buf);
+    prof_.read_logits_us += ElapsedUs(t0);
     return true;
+  }
+
+  bool ReadOutputLogitsRows(const SignatureInfo& sig,
+                            const std::vector<size_t>& row_indices,
+                            std::vector<float>& out_logits) {
+    if (sig.output_logits_idx < 0 || row_indices.empty()) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto& buf = sig.output_buffers[sig.output_logits_idx];
+    const size_t v = static_cast<size_t>(vocab_size_);
+    const size_t row_bytes = v * sizeof(float);
+    out_logits.resize(row_indices.size() * v);
+    void* ptr = nullptr;
+    if (api_.LockTensorBuffer(buf, &ptr, litert::kLiteRtTensorBufferLockModeRead) != litert::kLiteRtStatusOk) {
+      return false;
+    }
+    const auto* src = static_cast<const float*>(ptr);
+    for (size_t i = 0; i < row_indices.size(); ++i) {
+      std::memcpy(out_logits.data() + i * v, src + row_indices[i] * v, row_bytes);
+    }
+    api_.UnlockTensorBuffer(buf);
+    prof_.read_logits_us += ElapsedUs(t0);
+    return true;
+  }
+
+  bool ReadOutputLogits(const SignatureInfo& sig, size_t valid_len, std::vector<float>& out_logits) {
+    return ReadOutputLogitsSlice(sig, 0, valid_len, out_logits);
   }
 
   // Fill embeddings input buffer (running externalized embedder on CPU if present).
   bool FillEmbeddingsInput(const SignatureInfo& main_sig,
                            const int32_t* token_ids,
                            size_t valid_len) {
+    const auto t_emb_start = std::chrono::steady_clock::now();
     const int32_t seq_len = main_sig.seq_len;
     if (main_sig.input_embeddings_idx >= 0 && emb_compiled_ != nullptr) {
       auto dst_buf = main_sig.input_buffers[main_sig.input_embeddings_idx];
@@ -1578,14 +1799,17 @@ class LiteRtSystemOneEngine {
       }
 
       api_.UnlockTensorBuffer(dst_buf);
+      prof_.emb_us += ElapsedUs(t_emb_start);
       return true;
     }
 
     if (main_sig.input_tokens_idx >= 0) {
       std::vector<int32_t> padded(static_cast<size_t>(seq_len), 0);
       for (size_t i = 0; i < valid_len; ++i) padded[i] = std::max<int32_t>(0, token_ids[i]);
-      return WriteBuffer(main_sig.input_buffers[main_sig.input_tokens_idx],
-                         padded.data(), padded.size() * sizeof(int32_t));
+      const bool ok = WriteBuffer(main_sig.input_buffers[main_sig.input_tokens_idx],
+                                  padded.data(), padded.size() * sizeof(int32_t));
+      prof_.emb_us += ElapsedUs(t_emb_start);
+      return ok;
     }
     return false;
   }
@@ -1593,6 +1817,7 @@ class LiteRtSystemOneEngine {
   // Fill RoPE (`pos_emb_cos` / `pos_emb_sin`) and split-cache causal mask (`mask_global`)
   // matching `litert_torch/generative/export_hf/core/split_cache/attention_mask.py` bit-for-bit!
   bool FillPosAndMaskInputs(const SignatureInfo& sig, size_t start_pos, size_t valid_len) {
+    const auto t_mask_start = std::chrono::steady_clock::now();
     const int32_t L = sig.seq_len;
     if (sig.input_pos_idx >= 0) {
       std::vector<int32_t> pos_vec(static_cast<size_t>(L), 0);
@@ -1657,12 +1882,89 @@ class LiteRtSystemOneEngine {
       }
       api_.UnlockTensorBuffer(sig.input_buffers[sig.input_mask_idx]);
     }
+    prof_.mask_us += ElapsedUs(t_mask_start);
+    return true;
+  }
+
+  // Tree-Attention packed RoPE & mask builder: packs multiple independent candidate/beam
+  // sequences into one `prefill` signature. Each valid slot `r` uses `slot_pos[r]` and attends
+  // only to the shared KV prefix `[0 .. kv_prefix_len - 1]` plus its own causal group
+  // `[slot_group_start[r] .. r]`.
+  bool FillPackedPosAndMaskInputs(const SignatureInfo& sig,
+                                  const int32_t* slot_pos,
+                                  const int32_t* slot_group_start,
+                                  size_t total_valid,
+                                  size_t kv_prefix_len) {
+    const auto t_mask_start = std::chrono::steady_clock::now();
+    const int32_t L = sig.seq_len;
+    if (sig.input_pos_idx >= 0) {
+      std::vector<int32_t> pos_vec(static_cast<size_t>(L), 0);
+      for (size_t i = 0; i < total_valid; ++i) {
+        pos_vec[i] = slot_pos[i];
+      }
+      if (!WriteBuffer(sig.input_buffers[sig.input_pos_idx], pos_vec.data(), pos_vec.size() * sizeof(int32_t))) {
+        return false;
+      }
+    }
+
+    if (sig.input_cos_idx >= 0 && sig.input_sin_idx >= 0) {
+      void* cos_dst = nullptr;
+      void* sin_dst = nullptr;
+      if (api_.LockTensorBuffer(sig.input_buffers[sig.input_cos_idx], &cos_dst, litert::kLiteRtTensorBufferLockModeWrite) != litert::kLiteRtStatusOk) {
+        return false;
+      }
+      if (api_.LockTensorBuffer(sig.input_buffers[sig.input_sin_idx], &sin_dst, litert::kLiteRtTensorBufferLockModeWrite) != litert::kLiteRtStatusOk) {
+        api_.UnlockTensorBuffer(sig.input_buffers[sig.input_cos_idx]);
+        return false;
+      }
+      auto* cf = static_cast<float*>(cos_dst);
+      auto* sf = static_cast<float*>(sin_dst);
+      const size_t row_bytes = static_cast<size_t>(head_dim_) * sizeof(float);
+      for (int32_t i = 0; i < L; ++i) {
+        const size_t p = (static_cast<size_t>(i) < total_valid && slot_pos[i] >= 0)
+                             ? std::min<size_t>(static_cast<size_t>(slot_pos[i]), static_cast<size_t>(cache_length_ - 1))
+                             : 0;
+        std::memcpy(cf + static_cast<size_t>(i) * head_dim_,
+                    rope_cos_.data() + p * head_dim_, row_bytes);
+        std::memcpy(sf + static_cast<size_t>(i) * head_dim_,
+                    rope_sin_.data() + p * head_dim_, row_bytes);
+      }
+      api_.UnlockTensorBuffer(sig.input_buffers[sig.input_cos_idx]);
+      api_.UnlockTensorBuffer(sig.input_buffers[sig.input_sin_idx]);
+    }
+
+    if (sig.input_mask_idx >= 0) {
+      const int32_t S = cache_length_;
+      const int32_t cols = S + L;
+      void* mask_dst = nullptr;
+      if (api_.LockTensorBuffer(sig.input_buffers[sig.input_mask_idx], &mask_dst, litert::kLiteRtTensorBufferLockModeWrite) != litert::kLiteRtStatusOk) {
+        return false;
+      }
+      auto* mf = static_cast<float*>(mask_dst);
+      constexpr float kMaskVal = -100.0f;
+      const int32_t ts = static_cast<int32_t>(kv_prefix_len);
+      for (int32_t r = 0; r < L; ++r) {
+        float* row = mf + static_cast<size_t>(r) * static_cast<size_t>(cols);
+        for (int32_t c = 0; c < S; ++c) {
+          row[c] = (c < ts) ? 0.0f : kMaskVal;
+        }
+        const bool row_valid = (static_cast<size_t>(r) < total_valid);
+        const int32_t g_start = row_valid ? slot_group_start[r] : L;
+        for (int32_t c = 0; c < L; ++c) {
+          const bool allow = row_valid && (c >= g_start) && (c <= r);
+          row[S + c] = allow ? 0.0f : kMaskVal;
+        }
+      }
+      api_.UnlockTensorBuffer(sig.input_buffers[sig.input_mask_idx]);
+    }
+    prof_.mask_us += ElapsedUs(t_mask_start);
     return true;
   }
 
   // Scatter `valid_len` tokens from `sig`'s `kv_slice_k_*` / `kv_slice_v_*` outputs into
   // the shared `kv_cache` buffers starting at `dst_pos`.
   bool ScatterOutputKvSlicesToCache(const SignatureInfo& sig, size_t dst_pos, size_t valid_len) {
+    const auto t_sc = std::chrono::steady_clock::now();
     const int32_t slice_T = sig.seq_len;
     for (int32_t l = 0; l < num_layers_; ++l) {
       const auto& meta = kv_meta_[l];
@@ -1701,6 +2003,7 @@ class LiteRtSystemOneEngine {
         api_.UnlockTensorBuffer(sig.output_buffers[sig.output_kv_v_idx[l]]);
       }
     }
+    prof_.scatter_us += ElapsedUs(t_sc);
     return true;
   }
 
@@ -1738,6 +2041,7 @@ class LiteRtSystemOneEngine {
 
   // Extract a single-token (T=1) KV slice from `decode` outputs into a compact TokenKvSlice.
   bool CaptureDecodeTokenSlice(const SignatureInfo& dec_sig, TokenKvSlice& out_slice) {
+    const auto t_sc = std::chrono::steady_clock::now();
     out_slice.k_bytes.resize(static_cast<size_t>(num_layers_));
     out_slice.v_bytes.resize(static_cast<size_t>(num_layers_));
     for (int32_t l = 0; l < num_layers_; ++l) {
@@ -1760,11 +2064,13 @@ class LiteRtSystemOneEngine {
       std::memcpy(out_slice.v_bytes[l].data(), p, v_sz);
       api_.UnlockTensorBuffer(dec_sig.output_buffers[dec_sig.output_kv_v_idx[l]]);
     }
+    prof_.scatter_us += ElapsedUs(t_sc);
     return true;
   }
 
   // Scatter a saved single-token slice into `kv_cache` at `dst_pos`.
   void ScatterSavedTokenSlice(const TokenKvSlice& slice, size_t dst_pos) {
+    const auto t_sc = std::chrono::steady_clock::now();
     for (int32_t l = 0; l < num_layers_; ++l) {
       const auto& meta = kv_meta_[l];
       void* p = nullptr;
@@ -1781,6 +2087,7 @@ class LiteRtSystemOneEngine {
         api_.UnlockTensorBuffer(kv_cache_v_bufs_[l]);
       }
     }
+    prof_.scatter_us += ElapsedUs(t_sc);
   }
 
   // ---- Signature selection & execution ----
@@ -1793,7 +2100,7 @@ class LiteRtSystemOneEngine {
     for (int idx : prefill_sig_indices_) {
       const auto& s = main_sigs_[idx];
       if (!s.has_logits || s.logits_seq_len < s.seq_len) continue;
-      const size_t min_prefill_worth = s.is_non_cpu_fully_accel ? 3 : 16;
+      const size_t min_prefill_worth = s.is_non_cpu_fully_accel ? 2 : 16;
       if (static_cast<size_t>(s.seq_len) >= needed_len) {
         if (needed_len >= min_prefill_worth || static_cast<size_t>(s.seq_len) <= needed_len * 2) {
           return idx;
@@ -1810,7 +2117,7 @@ class LiteRtSystemOneEngine {
     int best = -1;
     for (int idx : prefill_sig_indices_) {
       const auto& s = main_sigs_[idx];
-      const size_t min_prefill_worth = s.is_non_cpu_fully_accel ? 3 : 16;
+      const size_t min_prefill_worth = s.is_non_cpu_fully_accel ? 2 : 16;
       if (static_cast<size_t>(s.seq_len) >= needed_len) {
         if (needed_len >= min_prefill_worth || static_cast<size_t>(s.seq_len) <= needed_len * 2) {
           return idx;
@@ -1822,8 +2129,38 @@ class LiteRtSystemOneEngine {
     return best;
   }
 
+  int FindMaxPackedPrefillSig() const {
+    int best = -1;
+    int32_t best_len = 0;
+    for (int idx : prefill_sig_indices_) {
+      const auto& s = main_sigs_[idx];
+      if (!s.is_non_cpu_fully_accel) continue;
+      if (!s.has_logits || s.logits_seq_len < s.seq_len) continue;
+      if (s.input_mask_idx < 0 || s.input_cos_idx < 0 || s.input_sin_idx < 0) continue;
+      if (s.seq_len > best_len) {
+        best_len = s.seq_len;
+        best = idx;
+      }
+    }
+    return best;
+  }
+
+  int ChoosePackedPrefillSig(size_t total_valid) const {
+    for (int idx : prefill_sig_indices_) {
+      const auto& s = main_sigs_[idx];
+      if (!s.is_non_cpu_fully_accel) continue;
+      if (!s.has_logits || s.logits_seq_len < s.seq_len) continue;
+      if (s.input_mask_idx < 0 || s.input_cos_idx < 0 || s.input_sin_idx < 0) continue;
+      if (static_cast<size_t>(s.seq_len) >= total_valid) {
+        return idx;
+      }
+    }
+    return -1;
+  }
+
   bool RunSignature(const SignatureInfo& sig, int64_t expected_gen) {
     if (IsCancelled(expected_gen) || !sig.owner_compiled) return false;
+    const auto t_run = std::chrono::steady_clock::now();
     auto st = api_.RunCompiledModel(
         sig.owner_compiled,
         sig.sig_index,
@@ -1831,6 +2168,14 @@ class LiteRtSystemOneEngine {
         const_cast<litert::LiteRtTensorBuffer*>(sig.input_buffers.data()),
         sig.output_buffers.size(),
         const_cast<litert::LiteRtTensorBuffer*>(sig.output_buffers.data()));
+    const int64_t dt_us = ElapsedUs(t_run);
+    if (sig.seq_len > 1) {
+      prof_.n_prefill += 1;
+      prof_.run_pf_us += dt_us;
+    } else {
+      prof_.n_decode += 1;
+      prof_.run_dec_us += dt_us;
+    }
     if (st != litert::kLiteRtStatusOk) {
       if (st != litert::kLiteRtStatusCancelled && !IsCancelled(expected_gen)) {
         VI_NPU_LOGE("LiteRtRunCompiledModel(%s) failed: %s", sig.key.c_str(), api_.StatusString(st).c_str());
@@ -1838,6 +2183,22 @@ class LiteRtSystemOneEngine {
       return false;
     }
     return !IsCancelled(expected_gen);
+  }
+
+  bool RunPackedTransientPrefill(const SignatureInfo& sig,
+                                 const int32_t* slot_tokens,
+                                 const int32_t* slot_pos,
+                                 const int32_t* slot_group_start,
+                                 size_t total_valid,
+                                 size_t kv_prefix_len,
+                                 int64_t expected_gen) {
+    if (!FillEmbeddingsInput(sig, slot_tokens, total_valid) ||
+        !FillPackedPosAndMaskInputs(sig, slot_pos, slot_group_start, total_valid, kv_prefix_len) ||
+        !RunSignature(sig, expected_gen)) {
+      return false;
+    }
+    prof_.n_packed += 1;
+    return true;
   }
 
   // Run prefill on [tokens[0..len-1]] at `start_pos`, scatter into KV cache, and commit to `cached_tokens_`.
@@ -1929,10 +2290,10 @@ class LiteRtSystemOneEngine {
             return false;
           }
           if (offset + chunk == target_len) {
-            std::vector<float> logits_buf;
-            if (!ReadOutputLogits(sig, chunk, logits_buf)) return false;
-            const float* last_row = logits_buf.data() + (chunk - 1) * static_cast<size_t>(vocab_size_);
-            ComputeLogSoftmax(last_row, vocab_size_, base_logprobs_);
+            if (!ReadOutputLogitsSlice(sig, chunk - 1, 1, logits_scratch_)) return false;
+            const auto t_lse = std::chrono::steady_clock::now();
+            ComputeLogSoftmax(logits_scratch_.data(), vocab_size_, base_logprobs_);
+            prof_.lse_us += ElapsedUs(t_lse);
           }
           offset += chunk;
           continue;
@@ -1952,12 +2313,13 @@ class LiteRtSystemOneEngine {
 
       // Single-token decode step.
       const bool is_last = (offset + 1 == target_len);
-      std::vector<float> row_logits;
-      if (!RunDecodeAndCommit(prefix_tokens[offset], offset, expected_gen, is_last ? &row_logits : nullptr)) {
+      if (!RunDecodeAndCommit(prefix_tokens[offset], offset, expected_gen, is_last ? &logits_scratch_ : nullptr)) {
         return false;
       }
       if (is_last) {
-        ComputeLogSoftmax(row_logits.data(), vocab_size_, base_logprobs_);
+        const auto t_lse = std::chrono::steady_clock::now();
+        ComputeLogSoftmax(logits_scratch_.data(), vocab_size_, base_logprobs_);
+        prof_.lse_us += ElapsedUs(t_lse);
       }
       offset += 1;
     }
@@ -1986,11 +2348,11 @@ class LiteRtSystemOneEngine {
           !RunSignature(sig, expected_gen)) {
         return false;
       }
-      std::vector<float> logits_buf;
-      if (!ReadOutputLogits(sig, tail_steps, logits_buf)) return false;
+      if (!ReadOutputLogits(sig, tail_steps, logits_scratch_)) return false;
+      const auto t_lse = std::chrono::steady_clock::now();
       for (size_t k = 0; k < tail_steps; ++k) {
         const size_t target_idx = lcp + k + 1;
-        const float* row = logits_buf.data() + k * static_cast<size_t>(vocab_size_);
+        const float* row = logits_scratch_.data() + k * static_cast<size_t>(vocab_size_);
         const double lp = LogSoftmaxAt(row, vocab_size_, seq[target_idx]);
         io_score += lp;
         if (io_span_nll_sum && io_span_max_norm_nll && target_idx < span_end_tok) {
@@ -2000,6 +2362,7 @@ class LiteRtSystemOneEngine {
           if (norm > *io_span_max_norm_nll) *io_span_max_norm_nll = norm;
         }
       }
+      prof_.lse_us += ElapsedUs(t_lse);
       return true;
     }
 
@@ -2009,11 +2372,12 @@ class LiteRtSystemOneEngine {
       const size_t pos = lcp + k;
       const size_t target_idx = pos + 1;
       const bool need_scatter = (k + 1 < tail_steps);
-      std::vector<float> logits;
-      if (!RunDecodeTransient(seq[pos], pos, expected_gen, logits, nullptr, need_scatter)) {
+      if (!RunDecodeTransient(seq[pos], pos, expected_gen, logits_scratch_, nullptr, need_scatter)) {
         return false;
       }
-      const double lp = LogSoftmaxAt(logits.data(), vocab_size_, seq[target_idx]);
+      const auto t_lse = std::chrono::steady_clock::now();
+      const double lp = LogSoftmaxAt(logits_scratch_.data(), vocab_size_, seq[target_idx]);
+      prof_.lse_us += ElapsedUs(t_lse);
       io_score += lp;
       if (io_span_nll_sum && io_span_max_norm_nll && target_idx < span_end_tok) {
         const double nll = std::max(0.0, -lp);
@@ -2025,13 +2389,75 @@ class LiteRtSystemOneEngine {
     return true;
   }
 
+  bool ScorePackedCandidateBatch(const std::vector<size_t>& batch,
+                                 size_t total_valid,
+                                 const std::vector<std::vector<int32_t>>& tokenized,
+                                 size_t lcp,
+                                 const std::vector<size_t>& span_end_toks,
+                                 bool with_span_stats,
+                                 int64_t expected_gen,
+                                 std::vector<double>& scores,
+                                 std::vector<double>& span_nll_sums,
+                                 std::vector<double>& span_max_norm_nlls) {
+    const int pf_idx = ChoosePackedPrefillSig(total_valid);
+    if (pf_idx < 0) return false;
+    const auto& sig = main_sigs_[pf_idx];
+
+    std::vector<int32_t> slot_tokens(total_valid);
+    std::vector<int32_t> slot_pos(total_valid);
+    std::vector<int32_t> slot_group_start(total_valid);
+    std::vector<size_t> group_starts(batch.size());
+    size_t cursor = 0;
+    for (size_t bi = 0; bi < batch.size(); ++bi) {
+      const auto& seq = tokenized[batch[bi]];
+      const size_t tail_steps = seq.size() - lcp - 1;
+      group_starts[bi] = cursor;
+      for (size_t k = 0; k < tail_steps; ++k) {
+        slot_tokens[cursor + k] = seq[lcp + k];
+        slot_pos[cursor + k] = static_cast<int32_t>(lcp + k);
+        slot_group_start[cursor + k] = static_cast<int32_t>(cursor);
+      }
+      cursor += tail_steps;
+    }
+
+    if (!RunPackedTransientPrefill(sig, slot_tokens.data(), slot_pos.data(),
+                                   slot_group_start.data(), total_valid, lcp,
+                                   expected_gen)) {
+      return false;
+    }
+    if (!ReadOutputLogits(sig, total_valid, logits_scratch_)) return false;
+
+    const auto t_lse = std::chrono::steady_clock::now();
+    for (size_t bi = 0; bi < batch.size(); ++bi) {
+      const size_t idx = batch[bi];
+      const auto& seq = tokenized[idx];
+      const size_t tail_steps = seq.size() - lcp - 1;
+      const size_t g_start = group_starts[bi];
+      for (size_t k = 0; k < tail_steps; ++k) {
+        const size_t target_idx = lcp + k + 1;
+        const float* row = logits_scratch_.data() + (g_start + k) * static_cast<size_t>(vocab_size_);
+        const double lp = LogSoftmaxAt(row, vocab_size_, seq[target_idx]);
+        scores[idx] += lp;
+        if (with_span_stats && target_idx < span_end_toks[idx]) {
+          const double nll = std::max(0.0, -lp);
+          span_nll_sums[idx] += nll;
+          const double norm = NormalizeTokenSurprisal(nll, seq[target_idx]);
+          if (norm > span_max_norm_nlls[idx]) span_max_norm_nlls[idx] = norm;
+        }
+      }
+    }
+    prof_.lse_us += ElapsedUs(t_lse);
+    return true;
+  }
+
   bool ScoreCandidatesInternal(const std::string& prefix,
                                const std::string& beam_prefix,
                                const std::vector<std::string>& tails,
                                const std::vector<std::string>& opt_texts,
                                bool with_span_stats,
                                int64_t expected_gen,
-                               std::vector<double>& out_values) {
+                               std::vector<double>& out_values,
+                               StepProf* out_prof = nullptr) {
     std::lock_guard<std::mutex> lock(mu_);
     out_values.clear();
     if (!loaded_ || IsCancelled(expected_gen)) return false;
@@ -2093,6 +2519,7 @@ class LiteRtSystemOneEngine {
     }
 
     ActiveGenGuard gen_guard(this, expected_gen);
+    prof_ = {};
 
     std::vector<double> scores(n_cands, 0.0);
     std::vector<double> span_nll_sums(n_cands, 0.0);
@@ -2120,6 +2547,11 @@ class LiteRtSystemOneEngine {
         return false;
       }
 
+      const int max_pf_idx = FindMaxPackedPrefillSig();
+      const size_t max_pf_len = (max_pf_idx >= 0) ? static_cast<size_t>(main_sigs_[max_pf_idx].seq_len) : 0;
+      std::vector<size_t> packable;
+      if (max_pf_len >= 2) packable.reserve(n_cands);
+
       for (size_t i = 0; i < n_cands; ++i) {
         if (IsCancelled(expected_gen)) return false;
         const auto& seq = tokenized[i];
@@ -2140,13 +2572,55 @@ class LiteRtSystemOneEngine {
           const double norm = NormalizeTokenSurprisal(nll, first_tok);
           if (norm > span_max_norm_nlls[i]) span_max_norm_nlls[i] = norm;
         }
-        // Step 2: Remaining tail tokens scored transiently (prefix [0..lcp-1] untouched!).
+        // Step 2: Queue remaining tail tokens for Tree-Attention packed prefill (or run serial if oversized).
         if (seq.size() - lcp > 1) {
-          if (!ScoreCandidateTailTransient(
-                  seq, lcp, span_end_toks[i], expected_gen, scores[i],
-                  with_span_stats ? &span_nll_sums[i] : nullptr,
-                  with_span_stats ? &span_max_norm_nlls[i] : nullptr)) {
-            return false;
+          const size_t tail_steps = seq.size() - lcp - 1;
+          if (max_pf_len >= 2 && tail_steps <= max_pf_len) {
+            packable.push_back(i);
+          } else {
+            if (!ScoreCandidateTailTransient(
+                    seq, lcp, span_end_toks[i], expected_gen, scores[i],
+                    with_span_stats ? &span_nll_sums[i] : nullptr,
+                    with_span_stats ? &span_max_norm_nlls[i] : nullptr)) {
+              return false;
+            }
+          }
+        }
+      }
+
+      if (!packable.empty()) {
+        std::vector<uint8_t> used(packable.size(), 0);
+        std::vector<size_t> batch;
+        for (size_t a = 0; a < packable.size(); ++a) {
+          if (used[a]) continue;
+          if (IsCancelled(expected_gen)) return false;
+          batch.clear();
+          size_t batch_toks = 0;
+          for (size_t b = a; b < packable.size(); ++b) {
+            if (used[b]) continue;
+            const size_t idx = packable[b];
+            const size_t ts = tokenized[idx].size() - lcp - 1;
+            if (batch_toks + ts <= max_pf_len) {
+              used[b] = 1;
+              batch.push_back(idx);
+              batch_toks += ts;
+              if (batch_toks == max_pf_len) break;
+            }
+          }
+          if (batch.size() == 1) {
+            const size_t idx = batch[0];
+            if (!ScoreCandidateTailTransient(
+                    tokenized[idx], lcp, span_end_toks[idx], expected_gen, scores[idx],
+                    with_span_stats ? &span_nll_sums[idx] : nullptr,
+                    with_span_stats ? &span_max_norm_nlls[idx] : nullptr)) {
+              return false;
+            }
+          } else {
+            if (!ScorePackedCandidateBatch(
+                    batch, batch_toks, tokenized, lcp, span_end_toks, with_span_stats,
+                    expected_gen, scores, span_nll_sums, span_max_norm_nlls)) {
+              return false;
+            }
           }
         }
       }
@@ -2154,6 +2628,7 @@ class LiteRtSystemOneEngine {
 
     if (!with_span_stats) {
       out_values = std::move(scores);
+      if (out_prof) *out_prof = prof_;
       return true;
     }
 
@@ -2174,6 +2649,7 @@ class LiteRtSystemOneEngine {
     out_values.push_back(best_mean_nll);
     out_values.push_back(best_max_norm_nll);
     out_values.push_back(aligned_bp_lcp);
+    if (out_prof) *out_prof = prof_;
     return true;
   }
 
@@ -2303,6 +2779,9 @@ class LiteRtSystemOneEngine {
     loaded_ = false;
     cached_tokens_.clear();
     base_logprobs_.clear();
+    logits_scratch_.clear();
+    logits_scratch_.shrink_to_fit();
+    prof_ = {};
     rope_cos_.clear();
     rope_sin_.clear();
 
@@ -2383,6 +2862,8 @@ class LiteRtSystemOneEngine {
   // Persistent warm prefix KV cache state (positions [0 .. cached_tokens_.size() - 1]).
   std::vector<int32_t> cached_tokens_;
   std::vector<float> base_logprobs_;
+  std::vector<float> logits_scratch_;
+  StepProf prof_{};
 };
 
 }  // namespace npu
