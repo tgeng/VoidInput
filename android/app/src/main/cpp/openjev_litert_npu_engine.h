@@ -1167,11 +1167,18 @@ class LiteRtSystemOneEngine {
     api_.SetOptionsHardwareAccelerators(opts, accels);
 
     // Pass vendor-specific TOML opaque options (verified against LiteRT v2.4.1 & Tensor_G6 SDK):
-    //   - "google_tensor": sharding_intensity = 0 (minimal). Avoid enable_large_model_support=true
-    //     on Qwen3-0.6B as it triggers an INTERNAL abort in Google Tensor compiler_worker.
+    //   - "google_tensor":
+    //       performance_mode = 5 (Burst; applied via edgetpu_performance_mode annotation at runtime)
+    //       sharding_intensity = 2 (Extensive; matches AOT compile for decode, 1=moderate for prefill)
+    //       float_truncation_type = 2 (Bfloat16)
+    //     Avoid enable_large_model_support=true on Qwen3-0.6B (triggers INTERNAL abort in compiler_worker).
+    //     Note: inference_power_state lives in internal google_tensor_privileged_options (not public API).
     //   - "cpu_options": num_threads = 4 so XNNPACK CPU fallback / embedder runs multi-threaded.
     if ((accels & litert::kLiteRtHwAcceleratorNpu) != 0) {
-      AttachTomlOpaqueOption(opts, "google_tensor", "sharding_intensity = 0\n");
+      AttachTomlOpaqueOption(
+          opts,
+          "google_tensor",
+          "performance_mode = 5\nsharding_intensity = 2\nfloat_truncation_type = 2\n");
     }
     if ((accels & litert::kLiteRtHwAcceleratorCpu) != 0) {
       AttachTomlOpaqueOption(opts, "cpu_options", "num_threads = 4\n");

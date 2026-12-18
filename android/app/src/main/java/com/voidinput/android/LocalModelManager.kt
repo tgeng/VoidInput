@@ -117,20 +117,20 @@ object LocalModelManager {
             displayName = "Qwen3-0.6B (System-1 Direct LiteRT · int8)",
             fileName = "qwen3-0.6b-tensor-g6",
             url = "$QWEN3_0_6B_LITERT_BASE_URL/model_decode_aot_g6.tflite",
-            expectedBytes = 1_417_841_424L,
+            expectedBytes = 1_417_599_440L,
             badge = "System-1 · AOT NPU",
-            description = "约 1.32 GB · 离线预编译 Tensor G6 EdgeTPU 字节码（prefill_32 + decode 全算子 DISPATCH_OP，免端侧编译等待，支持 Stage-1 审计与音节 Beam）",
+            description = "约 1.32 GB · Tensor G6 离线 AOT（bf16 + burst；decode=extensive / prefill_32=moderate，免端侧编译等待）",
             format = ModelFormat.LITERT_DIRECT,
             bundleFiles = listOf(
                 ModelBundleFile(
                     fileName = "model_prefill_32_aot_g6.tflite",
                     url = "$QWEN3_0_6B_LITERT_BASE_URL/model_prefill_32_aot_g6.tflite",
-                    expectedBytes = 621_485_696L,
+                    expectedBytes = 625_199_360L,
                 ),
                 ModelBundleFile(
                     fileName = "model_decode_aot_g6.tflite",
                     url = "$QWEN3_0_6B_LITERT_BASE_URL/model_decode_aot_g6.tflite",
-                    expectedBytes = 625_604_320L,
+                    expectedBytes = 621_648_672L,
                 ),
                 ModelBundleFile(
                     fileName = "embedder_quantized.tflite",
@@ -226,8 +226,9 @@ object LocalModelManager {
         ModelFormat.LITERT_DIRECT -> OpenJevNpuCapabilities.isValidSystemOneLiteRtBundle(file)
     }
 
-    private fun isValidBundleFile(file: File, fileName: String): Boolean {
+    private fun isValidBundleFile(file: File, fileName: String, expectedBytes: Long = 0L): Boolean {
         if (!file.isFile || file.length() <= 0L) return false
+        if (expectedBytes > 0L && file.length() != expectedBytes) return false
         return if (fileName.endsWith(".tflite", ignoreCase = true)) {
             OpenJevNpuCapabilities.isValidTfLiteFile(file)
         } else {
@@ -240,7 +241,7 @@ object LocalModelManager {
         if (preset.bundleFiles.isNotEmpty()) {
             if (!OpenJevNpuCapabilities.isValidSystemOneLiteRtBundle(target)) return false
             return preset.bundleFiles.all { bf ->
-                isValidBundleFile(File(target, bf.fileName), bf.fileName)
+                isValidBundleFile(File(target, bf.fileName), bf.fileName, bf.expectedBytes)
             }
         }
         return isValidModelFile(target, preset.format)
@@ -292,7 +293,7 @@ object LocalModelManager {
                 val f = File(bundleDir, bf.fileName)
                 val p = File(bundleDir, "${bf.fileName}.part")
                 when {
-                    f.isFile -> f.length()
+                    isValidBundleFile(f, bf.fileName, bf.expectedBytes) -> f.length()
                     p.isFile -> p.length()
                     else -> 0L
                 }
@@ -738,7 +739,7 @@ object LocalModelManager {
 
         val resolvedTotals = preset.bundleFiles.map { bf ->
             val existing = File(bundleDir, bf.fileName)
-            if (isValidBundleFile(existing, bf.fileName)) existing.length() else bf.expectedBytes
+            if (isValidBundleFile(existing, bf.fileName, bf.expectedBytes)) existing.length() else bf.expectedBytes
         }.toMutableList()
 
         var completedBytes = 0L
@@ -747,7 +748,7 @@ object LocalModelManager {
             val targetFile = File(bundleDir, bf.fileName)
             val partFile = File(bundleDir, "${bf.fileName}.part")
 
-            if (isValidBundleFile(targetFile, bf.fileName)) {
+            if (isValidBundleFile(targetFile, bf.fileName, bf.expectedBytes)) {
                 if (partFile.exists()) partFile.delete()
                 val size = targetFile.length()
                 resolvedTotals[idx] = size

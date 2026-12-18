@@ -602,6 +602,10 @@ class OpenJevNpuEngineTest {
             assertTrue(File(bundleDir, "tokenizer.json").readBytes().contentEquals(tokJson))
             assertTrue(File(bundleDir, "config.json").readBytes().contentEquals(cfgJson))
 
+            // Stale-sized valid TFLite file must be treated as incomplete (e.g. re-compiled AOT artifact).
+            File(bundleDir, "model_quantized.tflite").writeBytes(tflMain.copyOfRange(0, tflMain.size - 16))
+            assertFalse(LocalModelManager.isPresetDownloadedInDir(tmpRoot, preset))
+
             // Recursive deletion must remove the entire bundle directory cleanly.
             assertTrue(LocalModelManager.deletePresetInDir(tmpRoot, preset))
             assertFalse(bundleDir.exists())
