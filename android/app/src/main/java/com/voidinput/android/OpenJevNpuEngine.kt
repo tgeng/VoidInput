@@ -200,6 +200,7 @@ object OpenJevNpuCapabilities {
                 (file.parentFile?.let { File(it, "tokenizer.json").isFile } == true)
             if (!hasTok) return false
             val preferred = listOf(
+                "model_decode_aot_g6.tflite",
                 "model_decode.tflite",
                 "model_quantized_aot_compiled.tflite",
                 "model_aot_compiled.tflite",

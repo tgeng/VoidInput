@@ -847,19 +847,27 @@ class LiteRtSystemOneEngine {
     fs::path dir;
     if (fs::is_directory(p)) {
       dir = p;
-      // Priority 1: Split single-signature models for Google Tensor G6 ODC (num_partitions == 1 per file).
-      const fs::path split_decode = dir / "model_decode.tflite";
+      // Priority 1: Split single-signature models for Google Tensor G6 (prefer pre-compiled AOT `_aot_g6`).
+      const fs::path split_decode_aot = dir / "model_decode_aot_g6.tflite";
+      const fs::path split_decode_jit = dir / "model_decode.tflite";
+      const fs::path split_decode = fs::exists(split_decode_aot) ? split_decode_aot : split_decode_jit;
       if (fs::exists(split_decode)) {
-        std::vector<fs::path> split_prefills;
+        std::vector<fs::path> split_prefills_aot;
+        std::vector<fs::path> split_prefills_jit;
         for (const auto& entry : fs::directory_iterator(dir)) {
           if (!entry.is_regular_file()) continue;
           const auto fname = entry.path().filename().string();
           if (fname.rfind("model_prefill_", 0) == 0 && entry.path().extension() == ".tflite") {
-            split_prefills.push_back(entry.path());
+            if (fname.size() > 14 && fname.compare(fname.size() - 14, 14, "_aot_g6.tflite") == 0) {
+              split_prefills_aot.push_back(entry.path());
+            } else {
+              split_prefills_jit.push_back(entry.path());
+            }
           }
         }
-        std::sort(split_prefills.begin(), split_prefills.end());
-        for (const auto& pf : split_prefills) {
+        auto& chosen_prefills = !split_prefills_aot.empty() ? split_prefills_aot : split_prefills_jit;
+        std::sort(chosen_prefills.begin(), chosen_prefills.end());
+        for (const auto& pf : chosen_prefills) {
           main_model_paths_.push_back(pf.string());
         }
         main_model_paths_.push_back(split_decode.string());
@@ -971,11 +979,12 @@ class LiteRtSystemOneEngine {
     }
     api_.SetOptionsHardwareAccelerators(opts, accels);
 
-    // Pass vendor-specific TOML opaque options (verified against LiteRT v2.4.1):
-    //   - "google_tensor": enable_large_model_support = true for ~576 MB Qwen3 subgraphs on Tensor G6 ODC.
+    // Pass vendor-specific TOML opaque options (verified against LiteRT v2.4.1 & Tensor_G6 SDK):
+    //   - "google_tensor": sharding_intensity = 0 (minimal). Avoid enable_large_model_support=true
+    //     on Qwen3-0.6B as it triggers an INTERNAL abort in Google Tensor compiler_worker.
     //   - "cpu_options": num_threads = 4 so XNNPACK CPU fallback / embedder runs multi-threaded.
     if ((accels & litert::kLiteRtHwAcceleratorNpu) != 0) {
-      AttachTomlOpaqueOption(opts, "google_tensor", "enable_large_model_support = true\n");
+      AttachTomlOpaqueOption(opts, "google_tensor", "sharding_intensity = 0\n");
     }
     if ((accels & litert::kLiteRtHwAcceleratorCpu) != 0) {
       AttachTomlOpaqueOption(opts, "cpu_options", "num_threads = 4\n");

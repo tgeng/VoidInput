@@ -461,17 +461,17 @@ class OpenJevNpuEngineTest {
         assertEquals("qwen3-0.6b-tensor-g6", preset.fileName)
         assertEquals(6, preset.bundleFiles.size)
         val names = preset.bundleFiles.map { it.fileName }.toSet()
-        assertTrue(names.contains("model_prefill_128.tflite"))
-        assertTrue(names.contains("model_decode.tflite"))
+        assertTrue(names.contains("model_prefill_32_aot_g6.tflite"))
+        assertTrue(names.contains("model_decode_aot_g6.tflite"))
         assertEquals(preset.expectedBytes, preset.bundleFiles.sumOf { it.expectedBytes })
         assertTrue(preset.bundleFiles.all { it.url.startsWith("https://huggingface.co/tgeng7/VoidInput-Qwen3-0.6B-LiteRT/resolve/main/") })
 
-        // Verify split-signature bundle directory passes validation without monolithic model_quantized.tflite.
+        // Verify split-signature AOT bundle directory passes validation without monolithic model_quantized.tflite.
         val splitDir = java.nio.file.Files.createTempDirectory("voidinput-s1-split").toFile()
         try {
             val tfl = byteArrayOf(0x18, 0x00, 0x00, 0x00, 0x54, 0x46, 0x4C, 0x33) + ByteArray(64)
-            File(splitDir, "model_prefill_128.tflite").writeBytes(tfl)
-            File(splitDir, "model_decode.tflite").writeBytes(tfl)
+            File(splitDir, "model_prefill_32_aot_g6.tflite").writeBytes(tfl)
+            File(splitDir, "model_decode_aot_g6.tflite").writeBytes(tfl)
             File(splitDir, "tokenizer.json").writeText("{}")
             assertTrue(OpenJevNpuCapabilities.isValidSystemOneLiteRtBundle(splitDir))
         } finally {
