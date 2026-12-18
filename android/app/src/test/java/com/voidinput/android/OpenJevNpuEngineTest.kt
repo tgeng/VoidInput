@@ -461,7 +461,7 @@ class OpenJevNpuEngineTest {
         assertEquals("qwen3-0.6b-tensor-g6", preset.fileName)
         assertEquals(6, preset.bundleFiles.size)
         val names = preset.bundleFiles.map { it.fileName }.toSet()
-        assertTrue(names.contains("model_prefill_32_aot_g6.tflite"))
+        assertTrue(names.contains("model_prefill_64_aot_g6.tflite"))
         assertTrue(names.contains("model_decode_aot_g6.tflite"))
         assertEquals(preset.expectedBytes, preset.bundleFiles.sumOf { it.expectedBytes })
         assertTrue(preset.bundleFiles.all { it.url.startsWith("https://huggingface.co/tgeng7/VoidInput-Qwen3-0.6B-LiteRT/resolve/main/") })
@@ -470,7 +470,7 @@ class OpenJevNpuEngineTest {
         val splitDir = java.nio.file.Files.createTempDirectory("voidinput-s1-split").toFile()
         try {
             val tfl = byteArrayOf(0x18, 0x00, 0x00, 0x00, 0x54, 0x46, 0x4C, 0x33) + ByteArray(64)
-            File(splitDir, "model_prefill_32_aot_g6.tflite").writeBytes(tfl)
+            File(splitDir, "model_prefill_64_aot_g6.tflite").writeBytes(tfl)
             File(splitDir, "model_decode_aot_g6.tflite").writeBytes(tfl)
             File(splitDir, "tokenizer.json").writeText("{}")
             assertTrue(OpenJevNpuCapabilities.isValidSystemOneLiteRtBundle(splitDir))
@@ -574,10 +574,11 @@ class OpenJevNpuEngineTest {
                 ),
             )
 
-            // Seed a partially downloaded bundle: 1 completed file + 1 partial .part file.
+            // Seed a partially downloaded bundle: 1 completed file + 1 partial .part file + 1 obsolete split file.
             val bundleDir = File(tmpRoot, preset.fileName).apply { mkdirs() }
             File(bundleDir, "auxiliary.tflite").writeBytes(tflAux)
             File(bundleDir, "model_quantized.tflite.part").writeBytes(tflMain.copyOfRange(0, 64))
+            val obsoleteSplit = File(bundleDir, "model_prefill_32_aot_g6.tflite").apply { writeBytes(tflMain) }
 
             assertFalse("Incomplete bundle must not be treated as downloaded", LocalModelManager.isPresetDownloadedInDir(tmpRoot, preset))
             assertEquals(
@@ -588,6 +589,7 @@ class OpenJevNpuEngineTest {
 
             val ok = LocalModelManager.downloadPresetToDir(tmpRoot, preset)
             assertTrue("Bundle download should succeed", ok)
+            assertFalse("Obsolete split model file must be cleaned up", obsoleteSplit.exists())
             assertEquals(DownloadStatus.COMPLETED, LocalModelManager.downloadState.value.status)
             assertEquals(100, LocalModelManager.downloadState.value.percent)
             assertEquals(expectedTotal, LocalModelManager.downloadState.value.bytesDownloaded)

@@ -4,13 +4,13 @@
 Requires `ai-edge-litert==2.4.1` and `ai-edge-litert-sdk-google-tensor==2.4.1`
 (installed via `GOOGLE_TENSOR_SDK_BETA=/path/to/litert_plugin_compiler.tar.gz`).
 
-Key verified findings on Qwen3-0.6B (dynamic_wi8_afp32) + Tensor_G6:
+Key verified findings on Qwen3-0.6B + Tensor_G6:
   - Compile each signature independently. Peak RAM+swap on 8 GB RAM + 8 GB swap host:
-      * `model_decode.tflite`: minimal ~11.9 GiB, moderate ~12.52 GiB, extensive ~13.10 GiB.
-      * `model_prefill_32.tflite`: minimal fits, moderate ~15.44 GiB (extensive OOMs on 16 GiB).
-      * `model_prefill_128.tflite`: needs >16 GiB RAM+swap even at minimal.
-  - Use `--truncation-type=bfloat16`, `--performance-mode=burst`, and
-    `--sharding-intensity=extensive` (decode) / `moderate` (prefill_32).
+      * INT8 (`cache=1280`): `decode` minimal ~11.9 GiB / moderate ~12.52 GiB / extensive ~13.10 GiB;
+        `prefill_32` moderate ~15.44 GiB; `prefill_128` needs >16 GiB.
+      * INT4 OCTAV + INT8 `lm_head` (`cache=512`, `--enable-4bit-compilation`):
+        `decode` extensive ~10.47 GiB (421 MB); `prefill_64` extensive ~12.37 GiB (427 MB).
+  - Use `--truncation-type=bfloat16`, `--performance-mode=burst`, and `--sharding-intensity=extensive`.
   - Do NOT enable `--google_tensor_enable_large_model_support=true` (triggers an INTERNAL
     crash in `compiler_worker` on Qwen3-0.6B).
 """
@@ -32,6 +32,7 @@ def compile_one(
     sharding_intensity: str,
     truncation_type: str,
     performance_mode: str,
+    enable_4bit_compilation: bool,
     enable_large_model_support: bool,
 ) -> int:
   import ai_edge_litert_sdk_google_tensor as sdk
@@ -61,6 +62,8 @@ def compile_one(
       f"--google_tensor_performance_mode={performance_mode}",
       "--err=--",
   ]
+  if enable_4bit_compilation:
+    cmd.append("--google_tensor_enable_4bit_compilation=true")
   if enable_large_model_support:
     cmd.append("--google_tensor_enable_large_model_support=true")
 
@@ -88,13 +91,14 @@ def main() -> int:
   parser.add_argument("input", type=pathlib.Path, help="Input .tflite file")
   parser.add_argument("-o", "--output", type=pathlib.Path, required=True, help="Output AOT .tflite file")
   parser.add_argument("--soc-model", default="Tensor_G6", help="Target SoC (default: Tensor_G6)")
-  parser.add_argument("--sharding-intensity", default="moderate", help="minimal|moderate|extensive|maximum")
+  parser.add_argument("--sharding-intensity", default="extensive", help="minimal|moderate|extensive|maximum")
   parser.add_argument("--truncation-type", default="bfloat16", help="auto|no_truncation|bfloat16|half")
   parser.add_argument(
       "--performance-mode",
       default="burst",
       help="extreme_power_saver|power_saver|balanced|high_performance|sustained_performance|burst",
   )
+  parser.add_argument("--enable-4bit-compilation", action="store_true")
   parser.add_argument("--enable-large-model-support", action="store_true")
   args = parser.parse_args()
   return compile_one(
@@ -104,6 +108,7 @@ def main() -> int:
       args.sharding_intensity,
       args.truncation_type,
       args.performance_mode,
+      args.enable_4bit_compilation,
       args.enable_large_model_support,
   )
 
