@@ -795,8 +795,9 @@ class LiteRtSystemOneEngine {
             out_results.push_back(next_cands[i].text);
           }
         }
-        VI_NPU_LOGI("PhoneticBeamSearch(L=%zu, out=%zu, packed=%d) -> %lldms [%s]",
+        VI_NPU_LOGI("PhoneticBeamSearch(L=%zu, out=%zu, packed=%d, top=\"%s\") -> %lldms [%s]",
                     L, out_results.size(), use_packed_beam ? 1 : 0,
+                    out_results.empty() ? "" : out_results[0].c_str(),
                     static_cast<long long>(ElapsedMs(t_start)), FormatProf(prof_).c_str());
         return true;
       }
@@ -2745,10 +2746,7 @@ class LiteRtSystemOneEngine {
     }
     double sum_exp = 0.0;
     for (int32_t i = 0; i < n_vocab; ++i) {
-      const float diff = logits[i] - max_val;
-      if (diff > -22.0f) {
-        sum_exp += static_cast<double>(std::exp(diff));
-      }
+      sum_exp += static_cast<double>(std::exp(logits[i] - max_val));
     }
     return static_cast<double>(max_val) + std::log(sum_exp > 0.0 ? sum_exp : 1.0);
   }

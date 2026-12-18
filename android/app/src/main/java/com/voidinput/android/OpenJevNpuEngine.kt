@@ -1630,6 +1630,7 @@ object OpenJevNpuEngine {
                     val c2Pct = String.format("%.1f", res2.confidence * 100.0)
                     val backendInfo = directBackend.getBackendInfo()
                     val summary = "NPU System-1: 我${res1.answer}删除 (${c1Pct}%) · ${res2.answer} (${c2Pct}%) · ${totalMs.toInt()}ms\n$backendInfo"
+                    runCatching { Log.i("VoidInputOpenJevNpu", "SelfTest: $summary") }
                     return@withContext OpenJevSelfTestResult(
                         ok = true,
                         summary = summary,

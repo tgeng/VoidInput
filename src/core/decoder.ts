@@ -488,6 +488,8 @@ export class JointDecoder {
     string,
     Array<{ text: string; c1: string; c2: string; score: number }>
   >();
+  private promotedNeighborCache = new Map<string, string[]>();
+  private promotedRawPoolCache = new Map<string, string[]>();
 
   constructor(
     lexicon: LexiconData,
@@ -562,6 +564,8 @@ export class JointDecoder {
     this.pinyinScheme = nextScheme;
     this.adapter = getShuangpinAdapter(nextScheme);
     this.compositionalPairPoolCache.clear();
+    this.promotedNeighborCache.clear();
+    this.promotedRawPoolCache.clear();
     this.userLexicon.setScheme(this.pinyinScheme);
     if (this.hotwords) {
       this.setHotwords(this.hotwords);
@@ -571,6 +575,8 @@ export class JointDecoder {
   setUserLexicon(userLexicon: UserLexicon): void {
     this.userLexicon = userLexicon;
     this.compositionalPairPoolCache.clear();
+    this.promotedNeighborCache.clear();
+    this.promotedRawPoolCache.clear();
     this.userLexicon.setScheme(this.pinyinScheme);
     this.recomputeMaxPhraseKeyLen();
   }
@@ -854,6 +860,13 @@ export class JointDecoder {
     }
   ): string[] {
     if (!neighbors || baseChars.length === 0) return [];
+    const leftRawLower = neighbors.leftRaw?.toLowerCase();
+    const rightRawLower = neighbors.rightRaw?.toLowerCase();
+    const cacheKey = `${this.pinyinScheme}|${this.userLexicon.getUpdatedAt()}|${code2}|${leftRawLower ?? ''}|${neighbors.leftText ?? ''}|${rightRawLower ?? ''}|${neighbors.rightText ?? ''}`;
+    const cached = this.promotedNeighborCache.get(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
     const promoted: string[] = [];
     const seen = new Set<string>();
     const addProm = (ch: string): void => {
@@ -863,8 +876,6 @@ export class JointDecoder {
       }
     };
 
-    const leftRawLower = neighbors.leftRaw?.toLowerCase();
-    const rightRawLower = neighbors.rightRaw?.toLowerCase();
     const leftCharsPool =
       leftRawLower && this.adapter.isValidPair(leftRawLower)
         ? this.getLexiconChars(leftRawLower)?.slice(0, 32).map((x) => x[0]) ?? []
@@ -908,30 +919,52 @@ export class JointDecoder {
     const leftLastChar = neighbors.leftText ? [...neighbors.leftText].pop() : undefined;
     const rightFirstChar = neighbors.rightText ? [...neighbors.rightText][0] : undefined;
 
-    for (const c of baseChars) {
-      const ch = c.text;
-      if (!ch || [...ch].length !== 1) continue;
-      if (leftPhraseTailChars.has(ch) || rightPhraseHeadChars.has(ch)) {
-        addProm(ch);
-        continue;
+    // Split out the expensive O(|baseChars| * 64) raw-syllable pool scan (depends only on
+    // scheme + userLexicon version + code2 + leftRaw + rightRaw) so varying leftText/rightText
+    // across N-best hypotheses hits the cache in O(1) instead of repeating thousands of JNI calls.
+    const rawPoolKey = `${this.pinyinScheme}|${this.userLexicon.getUpdatedAt()}|${code2}|${leftRawLower ?? ''}|${rightRawLower ?? ''}`;
+    let poolHits = this.promotedRawPoolCache.get(rawPoolKey);
+    if (poolHits === undefined) {
+      poolHits = [];
+      for (const c of baseChars) {
+        const ch = c.text;
+        if (!ch || [...ch].length !== 1) continue;
+        if (
+          leftPhraseTailChars.has(ch) ||
+          rightPhraseHeadChars.has(ch) ||
+          leftCharsPool.some((lc) => scoreChineseBigram(lc, ch) > 0) ||
+          rightCharsPool.some((rc) => scoreChineseBigram(ch, rc) > 0)
+        ) {
+          poolHits.push(ch);
+        }
       }
-      if (
-        (neighbors.leftText && scoreChineseBigram(neighbors.leftText, ch) > 0) ||
-        (leftLastChar && leftLastChar !== neighbors.leftText && scoreChineseBigram(leftLastChar, ch) > 0) ||
-        (neighbors.rightText && scoreChineseBigram(ch, neighbors.rightText) > 0) ||
-        (rightFirstChar && rightFirstChar !== neighbors.rightText && scoreChineseBigram(ch, rightFirstChar) > 0)
-      ) {
-        addProm(ch);
-        continue;
+      if (this.promotedRawPoolCache.size >= 2048) {
+        this.promotedRawPoolCache.clear();
       }
-      if (leftCharsPool.some((lc) => scoreChineseBigram(lc, ch) > 0)) {
-        addProm(ch);
-        continue;
-      }
-      if (rightCharsPool.some((rc) => scoreChineseBigram(ch, rc) > 0)) {
-        addProm(ch);
+      this.promotedRawPoolCache.set(rawPoolKey, poolHits);
+    }
+
+    for (const ch of poolHits) {
+      addProm(ch);
+    }
+    if (neighbors.leftText || neighbors.rightText) {
+      for (const c of baseChars) {
+        const ch = c.text;
+        if (!ch || seen.has(ch) || [...ch].length !== 1) continue;
+        if (
+          (neighbors.leftText && scoreChineseBigram(neighbors.leftText, ch) > 0) ||
+          (leftLastChar && leftLastChar !== neighbors.leftText && scoreChineseBigram(leftLastChar, ch) > 0) ||
+          (neighbors.rightText && scoreChineseBigram(ch, neighbors.rightText) > 0) ||
+          (rightFirstChar && rightFirstChar !== neighbors.rightText && scoreChineseBigram(ch, rightFirstChar) > 0)
+        ) {
+          addProm(ch);
+        }
       }
     }
+    if (this.promotedNeighborCache.size >= 2048) {
+      this.promotedNeighborCache.clear();
+    }
+    this.promotedNeighborCache.set(cacheKey, promoted);
     return promoted;
   }
 
@@ -2106,6 +2139,9 @@ export class JointDecoder {
     const insertBeam = (targetPos: number, node: BeamNode): void => {
       if (targetPos > evenLen) return;
       const bucket = beams[targetPos];
+      if (bucket.length >= BEAM_WIDTH && node.score <= bucket[BEAM_WIDTH - 1].score) {
+        return;
+      }
       // Deduplicate by chosenText + lang at the same position, keeping the highest score
       const existingIdx = bucket.findIndex(
         (b) => b.chosenText === node.chosenText && b.lang === node.lang
@@ -2203,18 +2239,28 @@ export class JointDecoder {
           const joinPenalty = pos > 0 ? -0.9 : 0;
           const limit = Math.min(TOP_CHAR_CANDS_PER_EDGE, effectiveCharCands.length);
           for (const prev of curBeam) {
+            const charEdgeScores = new Array<number>(limit);
+            let top1Idx = -1;
+            let top1Score = -Infinity;
+            let top2Score = -Infinity;
             for (let ci = 0; ci < limit; ci++) {
               const cand = effectiveCharCands[ci];
               const bigramBonus = scoreZhTransition(prev, pos, cand.text, code2);
-              const edgeScore = cand.score - CHAR_BASELINE + joinPenalty + bigramBonus;
-              let secondEdgeScore = edgeScore - 8.0;
-              for (let cj = 0; cj < limit; cj++) {
-                if (cj === ci) continue;
-                const altCand = effectiveCharCands[cj];
-                const altBigram = scoreZhTransition(prev, pos, altCand.text, code2);
-                const altScore = altCand.score - CHAR_BASELINE + joinPenalty + altBigram;
-                if (altScore > secondEdgeScore) secondEdgeScore = altScore;
+              const s = cand.score - CHAR_BASELINE + joinPenalty + bigramBonus;
+              charEdgeScores[ci] = s;
+              if (s > top1Score) {
+                top2Score = top1Score;
+                top1Score = s;
+                top1Idx = ci;
+              } else if (s > top2Score) {
+                top2Score = s;
               }
+            }
+            for (let ci = 0; ci < limit; ci++) {
+              const cand = effectiveCharCands[ci];
+              const edgeScore = charEdgeScores[ci];
+              const altBest = ci === top1Idx ? top2Score : top1Score;
+              const secondEdgeScore = altBest > edgeScore - 8.0 ? altBest : edgeScore - 8.0;
               insertBeam(pos + 2, {
                 score: prev.score + edgeScore,
                 prevNode: prev,
@@ -2255,48 +2301,75 @@ export class JointDecoder {
         const syl2Code = edgeLen === 4 ? phraseCode.slice(2, 4) : '';
         const c1Join = pos > 0 ? -0.9 : 0;
 
+        // Precompute prev-independent c1+c2 bigram/BOS2/user-lexicon base scores once across the beam.
+        const isPos0 = pos === 0 && evenLen >= 4;
+        const compPairBase =
+          edgeLen === 4
+            ? compC1s.map((c1) =>
+                compC2s.map((c2) => ({
+                  c2Text: c2.text,
+                  pairText: c1.text + c2.text,
+                  base2:
+                    c2.score -
+                    CHAR_BASELINE -
+                    0.9 +
+                    scoreChineseBigram(c1.text, c2.text) +
+                    (isPos0 ? scoreChineseBos2(c1.text, c2.text) : 0) +
+                    this.userLexicon.getBigramBoost(c1.text, syl2Code, c2.text),
+                }))
+              )
+            : null;
+
         for (const prev of curBeam) {
           let top1CompText = '';
           let top1CompScore = -Infinity;
           let top2CompScore = -Infinity;
-          if (edgeLen === 4) {
+          if (compPairBase) {
             const prevZh = prev.chosenText && prev.lang === 'zh' ? prev.chosenText : '';
-            for (const c1 of compC1s) {
+            for (let i1 = 0; i1 < compC1s.length; i1++) {
+              const c1 = compC1s[i1];
               const bg1 = scoreZhTransition(prev, pos, c1.text, syl1Code);
               const s1 = c1.score - CHAR_BASELINE + c1Join + bg1;
-              for (const c2 of compC2s) {
-                const bg2 =
-                  scoreChineseBigram(c1.text, c2.text) +
-                  scoreChineseTrigram(prevZh, c1.text, c2.text) +
-                  (pos === 0 && evenLen >= 4 ? scoreChineseBos2(c1.text, c2.text) : 0) +
-                  this.userLexicon.getBigramBoost(c1.text, syl2Code, c2.text);
-                const s11 = s1 + (c2.score - CHAR_BASELINE - 0.9 + bg2);
-                const pairText = c1.text + c2.text;
+              const row = compPairBase[i1];
+              for (let i2 = 0; i2 < row.length; i2++) {
+                const p2 = row[i2];
+                const s11 = s1 + p2.base2 + (prevZh ? scoreChineseTrigram(prevZh, c1.text, p2.c2Text) : 0);
                 if (s11 > top1CompScore) {
-                  if (pairText !== top1CompText) {
+                  if (p2.pairText !== top1CompText) {
                     top2CompScore = top1CompScore;
                   }
                   top1CompScore = s11;
-                  top1CompText = pairText;
-                } else if (s11 > top2CompScore && pairText !== top1CompText) {
+                  top1CompText = p2.pairText;
+                } else if (s11 > top2CompScore && p2.pairText !== top1CompText) {
                   top2CompScore = s11;
                 }
               }
             }
           }
 
+          const phraseEdgeScores = new Array<number>(limit);
+          let pTop1Idx = -1;
+          let pTop1Score = -Infinity;
+          let pTop2Score = -Infinity;
           for (let ci = 0; ci < limit; ci++) {
             const cand = phraseCands[ci];
             const bigramBonus = scoreZhTransition(prev, pos, cand.text, phraseCode);
-            const edgeScore = cand.score - PHRASE_BASELINE + bonus + bigramBonus;
-            let secondEdgeScore = edgeScore - 8.0;
-            for (let cj = 0; cj < limit; cj++) {
-              if (cj === ci) continue;
-              const altCand = phraseCands[cj];
-              const altBigram = scoreZhTransition(prev, pos, altCand.text, phraseCode);
-              const altScore = altCand.score - PHRASE_BASELINE + bonus + altBigram;
-              if (altScore > secondEdgeScore) secondEdgeScore = altScore;
+            const s = cand.score - PHRASE_BASELINE + bonus + bigramBonus;
+            phraseEdgeScores[ci] = s;
+            if (s > pTop1Score) {
+              pTop2Score = pTop1Score;
+              pTop1Score = s;
+              pTop1Idx = ci;
+            } else if (s > pTop2Score) {
+              pTop2Score = s;
             }
+          }
+
+          for (let ci = 0; ci < limit; ci++) {
+            const cand = phraseCands[ci];
+            const edgeScore = phraseEdgeScores[ci];
+            const altBest = ci === pTop1Idx ? pTop2Score : pTop1Score;
+            let secondEdgeScore = altBest > edgeScore - 8.0 ? altBest : edgeScore - 8.0;
             if (edgeLen === 4) {
               const compAltScore = top1CompText === cand.text ? top2CompScore : top1CompScore;
               if (compAltScore > secondEdgeScore) {

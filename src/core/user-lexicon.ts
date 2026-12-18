@@ -173,6 +173,10 @@ export class UserLexicon {
     return this.scheme;
   }
 
+  getUpdatedAt(): number {
+    return this.updatedAt;
+  }
+
   load(data: UserLexiconData): void {
     this.unigrams = {};
     this.bigrams = {};
