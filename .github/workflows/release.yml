@@ -59,6 +59,7 @@ jobs:
           path: |
             VoidInput-chrome-dist.zip
             VoidInput-demo.html
+          retention-days: 1
           if-no-files-found: error
 
   build-android:
@@ -103,6 +104,7 @@ jobs:
         with:
           name: VoidInput-android-apk
           path: VoidInput-android.apk
+          retention-days: 1
           if-no-files-found: error
 
   publish-release:
