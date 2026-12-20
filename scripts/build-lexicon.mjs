@@ -2176,6 +2176,408 @@ function buildEnglishTable(subtlexEntries, phrases) {
   return english;
 }
 
+/**
+ * Build a compact Hanzi -> readable structural components map for VoidInput's
+ * Reselect direct-filter (e.g. "章": "立早", "张": "弓长", "把": "手巴", "吧": "口巴").
+ * Draws from `chinese-lexicon/etymology` plus curated everyday simplified decompositions,
+ * normalizing radical glyph variants (扌->手, 氵->水, 亻->人, 讠->言, ⺼->肉月, etc.).
+ */
+function buildCharComponentsTable(chars) {
+  const etymologyMod = require('chinese-lexicon/etymology');
+  const etymologyMap = etymologyMod?.etymologies || {};
+
+  const RADICAL_VARIANT_NORMALIZE = {
+    '扌': '手',
+    '氵': '水',
+    '亻': '人',
+    '彳': '人',
+    '讠': '言',
+    '刂': '刀',
+    '⺼': '肉月',
+    '艹': '草',
+    '艸': '草',
+    '钅': '金',
+    '纟': '丝',
+    '糸': '丝',
+    '忄': '心',
+    '灬': '火',
+    '犭': '犬',
+    '礻': '示',
+    '衤': '衣',
+    '辶': '走',
+    '辵': '走',
+    '宀': '宝',
+    '⺮': '竹',
+    '饣': '食',
+    '阝': '耳',
+    '疒': '病',
+    '攵': '文',
+    '攴': '文',
+    '冫': '冰',
+    '戶': '户',
+    '長': '长',
+    '門': '门',
+    '馬': '马',
+    '車': '车',
+    '貝': '贝',
+    '見': '见',
+    '頁': '页',
+    '風': '风',
+    '飛': '飞',
+    '鳥': '鸟',
+    '魚': '鱼',
+    '麥': '麦',
+    '黃': '黄',
+    '齒': '齿',
+    '龍': '龙',
+    '龜': '龟',
+    '訁': '言',
+    '釒': '金',
+    '糹': '丝',
+    '飠': '食',
+  };
+
+  // Curated high-frequency simplified / colloquial splits (especially surnames & everyday chars
+  // whose simplified form isn't in `chinese-lexicon/etymology`).
+  const CURATED_SPLITS = {
+    章: '立早',
+    张: '弓长',
+    把: '手巴',
+    吧: '口巴',
+    李: '木子',
+    林: '木木',
+    森: '木木木',
+    明: '日月',
+    好: '女子',
+    吴: '口天',
+    胡: '古月',
+    陈: '耳东',
+    许: '言午',
+    刘: '文刀',
+    吕: '口口',
+    杨: '木易',
+    赵: '走叉',
+    孙: '子小',
+    徐: '人余',
+    何: '人可',
+    任: '人壬',
+    伊: '人尹',
+    傅: '人甫',
+    伍: '人五',
+    余: '人示',
+    侯: '人矢',
+    信: '人言',
+    休: '人木',
+    体: '人本',
+    位: '人立',
+    住: '人主',
+    但: '人旦',
+    依: '人衣',
+    仪: '人义',
+    亿: '人乙',
+    倚: '人奇',
+    江: '水工',
+    河: '水可',
+    海: '水每',
+    汪: '水王',
+    沈: '水冗',
+    潘: '水番',
+    洪: '水共',
+    涉: '水步',
+    清: '水青',
+    请: '言青',
+    情: '心青',
+    晴: '日青',
+    睛: '目青',
+    精: '米青',
+    蜻: '虫青',
+    语: '言吾',
+    话: '言舌',
+    说: '言兑',
+    认: '言人',
+    识: '言只',
+    记: '言己',
+    论: '言仑',
+    证: '言正',
+    评: '言平',
+    调: '言周',
+    读: '言卖',
+    课: '言果',
+    谢: '言射',
+    谈: '言炎',
+    谁: '言隹',
+    询: '言旬',
+    讯: '言迅',
+    诣: '言旨',
+    诗: '言寺',
+    词: '言司',
+    试: '言式',
+    诚: '言成',
+    详: '言羊',
+    误: '言吴',
+    诸: '言者',
+    诺: '言若',
+    谋: '言某',
+    谓: '言胃',
+    打: '手丁',
+    拉: '手立',
+    拍: '手白',
+    抱: '手包',
+    指: '手旨',
+    按: '手安',
+    排: '手非',
+    提: '手是',
+    推: '手隹',
+    接: '手妾',
+    控: '手空',
+    拆: '手斥',
+    抵: '手氐',
+    持: '手寺',
+    拾: '手合',
+    振: '手辰',
+    捕: '手甫',
+    据: '手居',
+    找: '手戈',
+    护: '手户',
+    技: '手支',
+    抄: '手少',
+    抗: '手亢',
+    折: '手斤',
+    抢: '手仓',
+    抬: '手台',
+    披: '手皮',
+    抹: '手末',
+    抽: '手由',
+    担: '手旦',
+    拔: '手友',
+    拖: '手它',
+    招: '手召',
+    拟: '手以',
+    拥: '手用',
+    拦: '手兰',
+    拧: '手宁',
+    拨: '手发',
+    择: '手尺',
+    括: '手舌',
+    拼: '手并',
+    挂: '手圭',
+    挑: '手兆',
+    挥: '手军',
+    挪: '手那',
+    损: '手员',
+    授: '手受',
+    掉: '手卓',
+    撤: '手育文',
+    掣: '制手',
+    胰: '肉月夷',
+    刑: '刀井',
+    苏: '草办',
+    蒋: '草将',
+    董: '草重',
+    范: '草犯',
+    蔡: '草祭',
+    萧: '草肃',
+    蓝: '草监',
+    蒙: '草豕',
+    苗: '草田',
+    花: '草化',
+    安: '宝女',
+    宋: '宝木',
+    宣: '宝亘',
+    宁: '宝丁',
+    宗: '宝示',
+    容: '宝谷',
+    冯: '冰马',
+    冷: '冰令',
+    凌: '冰麦',
+    钟: '金中',
+    钱: '金戋',
+    铁: '金失',
+    银: '金艮',
+    铜: '金同',
+    钢: '金冈',
+    锦: '金帛',
+    程: '禾呈',
+    秋: '禾火',
+    利: '禾刀',
+    和: '禾口',
+    季: '禾子',
+    杜: '木土',
+    梅: '木每',
+    柯: '木可',
+    松: '木公',
+    柳: '木卯',
+    杭: '木亢',
+    权: '木又',
+    相: '木目',
+    查: '木旦',
+    叶: '口十',
+    古: '十口',
+    吉: '士口',
+    吐: '口土',
+    听: '口斤',
+    鸣: '口鸟',
+    吹: '口欠',
+    吵: '口少',
+    呀: '口牙',
+    呢: '口尼',
+    吗: '口马',
+    呐: '口内',
+    哈: '口合',
+    响: '口向',
+    哪: '口那',
+    喊: '口咸',
+    唱: '口昌',
+    喝: '口曷',
+    嘴: '口此角',
+    国: '口玉',
+    困: '口木',
+    囚: '口人',
+    团: '口才',
+    园: '口元',
+    因: '口大',
+    回: '口口',
+    雷: '雨田',
+    雪: '雨彐',
+    霜: '雨相',
+    雾: '雨务',
+    露: '雨路',
+    霍: '雨隹',
+    男: '田力',
+    思: '田心',
+    界: '田介',
+    留: '卯田',
+    鲜: '鱼羊',
+    鲁: '鱼日',
+    鲍: '鱼包',
+    姜: '羊女',
+    美: '羊大',
+    群: '君羊',
+    祥: '示羊',
+    祝: '示兄',
+    祖: '示且',
+    神: '示申',
+    礼: '示乙',
+    社: '示土',
+    福: '示一口田',
+    邓: '又耳',
+    郑: '关耳',
+    郭: '享耳',
+    郝: '赤耳',
+    邵: '召耳',
+    邢: '开耳',
+    陆: '耳击',
+    阮: '耳元',
+    陶: '耳匋',
+    阳: '耳日',
+    阴: '耳月',
+    防: '耳方',
+    院: '耳完',
+    除: '耳余',
+    陪: '耳立口',
+    随: '耳有走',
+    陌: '耳百',
+    阶: '耳介',
+    阻: '耳且',
+    阿: '耳可',
+    限: '耳艮',
+    际: '耳示',
+    降: '耳夅',
+    险: '耳佥',
+    隐: '耳急',
+    隔: '耳鬲',
+    障: '耳章',
+    强: '弓虽',
+    引: '弓竖',
+    弹: '弓单',
+    弘: '弓厶',
+    弥: '弓尔',
+    弦: '弓玄',
+    弧: '弓瓜',
+    弯: '亦弓',
+    弱: '弓弓',
+    红: '丝工',
+    绿: '丝录',
+    紫: '此丝',
+    纪: '丝己',
+    约: '丝勺',
+    级: '丝及',
+    经: '丝巠',
+    结: '丝吉',
+    给: '丝合',
+    绝: '丝色',
+    统: '丝充',
+    继: '丝米',
+    绩: '丝责',
+    续: '丝卖',
+    维: '丝隹',
+    综: '丝宗',
+    编: '丝扁',
+    练: '丝东',
+    组: '丝且',
+    细: '丝田',
+    终: '丝冬',
+    绍: '丝召',
+    绘: '丝会',
+    绕: '丝尧',
+    线: '丝戋',
+    织: '丝只',
+    纸: '丝氏',
+    纹: '丝文',
+    纳: '丝内',
+    纯: '丝屯',
+    纱: '丝少',
+    纲: '丝冈',
+    纵: '丝从',
+    纷: '丝分',
+    纺: '丝方',
+    纽: '丝丑',
+    纾: '丝予',
+    绑: '丝邦',
+    绒: '丝戎',
+    绚: '丝旬',
+    绣: '丝秀',
+    缓: '丝爰',
+    缅: '丝面',
+    缆: '丝览',
+    缚: '丝甫寸',
+    缝: '丝逢',
+    缩: '丝宿',
+    缴: '丝白方文',
+  };
+
+  const uniqueChars = new Set();
+  for (const list of Object.values(chars)) {
+    for (const [ch] of list) uniqueChars.add(ch);
+  }
+
+  const components = {};
+  for (const ch of uniqueChars) {
+    if (CURATED_SPLITS[ch]) {
+      components[ch] = CURATED_SPLITS[ch];
+      continue;
+    }
+    const ety = etymologyMap[ch];
+    if (!ety?.components?.length) continue;
+    let out = '';
+    for (const comp of ety.components) {
+      const rawComp = comp?.char;
+      if (!rawComp || rawComp === ch) continue;
+      const mapped = RADICAL_VARIANT_NORMALIZE[rawComp] ?? rawComp;
+      // Keep only standard CJK ideographs so runtime char->pinyin lookup succeeds cleanly
+      for (const c of mapped) {
+        if (/^[\u4e00-\u9fff]$/.test(c) && !out.includes(c)) {
+          out += c;
+        }
+      }
+    }
+    if (out.length > 0 && out !== ch) {
+      components[ch] = out;
+    }
+  }
+  return components;
+}
+
 function main() {
   const start = performance.now();
 
@@ -2204,6 +2606,7 @@ function main() {
     CURATED_ZH_PHRASES
   );
   const english = buildEnglishTable(subtlexEntries, phrases);
+  const charComponents = buildCharComponentsTable(chars);
 
   let bigramPack;
   if (existsSync(ZH_BIGRAM_PATH)) {
@@ -2211,8 +2614,8 @@ function main() {
   }
 
   const lexicon = bigramPack
-    ? { chars, phrases, english, bigramPack }
-    : { chars, phrases, english };
+    ? { chars, phrases, english, bigramPack, charComponents }
+    : { chars, phrases, english, charComponents };
   const json = JSON.stringify(lexicon);
 
   mkdirSync(dirname(OUTPUT_PATH), { recursive: true });
@@ -2222,6 +2625,7 @@ function main() {
   const charEntries = Object.values(chars).reduce((sum, list) => sum + list.length, 0);
   const phraseEntries = Object.values(phrases).reduce((sum, list) => sum + list.length, 0);
   const enEntries = Object.keys(english).length;
+  const compEntries = Object.keys(charComponents).length;
   const sizeKB = (Buffer.byteLength(json, 'utf8') / 1024).toFixed(1);
   const bigramKB = bigramPack ? (Buffer.byteLength(bigramPack, 'utf8') / 1024).toFixed(1) : '0.0';
 
@@ -2229,7 +2633,7 @@ function main() {
     `[build-lexicon] Built ${OUTPUT_PATH} (${sizeKB} KB, bigramPack=${bigramKB} KB) in ${elapsedMs}ms: ` +
       `${Object.keys(chars).length} char keys (${charEntries} entries, ${VALID_XIAOHE_CODES.size} valid Xiaohe syllables), ` +
       `${Object.keys(phrases).length} phrase keys (${phraseEntries} entries), ` +
-      `${enEntries} English entries.`
+      `${enEntries} English entries, ${compEntries} char components.`
   );
 }
 

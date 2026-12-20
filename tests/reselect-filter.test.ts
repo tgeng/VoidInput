@@ -1,0 +1,335 @@
+// @vitest-environment jsdom
+import { describe, expect, it, beforeEach, afterEach } from 'vitest';
+import { JointDecoder } from '../src/core/decoder';
+import { filterReselectOptions, getKangxiRadicalId } from '../src/core/reselect-filter';
+import { UserLexicon } from '../src/core/user-lexicon';
+import { VoidInputController } from '../src/content/controller';
+import { RESELECT_GRID_PAGE_SIZE } from '../src/content/reselect-bar';
+import lexiconJson from '../src/data/lexicon.generated.json';
+import type { LexiconData } from '../src/shared/types';
+
+const realLexicon = lexiconJson as unknown as LexiconData;
+
+function fireKey(
+  target: EventTarget,
+  key: string,
+  extra: Partial<KeyboardEventInit> = {}
+): KeyboardEvent {
+  const down = new KeyboardEvent('keydown', {
+    key,
+    code:
+      key.length === 1 && /[a-zA-Z]/.test(key)
+        ? `Key${key.toUpperCase()}`
+        : key === ' '
+          ? 'Space'
+          : key,
+    bubbles: true,
+    cancelable: true,
+    ...extra,
+  });
+  target.dispatchEvent(down);
+  if (key === 'Shift') {
+    target.dispatchEvent(
+      new KeyboardEvent('keyup', {
+        key: 'Shift',
+        code: 'ShiftLeft',
+        bubbles: true,
+        cancelable: true,
+        ...extra,
+      })
+    );
+  }
+  return down;
+}
+
+function typeString(target: HTMLInputElement | HTMLTextAreaElement, str: string): void {
+  for (const ch of str) {
+    const ev = fireKey(target, ch, {
+      shiftKey: ch >= 'A' && ch <= 'Z',
+    });
+    if (!ev.defaultPrevented && ch.length === 1) {
+      const s = target.selectionStart ?? target.value.length;
+      const e = target.selectionEnd ?? s;
+      target.value = target.value.slice(0, s) + ch + target.value.slice(e);
+      target.setSelectionRange(s + 1, s + 1);
+    }
+  }
+}
+
+function makeCharOptions(decoder: JointDecoder, xiaoheCode: string) {
+  const lex = decoder.getLexiconData();
+  const entries = lex.chars[xiaoheCode] ?? [];
+  return [
+    {
+      text: xiaoheCode,
+      replacementText: xiaoheCode,
+      startSegIndex: 0,
+      endSegIndex: 0,
+      raw: xiaoheCode,
+      kind: 'raw' as const,
+      learnRaw: xiaoheCode,
+      learnText: xiaoheCode,
+    },
+    ...entries.map(([ch]) => ({
+      text: ch,
+      replacementText: ch,
+      startSegIndex: 0,
+      endSegIndex: 0,
+      raw: xiaoheCode,
+      kind: 'char' as const,
+      learnRaw: xiaoheCode,
+      learnText: ch,
+    })),
+  ];
+}
+
+describe('Unified Association Phrase + Radical/Component Reselect Filter', () => {
+  it('filters by bidirectional association phrase (词首 & 词尾 & 多字词) in Xiaohe', () => {
+    const decoder = new JointDecoder(realLexicon);
+    const yiOpts = makeCharOptions(decoder, 'yi');
+
+    // 词首: 依赖 -> l / ld
+    const yiL = filterReselectOptions(yiOpts, 'yi', 'l', 'xiaohe', realLexicon);
+    expect(yiL.slice(0, 9).some((m) => m.text === '依')).toBe(true);
+
+    const yiLd = filterReselectOptions(yiOpts, 'yi', 'ld', 'xiaohe', realLexicon);
+    const yiMatch = yiLd.find((m) => m.text === '依');
+    expect(yiMatch).toBeDefined();
+    expect(yiMatch!.badge).toBe('依赖');
+    expect(yiLd.indexOf(yiMatch!)).toBeLessThan(3);
+
+    // 词尾: 博弈 -> bo, 造诣 -> zc
+    const yiBo = filterReselectOptions(yiOpts, 'yi', 'bo', 'xiaohe', realLexicon);
+    const chessMatch = yiBo.find((m) => m.text === '弈');
+    expect(chessMatch).toBeDefined();
+    expect(chessMatch!.badge).toBe('博弈');
+    expect(yiBo.indexOf(chessMatch!)).toBeLessThan(3);
+
+    const yiZc = filterReselectOptions(yiOpts, 'yi', 'zc', 'xiaohe', realLexicon);
+    const attainMatch = yiZc.find((m) => m.text === '诣');
+    expect(attainMatch).toBeDefined();
+    expect(attainMatch!.badge).toBe('造诣');
+    expect(yiZc.indexOf(attainMatch!)).toBeLessThan(4);
+
+    // 多字词精筛: 胰岛素 -> dc / dcs
+    const yiDcs = filterReselectOptions(yiOpts, 'yi', 'dcs', 'xiaohe', realLexicon);
+    expect(yiDcs[0]?.text).toBe('胰');
+    expect(yiDcs[0]?.badge).toBe('胰岛素');
+
+    // 词尾: 判刑 -> pj on xk (xing)
+    const xkOpts = makeCharOptions(decoder, 'xk');
+    const xkPj = filterReselectOptions(xkOpts, 'xk', 'pj', 'xiaohe', realLexicon);
+    expect(xkPj[0]?.text).toBe('刑');
+    expect(xkPj[0]?.badge).toBe('判刑');
+  });
+
+  it('filters by structural decomposition (立早章, 弓长张, 木子李) and radical (手把 vs 口吧)', () => {
+    const decoder = new JointDecoder(realLexicon);
+    const zhangOpts = makeCharOptions(decoder, 'vh');
+
+    // 立早章: lizc, liz, and 2-initial shorthand lz
+    const zhangLizc = filterReselectOptions(zhangOpts, 'vh', 'lizc', 'xiaohe', realLexicon);
+    expect(zhangLizc[0]?.text).toBe('章');
+    expect(zhangLizc[0]?.badge).toBe('立早');
+
+    const zhangLz = filterReselectOptions(zhangOpts, 'vh', 'lz', 'xiaohe', realLexicon);
+    expect(zhangLz[0]?.text).toBe('章');
+
+    // 弓长张: gsih (gong chang)
+    const zhangGsih = filterReselectOptions(zhangOpts, 'vh', 'gsih', 'xiaohe', realLexicon);
+    expect(zhangGsih[0]?.text).toBe('张');
+    expect(zhangGsih[0]?.badge).toBe('弓长');
+
+    // 把 (手/提手) vs 吧 (口)
+    const baOpts = makeCharOptions(decoder, 'ba');
+    const baShou = filterReselectOptions(baOpts, 'ba', 'uz', 'xiaohe', realLexicon);
+    expect(baShou.some((m) => m.text === '把')).toBe(true);
+    expect(baShou.some((m) => m.text === '吧')).toBe(false);
+
+    const baTiShou = filterReselectOptions(baOpts, 'ba', 'tiuz', 'xiaohe', realLexicon);
+    expect(baTiShou.some((m) => m.text === '把')).toBe(true);
+    expect(baTiShou.some((m) => m.text === '吧')).toBe(false);
+
+    const baKou = filterReselectOptions(baOpts, 'ba', 'kz', 'xiaohe', realLexicon);
+    expect(baKou[0]?.text).toBe('吧');
+    expect(baKou.some((m) => m.text === '把')).toBe(false);
+
+    // Kangxi radical fallback works for characters beyond etymology table
+    expect(getKangxiRadicalId('把')).toBe(64); // 手
+    expect(getKangxiRadicalId('吧')).toBe(30); // 口
+    expect(getKangxiRadicalId('涉')).toBe(85); // 水
+  });
+
+  it('adapts seamlessly to Quanpin (全拼) and Ziranma (自然码) plus UserLexicon phrases', () => {
+    const decoder = new JointDecoder(realLexicon);
+    const zhangOpts = makeCharOptions(decoder, 'vh');
+    const baOpts = makeCharOptions(decoder, 'ba');
+    const yiOpts = makeCharOptions(decoder, 'yi');
+
+    // Quanpin: lizao -> 章, gongchang -> 张, shou -> 把 (not 吧), kou -> 吧 (not 把), lai -> 依
+    expect(filterReselectOptions(zhangOpts, 'zhang', 'lizao', 'quanpin', realLexicon)[0]?.text).toBe('章');
+    expect(filterReselectOptions(zhangOpts, 'zhang', 'gongchang', 'quanpin', realLexicon)[0]?.text).toBe('张');
+    const qpShou = filterReselectOptions(baOpts, 'ba', 'shou', 'quanpin', realLexicon);
+    expect(qpShou.some((m) => m.text === '把')).toBe(true);
+    expect(qpShou.some((m) => m.text === '吧')).toBe(false);
+    const qpKou = filterReselectOptions(baOpts, 'ba', 'kou', 'quanpin', realLexicon);
+    expect(qpKou[0]?.text).toBe('吧');
+    expect(qpKou.some((m) => m.text === '把')).toBe(false);
+    expect(filterReselectOptions(yiOpts, 'yi', 'lai', 'quanpin', realLexicon).some((m) => m.text === '依')).toBe(true);
+
+    // Ziranma: ao=k, so 立早 = lizk
+    expect(filterReselectOptions(zhangOpts, 'vh', 'lizk', 'zrm', realLexicon)[0]?.text).toBe('章');
+
+    // UserLexicon custom phrase support
+    const userLex = new UserLexicon();
+    userLex.recordSelection('yiqu', '屹趣');
+    const custom = filterReselectOptions(yiOpts, 'yi', 'qu', 'xiaohe', realLexicon, userLex);
+    expect(custom.some((m) => m.text === '屹' && m.badge === '屹趣')).toBe(true);
+  });
+});
+
+describe('Chrome 3x3 Reselect Grid + 1-9 Pick + Direct Filter Integration', () => {
+  let controller: VoidInputController;
+  let area: HTMLTextAreaElement;
+
+  beforeEach(async () => {
+    document.body.innerHTML = '<textarea id="editor"></textarea>';
+    area = document.getElementById('editor') as HTMLTextAreaElement;
+    controller = new VoidInputController({
+      doc: document,
+      lexicon: realLexicon,
+      settings: { defaultActive: true },
+    });
+    await controller.init();
+    area.focus();
+    area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+  });
+
+  afterEach(() => {
+    controller.destroy();
+    document.body.innerHTML = '';
+  });
+
+  it('displays 9 candidates per page, supports 1-9 direct pick, Tab/=/- paging, and never intercepts digits when closed or ArrowLeft/ArrowRight', () => {
+    typeString(area, 'yi');
+    expect(area.value).toBe('一');
+
+    // When reselect is closed, digits 1-9 pass straight through untouched
+    const closedDigit = fireKey(area, '3');
+    expect(closedDigit.defaultPrevented).toBe(false);
+
+    // Open reselect via Shift tap
+    area.setSelectionRange(1, 1);
+    fireKey(area, 'Shift');
+    const bar = controller.getReselectBar();
+    expect(bar.isVisible()).toBe(true);
+
+    const st0 = bar.getState();
+    expect(st0.targetMode).toBe('char');
+    expect(st0.pageSize).toBe(RESELECT_GRID_PAGE_SIZE);
+    expect(st0.visiblePickOptionIndices).toHaveLength(9);
+    expect(st0.pageIndex).toBe(0);
+
+    // Tab flips to page 2 (next 9 candidates), Shift+Tab flips back to page 1
+    const tabEv = fireKey(area, 'Tab');
+    expect(tabEv.defaultPrevented).toBe(true);
+    expect(bar.getState().pageIndex).toBe(1);
+    const page2Picks = bar.getState().visiblePickOptionIndices;
+    expect(page2Picks[0]).not.toBe(st0.visiblePickOptionIndices[0]);
+
+    const eqEv = fireKey(area, '=');
+    expect(eqEv.defaultPrevented).toBe(true);
+    expect(bar.getState().pageIndex).toBe(2);
+
+    const minusEv = fireKey(area, '-');
+    expect(minusEv.defaultPrevented).toBe(true);
+    expect(bar.getState().pageIndex).toBe(1);
+
+    // Pressing digit '4' directly commits & locks the 4th item on page 2 and closes menu
+    const expectedText = st0.candidates[page2Picks[3]];
+    const pickEv = fireKey(area, '4');
+    expect(pickEv.defaultPrevented).toBe(true);
+    expect(bar.isVisible()).toBe(false);
+    expect(area.value).toBe(expectedText);
+    expect(controller.getTrackedClauses(area)[0].segments[0].userLocked).toBe(true);
+
+    // Re-open and verify ArrowLeft / ArrowRight are NEVER blocked
+    fireKey(area, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    const leftEv = fireKey(area, 'ArrowLeft');
+    expect(leftEv.defaultPrevented).toBe(false);
+    expect(bar.isVisible()).toBe(false);
+  });
+
+  it('supports direct-filter mode end-to-end: lizc -> 章, gsih -> 张, kz -> 吧, ld -> 依, plus Backspace & Esc', () => {
+    // 1. vh (zhang) -> Shift -> lizc (立早) -> Space -> 章
+    typeString(area, 'vh');
+    fireKey(area, 'Shift');
+    const bar = controller.getReselectBar();
+    expect(bar.isVisible()).toBe(true);
+
+    for (const ch of 'lizc') {
+      const ev = fireKey(area, ch);
+      expect(ev.defaultPrevented).toBe(true);
+    }
+    expect(bar.getState().filterQuery).toBe('lizc');
+    expect(bar.getState().filteredCandidates[0]?.text).toBe('章');
+    expect(bar.getState().filteredCandidates[0]?.badge).toBe('立早');
+
+    const confirmSpace = fireKey(area, ' ');
+    expect(confirmSpace.defaultPrevented).toBe(true);
+    expect(bar.isVisible()).toBe(false);
+    expect(area.value).toBe('章');
+    expect(controller.getTrackedClauses(area)[0].segments[0].userLocked).toBe(true);
+
+    // 2. Shift again on 章 -> gsih (弓长) -> Enter -> 张
+    fireKey(area, 'Shift');
+    expect(bar.isVisible()).toBe(true);
+    for (const ch of 'gsih') {
+      fireKey(area, ch);
+    }
+    expect(bar.getState().filteredCandidates[0]?.text).toBe('张');
+    const confirmEnter = fireKey(area, 'Enter');
+    expect(confirmEnter.defaultPrevented).toBe(true);
+    expect(area.value).toBe('张');
+    expect(bar.isVisible()).toBe(false);
+
+    // 3. Fresh line: ba -> Shift -> kz (口) -> '1' -> 吧
+    area.value = '';
+    area.setSelectionRange(0, 0);
+    typeString(area, 'ba');
+    fireKey(area, 'Shift');
+    for (const ch of 'kz') {
+      fireKey(area, ch);
+    }
+    expect(bar.getState().filteredCandidates[0]?.text).toBe('吧');
+    expect(bar.getState().filteredCandidates.some((c) => c.text === '把')).toBe(false);
+    fireKey(area, '1');
+    expect(area.value).toBe('吧');
+    expect(bar.isVisible()).toBe(false);
+
+    // 4. Fresh line: yi -> Shift -> ld (依赖) -> Backspace trims filter, Esc reverts original
+    area.value = '';
+    area.setSelectionRange(0, 0);
+    typeString(area, 'yi');
+    const origYi = area.value;
+    fireKey(area, 'Shift');
+    fireKey(area, 'l');
+    fireKey(area, 'd');
+    expect(bar.getState().filterQuery).toBe('ld');
+    expect(bar.getState().filteredCandidates.some((c) => c.text === '依')).toBe(true);
+
+    const bs1 = fireKey(area, 'Backspace');
+    expect(bs1.defaultPrevented).toBe(true);
+    expect(bar.getState().filterQuery).toBe('l');
+
+    const bs2 = fireKey(area, 'Backspace');
+    expect(bs2.defaultPrevented).toBe(true);
+    expect(bar.getState().filterQuery).toBe('');
+    expect(bar.isVisible()).toBe(true);
+
+    fireKey(area, 'Escape');
+    expect(bar.isVisible()).toBe(false);
+    expect(area.value).toBe(origYi);
+  });
+});

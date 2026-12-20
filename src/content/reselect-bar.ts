@@ -1,4 +1,5 @@
 import type { ReselectOption } from '../core/decoder';
+import type { ReselectFilterMatch } from '../core/reselect-filter';
 import type { DecodedSegment } from '../shared/types';
 import { getCaretClientRect } from './caret-indicator';
 import {
@@ -6,8 +7,10 @@ import {
   isGoogleDocsInputElement,
 } from './google-docs-adapter';
 
+export const RESELECT_GRID_PAGE_SIZE = 9;
+
 export interface ReselectBarOptions {
-  /** Number of visible drum rows on each side of the transparent center window (default 2). */
+  /** Number of visible drum rows on each side of the transparent center window in word mode (default 2). */
   reelRadius?: number;
   /** Default selection callback when user clicks a candidate. */
   onSelect?: (candidateIndex: number, candidateText: string) => void;
@@ -25,7 +28,7 @@ export interface ReselectBarShowOptions {
   enCount?: number;
   /** Number of Chinese options placed below the initial center slot */
   zhCount?: number;
-  /** 'char' for single-character Chinese drum; 'word' for English/raw token */
+  /** 'char' for single-character Chinese 3x3 grid; 'word' for English/raw drum */
   targetMode?: 'char' | 'word';
   /** Raw Xiaohe syllable or English token currently targeted */
   targetRaw?: string;
@@ -45,6 +48,12 @@ export interface ReselectBarState {
   targetMode: 'char' | 'word';
   hint: string;
   layout: 'vertical';
+  filterQuery: string;
+  filteredCandidates: Array<{ optionIndex: number; text: string; badge: string }>;
+  activeFilteredIndex: number;
+  pageIndex: number;
+  pageSize: number;
+  visiblePickOptionIndices: number[];
 }
 
 type PopoverHostElement = HTMLDivElement & {
@@ -89,14 +98,18 @@ function segmentToOptions(segment: DecodedSegment): ReselectOption[] {
 }
 
 /**
- * Borderless Direct-Overlay Inline Slot-Machine Drum mounted in `#top-layer`
+ * Borderless Direct-Overlay Inline Reselect UI mounted in `#top-layer`
  * (`popover="manual"` + closed Shadow DOM).
  *
- * - **Center slot (current selected char/word)**: 100% transparent, click-through window
- *   aligned over the real character in the input box — NEVER covers or duplicates the typed text!
- * - **Upper & Lower candidate slots**: borderless, subtle contrast-tinted frosted chips floating
- *   directly above (English/raw) and below (unlimited Chinese) the target character, automatically
- *   adapting to light/dark editors and inheriting input typography.
+ * - **Center slot**: 100% transparent, click-through window aligned directly over the real
+ *   character in the input box — NEVER covers or duplicates the typed text.
+ * - **Upper wing**: compact English/raw pills floating cleanly above the target character (`↑`).
+ * - **Lower wing**:
+ *   - For Chinese single-char reselect (`targetMode === 'char'`): high-density **3×3 Glass Grid**
+ *     (9 candidates per page) with `1–9` direct-pick key badges, page flipping (`Tab`/`=`/`-`),
+ *     and live unified **Association Phrase + Radical/Component** direct filtering (`a–z`) showing
+ *     explanation badges (e.g. `依赖`, `立早`, `弓长`, `扌手`, `口`).
+ *   - For English/word reselect (`targetMode === 'word'`): compact centered vertical drum.
  */
 export class ReselectBar {
   private readonly reelRadius: number;
@@ -125,6 +138,17 @@ export class ReselectBar {
     candidateIndex: number,
     candidateText: string
   ) => void;
+
+  /** Unified direct-filter state (active when user types a-z inside char reselect) */
+  private filterQuery = '';
+  private filterMatches: ReselectFilterMatch[] = [];
+  private activeFilteredIndex = 0;
+  /** Explicit page override when user flips pages via Tab / = / - without stepping selection */
+  private currentPageIndex = 0;
+  /** Exact 1..9 -> optionIndex mapping for the currently rendered grid page */
+  private visiblePickOptionIndices: number[] = [];
+  private lastAnchorRect: DOMRect | null = null;
+
   private wheelAccumY = 0;
   private lastWheelAt = 0;
   private lastWheelStepAt = 0;
@@ -153,6 +177,10 @@ export class ReselectBar {
     return this.host;
   }
 
+  getVisiblePickOptionIndices(): number[] {
+    return [...this.visiblePickOptionIndices];
+  }
+
   getState(): ReselectBarState {
     return {
       visible: this.visible,
@@ -162,9 +190,23 @@ export class ReselectBar {
       enCount: this.currentEnCount,
       zhCount: this.currentZhCount,
       targetMode: this.currentTargetMode,
-      hint: '↑/↓',
+      hint: this.currentTargetMode === 'char' ? '1-9 / a-z / ↑↓' : '↑/↓',
       layout: 'vertical',
+      filterQuery: this.filterQuery,
+      filteredCandidates: this.filterMatches.map((m) => ({
+        optionIndex: m.optionIndex,
+        text: m.text,
+        badge: m.badge,
+      })),
+      activeFilteredIndex: this.activeFilteredIndex,
+      pageIndex: this.currentPageIndex,
+      pageSize: RESELECT_GRID_PAGE_SIZE,
+      visiblePickOptionIndices: [...this.visiblePickOptionIndices],
     };
+  }
+
+  private isGridMode(): boolean {
+    return this.currentTargetMode === 'char' || this.filterQuery.length > 0;
   }
 
   private ensureMounted(doc: Document): void {
@@ -217,18 +259,27 @@ export class ReselectBar {
         z-index: 2147483647 !important;
       }
       .vi-bar {
-        --vi-chip-bg: rgba(226, 232, 240, 0.88);
-        --vi-chip-hover-bg: rgba(203, 213, 225, 0.96);
-        --vi-chip-fg: #1e293b;
+        --vi-chip-bg: rgba(241, 245, 249, 0.90);
+        --vi-chip-hover-bg: rgba(219, 234, 254, 0.96);
+        --vi-chip-highlight-bg: rgba(37, 99, 235, 0.14);
+        --vi-chip-highlight-ring: rgba(37, 99, 235, 0.58);
+        --vi-grid-bg: rgba(248, 250, 252, 0.88);
+        --vi-grid-border: rgba(148, 163, 184, 0.34);
+        --vi-chip-fg: #0f172a;
         --vi-chip-en-fg: #2563eb;
         --vi-meta-fg: #64748b;
+        --vi-num-fg: #64748b;
+        --vi-badge-fg: #475569;
+        --vi-filter-bg: rgba(37, 99, 235, 0.12);
+        --vi-filter-border: rgba(37, 99, 235, 0.38);
+        --vi-filter-fg: #1d4ed8;
         position: fixed;
         top: 0;
         left: 0;
         display: none;
         flex-direction: column;
         align-items: center;
-        gap: 2px;
+        gap: 3px;
         padding: 0;
         background: transparent;
         border: none;
@@ -244,33 +295,44 @@ export class ReselectBar {
         transition: opacity 80ms ease;
       }
       .vi-bar[data-theme="dark"] {
-        --vi-chip-bg: rgba(54, 59, 76, 0.84);
-        --vi-chip-hover-bg: rgba(74, 81, 104, 0.95);
-        --vi-chip-fg: #e2e8f0;
+        --vi-chip-bg: rgba(38, 43, 58, 0.88);
+        --vi-chip-hover-bg: rgba(59, 69, 94, 0.96);
+        --vi-chip-highlight-bg: rgba(96, 165, 250, 0.22);
+        --vi-chip-highlight-ring: rgba(147, 197, 253, 0.68);
+        --vi-grid-bg: rgba(24, 28, 40, 0.88);
+        --vi-grid-border: rgba(148, 163, 184, 0.24);
+        --vi-chip-fg: #f1f5f9;
         --vi-chip-en-fg: #93c5fd;
         --vi-meta-fg: #94a3b8;
+        --vi-num-fg: #94a3b8;
+        --vi-badge-fg: #cbd5e1;
+        --vi-filter-bg: rgba(59, 130, 246, 0.22);
+        --vi-filter-border: rgba(147, 197, 253, 0.45);
+        --vi-filter-fg: #bfdbfe;
       }
       .vi-bar[data-visible="true"] {
         display: flex;
         opacity: 1;
       }
       .vi-step-btn {
-        height: 12px;
-        min-width: 22px;
-        padding: 0 5px;
+        height: 13px;
+        min-width: 24px;
+        padding: 0 6px;
         display: inline-flex;
         align-items: center;
         justify-content: center;
         border-radius: 999px;
-        border: none;
+        border: 1px solid var(--vi-grid-border);
         font-size: 9px;
         line-height: 1;
         color: var(--vi-chip-en-fg);
         background: var(--vi-chip-bg);
+        backdrop-filter: blur(8px);
+        -webkit-backdrop-filter: blur(8px);
         pointer-events: auto;
         cursor: pointer;
         touch-action: none;
-        opacity: 0.68;
+        opacity: 0.78;
         transition: opacity 70ms ease, background-color 70ms ease;
       }
       .vi-step-btn:hover {
@@ -285,8 +347,74 @@ export class ReselectBar {
         display: flex;
         flex-direction: column;
         align-items: center;
-        gap: 2px;
+        gap: 3px;
         pointer-events: none;
+      }
+      .vi-upper-row {
+        display: flex;
+        flex-direction: row;
+        align-items: center;
+        justify-content: center;
+        flex-wrap: nowrap;
+        gap: 3px;
+        min-height: 22px;
+        pointer-events: none;
+      }
+      .vi-upper-row[data-empty="true"] {
+        visibility: hidden;
+        height: 2px;
+        min-height: 2px;
+      }
+      .vi-filter-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 20px;
+        padding: 0 8px;
+        border-radius: 999px;
+        border: 1px solid var(--vi-filter-border);
+        background: var(--vi-filter-bg);
+        backdrop-filter: blur(10px);
+        -webkit-backdrop-filter: blur(10px);
+        color: var(--vi-filter-fg);
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+        white-space: nowrap;
+        pointer-events: auto;
+      }
+      .vi-filter-count {
+        font-weight: 500;
+        opacity: 0.82;
+        font-size: 10px;
+      }
+      .vi-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(46px, auto));
+        gap: 3px;
+        padding: 4px;
+        border-radius: 10px;
+        border: 1px solid var(--vi-grid-border);
+        background: var(--vi-grid-bg);
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
+        box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16);
+        pointer-events: auto;
+      }
+      .vi-grid[data-filtered="true"] {
+        grid-template-columns: repeat(3, minmax(66px, auto));
+      }
+      .vi-grid-empty {
+        padding: 6px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--vi-grid-border);
+        background: var(--vi-grid-bg);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        color: var(--vi-meta-fg);
+        font-size: 11px;
+        white-space: nowrap;
+        pointer-events: auto;
       }
       .vi-slot-empty {
         height: 22px;
@@ -301,8 +429,8 @@ export class ReselectBar {
         max-width: 168px;
         height: 22px;
         padding: 0 6px;
-        border-radius: 5px;
-        border: none;
+        border-radius: 6px;
+        border: 1px solid transparent;
         box-shadow: none;
         background: var(--vi-chip-bg);
         backdrop-filter: blur(8px);
@@ -312,7 +440,59 @@ export class ReselectBar {
         cursor: pointer;
         touch-action: none;
         transform-origin: center center;
-        transition: background-color 70ms ease, opacity 70ms ease, transform 70ms ease;
+        transition: background-color 70ms ease, border-color 70ms ease, opacity 70ms ease, transform 70ms ease;
+      }
+      .vi-cand.vi-grid-cell {
+        position: relative;
+        flex-direction: column;
+        gap: 1px;
+        height: auto;
+        min-height: 30px;
+        min-width: 44px;
+        max-width: 112px;
+        padding: 3px 7px 3px 15px;
+        border-radius: 7px;
+        background: var(--vi-chip-bg);
+      }
+      .vi-cand.vi-grid-cell[data-has-badge="true"] {
+        min-height: 36px;
+        padding: 3px 7px 3px 15px;
+      }
+      .vi-cand.vi-grid-cell:hover {
+        background: var(--vi-chip-hover-bg);
+        border-color: var(--vi-chip-highlight-ring);
+      }
+      .vi-cand.vi-grid-cell[data-highlight="true"],
+      .vi-cand.vi-upper-pill[data-highlight="true"] {
+        background: var(--vi-chip-highlight-bg);
+        border-color: var(--vi-chip-highlight-ring);
+      }
+      .vi-cand.vi-upper-pill {
+        height: 21px;
+        padding: 0 7px;
+        font-size: 12px;
+        border-color: var(--vi-grid-border);
+      }
+      .vi-num {
+        position: absolute;
+        top: 2px;
+        left: 4px;
+        font-size: 9px;
+        line-height: 1;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        color: var(--vi-num-fg);
+        opacity: 0.85;
+      }
+      .vi-badge {
+        font-size: 9px;
+        line-height: 1.1;
+        color: var(--vi-badge-fg);
+        opacity: 0.86;
+        max-width: 84px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
       }
       .vi-cand[data-kind="en"],
       .vi-cand[data-kind="raw"] {
@@ -358,20 +538,22 @@ export class ReselectBar {
       .vi-meta {
         display: inline-flex;
         align-items: center;
-        gap: 3px;
-        height: 13px;
-        padding: 0 5px;
+        gap: 4px;
+        height: 16px;
+        padding: 0 7px;
         border-radius: 999px;
-        border: none;
+        border: 1px solid var(--vi-grid-border);
         background: var(--vi-chip-bg);
+        backdrop-filter: blur(8px);
+        -webkit-backdrop-filter: blur(8px);
         color: var(--vi-meta-fg);
-        font-size: 9px;
+        font-size: 9.5px;
         line-height: 1;
         font-variant-numeric: tabular-nums;
         pointer-events: auto;
         cursor: pointer;
         touch-action: none;
-        opacity: 0.68;
+        opacity: 0.82;
         white-space: nowrap;
         transition: opacity 70ms ease, background-color 70ms ease;
       }
@@ -661,18 +843,245 @@ export class ReselectBar {
     if (cs.color && !isGdocs) {
       this.barEl.style.setProperty('--vi-chip-fg', cs.color);
     } else {
-      this.barEl.style.setProperty('--vi-chip-fg', '#1f2328');
+      this.barEl.style.setProperty('--vi-chip-fg', '#0f172a');
     }
   }
 
-  private renderCandidates(): void {
-    if (!this.topArrowEl || !this.listEl || !this.metaEl) {
+  private attachInteractiveItemHandlers(item: HTMLElement, optionIndex: number): void {
+    item.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.selectCandidate(optionIndex);
+    });
+    item.addEventListener(
+      'touchstart',
+      (e) => {
+        this.handleTouchStart(e, { kind: 'candidate', index: optionIndex });
+      },
+      { passive: false }
+    );
+    item.addEventListener(
+      'touchmove',
+      (e) => {
+        this.handleTouchMove(e);
+      },
+      { passive: false }
+    );
+    item.addEventListener('touchend', (e) => {
+      this.handleTouchEnd(e);
+    });
+    item.addEventListener('touchcancel', (e) => {
+      this.handleTouchCancel(e);
+    });
+  }
+
+  private renderGridCandidates(doc: Document): void {
+    if (!this.topArrowEl || !this.listEl || !this.metaEl) return;
+
+    const total = this.currentOptions.length;
+    const selectedIndex = Math.max(0, Math.min(this.currentSelectedIndex, total - 1));
+    const isFiltering = this.filterQuery.length > 0;
+    const enEnd = Math.max(0, Math.min(this.currentEnCount, total));
+
+    this.listEl.textContent = '';
+    this.visiblePickOptionIndices = [];
+
+    // 1. Upper EN/raw strip (when not filtering)
+    const upperRow = doc.createElement('div');
+    upperRow.className = 'vi-upper-row';
+    if (!isFiltering && enEnd > 0) {
+      upperRow.setAttribute('data-empty', 'false');
+      // Show up to 3 EN/raw options closest to the center slot (e.g. "ui", "UI", "整词")
+      const startEn = Math.max(0, enEnd - 3);
+      for (let i = startEn; i < enEnd; i++) {
+        const opt = this.currentOptions[i];
+        const pill = doc.createElement('div');
+        pill.className = 'vi-cand vi-upper-pill';
+        pill.setAttribute('role', 'option');
+        pill.setAttribute('data-index', String(i));
+        pill.setAttribute('data-kind', opt.kind);
+        pill.setAttribute('data-active', 'false');
+        pill.setAttribute('data-highlight', i === selectedIndex ? 'true' : 'false');
+        pill.setAttribute('aria-selected', i === selectedIndex ? 'true' : 'false');
+
+        const textSpan = doc.createElement('span');
+        textSpan.className = 'vi-text';
+        textSpan.textContent = opt.text;
+        pill.appendChild(textSpan);
+
+        this.attachInteractiveItemHandlers(pill, i);
+        upperRow.appendChild(pill);
+      }
+      this.topArrowEl.textContent = startEn > 0 ? `▲ ${startEn}` : '▲ EN';
+      this.topArrowEl.setAttribute('data-empty', 'false');
+    } else {
+      upperRow.setAttribute('data-empty', 'true');
+      const hasAbove = isFiltering ? this.activeFilteredIndex > 0 : selectedIndex > 0;
+      this.topArrowEl.textContent = '▲';
+      this.topArrowEl.setAttribute('data-empty', hasAbove ? 'false' : 'true');
+    }
+    this.listEl.appendChild(upperRow);
+
+    // 2. Transparent center window aligned directly over the target character in the editor
+    const centerOpt = this.currentOptions[selectedIndex];
+    const centerWin = doc.createElement('div');
+    centerWin.className = 'vi-cand';
+    centerWin.setAttribute('role', 'option');
+    centerWin.setAttribute('data-index', String(selectedIndex));
+    centerWin.setAttribute('data-dist', '0');
+    centerWin.setAttribute('data-kind', centerOpt?.kind ?? 'char');
+    centerWin.setAttribute('data-active', 'true');
+    centerWin.setAttribute('aria-selected', 'true');
+    const centerText = doc.createElement('span');
+    centerText.className = 'vi-text';
+    centerText.textContent = centerOpt?.text ?? '';
+    centerWin.appendChild(centerText);
+    this.listEl.appendChild(centerWin);
+
+    // 3. Filter status pill (only while user is typing direct-filter letters)
+    if (isFiltering) {
+      const pill = doc.createElement('div');
+      pill.className = 'vi-filter-pill';
+      pill.setAttribute('data-voidinput-filter', this.filterQuery);
+      pill.textContent = `🔍 ${this.filterQuery}`;
+      const countSpan = doc.createElement('span');
+      countSpan.className = 'vi-filter-count';
+      countSpan.textContent =
+        this.filterMatches.length > 0 ? `· ${this.filterMatches.length}` : '· 无匹配';
+      pill.appendChild(countSpan);
+      this.listEl.appendChild(pill);
+    }
+
+    // 4. Lower 3x3 Glass Grid
+    if (isFiltering) {
+      const matchTotal = this.filterMatches.length;
+      if (matchTotal === 0) {
+        const emptyEl = doc.createElement('div');
+        emptyEl.className = 'vi-grid-empty';
+        emptyEl.textContent = '无匹配 · Backspace 修改 · Esc 取消';
+        this.listEl.appendChild(emptyEl);
+        this.currentPageIndex = 0;
+        this.metaEl.textContent = '0 匹配 · ⌫ 修改';
+        this.metaEl.title = 'Backspace 修改筛选 · Esc 恢复原字';
+        return;
+      }
+
+      const clampedActive = Math.max(0, Math.min(this.activeFilteredIndex, matchTotal - 1));
+      this.activeFilteredIndex = clampedActive;
+      const totalPages = Math.max(1, Math.ceil(matchTotal / RESELECT_GRID_PAGE_SIZE));
+      const page = Math.max(
+        0,
+        Math.min(Math.floor(clampedActive / RESELECT_GRID_PAGE_SIZE), totalPages - 1)
+      );
+      this.currentPageIndex = page;
+      const start = page * RESELECT_GRID_PAGE_SIZE;
+      const end = Math.min(matchTotal, start + RESELECT_GRID_PAGE_SIZE);
+
+      const grid = doc.createElement('div');
+      grid.className = 'vi-grid';
+      grid.setAttribute('data-filtered', 'true');
+
+      for (let mi = start; mi < end; mi++) {
+        const match = this.filterMatches[mi];
+        const keyNum = mi - start + 1;
+        this.visiblePickOptionIndices.push(match.optionIndex);
+
+        const cell = doc.createElement('div');
+        cell.className = 'vi-cand vi-grid-cell';
+        cell.setAttribute('role', 'option');
+        cell.setAttribute('data-index', String(match.optionIndex));
+        cell.setAttribute('data-kind', 'char');
+        cell.setAttribute('data-active', 'false');
+        cell.setAttribute('data-highlight', mi === clampedActive ? 'true' : 'false');
+        cell.setAttribute('data-has-badge', match.badge ? 'true' : 'false');
+        cell.setAttribute('aria-selected', mi === clampedActive ? 'true' : 'false');
+
+        const numSpan = doc.createElement('span');
+        numSpan.className = 'vi-num';
+        numSpan.textContent = String(keyNum);
+        cell.appendChild(numSpan);
+
+        const textSpan = doc.createElement('span');
+        textSpan.className = 'vi-text';
+        textSpan.textContent = match.text;
+        cell.appendChild(textSpan);
+
+        if (match.badge) {
+          const badgeSpan = doc.createElement('span');
+          badgeSpan.className = 'vi-badge';
+          badgeSpan.textContent = match.badge;
+          cell.appendChild(badgeSpan);
+        }
+
+        this.attachInteractiveItemHandlers(cell, match.optionIndex);
+        grid.appendChild(cell);
+      }
+      this.listEl.appendChild(grid);
+
+      this.metaEl.textContent =
+        totalPages > 1
+          ? `1-${end - start} 选 · ${page + 1}/${totalPages} 页 · Tab 翻页`
+          : `1-${end - start} 直选 · Space 确认`;
+      this.metaEl.title = '数字 1-9 直选 · Space/Enter 确认高亮 · Backspace 修改 · Esc 取消';
       return;
     }
-    const doc = this.listEl.ownerDocument;
-    if (!doc) {
+
+    // Unfiltered Chinese 3x3 grid (indices enEnd .. total - 1)
+    const zhTotal = Math.max(0, total - enEnd);
+    if (zhTotal === 0) {
+      this.currentPageIndex = 0;
+      this.metaEl.textContent = `${selectedIndex + 1}/${total}`;
       return;
     }
+
+    const totalPages = Math.max(1, Math.ceil(zhTotal / RESELECT_GRID_PAGE_SIZE));
+    const page = Math.max(0, Math.min(this.currentPageIndex, totalPages - 1));
+    this.currentPageIndex = page;
+    const pageStart = enEnd + page * RESELECT_GRID_PAGE_SIZE;
+    const pageEnd = Math.min(total, pageStart + RESELECT_GRID_PAGE_SIZE);
+
+    const grid = doc.createElement('div');
+    grid.className = 'vi-grid';
+    grid.setAttribute('data-filtered', 'false');
+
+    for (let idx = pageStart; idx < pageEnd; idx++) {
+      const opt = this.currentOptions[idx];
+      const keyNum = idx - pageStart + 1;
+      this.visiblePickOptionIndices.push(idx);
+
+      const cell = doc.createElement('div');
+      cell.className = 'vi-cand vi-grid-cell';
+      cell.setAttribute('role', 'option');
+      cell.setAttribute('data-index', String(idx));
+      cell.setAttribute('data-kind', opt.kind);
+      cell.setAttribute('data-active', 'false');
+      cell.setAttribute('data-highlight', idx === selectedIndex ? 'true' : 'false');
+      cell.setAttribute('aria-selected', idx === selectedIndex ? 'true' : 'false');
+
+      const numSpan = doc.createElement('span');
+      numSpan.className = 'vi-num';
+      numSpan.textContent = String(keyNum);
+      cell.appendChild(numSpan);
+
+      const textSpan = doc.createElement('span');
+      textSpan.className = 'vi-text';
+      textSpan.textContent = opt.text;
+      cell.appendChild(textSpan);
+
+      this.attachInteractiveItemHandlers(cell, idx);
+      grid.appendChild(cell);
+    }
+    this.listEl.appendChild(grid);
+
+    const hasMorePages = totalPages > 1;
+    this.metaEl.textContent = hasMorePages
+      ? `a-z 组词/拆字 · ${page + 1}/${totalPages} ▼`
+      : `1-${pageEnd - pageStart} 直选 · a-z 组词/拆字`;
+    this.metaEl.title = `[${this.currentRaw}] 1-9 直选 · 直接敲拼音组词或拆字筛选 · Tab/滚轮翻页 · ↑ 英文 · Esc 取消`;
+  }
+
+  private renderDrumCandidates(doc: Document): void {
+    if (!this.topArrowEl || !this.listEl || !this.metaEl) return;
 
     const total = this.currentOptions.length;
     const selectedIndex = Math.max(0, Math.min(this.currentSelectedIndex, total - 1));
@@ -687,10 +1096,8 @@ export class ReselectBar {
     this.metaEl.title = `[${this.currentRaw}] ↑ 英文 · ↓ 中文 · 滚轮/点击选词 · Esc 取消`;
 
     this.listEl.textContent = '';
+    this.visiblePickOptionIndices = [];
 
-    // Centered 5-slot inline overlay drum:
-    // offset = 0 is a transparent window over the real character in the input box;
-    // only candidate offsets (-2, -1, +1, +2) render borderless subtle-contrast chips!
     for (let offset = -this.reelRadius; offset <= this.reelRadius; offset++) {
       const idx = selectedIndex + offset;
       if (idx < 0 || idx >= total) {
@@ -720,47 +1127,38 @@ export class ReselectBar {
       item.appendChild(textSpan);
 
       if (!isActive) {
-        item.addEventListener('mousedown', (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          this.selectCandidate(idx);
-        });
-        item.addEventListener(
-          'touchstart',
-          (e) => {
-            this.handleTouchStart(e, { kind: 'candidate', index: idx });
-          },
-          { passive: false }
-        );
-        // Attach move/end/cancel on the item directly too because stepping mid-swipe
-        // re-renders listEl and detaches the original touch target from barEl.
-        item.addEventListener(
-          'touchmove',
-          (e) => {
-            this.handleTouchMove(e);
-          },
-          { passive: false }
-        );
-        item.addEventListener('touchend', (e) => {
-          this.handleTouchEnd(e);
-        });
-        item.addEventListener('touchcancel', (e) => {
-          this.handleTouchCancel(e);
-        });
+        this.attachInteractiveItemHandlers(item, idx);
       }
 
       this.listEl.appendChild(item);
     }
   }
 
+  private renderCandidates(): void {
+    if (!this.topArrowEl || !this.listEl || !this.metaEl) {
+      return;
+    }
+    const doc = this.listEl.ownerDocument;
+    if (!doc) {
+      return;
+    }
+
+    if (this.isGridMode()) {
+      this.renderGridCandidates(doc);
+    } else {
+      this.renderDrumCandidates(doc);
+    }
+  }
+
   /**
    * Align the transparent center window directly over `rect` so upper candidates float
-   * right above the character and lower candidates float right below it, never covering it.
+   * right above the character and the lower 3x3 grid floats cleanly below it, never covering text.
    */
   private positionAtRect(doc: Document, rect: DOMRect | null): void {
     if (!this.barEl || !rect) {
       return;
     }
+    this.lastAnchorRect = rect;
     const win = doc.defaultView;
     const vw = win?.innerWidth || 1024;
 
@@ -771,16 +1169,16 @@ export class ReselectBar {
 
     const barWidth = this.barEl.offsetWidth || Math.max(30, targetW);
 
-    // Exact vertical offset of the transparent center window's midpoint from the top of `.vi-bar`:
-    // Prefer measured DOM layout when rendered; fall back to CSS geometry
-    // (topArrow 12px + 2px gap + reelRadius slots * 24px + targetH / 2) in jsdom.
     const activeEl = this.listEl?.querySelector<HTMLElement>(
       '.vi-cand[data-active="true"]'
     );
+    const fallbackOffset = this.isGridMode()
+      ? 16 + (this.currentEnCount > 0 && !this.filterQuery ? 25 : 5) + targetH / 2
+      : 14 + this.reelRadius * 24 + targetH / 2;
     const centerSlotCenterOffsetTop =
       activeEl && activeEl.offsetHeight > 0
         ? activeEl.offsetTop + activeEl.offsetHeight / 2
-        : 14 + this.reelRadius * 24 + targetH / 2;
+        : fallbackOffset;
     const targetCenterY = rect.top + (rect.height || targetH) / 2;
     const rawTop = targetCenterY - centerSlotCenterOffsetTop;
 
@@ -796,7 +1194,7 @@ export class ReselectBar {
   }
 
   /**
-   * Show the borderless inline Slot-Machine drum aligned around the target character/word.
+   * Show the borderless inline Reselect UI aligned around the target character/word.
    * Automatically hides if `options.length <= 1`.
    */
   show(options: ReselectBarShowOptions): void {
@@ -834,6 +1232,13 @@ export class ReselectBar {
       options.zhCount ?? Math.max(0, resolvedOptions.length - 1 - this.currentEnCount);
     this.currentTargetMode = options.targetMode ?? 'word';
     this.currentOnSelect = options.onSelect ?? this.defaultOnSelect;
+    this.filterQuery = '';
+    this.filterMatches = [];
+    this.activeFilteredIndex = 0;
+    this.currentPageIndex =
+      this.currentSelectedIndex >= this.currentEnCount
+        ? Math.floor((this.currentSelectedIndex - this.currentEnCount) / RESELECT_GRID_PAGE_SIZE)
+        : 0;
     this.wheelAccumY = 0;
     this.resetTouchState();
     this.visible = true;
@@ -850,12 +1255,62 @@ export class ReselectBar {
     this.positionAtRect(doc, rect);
   }
 
+  /** Update active filter query & ranked matches inside an open char reselect popup. */
+  setFilter(
+    query: string,
+    matches: ReselectFilterMatch[],
+    activeFilteredIndex = 0
+  ): void {
+    if (!this.visible) return;
+    this.filterQuery = query;
+    this.filterMatches = matches;
+    this.activeFilteredIndex =
+      matches.length > 0 ? Math.max(0, Math.min(activeFilteredIndex, matches.length - 1)) : 0;
+    if (!query) {
+      this.currentPageIndex =
+        this.currentSelectedIndex >= this.currentEnCount
+          ? Math.floor((this.currentSelectedIndex - this.currentEnCount) / RESELECT_GRID_PAGE_SIZE)
+          : 0;
+    }
+    this.renderCandidates();
+    if (this.host?.ownerDocument && this.lastAnchorRect) {
+      this.positionAtRect(this.host.ownerDocument, this.lastAnchorRect);
+    }
+  }
+
+  /** Move the highlighted cell inside an active filtered match list. */
+  setActiveFilteredIndex(index: number): void {
+    if (!this.visible || !this.filterQuery || this.filterMatches.length === 0) return;
+    this.activeFilteredIndex = Math.max(0, Math.min(index, this.filterMatches.length - 1));
+    this.renderCandidates();
+  }
+
+  /** Flip the visible 3x3 grid page (wraps or clamps cleanly to available pages). */
+  setPage(pageIndex: number): void {
+    if (!this.visible || !this.isGridMode()) return;
+    if (this.filterQuery.length > 0) {
+      const totalPages = Math.max(1, Math.ceil(this.filterMatches.length / RESELECT_GRID_PAGE_SIZE));
+      const clampedPage = Math.max(0, Math.min(pageIndex, totalPages - 1));
+      this.activeFilteredIndex = clampedPage * RESELECT_GRID_PAGE_SIZE;
+      this.currentPageIndex = clampedPage;
+      this.renderCandidates();
+      return;
+    }
+    const zhTotal = Math.max(0, this.currentOptions.length - this.currentEnCount);
+    const totalPages = Math.max(1, Math.ceil(zhTotal / RESELECT_GRID_PAGE_SIZE));
+    this.currentPageIndex = Math.max(0, Math.min(pageIndex, totalPages - 1));
+    this.renderCandidates();
+  }
+
   updateSelection(selectedIndex: number): void {
     if (!this.visible || this.currentOptions.length === 0) {
       return;
     }
     const clamped = Math.max(0, Math.min(selectedIndex, this.currentOptions.length - 1));
     this.currentSelectedIndex = clamped;
+    if (!this.filterQuery && this.isGridMode() && clamped >= this.currentEnCount) {
+      this.currentPageIndex = Math.floor((clamped - this.currentEnCount) / RESELECT_GRID_PAGE_SIZE);
+    }
     this.renderCandidates();
   }
 
@@ -889,6 +1344,12 @@ export class ReselectBar {
     this.currentSelectedIndex = -1;
     this.currentEnCount = 0;
     this.currentZhCount = 0;
+    this.filterQuery = '';
+    this.filterMatches = [];
+    this.activeFilteredIndex = 0;
+    this.currentPageIndex = 0;
+    this.visiblePickOptionIndices = [];
+    this.lastAnchorRect = null;
     this.currentOnSelect = undefined;
     if (this.barEl) {
       this.barEl.setAttribute('data-visible', 'false');

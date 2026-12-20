@@ -26,6 +26,7 @@ import {
   type TokenSpanInfo,
 } from '../core/decoder';
 import { createFallbackLexicon, loadLexiconFromUrl } from '../core/lexicon-loader';
+import type { ReselectFilterMatch } from '../core/reselect-filter';
 import { UserLexicon } from '../core/user-lexicon';
 import { extractWebpageContext, mergePlainTextIntoHotwords } from '../context/extractor';
 import {
@@ -90,7 +91,7 @@ import {
   isGoogleDocsUrl,
   isSyntheticGoogleDocsEvent,
 } from './google-docs-adapter';
-import { ReselectBar } from './reselect-bar';
+import { RESELECT_GRID_PAGE_SIZE, ReselectBar } from './reselect-bar';
 import { AppStateManager, ShiftTapDetector } from './state';
 
 const MAX_HISTORY_CLAUSES_PER_ELEMENT = 300;
@@ -646,6 +647,18 @@ interface ReselectPreviewSession {
   highlightRelEnd: number;
   /** Number of segments inserted into clause.segments by the latest applyPreviewOption call */
   appliedChosenCount?: number;
+  /** 'char' for Chinese 3x3 grid + direct filter; 'word' for English/raw drum */
+  targetMode: 'char' | 'word';
+  /** Raw syllable or English token currently targeted */
+  targetRaw: string;
+  /** Number of English/raw options placed above the initial center slot */
+  enCount: number;
+  /** Active lowercase direct-filter query (e.g. "ld", "lizc", "uz") */
+  filterQuery: string;
+  /** Current ranked matches for `filterQuery` */
+  filterMatches: ReselectFilterMatch[];
+  /** Highlighted index inside `filterMatches` */
+  activeFilteredIndex: number;
 }
 
 export interface VoidInputControllerOptions {
@@ -1172,18 +1185,7 @@ export class VoidInputController {
         }
       },
       onStep: (delta) => {
-        if (this.previewSession && this.reselectBar.isVisible()) {
-          const opts = this.previewSession.options;
-          if (opts.length > 1) {
-            const nextIdx = Math.max(
-              0,
-              Math.min(opts.length - 1, this.previewSession.previewIndex + delta)
-            );
-            if (nextIdx !== this.previewSession.previewIndex) {
-              this.applyPreviewOption(this.previewSession, nextIdx);
-            }
-          }
-        }
+        this.stepPreviewOrFilter(delta);
       },
     });
 
@@ -3861,13 +3863,7 @@ export class VoidInputController {
           e.stopPropagation();
           e.stopImmediatePropagation?.();
           const delta = e.key === 'ArrowDown' ? 1 : -1;
-          const nextIdx = Math.max(
-            0,
-            Math.min(opts.length - 1, this.previewSession.previewIndex + delta)
-          );
-          if (nextIdx !== this.previewSession.previewIndex) {
-            this.applyPreviewOption(this.previewSession, nextIdx);
-          }
+          this.stepPreviewOrFilter(delta);
           return;
         }
       }
@@ -3905,6 +3901,17 @@ export class VoidInputController {
     }
 
     if (e.key === 'PageUp' || e.key === 'PageDown') {
+      if (
+        this.previewSession &&
+        this.reselectBar.isVisible() &&
+        this.previewSession.targetMode === 'char'
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        this.flipPreviewPage(e.key === 'PageDown' ? 1 : -1);
+        return;
+      }
       this.lastZhSyllableLandedAt = 0;
       this.lastNavWasVertical = true;
       this.suppressPreviewCloseUntil = 0;
@@ -3998,11 +4005,35 @@ export class VoidInputController {
       return;
     }
 
+    // 3b. Tab / Shift+Tab flips pages inside the 3x3 Chinese reselect grid (never touches ArrowLeft/ArrowRight)
+    if (
+      e.key === 'Tab' &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      this.previewSession &&
+      this.reselectBar.isVisible() &&
+      this.previewSession.targetMode === 'char'
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
+      this.flipPreviewPage(e.shiftKey ? -1 : 1);
+      return;
+    }
+
     // 4. Enter confirms active preview (preventing accidental form submit if user was actively previewing)
     // or commits active clause and lets host handle submit/newline natively
     if (e.key === 'Enter') {
       this.lastZhSyllableLandedAt = 0;
       if (this.previewSession) {
+        if (this.previewSession.filterQuery.length > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation?.();
+          this.commitFilteredOrPreviewCandidate();
+          return;
+        }
         const wasDirty = this.previewSession.dirty;
         this.confirmPreviewSession();
         if (wasDirty) {
@@ -4020,8 +4051,19 @@ export class VoidInputController {
       return;
     }
 
-    // 5. Backspace inside active clause (or clear ghost key)
+    // 5. Backspace inside active clause (or trim active reselect filter / clear ghost key)
     if (e.key === 'Backspace') {
+      if (
+        this.previewSession &&
+        this.reselectBar.isVisible() &&
+        this.previewSession.filterQuery.length > 0
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        this.updatePreviewFilter(this.previewSession.filterQuery.slice(0, -1));
+        return;
+      }
       if (
         this.previewSession &&
         !this.previewSession.dirty &&
@@ -4078,6 +4120,13 @@ export class VoidInputController {
         return;
       }
       if (this.previewSession) {
+        if (this.previewSession.filterQuery.length > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation?.();
+          this.commitFilteredOrPreviewCandidate();
+          return;
+        }
         const wasDirty = this.previewSession.dirty;
         this.confirmPreviewSession();
         if (wasDirty) {
@@ -4097,6 +4146,53 @@ export class VoidInputController {
       this.lastZhSyllableLandedAt = 0;
       this.syncGoogleDocsNativeKey(target, e);
       return;
+    }
+
+    // 6b. Open Chinese char reselect 3x3 grid shortcuts:
+    //     - `1`–`9`: immediate direct pick & lock (never intercepted when reselect is closed!)
+    //     - `=` / `-`: flip grid pages without touching ArrowLeft/ArrowRight
+    //     - `;` (in semicolon-using Shuangpin schemes): append `ing` key to direct-filter query
+    if (
+      this.previewSession &&
+      this.reselectBar.isVisible() &&
+      this.previewSession.targetMode === 'char' &&
+      !e.shiftKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey
+    ) {
+      if (e.key >= '1' && e.key <= '9') {
+        const picks = this.reselectBar.getVisiblePickOptionIndices();
+        const optIdx = picks[Number(e.key) - 1];
+        if (optIdx !== undefined) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation?.();
+          this.applyPreviewOption(this.previewSession, optIdx);
+          this.confirmPreviewSession();
+          return;
+        }
+      }
+      if (e.key === '=' || e.key === '-') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        this.flipPreviewPage(e.key === '=' ? 1 : -1);
+        return;
+      }
+      if (
+        e.key === ';' &&
+        this.decoder.getPinyinScheme() !== 'quanpin' &&
+        this.decoder.getShuangpinAdapter().spec.usesSemicolon &&
+        this.previewSession.filterQuery.length % 2 === 1 &&
+        this.previewSession.filterQuery.length < 12
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        this.updatePreviewFilter(this.previewSession.filterQuery + ';');
+        return;
+      }
     }
 
     // 7. Punctuation commits/extends active clause with smart Layer 1 classification & dynamic glued reversal
@@ -4294,8 +4390,28 @@ export class VoidInputController {
       return;
     }
 
-    // 8. Alphabetic keystrokes -> 0ms Layer 1 direct stream!
+    // 8. Alphabetic keystrokes -> direct filter inside open Chinese char reselect (when in Chinese wing),
+    //    else 0ms Layer 1 stream!
     if (isLetterKey(e.key)) {
+      if (
+        this.previewSession &&
+        this.reselectBar.isVisible() &&
+        this.previewSession.targetMode === 'char' &&
+        (this.previewSession.filterQuery.length > 0 ||
+          this.previewSession.previewIndex >= this.previewSession.enCount) &&
+        !e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        if (this.previewSession.filterQuery.length < 12) {
+          this.updatePreviewFilter(this.previewSession.filterQuery + e.key.toLowerCase());
+        }
+        return;
+      }
       if (
         !this.editorAdapter.getTextAndCaret(target) &&
         !this.editorAdapter.getSelectionInfo(target)
@@ -10464,6 +10580,12 @@ export class VoidInputController {
       previewRelEnd: runEndSpan.end,
       highlightRelStart: hlRelStart,
       highlightRelEnd: hlRelEnd,
+      targetMode: slot.targetMode,
+      targetRaw: slot.targetRaw,
+      enCount: slot.enCount,
+      filterQuery: '',
+      filterMatches: [],
+      activeFilteredIndex: 0,
     };
 
     const targetRect = getRangeClientRect(
@@ -10650,6 +10772,95 @@ export class VoidInputController {
     this.reselectBar.hide();
     this.previewSession = null;
     return false;
+  }
+
+  /**
+   * Update the active Chinese char reselect direct-filter query (unified phrase association +
+   * radical/component decomposition) without mutating the host editor until confirmed.
+   */
+  private updatePreviewFilter(query: string): void {
+    const session = this.previewSession;
+    if (!session || !this.reselectBar.isVisible()) return;
+    session.filterQuery = query;
+    if (!query) {
+      session.filterMatches = [];
+      session.activeFilteredIndex = 0;
+      this.reselectBar.setFilter('', [], 0);
+      return;
+    }
+    const matches = this.decoder.filterReselectCandidates(
+      session.options,
+      session.targetRaw,
+      query
+    );
+    session.filterMatches = matches;
+    session.activeFilteredIndex = 0;
+    this.reselectBar.setFilter(query, matches, 0);
+  }
+
+  /** Step through either filtered matches or full candidate options via ArrowUp/ArrowDown/wheel. */
+  private stepPreviewOrFilter(delta: number): void {
+    const session = this.previewSession;
+    if (!session || !this.reselectBar.isVisible()) return;
+    if (session.filterQuery.length > 0) {
+      if (session.filterMatches.length > 0) {
+        const next = Math.max(
+          0,
+          Math.min(session.filterMatches.length - 1, session.activeFilteredIndex + delta)
+        );
+        if (next !== session.activeFilteredIndex) {
+          session.activeFilteredIndex = next;
+          this.reselectBar.setActiveFilteredIndex(next);
+        }
+      }
+      return;
+    }
+    const opts = session.options;
+    if (opts.length > 1) {
+      const nextIdx = Math.max(0, Math.min(opts.length - 1, session.previewIndex + delta));
+      if (nextIdx !== session.previewIndex) {
+        this.applyPreviewOption(session, nextIdx);
+      }
+    }
+  }
+
+  /** Flip pages (9 items at a time) inside the 3x3 Chinese reselect grid. */
+  private flipPreviewPage(pageDelta: number): void {
+    const session = this.previewSession;
+    if (!session || !this.reselectBar.isVisible()) return;
+    const state = this.reselectBar.getState();
+    const itemCount =
+      session.filterQuery.length > 0
+        ? session.filterMatches.length
+        : Math.max(0, session.options.length - session.enCount);
+    const totalPages = Math.max(1, Math.ceil(itemCount / RESELECT_GRID_PAGE_SIZE));
+    if (totalPages <= 1) return;
+    const nextPage = ((state.pageIndex + pageDelta) % totalPages + totalPages) % totalPages;
+    if (session.filterQuery.length > 0) {
+      session.activeFilteredIndex = Math.min(
+        session.filterMatches.length - 1,
+        nextPage * RESELECT_GRID_PAGE_SIZE
+      );
+    }
+    this.reselectBar.setPage(nextPage);
+  }
+
+  /** Commit the currently highlighted filtered match (or cancel cleanly if 0 matches). */
+  private commitFilteredOrPreviewCandidate(): void {
+    const session = this.previewSession;
+    if (!session) return;
+    if (session.filterQuery.length > 0) {
+      if (session.filterMatches.length > 0) {
+        const picked =
+          session.filterMatches[session.activeFilteredIndex] ?? session.filterMatches[0];
+        this.applyPreviewOption(session, picked.optionIndex);
+        this.confirmPreviewSession();
+      } else {
+        this.cancelPreviewSession();
+      }
+      return;
+    }
+    this.confirmPreviewSession();
   }
 
   /**

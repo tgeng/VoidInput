@@ -203,7 +203,7 @@ export async function handleRuntimeMessage(
 
 /** Handle Chrome keyboard command shortcuts declared in manifest.json. */
 export async function handleCommand(command: string): Promise<void> {
-  if (command !== '_execute_toggle') return;
+  if (command !== 'toggle_ime') return;
   if (typeof chrome === 'undefined' || !chrome.tabs?.query || !chrome.tabs?.sendMessage) {
     return;
   }

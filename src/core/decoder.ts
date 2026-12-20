@@ -27,6 +27,10 @@ import type {
   SpanSegmentBreakdownItem,
 } from '../shared/types';
 import {
+  filterReselectOptions,
+  type ReselectFilterMatch,
+} from './reselect-filter';
+import {
   initStatisticalBigrams,
   scoreChineseBigram,
   scoreChineseBos,
@@ -555,6 +559,25 @@ export class JointDecoder {
 
   getLexiconData(): LexiconData {
     return this.lexicon;
+  }
+
+  /**
+   * Filter character-level reselect candidates using the unified Association Phrase +
+   * Radical/Component direct-filter query (e.g. `ld` -> 依·依赖, `lizc` -> 章·立早, `uz` -> 把·扌手).
+   */
+  filterReselectCandidates(
+    options: readonly ReselectOption[],
+    targetRaw: string,
+    query: string
+  ): ReselectFilterMatch[] {
+    return filterReselectOptions(
+      options,
+      targetRaw,
+      query,
+      this.pinyinScheme,
+      this.lexicon,
+      this.userLexicon
+    );
   }
 
   setPinyinScheme(scheme: InputSchemeId): void {

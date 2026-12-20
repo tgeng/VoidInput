@@ -6952,6 +6952,7 @@ describe('VoidInputController end-to-end integration', () => {
         (el) =>
           el.getAttribute('data-kind') === 'char' &&
           el.getAttribute('data-active') === 'false' &&
+          el.getAttribute('data-highlight') !== 'true' &&
           el.querySelector('.vi-text')?.textContent !== '的'
       ) as HTMLElement | undefined;
       expect(clickCand).toBeTruthy();

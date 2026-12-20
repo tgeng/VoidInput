@@ -85,6 +85,8 @@ export interface LexiconData {
   english: Record<string, [string, number]>;
   /** Compact grouped statistical Chinese word-pair + char-PMI bigram table */
   bigramPack?: string;
+  /** Compact Hanzi -> normalized structural components for radical/component reselect filtering (e.g. "章": "立早") */
+  charComponents?: Record<string, string>;
 }
 
 export interface HotwordBundle {

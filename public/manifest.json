@@ -48,7 +48,7 @@
   },
   "options_page": "options.html",
   "commands": {
-    "_execute_toggle": {
+    "toggle_ime": {
       "suggested_key": {
         "default": "Alt+Shift+V"
       },

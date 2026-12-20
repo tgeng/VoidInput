@@ -1129,7 +1129,7 @@ describe('Background Service Worker message & command handlers', () => {
     vi.restoreAllMocks();
   });
 
-  it('handles RESCORE_CLAUSE, GET_BACKEND_STATUS, SETTINGS_UPDATED broadcast, and _execute_toggle command', async () => {
+  it('handles RESCORE_CLAUSE, GET_BACKEND_STATUS, SETTINGS_UPDATED broadcast, and toggle_ime command', async () => {
     const sendMessage = vi.fn(async (tabId: number) => {
       if (tabId === 2) throw new Error('Receiving end does not exist');
       return undefined;
@@ -1185,11 +1185,11 @@ describe('Background Service Worker message & command handlers', () => {
     expect(settingsResp).toEqual({ ok: true });
     expect(sendMessage).toHaveBeenCalledTimes(2);
 
-    await handleCommand('_execute_toggle');
+    await handleCommand('toggle_ime');
     expect(sendMessage).toHaveBeenCalledWith(1, { type: 'GET_TAB_IME_STATE' });
     expect(sendMessage).toHaveBeenCalledWith(1, { type: 'TOGGLE_TAB_IME_STATE' });
 
-    // When active frame responds with current active state, _execute_toggle broadcasts explicit boolean
+    // When active frame responds with current active state, toggle_ime broadcasts explicit boolean
     const stateAwareSendMessage = vi.fn(async (_tabId: number, msg: { type: string }) => {
       if (msg.type === 'GET_TAB_IME_STATE') return { active: true };
       return undefined;
@@ -1197,7 +1197,7 @@ describe('Background Service Worker message & command handlers', () => {
     (globalThis as Record<string, unknown>).chrome = {
       tabs: { query, sendMessage: stateAwareSendMessage },
     };
-    await handleCommand('_execute_toggle');
+    await handleCommand('toggle_ime');
     expect(stateAwareSendMessage).toHaveBeenNthCalledWith(1, 1, { type: 'GET_TAB_IME_STATE' });
     expect(stateAwareSendMessage).toHaveBeenNthCalledWith(2, 1, {
       type: 'TOGGLE_TAB_IME_STATE',
