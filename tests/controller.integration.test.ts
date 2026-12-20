@@ -291,9 +291,14 @@ describe('VoidInputController end-to-end integration', () => {
       expect(controller.getReselectBar().isVisible()).toBe(true);
       expect(capturedBarShadow).not.toBeNull();
 
-      // Click a non-active candidate directly inside Shadow DOM (bubbles + composed -> hits capture document mousedown!)
+      // Click a non-active, non-highlighted single-char candidate directly inside Shadow DOM
+      // (bubbles + composed -> hits capture document mousedown!)
       const cands = Array.from(capturedBarShadow!.querySelectorAll('.vi-cand'));
-      const targetCand = cands.find((el) => el.getAttribute('data-active') !== 'true') as HTMLElement;
+      const targetCand = cands.find(
+        (el) =>
+          el.getAttribute('data-active') !== 'true' &&
+          el.getAttribute('data-highlight') !== 'true'
+      ) as HTMLElement;
       expect(targetCand).toBeTruthy();
       const targetText = targetCand.querySelector('.vi-text')?.textContent ?? '';
       expect(targetText).not.toBe(initialVal);
@@ -305,8 +310,8 @@ describe('VoidInputController end-to-end integration', () => {
       });
       targetCand.dispatchEvent(mouseEv);
 
-      // Candidate click MUST succeed: DOM updated to clicked text and menu closed
-      expect(input.value).toBe(targetText);
+      // Candidate click MUST succeed: DOM updated with clicked char and menu closed
+      expect(input.value).toBe(initialVal.slice(0, -1) + targetText);
       expect(controller.getReselectBar().isVisible()).toBe(false);
     } finally {
       spy.mockRestore();
@@ -363,12 +368,13 @@ describe('VoidInputController end-to-end integration', () => {
     expect(bar.getState().selectedIndex).toBe(state.enCount - 1);
     expect(/^[A-Za-z]+$/.test(input.value)).toBe(true);
 
-    // Pressing ↓ back to center, then ↓ twice into Lower Wing (Chinese candidates)
-    fireKey(input, 'ArrowDown');
+    // Pressing ↑ from EN #1 switches back to ZH center, then ↓ twice reaches enCount + 2
+    fireKey(input, 'ArrowUp');
     fireKey(input, 'ArrowDown');
     fireKey(input, 'ArrowDown');
     document.dispatchEvent(new Event('selectionchange'));
     expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().activePane).toBe('zh');
     expect(bar.getState().selectedIndex).toBe(state.enCount + 2);
     expect(/[\u4e00-\u9fff]/.test(input.value)).toBe(true);
   });

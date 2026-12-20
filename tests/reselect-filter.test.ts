@@ -332,4 +332,200 @@ describe('Chrome 3x3 Reselect Grid + 1-9 Pick + Direct Filter Integration', () =
     expect(bar.isVisible()).toBe(false);
     expect(area.value).toBe(origYi);
   });
+
+  it('expands English candidates to 9 in a vertical list with ZH/EN active mode toggle and auto-flips above when near bottom', () => {
+    const origAttachShadow = HTMLElement.prototype.attachShadow;
+    let capturedShadow: ShadowRoot | null = null;
+    HTMLElement.prototype.attachShadow = function (init: ShadowRootInit) {
+      const sr = origAttachShadow.call(this, init);
+      if (this.getAttribute('data-voidinput-ui') === 'reselect-bar') {
+        capturedShadow = sr;
+      }
+      return sr;
+    };
+
+    const origInnerHeight = window.innerHeight;
+    try {
+      typeString(area, 'le');
+      const origZh = area.value;
+      area.setSelectionRange(origZh.length, origZh.length);
+      fireKey(area, 'Shift');
+
+      const bar = controller.getReselectBar();
+      expect(bar.isVisible()).toBe(true);
+      expect(capturedShadow).not.toBeNull();
+
+      // Starts in ZH 3x3 grid (Shift auto-selects 2nd candidate) with 9 English options available
+      const zhState = bar.getState();
+      expect(zhState.activePane).toBe('zh');
+      expect(zhState.enCount).toBe(9);
+      expect(zhState.selectedIndex).toBe(zhState.enCount + 1);
+      expect(capturedShadow!.querySelector('.vi-grid')).not.toBeNull();
+      expect(capturedShadow!.querySelector('.vi-en-list')).toBeNull();
+
+      // 1st ArrowUp moves from 2nd ZH char back to 1st ZH char; 2nd ArrowUp switches into EN vertical list (#1 at top)
+      const upEv1 = fireKey(area, 'ArrowUp');
+      expect(upEv1.defaultPrevented).toBe(true);
+      expect(bar.getState().activePane).toBe('zh');
+      expect(bar.getState().selectedIndex).toBe(zhState.enCount);
+      expect(area.value).toBe(origZh);
+
+      const upEv2 = fireKey(area, 'ArrowUp');
+      expect(upEv2.defaultPrevented).toBe(true);
+      const enState = bar.getState();
+      expect(enState.activePane).toBe('en');
+      expect(enState.selectedIndex).toBe(enState.enCount - 1);
+      expect(enState.visiblePickOptionIndices).toHaveLength(9);
+      expect(enState.visiblePickOptionIndices[0]).toBe(enState.enCount - 1);
+      expect(capturedShadow!.querySelector('.vi-en-list')).not.toBeNull();
+      expect(capturedShadow!.querySelector('.vi-grid')).toBeNull();
+
+      // ArrowDown walks visually down the EN list (#1 -> #2)
+      fireKey(area, 'ArrowDown');
+      expect(bar.getState().selectedIndex).toBe(enState.enCount - 2);
+      expect(area.value).toBe(enState.candidates[enState.enCount - 2]);
+
+      // ArrowUp returns to #1, then switches back to ZH pane restoring original Chinese char
+      fireKey(area, 'ArrowUp');
+      expect(bar.getState().selectedIndex).toBe(enState.enCount - 1);
+      fireKey(area, 'ArrowUp');
+      expect(bar.getState().activePane).toBe('zh');
+      expect(area.value).toBe(origZh);
+      expect(capturedShadow!.querySelector('.vi-grid')).not.toBeNull();
+
+      // Mouse click on EN tab toggles back to EN vertical list, then pressing '2' commits #2
+      const enTab = capturedShadow!.querySelector('.vi-tab[data-pane="en"]') as HTMLElement;
+      expect(enTab).not.toBeNull();
+      enTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+      expect(bar.getState().activePane).toBe('en');
+      const expectedEn2 = enState.candidates[enState.visiblePickOptionIndices[1]];
+
+      // Test vertical auto-flip near bottom vs near top
+      Object.defineProperty(window, 'innerHeight', { value: 768, configurable: true });
+      const barEl = capturedShadow!.querySelector('.vi-bar') as HTMLElement;
+      bar.updatePosition({
+        left: 200,
+        right: 220,
+        top: 720,
+        bottom: 742,
+        width: 20,
+        height: 22,
+        x: 200,
+        y: 720,
+        toJSON: () => ({}),
+      } as DOMRect);
+      expect(bar.getState().placement).toBe('above');
+      expect(barEl.getAttribute('data-placement')).toBe('above');
+      expect(Number.parseInt(barEl.style.top, 10)).toBeLessThan(720);
+
+      bar.updatePosition({
+        left: 200,
+        right: 220,
+        top: 100,
+        bottom: 122,
+        width: 20,
+        height: 22,
+        x: 200,
+        y: 100,
+        toJSON: () => ({}),
+      } as DOMRect);
+      expect(bar.getState().placement).toBe('below');
+      expect(barEl.getAttribute('data-placement')).toBe('below');
+
+      const pickEv = fireKey(area, '2');
+      expect(pickEv.defaultPrevented).toBe(true);
+      expect(bar.isVisible()).toBe(false);
+      expect(area.value).toBe(expectedEn2);
+      expect(controller.getTrackedClauses(area)[0].segments[0].userLocked).toBe(true);
+
+      // Word/drum mode also flips above when anchored near the viewport bottom
+      bar.show({
+        element: area,
+        segment: {
+          id: 'w0',
+          raw: 'test',
+          text: 'test',
+          alternatives: ['test', 'Test', 'text'],
+          selectedIndex: 0,
+          confidence: 1,
+          spaceBefore: false,
+          uncertain: false,
+          userLocked: false,
+          lang: 'en',
+        },
+        targetMode: 'word',
+        isMultiline: true,
+        rect: {
+          left: 200,
+          right: 240,
+          top: 725,
+          bottom: 747,
+          width: 40,
+          height: 22,
+          x: 200,
+          y: 725,
+          toJSON: () => ({}),
+        } as DOMRect,
+      });
+      expect(bar.getState().placement).toBe('above');
+      expect(Number.parseInt(barEl.style.top, 10)).toBeLessThan(725);
+
+      // Short viewport: drum mode above placement allows negative top rather than clamping over rect
+      Object.defineProperty(window, 'innerHeight', { value: 220, configurable: true });
+      bar.updatePosition({
+        left: 200,
+        right: 240,
+        top: 130,
+        bottom: 150,
+        width: 40,
+        height: 20,
+        x: 200,
+        y: 130,
+        toJSON: () => ({}),
+      } as DOMRect);
+      expect(bar.getState().placement).toBe('above');
+      expect(Number.parseInt(barEl.style.top, 10)).toBeLessThan(0);
+      bar.hide();
+
+      // Filtered footer pager click stays synced with controller.activeFilteredIndex & Space commits Page-2 item
+      Object.defineProperty(window, 'innerHeight', { value: 768, configurable: true });
+      area.value = '';
+      area.setSelectionRange(0, 0);
+      typeString(area, 'yi');
+      fireKey(area, 'Shift');
+      fireKey(area, 'l');
+      const filtSt0 = bar.getState();
+      expect(filtSt0.filteredCandidates.length).toBeGreaterThan(9);
+      const expectedPage2First = filtSt0.filteredCandidates[9].text;
+      const footerPager = capturedShadow!.querySelector('.vi-panel .vi-meta') as HTMLElement;
+      expect(footerPager).not.toBeNull();
+      footerPager.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+      expect(bar.getState().pageIndex).toBe(1);
+      expect(bar.getState().activeFilteredIndex).toBe(9);
+      fireKey(area, ' ');
+      expect(bar.isVisible()).toBe(false);
+      expect(area.value).toBe(expectedPage2First);
+
+      // Touch tap on EN tab switches pane (not swallowed by barEl touchstart preventDefault)
+      area.value = '';
+      area.setSelectionRange(0, 0);
+      typeString(area, 'le');
+      fireKey(area, 'Shift');
+      expect(bar.getState().activePane).toBe('zh');
+      const enTabTouch = capturedShadow!.querySelector('.vi-tab[data-pane="en"]') as HTMLElement;
+      const makeTouchEv = (type: string) => {
+        const ev = new Event(type, { bubbles: true, cancelable: true }) as unknown as TouchEvent;
+        Object.defineProperty(ev, 'touches', { value: type === 'touchend' ? [] : [{ clientY: 100 }] });
+        Object.defineProperty(ev, 'changedTouches', { value: [{ clientY: 100 }] });
+        return ev;
+      };
+      enTabTouch.dispatchEvent(makeTouchEv('touchstart'));
+      enTabTouch.dispatchEvent(makeTouchEv('touchend'));
+      expect(bar.getState().activePane).toBe('en');
+      fireKey(area, 'Escape');
+    } finally {
+      Object.defineProperty(window, 'innerHeight', { value: origInnerHeight, configurable: true });
+      HTMLElement.prototype.attachShadow = origAttachShadow;
+    }
+  });
 });

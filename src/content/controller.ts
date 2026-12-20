@@ -10606,6 +10606,8 @@ export class VoidInputController {
       targetRaw: slot.targetRaw,
       isMultiline: this.editorAdapter.isMultiline(el),
       rect: targetRect,
+      onPaneChange: (pane) => this.switchPreviewPane(pane),
+      onPageChange: (pageDelta) => this.flipPreviewPage(pageDelta),
     });
     this.logDebug(
       'previewOpen',
@@ -10798,6 +10800,18 @@ export class VoidInputController {
     this.reselectBar.setFilter(query, matches, 0);
   }
 
+  /** Switch the open char reselect popup explicitly between Chinese 3x3 grid and English list. */
+  private switchPreviewPane(pane: 'zh' | 'en'): void {
+    const session = this.previewSession;
+    if (!session || !this.reselectBar.isVisible() || session.targetMode !== 'char') return;
+    if (pane === 'en') {
+      if (session.enCount <= 0) return;
+      this.applyPreviewOption(session, session.enCount - 1);
+    } else {
+      this.applyPreviewOption(session, session.centerIndex);
+    }
+  }
+
   /** Step through either filtered matches or full candidate options via ArrowUp/ArrowDown/wheel. */
   private stepPreviewOrFilter(delta: number): void {
     const session = this.previewSession;
@@ -10816,15 +10830,40 @@ export class VoidInputController {
       return;
     }
     const opts = session.options;
-    if (opts.length > 1) {
-      const nextIdx = Math.max(0, Math.min(opts.length - 1, session.previewIndex + delta));
-      if (nextIdx !== session.previewIndex) {
-        this.applyPreviewOption(session, nextIdx);
+    if (opts.length <= 1) return;
+
+    if (session.targetMode === 'char') {
+      const state = this.reselectBar.getState();
+      if (state.activePane === 'en') {
+        // EN list displays highest-ranked `enCount - 1` at top (#1) down to `0` (#N) at bottom.
+        if (delta > 0) {
+          const nextIdx = session.previewIndex - 1;
+          if (nextIdx >= 0) {
+            this.applyPreviewOption(session, nextIdx);
+          }
+        } else {
+          const nextIdx = session.previewIndex + 1;
+          if (nextIdx < session.enCount) {
+            this.applyPreviewOption(session, nextIdx);
+          } else {
+            this.switchPreviewPane('zh');
+          }
+        }
+        return;
       }
+      if (delta < 0 && session.previewIndex <= session.enCount && session.enCount > 0) {
+        this.switchPreviewPane('en');
+        return;
+      }
+    }
+
+    const nextIdx = Math.max(0, Math.min(opts.length - 1, session.previewIndex + delta));
+    if (nextIdx !== session.previewIndex) {
+      this.applyPreviewOption(session, nextIdx);
     }
   }
 
-  /** Flip pages (9 items at a time) inside the 3x3 Chinese reselect grid. */
+  /** Flip pages (9 items at a time) inside the active 3x3 Chinese grid or English vertical list. */
   private flipPreviewPage(pageDelta: number): void {
     const session = this.previewSession;
     if (!session || !this.reselectBar.isVisible()) return;
@@ -10832,7 +10871,9 @@ export class VoidInputController {
     const itemCount =
       session.filterQuery.length > 0
         ? session.filterMatches.length
-        : Math.max(0, session.options.length - session.enCount);
+        : state.activePane === 'en'
+          ? session.enCount
+          : Math.max(0, session.options.length - session.enCount);
     const totalPages = Math.max(1, Math.ceil(itemCount / RESELECT_GRID_PAGE_SIZE));
     if (totalPages <= 1) return;
     const nextPage = ((state.pageIndex + pageDelta) % totalPages + totalPages) % totalPages;

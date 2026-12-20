@@ -1299,8 +1299,8 @@ describe('CaretIndicator & ReselectBar', () => {
           toJSON: () => ({}),
         }) as DOMRect;
 
-      // Near bottom of viewport: center slot at 740..760 -> rawTop = (740 + 10) - (14 + 2*24 + 22/2) = 677
-      // Must NOT clamp upward to vh - barHeight - 4 (616), which would cover the edited text.
+      // Near bottom of viewport: center slot at 740..760 flips drum cleanly above rect.top
+      // (top = 740 - barHeight(154) - 4 = 582) instead of clipping below viewport or covering text.
       bar.show({
         element: input,
         segment: makeDecodedSegment(),
@@ -1308,11 +1308,13 @@ describe('CaretIndicator & ReselectBar', () => {
         rect: makeRect(740, 20),
       });
       const barEl = capturedShadow!.querySelector<HTMLElement>('.vi-bar')!;
-      expect(barEl.style.top).toBe('677px');
+      expect(bar.getState().placement).toBe('above');
+      expect(barEl.style.top).toBe('582px');
 
-      // Near top of viewport: center slot at 10..30 -> rawTop = (10 + 10) - 73 = -53
-      // Must allow negative top rather than clamping downward to 4px.
+      // Near top of viewport: center slot at 10..30 stays below with negative top (-53px)
+      // rather than clamping downward onto the edited text.
       bar.updatePosition(makeRect(10, 20));
+      expect(bar.getState().placement).toBe('below');
       expect(barEl.style.top).toBe('-53px');
 
       bar.destroy();

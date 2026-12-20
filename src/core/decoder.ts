@@ -8298,8 +8298,15 @@ export class JointDecoder {
           }
         }
         if (rawLower.length >= 2 && rawLower.length <= 20) {
-          for (const s of this.spellChecker.suggest(rawLower, 1).slice(0, 3)) {
+          for (const s of this.spellChecker.suggest(rawLower, 1)) {
+            if (upperFromCenter.length >= 9) break;
             pushUpper(s.word, 'en');
+          }
+          if (upperFromCenter.length < 9 && rawLower.length >= 3) {
+            for (const s of this.spellChecker.suggest(rawLower, 2)) {
+              if (upperFromCenter.length >= 9) break;
+              pushUpper(s.word, 'en');
+            }
           }
         }
       }
