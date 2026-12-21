@@ -163,6 +163,14 @@ class VoidInputImeService :
     private var softWrapBlockedDir: Int = 0
     private var softWrapBounceRemaining: Int = 0
 
+    /** Live state for trackpad text selection, backspace preview-delete, and edge auto-scrolling */
+    private var trackpadModeInternal: TrackpadInteractionMode = TrackpadInteractionMode.CURSOR
+    private var trackpadSelectionAnchorAbs: Int? = null
+    private var trackpadSelectionFocusAbs: Int? = null
+    private var lastTrackpadCommittedAbsOffset: Int = -1
+    private var lastTrackpadEdgeScrollDirY: Int = 0
+    private var lastTrackpadLiveSelectFocusAbs: Int = -1
+
     /** Recent touch coordinates for online EMA spatial personalization */
     private val recentWordTaps = ArrayList<RecordedSpatialTap>(16)
     private var lastResolvedRaw: String? = null
@@ -301,7 +309,7 @@ class VoidInputImeService :
         }
 
         val density = resources.displayMetrics.density
-        val trackpadCatcherRadiusPx = (36f * density).toInt()
+        val trackpadCatcherRadiusPx = (PostTrackpadSelectReengageDetector.REENGAGE_RADIUS_DP * density).toInt()
 
         fun buildCursorCatcherRect(maxBottomPx: Int): Rect? {
             if (uiState.reselectActive) return null
@@ -859,9 +867,10 @@ class VoidInputImeService :
             if (uiState.trackpadActive) {
                 val selStart = cursorAnchorInfo.selectionStart
                 val selEnd = cursorAnchorInfo.selectionEnd
+                val isCursorMode = trackpadModeInternal == TrackpadInteractionMode.CURSOR
                 val baseOff = uiState.trackpadTextLayout?.baseOffset ?: 0
                 val localSel = selStart - baseOff
-                if (liveCx != null && liveCy != null && selStart >= 0 && selStart == selEnd && localSel >= 0) {
+                if (isCursorMode && liveCx != null && liveCy != null && selStart >= 0 && selStart == selEnd && localSel >= 0) {
                     val adjacentAdvance = trackpadServo.recordHostAnchor(localSel, liveCx, liveCy)
                     if (adjacentAdvance != null) {
                         val (charOffset, advancePx) = adjacentAdvance
@@ -880,7 +889,17 @@ class VoidInputImeService :
                         }
                     }
                 }
-                val refreshedLayout = buildLiveTrackpadTextLayout()
+                val shouldRefreshLayout = isCursorMode ||
+                    uiState.trackpadTextLayout == null ||
+                    lastTrackpadEdgeScrollDirY != 0
+                val refreshedLayout = if (shouldRefreshLayout) {
+                    buildLiveTrackpadTextLayout(
+                        overrideFocusAbs = if (!isCursorMode) trackpadSelectionFocusAbs else null,
+                        edgeScrollDirY = lastTrackpadEdgeScrollDirY,
+                    )
+                } else {
+                    null
+                }
                 if (liveCx != null && liveCy != null) {
                     // CRITICAL: preserve initial trackpadCursorX/Y once anchored so live caret servo
                     // probes re-anchor the layout to 0.0px WITHOUT ever moving the user's pointer!
@@ -943,6 +962,22 @@ class VoidInputImeService :
                         )
                     }
                 }
+            }
+        } else if (uiState.trackpadActive &&
+            trackpadModeInternal != TrackpadInteractionMode.CURSOR &&
+            lastTrackpadEdgeScrollDirY != 0 &&
+            cursorVisibleLineBounds.isNotEmpty()
+        ) {
+            // During active range selection (`selStart != selEnd`), Android EditText reports
+            // `insertionMarkerHorizontal = NaN` while STILL updating `visibleLineBounds` on scroll.
+            // Rebuild the trackpad text layout anchored to the moving focus line so edge-scrolling
+            // highlights and aiming stay in lockstep with the scrolled viewport!
+            val refreshed = buildLiveTrackpadTextLayout(
+                overrideFocusAbs = trackpadSelectionFocusAbs,
+                edgeScrollDirY = lastTrackpadEdgeScrollDirY,
+            )
+            if (refreshed != null) {
+                uiState = uiState.copy(trackpadTextLayout = refreshed)
             }
         }
     }
@@ -1276,6 +1311,9 @@ class VoidInputImeService :
             honeycombAnchorX = null,
             honeycombAnchorY = null,
             trackpadActive = false,
+            trackpadMode = TrackpadInteractionMode.CURSOR,
+            trackpadSelectionAnchorAbs = null,
+            trackpadSelectionFocusAbs = null,
             liveCursorX = null,
             liveCursorY = null,
             trackpadCursorX = null,
@@ -1598,6 +1636,9 @@ class VoidInputImeService :
             honeycombAnchorX = null,
             honeycombAnchorY = null,
             trackpadActive = false,
+            trackpadMode = TrackpadInteractionMode.CURSOR,
+            trackpadSelectionAnchorAbs = null,
+            trackpadSelectionFocusAbs = null,
             liveCursorX = null,
             liveCursorY = null,
             trackpadCursorX = null,
@@ -3207,7 +3248,12 @@ class VoidInputImeService :
             }
         }
 
-        override fun onTrackpadStateChanged(active: Boolean, releaseRootX: Float?, releaseRootY: Float?) {
+        override fun onTrackpadStateChanged(
+            active: Boolean,
+            releaseRootX: Float?,
+            releaseRootY: Float?,
+            mode: TrackpadInteractionMode,
+        ) {
             if (active) {
                 trackpadLandJob?.cancel()
                 trackpadLayoutJob?.cancel()
@@ -3216,15 +3262,51 @@ class VoidInputImeService :
                 softWrapBlockedDir = 0
                 lastTrackpadMoveWasHorizontal = false
                 softWrapBounceRemaining = 0
+                lastTrackpadEdgeScrollDirY = 0
+                lastTrackpadLiveSelectFocusAbs = -1
+                trackpadModeInternal = mode
                 trackpadLockedLineY = cursorScreenY
+                if (mode == TrackpadInteractionMode.DELETE_SELECT) {
+                    rescoreJob?.cancel()
+                    midSentenceReconcileJob?.cancel()
+                    quanpinGhostSettleJob?.cancel()
+                    cancelActiveLocalOpenJev(liveOnly = true)
+                }
                 requestRichCursorUpdates()
                 val (cx, cy) = resolveCursorAnchorInImeWindow()
+                val icNow = currentInputConnection
+                val liveWinNow = if (!uiState.hasActiveClause && icNow != null) readLiveTextWindow(icNow) else null
                 val initialLayout = if (!uiState.hasActiveClause) buildLiveTrackpadTextLayout() else null
-                if (initialLayout != null && initialLayout.hasAbsoluteOffsets && cx != null && cy != null) {
+                if (mode == TrackpadInteractionMode.CURSOR &&
+                    initialLayout != null &&
+                    initialLayout.hasAbsoluteOffsets &&
+                    cx != null &&
+                    cy != null
+                ) {
                     trackpadServo.recordHostAnchor(initialLayout.caretOffset, cx, cy)
                 }
+                val resolvedAnchorAbs: Int? = if (mode != TrackpadInteractionMode.CURSOR) {
+                    when {
+                        mode == TrackpadInteractionMode.SELECT && lastTrackpadCommittedAbsOffset >= 0 ->
+                            lastTrackpadCommittedAbsOffset
+                        liveWinNow != null && liveWinNow.hasAbsoluteOffsets ->
+                            (liveWinNow.baseOffset + liveWinNow.caretOffset).coerceAtLeast(0)
+                        initialLayout != null && initialLayout.hasAbsoluteOffsets ->
+                            (initialLayout.baseOffset + initialLayout.caretOffset).coerceAtLeast(0)
+                        latestKnownSelStart >= 0 -> latestKnownSelStart
+                        lastTextTapSelStart >= 0 -> lastTextTapSelStart
+                        else -> null
+                    }
+                } else {
+                    null
+                }
+                trackpadSelectionAnchorAbs = resolvedAnchorAbs
+                trackpadSelectionFocusAbs = resolvedAnchorAbs
                 uiState = uiState.copy(
                     trackpadActive = true,
+                    trackpadMode = mode,
+                    trackpadSelectionAnchorAbs = resolvedAnchorAbs,
+                    trackpadSelectionFocusAbs = resolvedAnchorAbs,
                     trackpadCursorX = cx,
                     trackpadCursorY = cy,
                     trackpadTextLayout = initialLayout,
@@ -3236,13 +3318,36 @@ class VoidInputImeService :
                     flushPendingLettersBeforeControl()
                     cachedClauseLeftContext = null
                     commitActiveClauseAndEnqueueRescore()
+                    if (mode == TrackpadInteractionMode.DELETE_SELECT) {
+                        rescoreJob?.cancel()
+                    }
                     requestRichCursorUpdates()
                     val (cx1, cy1) = resolveCursorAnchorInImeWindow()
                     val freshLayout = buildLiveTrackpadTextLayout()
-                    if (freshLayout != null && freshLayout.hasAbsoluteOffsets &&
-                        cx1 != null && cy1 != null && trackpadServo.anchorCount() == 0
+                    if (mode == TrackpadInteractionMode.CURSOR &&
+                        freshLayout != null &&
+                        freshLayout.hasAbsoluteOffsets &&
+                        cx1 != null &&
+                        cy1 != null &&
+                        trackpadServo.anchorCount() == 0
                     ) {
                         trackpadServo.recordHostAnchor(freshLayout.caretOffset, cx1, cy1)
+                    }
+                    if (mode != TrackpadInteractionMode.CURSOR && trackpadSelectionAnchorAbs == null) {
+                        val icFresh = currentInputConnection
+                        val winFresh = if (icFresh != null) readLiveTextWindow(icFresh) else null
+                        val lateAnchor = when {
+                            winFresh != null && winFresh.hasAbsoluteOffsets ->
+                                (winFresh.baseOffset + winFresh.caretOffset).coerceAtLeast(0)
+                            freshLayout != null && freshLayout.hasAbsoluteOffsets ->
+                                (freshLayout.baseOffset + freshLayout.caretOffset).coerceAtLeast(0)
+                            latestKnownSelStart >= 0 -> latestKnownSelStart
+                            else -> null
+                        }
+                        if (lateAnchor != null) {
+                            trackpadSelectionAnchorAbs = lateAnchor
+                            trackpadSelectionFocusAbs = lateAnchor
+                        }
                     }
                     if (uiState.trackpadActive) {
                         uiState = uiState.copy(
@@ -3251,13 +3356,19 @@ class VoidInputImeService :
                             trackpadCursorX = uiState.trackpadCursorX ?: cx1,
                             trackpadCursorY = uiState.trackpadCursorY ?: cy1,
                             trackpadTextLayout = freshLayout ?: uiState.trackpadTextLayout,
+                            trackpadSelectionAnchorAbs = trackpadSelectionAnchorAbs,
+                            trackpadSelectionFocusAbs = trackpadSelectionFocusAbs,
                         )
                     }
                     if (awaitNextCursorAnchor(48L) && uiState.trackpadActive) {
                         val (cx2, cy2) = resolveCursorAnchorInImeWindow()
                         val updated = buildLiveTrackpadTextLayout()
-                        if (updated != null && updated.hasAbsoluteOffsets &&
-                            cx2 != null && cy2 != null && trackpadServo.anchorCount() == 0
+                        if (mode == TrackpadInteractionMode.CURSOR &&
+                            updated != null &&
+                            updated.hasAbsoluteOffsets &&
+                            cx2 != null &&
+                            cy2 != null &&
+                            trackpadServo.anchorCount() == 0
                         ) {
                             trackpadServo.recordHostAnchor(updated.caretOffset, cx2, cy2)
                         }
@@ -3272,43 +3383,166 @@ class VoidInputImeService :
                 }
             } else {
                 trackpadLayoutJob?.cancel()
+                val prevMode = trackpadModeInternal
+                val prevAnchor = trackpadSelectionAnchorAbs
                 trackpadServo.reset()
                 trackpadLockedLineY = null
                 lastTrackpadMoveWasHorizontal = false
                 lastHorizontalDir = 0
                 softWrapBlockedDir = 0
                 softWrapBounceRemaining = 0
-                if (uiState.trackpadActive || uiState.trackpadCursorX != null || uiState.trackpadCursorY != null || uiState.trackpadTextLayout != null) {
+                lastTrackpadEdgeScrollDirY = 0
+                lastTrackpadLiveSelectFocusAbs = -1
+                trackpadModeInternal = TrackpadInteractionMode.CURSOR
+                trackpadSelectionAnchorAbs = null
+                trackpadSelectionFocusAbs = null
+                // If DELETE_SELECT was cancelled without a clean release, delete NOTHING and restore caret!
+                if (prevMode == TrackpadInteractionMode.DELETE_SELECT && prevAnchor != null) {
+                    currentInputConnection?.let { applyFocusSafeSelection(it, prevAnchor) }
+                }
+                if (uiState.trackpadActive ||
+                    uiState.trackpadCursorX != null ||
+                    uiState.trackpadCursorY != null ||
+                    uiState.trackpadTextLayout != null ||
+                    uiState.trackpadSelectionAnchorAbs != null
+                ) {
                     uiState = uiState.copy(
                         trackpadActive = false,
+                        trackpadMode = TrackpadInteractionMode.CURSOR,
+                        trackpadSelectionAnchorAbs = null,
+                        trackpadSelectionFocusAbs = null,
                         trackpadCursorX = null,
                         trackpadCursorY = null,
                         trackpadTextLayout = null,
                     )
                 }
+                // Coordinate-less direct cursor slide lift can also arm post-trackpad selection!
+                if (prevMode == TrackpadInteractionMode.CURSOR && releaseRootX != null && releaseRootY != null) {
+                    val ic = currentInputConnection
+                    val win = if (ic != null) readLiveTextWindow(ic) else null
+                    if (win != null && win.hasAbsoluteOffsets) {
+                        lastTrackpadCommittedAbsOffset = (win.baseOffset + win.caretOffset).coerceAtLeast(0)
+                    } else if (latestKnownSelStart >= 0) {
+                        lastTrackpadCommittedAbsOffset = latestKnownSelStart
+                    }
+                    armPostTrackpadSelectCatcher(releaseRootX, releaseRootY)
+                }
             }
         }
 
-        override fun onTrackpadHoverTargetChanged(targetOffset: Int, hasAbsoluteOffsets: Boolean) {
+        override fun onDisarmPostTrackpadSelect() {
+            if (uiState.postTrackpadArmed) {
+                disarmTapCatchers(clearLastTap = false)
+            }
+        }
+
+        override fun onTrackpadHoverTargetChanged(
+            targetOffset: Int,
+            hasAbsoluteOffsets: Boolean,
+            mode: TrackpadInteractionMode,
+        ) {
             if (!uiState.trackpadActive || uiState.hasActiveClause || !hasAbsoluteOffsets) return
             val ic = currentInputConnection ?: return
             val layout = uiState.trackpadTextLayout ?: return
-            if (layout.totalTextLength <= 0 || targetOffset >= layout.totalTextLength) return
-            val clampedLocal = targetOffset.coerceIn(0, layout.totalTextLength - 1)
-            val now = SystemClock.uptimeMillis()
-            if (!trackpadServo.shouldProbe(clampedLocal, now)) return
-            trackpadServo.markProbeSent(clampedLocal, now)
-            val absOffset = (layout.baseOffset + clampedLocal).coerceAtLeast(0)
-            isApplyingEngineEdit = true
-            lastInternalEditAtMs = now
-            try {
-                ic.setSelection(absOffset, absOffset)
-            } catch (_: Throwable) {
-                // Host may reject transient selection probes; ignore safely
-            } finally {
-                lastInternalEditAtMs = SystemClock.uptimeMillis()
-                isApplyingEngineEdit = false
+            if (layout.totalTextLength <= 0) return
+
+            if (mode == TrackpadInteractionMode.SELECT || mode == TrackpadInteractionMode.DELETE_SELECT) {
+                // Non-destructive live range preview: update visual selection & host selection ONLY;
+                // DELETE_SELECT NEVER deletes a single character until the user releases!
+                lastTrackpadEdgeScrollDirY = 0
+                val clampedLocal = targetOffset.coerceIn(0, layout.totalTextLength)
+                val absFocus = (layout.baseOffset + clampedLocal).coerceAtLeast(0)
+                val anchor = trackpadSelectionAnchorAbs
+                    ?: (layout.baseOffset + layout.caretOffset).coerceAtLeast(0)
+                trackpadSelectionAnchorAbs = anchor
+                trackpadSelectionFocusAbs = absFocus
+                if (uiState.trackpadSelectionAnchorAbs != anchor || uiState.trackpadSelectionFocusAbs != absFocus) {
+                    uiState = uiState.copy(
+                        trackpadSelectionAnchorAbs = anchor,
+                        trackpadSelectionFocusAbs = absFocus,
+                    )
+                }
+                if (absFocus != lastTrackpadLiveSelectFocusAbs) {
+                    lastTrackpadLiveSelectFocusAbs = absFocus
+                    applyFocusSafeRangeSelection(ic, anchor, absFocus)
+                }
+                return
             }
+
+            val clampedLocal = targetOffset.coerceIn(0, layout.totalTextLength)
+            val absOffset = (layout.baseOffset + clampedLocal).coerceAtLeast(0)
+            trackpadSelectionFocusAbs = absOffset
+            if (targetOffset >= layout.totalTextLength) return
+            val probeLocal = targetOffset.coerceIn(0, layout.totalTextLength - 1)
+            val now = SystemClock.uptimeMillis()
+            if (!trackpadServo.shouldProbe(probeLocal, now)) return
+            trackpadServo.markProbeSent(probeLocal, now)
+            applyFocusSafeSelection(ic, (layout.baseOffset + probeLocal).coerceAtLeast(0))
+        }
+
+        override fun onTrackpadEdgeScrollStep(
+            dxChars: Int,
+            dyLines: Int,
+            mode: TrackpadInteractionMode,
+        ) {
+            if (!uiState.trackpadActive || (dxChars == 0 && dyLines == 0)) return
+            val ic = currentInputConnection ?: return
+            val win = readLiveTextWindow(ic) ?: return
+            if (!win.hasAbsoluteOffsets || win.fullText.isEmpty()) return
+
+            val layout = uiState.trackpadTextLayout
+            val estimatedUnits = layout?.estimatedVisualUnitsPerLine(36) ?: 36
+            val currentAbs = when {
+                trackpadSelectionFocusAbs != null -> trackpadSelectionFocusAbs!!
+                mode == TrackpadInteractionMode.CURSOR && lastTextTapSelStart >= 0 -> lastTextTapSelStart
+                else -> win.baseOffset + win.caretOffset
+            }
+            var nextLocal = (currentAbs - win.baseOffset).coerceIn(0, win.fullText.length)
+            if (dyLines != 0) {
+                nextLocal = RelativeTrackpadStepResolver.resolveVerticalOffset(
+                    fullText = win.fullText,
+                    caretOffset = nextLocal,
+                    dyLines = dyLines,
+                    softWrapVisualUnitsPerLine = estimatedUnits,
+                )
+            }
+            if (dxChars != 0) {
+                nextLocal = (nextLocal + dxChars).coerceIn(0, win.fullText.length)
+            }
+            val nextAbs = (win.baseOffset + nextLocal).coerceIn(win.baseOffset, win.baseOffset + win.fullText.length)
+            if (nextAbs == currentAbs) return
+
+            // Viewport is about to scroll: reset pre-scroll servo Y anchors so fresh visible lines render cleanly!
+            trackpadServo.reset()
+            lastTrackpadEdgeScrollDirY = dyLines.coerceIn(-1, 1)
+
+            if (mode == TrackpadInteractionMode.CURSOR) {
+                applyFocusSafeSelection(ic, nextAbs)
+                trackpadSelectionFocusAbs = nextAbs
+                lastTextTapSelStart = nextAbs
+                requestRichCursorUpdates()
+            } else {
+                val anchor = trackpadSelectionAnchorAbs ?: (win.baseOffset + win.caretOffset).coerceAtLeast(0)
+                trackpadSelectionAnchorAbs = anchor
+                trackpadSelectionFocusAbs = nextAbs
+                lastTrackpadLiveSelectFocusAbs = nextAbs
+                uiState = uiState.copy(
+                    trackpadSelectionAnchorAbs = anchor,
+                    trackpadSelectionFocusAbs = nextAbs,
+                )
+                // Pass (anchor, nextAbs) so Android EditText.bringPointIntoView(end) scrolls to keep focus visible!
+                applyFocusSafeRangeSelection(ic, anchor, nextAbs)
+                requestRichCursorUpdates()
+            }
+        }
+
+        override fun onTrackpadRelativeSelectStep(
+            dx: Int,
+            dy: Int,
+            mode: TrackpadInteractionMode,
+        ) {
+            if (!uiState.trackpadActive || mode == TrackpadInteractionMode.CURSOR || (dx == 0 && dy == 0)) return
+            onTrackpadEdgeScrollStep(dxChars = dx, dyLines = dy, mode = mode)
         }
 
         override fun onTrackpadCommitPointer(
@@ -3317,24 +3551,153 @@ class VoidInputImeService :
             startWindowX: Float,
             startWindowY: Float,
             hoverTarget: TrackpadHoverTarget?,
+            mode: TrackpadInteractionMode,
+            releaseRootX: Float?,
+            releaseRootY: Float?,
+            edgeScrollOwnedOffset: Boolean,
         ) {
             trackpadLayoutJob?.cancel()
             val snapshotLayout = uiState.trackpadTextLayout
+            val capturedAnchorAbs = trackpadSelectionAnchorAbs
+            val capturedFocusAbs = trackpadSelectionFocusAbs
             trackpadServo.reset()
             trackpadLockedLineY = null
             lastTrackpadMoveWasHorizontal = false
             lastHorizontalDir = 0
             softWrapBlockedDir = 0
             softWrapBounceRemaining = 0
-            if (uiState.trackpadActive || uiState.trackpadCursorX != null || uiState.trackpadCursorY != null || uiState.trackpadTextLayout != null) {
+            lastTrackpadEdgeScrollDirY = 0
+            lastTrackpadLiveSelectFocusAbs = -1
+            trackpadModeInternal = TrackpadInteractionMode.CURSOR
+            trackpadSelectionAnchorAbs = null
+            trackpadSelectionFocusAbs = null
+
+            if (uiState.trackpadActive ||
+                uiState.trackpadCursorX != null ||
+                uiState.trackpadCursorY != null ||
+                uiState.trackpadTextLayout != null ||
+                uiState.trackpadSelectionAnchorAbs != null
+            ) {
                 uiState = uiState.copy(
                     trackpadActive = false,
+                    trackpadMode = TrackpadInteractionMode.CURSOR,
+                    trackpadSelectionAnchorAbs = null,
+                    trackpadSelectionFocusAbs = null,
                     trackpadCursorX = null,
                     trackpadCursorY = null,
                     trackpadTextLayout = null,
                 )
             }
 
+            // =========================================================================
+            // MODE B & C: Text Selection Commit (SELECT) OR Atomic Range Delete (DELETE_SELECT)
+            // =========================================================================
+            if (mode == TrackpadInteractionMode.SELECT || mode == TrackpadInteractionMode.DELETE_SELECT) {
+                val icImmediate = currentInputConnection
+                val liveWin = if (icImmediate != null) readLiveTextWindow(icImmediate) else null
+                val liveBase = when {
+                    liveWin != null && liveWin.hasAbsoluteOffsets -> liveWin.baseOffset
+                    snapshotLayout != null && snapshotLayout.hasAbsoluteOffsets -> snapshotLayout.baseOffset
+                    else -> 0
+                }
+                val liveEndAbs = when {
+                    liveWin != null && liveWin.hasAbsoluteOffsets -> liveWin.baseOffset + liveWin.fullText.length
+                    snapshotLayout != null && snapshotLayout.hasAbsoluteOffsets -> snapshotLayout.baseOffset + snapshotLayout.totalTextLength
+                    else -> Int.MAX_VALUE
+                }
+                val anchorAbs = (capturedAnchorAbs
+                    ?: if (liveWin != null && liveWin.hasAbsoluteOffsets) liveWin.baseOffset + liveWin.caretOffset else latestKnownSelStart)
+                    .coerceIn(liveBase, liveEndAbs)
+                val resolvedFocusAbs = when {
+                    edgeScrollOwnedOffset && capturedFocusAbs != null ->
+                        capturedFocusAbs.coerceIn(liveBase, liveEndAbs)
+                    hoverTarget != null &&
+                        hoverTarget.mode != TrackpadHoverMode.FREE_RETICLE &&
+                        snapshotLayout?.hasAbsoluteOffsets == true -> {
+                        if (hoverTarget.isAtSentenceEnd) {
+                            liveEndAbs
+                        } else {
+                            (snapshotLayout.baseOffset + hoverTarget.targetOffset).coerceIn(liveBase, liveEndAbs)
+                        }
+                    }
+                    capturedFocusAbs != null -> capturedFocusAbs.coerceIn(liveBase, liveEndAbs)
+                    else -> anchorAbs
+                }
+
+                val selStart = minOf(anchorAbs, resolvedFocusAbs)
+                val selEnd = maxOf(anchorAbs, resolvedFocusAbs)
+
+                trackpadLandJob?.cancel()
+                trackpadLandJob = serviceScope.launch {
+                    flushPendingLettersBeforeControl()
+                    cachedClauseLeftContext = null
+                    dismissReselectUiIfNeeded()
+                    lastInternalEditAtMs = SystemClock.uptimeMillis()
+                    flushSpatialCalibration()
+
+                    val ic = currentInputConnection ?: return@launch
+                    if (mode == TrackpadInteractionMode.SELECT) {
+                        applyFocusSafeRangeSelection(ic, selStart, selEnd)
+                        latestKnownSelStart = selStart
+                        latestKnownSelEnd = selEnd
+                        lastTextTapSelStart = selEnd
+                        requestRichCursorUpdates()
+                    } else {
+                        // DELETE_SELECT: ONLY delete here on finger release!
+                        if (selEnd > selStart) {
+                            rescoreJob?.cancel()
+                            midSentenceReconcileJob?.cancel()
+                            midSentencePreBefore = null
+                            quanpinGhostSettleJob?.cancel()
+                            cancelActiveLocalOpenJev(liveOnly = true)
+                            recentWordTaps.clear()
+                            if (uiState.hasActiveClause && engine.isInitialized) {
+                                engine.clearComposingKeepHistory()
+                            }
+                            isApplyingEngineEdit = true
+                            lastInternalEditAtMs = SystemClock.uptimeMillis()
+                            try {
+                                ic.beginBatchEdit()
+                                ic.setSelection(selStart, selEnd)
+                                ic.commitText("", 1)
+                                ic.endBatchEdit()
+                            } catch (_: Throwable) {
+                                // Fallback: deleteSurroundingText if host rejected setSelection+commitText
+                                try {
+                                    ic.deleteSurroundingText(selEnd - selStart, 0)
+                                } catch (_: Throwable) {
+                                    // Ignore transient host rejection
+                                }
+                            } finally {
+                                lastInternalEditAtMs = SystemClock.uptimeMillis()
+                                isApplyingEngineEdit = false
+                            }
+                            latestKnownSelStart = selStart
+                            latestKnownSelEnd = selStart
+                            lastTextTapSelStart = selStart
+                            lastTrackpadCommittedAbsOffset = selStart
+                            uiState = uiState.copy(
+                                hasActiveClause = false,
+                                hasUncertain = false,
+                                composingText = "",
+                                ghostKey = "",
+                            )
+                        } else {
+                            // User slid back to starting point -> cancel without deleting anything!
+                            applyFocusSafeSelection(ic, anchorAbs)
+                            latestKnownSelStart = anchorAbs
+                            latestKnownSelEnd = anchorAbs
+                            lastTextTapSelStart = anchorAbs
+                        }
+                        requestRichCursorUpdates()
+                    }
+                }
+                return
+            }
+
+            // =========================================================================
+            // MODE A: Standard Spacebar Cursor Trackpad Commit
+            // =========================================================================
             val decorView = window?.window?.decorView
             val winLoc = IntArray(2)
             if (decorView != null) {
@@ -3342,6 +3705,43 @@ class VoidInputImeService :
             }
             val targetScreenX = targetWindowX + winLoc[0]
             val targetScreenY = targetWindowY + winLoc[1]
+            val openHoneycomb = !edgeScrollOwnedOffset && hoverTarget?.mode == TrackpadHoverMode.ON_CHAR
+
+            // Synchronously commit Tier 0 offset & arm post-trackpad selection catcher right away so
+            // an immediate re-press (< 100ms after lift) starts from the exact landed offset with ZERO race!
+            var syncLandedOffset = -1
+            val icSync = currentInputConnection
+            if (icSync != null && !uiState.hasActiveClause) {
+                if (edgeScrollOwnedOffset && capturedFocusAbs != null) {
+                    applyFocusSafeSelection(icSync, capturedFocusAbs)
+                    syncLandedOffset = capturedFocusAbs
+                    lastTextTapSelStart = capturedFocusAbs
+                    lastTrackpadCommittedAbsOffset = capturedFocusAbs
+                } else if (hoverTarget != null &&
+                    hoverTarget.mode != TrackpadHoverMode.FREE_RETICLE &&
+                    snapshotLayout?.hasAbsoluteOffsets == true
+                ) {
+                    val liveWin = readLiveTextWindow(icSync)
+                    val liveBase = if (liveWin != null && liveWin.hasAbsoluteOffsets) liveWin.baseOffset else snapshotLayout.baseOffset
+                    val liveEndAbs = if (liveWin != null && liveWin.hasAbsoluteOffsets) {
+                        liveWin.baseOffset + liveWin.fullText.length
+                    } else {
+                        snapshotLayout.baseOffset + snapshotLayout.totalTextLength
+                    }
+                    val desiredOffset = if (hoverTarget.isAtSentenceEnd) {
+                        liveEndAbs
+                    } else {
+                        (snapshotLayout.baseOffset + hoverTarget.targetOffset).coerceIn(liveBase, liveEndAbs)
+                    }
+                    applyFocusSafeSelection(icSync, desiredOffset)
+                    syncLandedOffset = desiredOffset
+                    lastTextTapSelStart = desiredOffset
+                    lastTrackpadCommittedAbsOffset = desiredOffset
+                }
+            }
+            if (!openHoneycomb && releaseRootX != null && releaseRootY != null) {
+                armPostTrackpadSelectCatcher(releaseRootX, releaseRootY)
+            }
 
             trackpadLandJob?.cancel()
             trackpadLandJob = serviceScope.launch {
@@ -3361,13 +3761,13 @@ class VoidInputImeService :
                 }
 
                 val ic = currentInputConnection ?: return@launch
-                val openHoneycomb = hoverTarget?.mode == TrackpadHoverMode.ON_CHAR
-                var landedOffset = -1
-                var landed = false
+                var landedOffset = syncLandedOffset
+                var landed = syncLandedOffset >= 0
 
                 // Tier 0 (0ms Exact Direct Offset, 100% Focus-Safe): jump directly via ic.setSelection()
                 // (NEVER sends DPAD/MOVE_END keys -> mathematically impossible to escape focus & hide keyboard!).
-                if (hoverTarget != null &&
+                if (!landed &&
+                    hoverTarget != null &&
                     hoverTarget.mode != TrackpadHoverMode.FREE_RETICLE &&
                     snapshotLayout?.hasAbsoluteOffsets == true
                 ) {
@@ -3383,18 +3783,10 @@ class VoidInputImeService :
                     } else {
                         (snapshotLayout.baseOffset + hoverTarget.targetOffset).coerceIn(liveBase, liveEndAbs)
                     }
-                    isApplyingEngineEdit = true
-                    lastInternalEditAtMs = SystemClock.uptimeMillis()
-                    try {
-                        ic.setSelection(desiredOffset, desiredOffset)
-                    } catch (_: Throwable) {
-                        // Ignore transient host rejection
-                    } finally {
-                        lastInternalEditAtMs = SystemClock.uptimeMillis()
-                        isApplyingEngineEdit = false
-                    }
+                    applyFocusSafeSelection(ic, desiredOffset)
                     landedOffset = desiredOffset
                     lastTextTapSelStart = desiredOffset
+                    lastTrackpadCommittedAbsOffset = desiredOffset
                     landed = true
                 }
 
@@ -3445,14 +3837,17 @@ class VoidInputImeService :
                     // sending directional KeyEvents past the editor boundary triggers ViewRootImpl.focusSearch(),
                     // steals focus onto buttons below/beside the input box, and hides the keyboard!
                     landedOffset = lastTextTapSelStart
+                    if (landedOffset >= 0) {
+                        lastTrackpadCommittedAbsOffset = landedOffset
+                    }
                 }
 
                 requestRichCursorUpdates()
 
                 // Two-State UX on Release:
                 // - ON_CHAR: Highlighted character box -> immediately open Honeycomb for THAT char!
-                // - BETWEEN_CHARS: Vertical I-beam line -> move cursor ONLY (do NOT open Honeycomb)!
-                if (openHoneycomb) {
+                // - BETWEEN_CHARS: Vertical I-beam line -> move cursor ONLY (and allow immediate re-press to select text!)
+                if (openHoneycomb && hoverTarget != null) {
                     val anchorX = hoverTarget.charBox?.centerX ?: targetWindowX
                     val anchorY = hoverTarget.charBox?.centerY ?: targetWindowY
                     openHoneycombAtCurrentCursor(
@@ -3636,10 +4031,12 @@ class VoidInputImeService :
         )
     }
 
-    private fun buildLiveTrackpadTextLayout(): TrackpadTextLayout? {
+    private fun buildLiveTrackpadTextLayout(
+        overrideFocusAbs: Int? = null,
+        edgeScrollDirY: Int = 0,
+    ): TrackpadTextLayout? {
         val ic = currentInputConnection ?: return null
-        val (cx, cy) = resolveCursorAnchorInImeWindow()
-        if (cx == null || cy == null) return null
+        val (liveCx, liveCy) = resolveCursorAnchorInImeWindow()
 
         val win = readLiveTextWindow(ic) ?: return null
         if (win.fullText.isEmpty()) return null
@@ -3660,6 +4057,22 @@ class VoidInputImeService :
                 bottom = lb.bottom - winY,
             )
         }
+
+        val cx: Float
+        val cy: Float
+        val effectiveCaretOffset: Int
+        if (overrideFocusAbs != null && edgeScrollDirY != 0 && visibleLinesWindow.isNotEmpty()) {
+            val edgeLine = if (edgeScrollDirY < 0) visibleLinesWindow.first() else visibleLinesWindow.last()
+            cx = edgeLine.left
+            cy = edgeLine.centerY
+            effectiveCaretOffset = (overrideFocusAbs - win.baseOffset).coerceIn(0, win.fullText.length)
+        } else {
+            if (liveCx == null || liveCy == null) return null
+            cx = liveCx
+            cy = liveCy
+            effectiveCaretOffset = win.caretOffset
+        }
+
         val density = resources.displayMetrics.density
         val lineH = if (cursorLineHeightPx > 4f) cursorLineHeightPx else 22f * density
         val textSizePx = when {
@@ -3671,12 +4084,29 @@ class VoidInputImeService :
 
         val decorW = (decorView?.width ?: resources.displayMetrics.widthPixels).toFloat()
         val editorWin = cursorEditorBoundsScreen
+        val editorBoundsWindow = when {
+            editorWin != null && editorWin.width > 4f && editorWin.height > 4f ->
+                LineBoundsF(
+                    left = editorWin.left - winX,
+                    top = editorWin.top - winY,
+                    right = editorWin.right - winX,
+                    bottom = editorWin.bottom - winY,
+                )
+            visibleLinesWindow.isNotEmpty() ->
+                LineBoundsF(
+                    left = visibleLinesWindow.minOf { it.left },
+                    top = visibleLinesWindow.first().top,
+                    right = visibleLinesWindow.maxOf { it.right },
+                    bottom = visibleLinesWindow.last().bottom,
+                )
+            else -> null
+        }
         val vpLeft = if (editorWin != null) (editorWin.left - winX).coerceAtLeast(8f * density) else 16f * density
         val vpRight = if (editorWin != null) (editorWin.right - winX).coerceAtMost(decorW - 8f * density) else (decorW - 16f * density)
 
         val built = TrackpadTextLayoutBuilder.build(
             fullText = win.fullText,
-            caretOffset = win.caretOffset,
+            caretOffset = effectiveCaretOffset,
             hasAbsoluteOffsets = win.hasAbsoluteOffsets,
             caretWindowX = cx,
             caretWindowY = cy,
@@ -3689,8 +4119,15 @@ class VoidInputImeService :
             charWidthCalibrationScale = cursorCharWidthScale,
             hostMetrics = hostTextMetrics,
             winX = winX,
-        )?.copy(baseOffset = win.baseOffset)
-        return if (uiState.trackpadActive && built != null && built.hasAbsoluteOffsets) {
+        )?.copy(
+            baseOffset = win.baseOffset,
+            editorBoundsWindow = editorBoundsWindow,
+        )
+        return if (uiState.trackpadActive &&
+            trackpadModeInternal == TrackpadInteractionMode.CURSOR &&
+            built != null &&
+            built.hasAbsoluteOffsets
+        ) {
             trackpadServo.applyAnchorsToLayout(built)
         } else {
             built
@@ -3754,6 +4191,42 @@ class VoidInputImeService :
         } finally {
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             isApplyingEngineEdit = false
+        }
+    }
+
+    private fun applyFocusSafeRangeSelection(ic: InputConnection, startAbs: Int, endAbs: Int): Boolean {
+        val safeStart = startAbs.coerceAtLeast(0)
+        val safeEnd = endAbs.coerceAtLeast(0)
+        isApplyingEngineEdit = true
+        lastInternalEditAtMs = SystemClock.uptimeMillis()
+        return try {
+            ic.setSelection(safeStart, safeEnd)
+        } catch (_: Throwable) {
+            false
+        } finally {
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
+            isApplyingEngineEdit = false
+        }
+    }
+
+    private fun armPostTrackpadSelectCatcher(releaseRootX: Float, releaseRootY: Float) {
+        postTrackpadDisarmJob?.cancel()
+        uiState = uiState.copy(
+            postTrackpadArmed = true,
+            trackpadCatcherX = releaseRootX,
+            trackpadCatcherY = releaseRootY,
+        )
+        window?.window?.decorView?.requestLayout()
+        postTrackpadDisarmJob = serviceScope.launch {
+            delay(PostTrackpadSelectReengageDetector.REENGAGE_WINDOW_MS + 40L)
+            if (uiState.postTrackpadArmed && !uiState.trackpadActive) {
+                uiState = uiState.copy(
+                    postTrackpadArmed = false,
+                    trackpadCatcherX = null,
+                    trackpadCatcherY = null,
+                )
+                window?.window?.decorView?.requestLayout()
+            }
         }
     }
 

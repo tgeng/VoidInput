@@ -2434,6 +2434,257 @@ class SpatialAndHoneycombTest {
             ),
         )
     }
+
+    @Test
+    fun postTrackpadSelectReengageDetectorRespectsRadiusAndTimeWindow() {
+        val density = 3f
+        // Immediate re-press at nearby location -> activates text selection!
+        assertTrue(
+            PostTrackpadSelectReengageDetector.shouldReengage(
+                releaseX = 400f,
+                releaseY = 1800f,
+                releaseTimeMs = 10_000L,
+                pressX = 430f,
+                pressY = 1840f, // 50px = 16.7dp <= 52dp
+                pressTimeMs = 10_180L,
+                density = density,
+            ),
+        )
+        // Re-press far away (user tapping another key) -> rejected!
+        assertFalse(
+            PostTrackpadSelectReengageDetector.shouldReengage(
+                releaseX = 400f,
+                releaseY = 1800f,
+                releaseTimeMs = 10_000L,
+                pressX = 620f, // 220px = 73.3dp > 52dp
+                pressY = 1800f,
+                pressTimeMs = 10_120L,
+                density = density,
+            ),
+        )
+        // Re-press after time window expires -> rejected!
+        assertFalse(
+            PostTrackpadSelectReengageDetector.shouldReengage(
+                releaseX = 400f,
+                releaseY = 1800f,
+                releaseTimeMs = 10_000L,
+                pressX = 400f,
+                pressY = 1800f,
+                pressTimeMs = 10_600L, // 600ms > 480ms
+                density = density,
+            ),
+        )
+        // Invalid release timestamp -> rejected!
+        assertFalse(
+            PostTrackpadSelectReengageDetector.shouldReengage(
+                releaseX = 400f,
+                releaseY = 1800f,
+                releaseTimeMs = 0L,
+                pressX = 400f,
+                pressY = 1800f,
+                pressTimeMs = 100L,
+                density = density,
+            ),
+        )
+    }
+
+    @Test
+    fun trackpadHoverResolverBoundaryOnlySnapsMidpointsAndGuardsLongTextBottom() {
+        val density = 2f
+        val chars = listOf(
+            TrackedCharBox(10, '测', 40f, 100f, 80f, 140f, 0, true),
+            TrackedCharBox(11, '试', 80f, 100f, 120f, 140f, 0, true),
+            TrackedCharBox(12, '文', 120f, 100f, 160f, 140f, 0, true),
+        )
+        // More text exists both above (startOffset=10 > 0) and below (endOffset=13 < totalTextLength=80)
+        val layout = TrackpadTextLayout(
+            lines = listOf(TrackedLine(0, 10, 13, 40f, 100f, 160f, 140f, chars)),
+            caretOffset = 11,
+            totalTextLength = 80,
+            hasAbsoluteOffsets = true,
+            lineHeightPx = 40f,
+            baseOffset = 0,
+            editorBoundsWindow = LineBoundsF(32f, 96f, 200f, 144f),
+        )
+
+        // Normal CURSOR mode dead-center on '试' -> ON_CHAR
+        val cursorHit = TrackpadHoverResolver.resolve(100f, 120f, layout, density, boundaryOnly = false)
+        assertEquals(TrackpadHoverMode.ON_CHAR, cursorHit.mode)
+        assertEquals(11, cursorHit.targetOffset)
+
+        // SELECT / DELETE_SELECT boundaryOnly mode left/right of '试' midpoint (100f) -> always BETWEEN_CHARS
+        val selLeft = TrackpadHoverResolver.resolve(95f, 120f, layout, density, boundaryOnly = true)
+        assertEquals(TrackpadHoverMode.BETWEEN_CHARS, selLeft.mode)
+        assertEquals(11, selLeft.targetOffset)
+        assertEquals(80f, selLeft.beamX, 0.01f)
+
+        val selRight = TrackpadHoverResolver.resolve(105f, 120f, layout, density, boundaryOnly = true)
+        assertEquals(TrackpadHoverMode.BETWEEN_CHARS, selRight.mode)
+        assertEquals(12, selRight.targetOffset)
+        assertEquals(120f, selRight.beamX, 0.01f)
+
+        // Dragging below last visible line when more text lies below must NOT jump straight to totalTextLength=80!
+        val belowOverflow = TrackpadHoverResolver.resolve(100f, 200f, layout, density, boundaryOnly = true)
+        assertEquals(TrackpadHoverMode.BETWEEN_CHARS, belowOverflow.mode)
+        assertEquals(13, belowOverflow.targetOffset)
+        assertFalse(belowOverflow.isAtSentenceEnd)
+    }
+
+    @Test
+    fun trackpadEdgeAutoScrollerScalesVelocityProportionallyWithDistanceOutsideTextBox() {
+        val density = 3f
+        // Velocity curve strictly increases with overshoot distance
+        val vDead = TrackpadEdgeAutoScroller.computeVerticalLinesPerSec(1f * density, density)
+        val vNear = TrackpadEdgeAutoScroller.computeVerticalLinesPerSec(10f * density, density)
+        val vMid = TrackpadEdgeAutoScroller.computeVerticalLinesPerSec(45f * density, density)
+        val vFar = TrackpadEdgeAutoScroller.computeVerticalLinesPerSec(96f * density, density)
+        assertEquals(0f, vDead, 0.001f)
+        assertTrue("Near overshoot ($vNear) should scroll slowly", vNear > 1.5f)
+        assertTrue("Mid overshoot ($vMid) should exceed near ($vNear)", vMid > vNear * 1.5f)
+        assertTrue("Far overshoot ($vFar) should exceed mid ($vMid)", vFar > vMid * 1.5f)
+
+        val hNear = TrackpadEdgeAutoScroller.computeHorizontalCharsPerSec(10f * density, density)
+        val hFar = TrackpadEdgeAutoScroller.computeHorizontalCharsPerSec(96f * density, density)
+        assertTrue("Far horizontal overshoot ($hFar) should far exceed near ($hNear)", hFar > hNear * 3f)
+
+        // Multi-line overflowing text layout (more text above AND below)
+        val line0 = TrackedLine(0, 40, 60, 40f, 300f, 900f, 350f, emptyList())
+        val line1 = TrackedLine(1, 60, 80, 40f, 350f, 900f, 400f, emptyList())
+        val overflowingLayout = TrackpadTextLayout(
+            lines = listOf(line0, line1),
+            caretOffset = 65,
+            totalTextLength = 200,
+            hasAbsoluteOffsets = true,
+            lineHeightPx = 50f,
+            baseOffset = 0,
+            editorBoundsWindow = LineBoundsF(32f, 290f, 920f, 410f),
+        )
+        assertTrue(overflowingLayout.hasTextAbove)
+        assertTrue(overflowingLayout.hasTextBelow)
+
+        val screenBounds = LineBoundsF(10f, 100f, 1070f, 1200f)
+
+        // 1. Inside text box -> zero scrolling
+        val scroller = TrackpadEdgeAutoScroller()
+        val (dxIn, dyIn) = scroller.step(400f, 350f, 0f, 0f, screenBounds, overflowingLayout, 0.5f, density)
+        assertEquals(0, dxIn)
+        assertEquals(0, dyIn)
+        assertFalse(scroller.isEdgeScrolling)
+
+        // 2. Slightly below text box (12dp) vs far below text box (80dp) -> far scrolls significantly more lines!
+        val nearScroller = TrackpadEdgeAutoScroller()
+        var nearLines = 0
+        repeat(30) {
+            val (_, dy) = nearScroller.step(400f, 410f + 12f * density, 0f, 0f, screenBounds, overflowingLayout, 0.016f, density)
+            nearLines += dy
+        }
+        assertTrue(nearScroller.isEdgeScrolling)
+
+        val farScroller = TrackpadEdgeAutoScroller()
+        var farLines = 0
+        repeat(30) {
+            val (_, dy) = farScroller.step(400f, 410f + 80f * density, 0f, 0f, screenBounds, overflowingLayout, 0.016f, density)
+            farLines += dy
+        }
+        assertTrue("Far overshoot ($farLines lines) must scroll much faster than near ($nearLines lines)", farLines >= nearLines * 3)
+
+        // 3. Above text box -> negative dyLines (scrolling UP)
+        val upScroller = TrackpadEdgeAutoScroller()
+        var upLines = 0
+        repeat(20) {
+            val (_, dy) = upScroller.step(400f, 290f - 60f * density, 0f, 0f, screenBounds, overflowingLayout, 0.016f, density)
+            upLines += dy
+        }
+        assertTrue("Dragging above top edge must emit negative dyLines, got $upLines", upLines < 0)
+
+        // 4. Returning pointer inside text box immediately stops edge scrolling
+        upScroller.step(400f, 350f, 0f, 0f, screenBounds, overflowingLayout, 0.016f, density)
+        assertFalse(upScroller.isEdgeScrolling)
+
+        // 5. Short non-overflowing text -> NEVER scrolls even when pointer is outside the box
+        val shortLayout = TrackpadTextLayout(
+            lines = listOf(TrackedLine(0, 0, 6, 40f, 300f, 280f, 350f, emptyList())),
+            caretOffset = 6,
+            totalTextLength = 6,
+            hasAbsoluteOffsets = true,
+            lineHeightPx = 50f,
+            baseOffset = 0,
+            editorBoundsWindow = LineBoundsF(32f, 290f, 920f, 410f),
+        )
+        assertFalse(shortLayout.hasTextAbove)
+        assertFalse(shortLayout.hasTextBelow)
+        assertFalse(shortLayout.hasTextLeft)
+        assertFalse(shortLayout.hasTextRight)
+        val shortScroller = TrackpadEdgeAutoScroller()
+        val (sdx, sdy) = shortScroller.step(400f, 700f, 0f, 0f, screenBounds, shortLayout, 0.5f, density)
+        assertEquals(0, sdx)
+        assertEquals(0, sdy)
+        assertFalse(shortScroller.isEdgeScrolling)
+    }
+
+    @Test
+    fun trackpadSelectionHighlightBuilderHandlesMultiLineReverseAndOffscreenAnchors() {
+        val line0 = TrackedLine(
+            lineIndex = 0,
+            startOffset = 10,
+            endOffset = 13,
+            left = 40f,
+            top = 100f,
+            right = 160f,
+            bottom = 140f,
+            chars = listOf(
+                TrackedCharBox(10, '你', 40f, 100f, 80f, 140f, 0, true),
+                TrackedCharBox(11, '好', 80f, 100f, 120f, 140f, 0, true),
+                TrackedCharBox(12, '吗', 120f, 100f, 160f, 140f, 0, true),
+            ),
+        )
+        val line1 = TrackedLine(
+            lineIndex = 1,
+            startOffset = 13,
+            endOffset = 16,
+            left = 40f,
+            top = 145f,
+            right = 160f,
+            bottom = 185f,
+            chars = listOf(
+                TrackedCharBox(13, '世', 40f, 145f, 80f, 185f, 1, true),
+                TrackedCharBox(14, '界', 80f, 145f, 120f, 185f, 1, true),
+                TrackedCharBox(15, '啊', 120f, 145f, 160f, 185f, 1, true),
+            ),
+        )
+        val layout = TrackpadTextLayout(
+            lines = listOf(line0, line1),
+            caretOffset = 14,
+            totalTextLength = 30,
+            hasAbsoluteOffsets = true,
+            lineHeightPx = 40f,
+            baseOffset = 100, // Absolute offsets 110..116
+        )
+
+        // Reverse multi-line selection (e.g. Backspace swipe-delete from abs 115 back to abs 111 -> 4 chars)
+        val reverse = TrackpadSelectionHighlightBuilder.build(layout, anchorAbs = 115, focusAbs = 111)
+        assertEquals(4, reverse.selectedCharCount)
+        assertEquals(2, reverse.rects.size)
+        assertEquals(80f, reverse.rects[0].left, 0.01f)
+        assertEquals(160f, reverse.rects[0].right, 0.01f)
+        assertEquals(40f, reverse.rects[1].left, 0.01f)
+        assertEquals(120f, reverse.rects[1].right, 0.01f)
+        assertEquals(120f, reverse.anchorBeamX!!, 0.01f)
+
+        // Anchor scrolled off-screen above (abs 102 -> focus abs 112): still highlights visible prefix cleanly!
+        val offscreen = TrackpadSelectionHighlightBuilder.build(layout, anchorAbs = 102, focusAbs = 112)
+        assertEquals(10, offscreen.selectedCharCount)
+        assertEquals(1, offscreen.rects.size)
+        assertEquals(40f, offscreen.rects[0].left, 0.01f)
+        assertEquals(120f, offscreen.rects[0].right, 0.01f)
+        assertNull(offscreen.anchorBeamX)
+
+        // Slid back to starting anchor -> 0 chars selected (cancel delete!)
+        val empty = TrackpadSelectionHighlightBuilder.build(layout, anchorAbs = 114, focusAbs = 114)
+        assertEquals(0, empty.selectedCharCount)
+        assertTrue(empty.rects.isEmpty())
+        assertEquals(80f, empty.anchorBeamX!!, 0.01f)
+    }
 }
 
 

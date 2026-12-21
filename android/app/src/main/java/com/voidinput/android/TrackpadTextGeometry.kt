@@ -43,6 +43,15 @@ data class TrackedLine(
     val centerY: Float get() = (top + bottom) * 0.5f
 }
 
+enum class TrackpadInteractionMode {
+    /** Standard Spacebar trackpad: aim between chars (I-beam -> move caret) or on a char (box -> Honeycomb). */
+    CURSOR,
+    /** Immediate re-press after Spacebar trackpad lift: select text between anchor and moving focus. */
+    SELECT,
+    /** Press-and-drag from Backspace: preview red delete range; actually delete ONLY on finger release. */
+    DELETE_SELECT,
+}
+
 data class TrackpadTextLayout(
     val lines: List<TrackedLine>,
     val caretOffset: Int,
@@ -50,7 +59,61 @@ data class TrackpadTextLayout(
     val hasAbsoluteOffsets: Boolean,
     val lineHeightPx: Float,
     val baseOffset: Int = 0,
-)
+    val editorBoundsWindow: LineBoundsF? = null,
+) {
+    /** True when the editor has text above the currently visible top line. */
+    val hasTextAbove: Boolean
+        get() {
+            val first = lines.firstOrNull() ?: return false
+            if (first.startOffset > 0 || baseOffset > 0) return true
+            val eb = editorBoundsWindow
+            return eb != null && first.top < eb.top - 4f
+        }
+
+    /** True when the editor has text below the currently visible bottom line. */
+    val hasTextBelow: Boolean
+        get() {
+            val last = lines.lastOrNull() ?: return false
+            if (last.endOffset < totalTextLength) return true
+            val eb = editorBoundsWindow
+            return eb != null && last.bottom > eb.bottom + 4f
+        }
+
+    /** True for single-line horizontally scrollable inputs with text off the left edge. */
+    val hasTextLeft: Boolean
+        get() {
+            if (lines.size != 1) return false
+            val line = lines[0]
+            if (line.startOffset > 0 || baseOffset > 0) return true
+            val eb = editorBoundsWindow
+            return eb != null && line.left < eb.left - 4f
+        }
+
+    /** True for single-line horizontally scrollable inputs with text off the right edge. */
+    val hasTextRight: Boolean
+        get() {
+            if (lines.size != 1) return false
+            val line = lines[0]
+            if (line.endOffset < totalTextLength) return true
+            val eb = editorBoundsWindow
+            return eb != null && line.right > eb.right + 4f
+        }
+
+    /** Average visual width units (CJK=2, ASCII=1) per visible line, for 1-line vertical edge scrolling. */
+    fun estimatedVisualUnitsPerLine(defaultUnits: Int = 36): Int {
+        val fullLines = lines.filter { it.chars.size >= 4 }
+        if (fullLines.isEmpty()) return defaultUnits
+        var maxUnits = 0
+        for (line in fullLines) {
+            var u = 0
+            for (c in line.chars) {
+                u += if (c.char.code > 0x7F) 2 else 1
+            }
+            if (u > maxUnits) maxUnits = u
+        }
+        return if (maxUnits >= 12) maxUnits.coerceIn(16, 60) else defaultUnits
+    }
+}
 
 enum class TrackpadHoverMode {
     /** Hovering directly on a character body -> frame highlight box; release moves caret & opens Honeycomb! */
@@ -1648,6 +1711,7 @@ internal object TrackpadHoverResolver {
         layout: TrackpadTextLayout?,
         density: Float,
         previous: TrackpadHoverTarget? = null,
+        boundaryOnly: Boolean = false,
     ): TrackpadHoverTarget {
         if (layout == null || layout.lines.isEmpty()) {
             return TrackpadHoverTarget(mode = TrackpadHoverMode.FREE_RETICLE, targetOffset = 0)
@@ -1657,15 +1721,17 @@ internal object TrackpadHoverResolver {
         val lastLine = layout.lines.last()
         val lineH = layout.lineHeightPx.coerceAtLeast(16f)
 
-        // Dragging below the last visible line cleanly targets exact end-of-sentence!
+        // Dragging below the last visible line cleanly targets end of visible text (or exact
+        // sentence end only when no additional lines lie below the visible viewport).
         if (ptrY > lastLine.bottom + lineH * 0.45f) {
+            val isSentenceEnd = lastLine.endOffset >= layout.totalTextLength
             return TrackpadHoverTarget(
                 mode = TrackpadHoverMode.BETWEEN_CHARS,
-                targetOffset = layout.totalTextLength,
+                targetOffset = if (isSentenceEnd) layout.totalTextLength else lastLine.endOffset,
                 beamX = lastLine.right,
                 beamTop = lastLine.top,
                 beamBottom = lastLine.bottom,
-                isAtSentenceEnd = true,
+                isAtSentenceEnd = isSentenceEnd,
             )
         }
         // Dragging above the first visible line cleanly targets start of first visible line!
@@ -1706,6 +1772,62 @@ internal object TrackpadHoverResolver {
             )
         }
 
+        val firstChar = targetLine.chars.first()
+        val lastChar = targetLine.chars.last()
+
+        if (boundaryOnly) {
+            if (ptrX <= firstChar.left) {
+                return TrackpadHoverTarget(
+                    mode = TrackpadHoverMode.BETWEEN_CHARS,
+                    targetOffset = targetLine.startOffset,
+                    beamX = firstChar.left,
+                    beamTop = targetLine.top,
+                    beamBottom = targetLine.bottom,
+                    isAtSentenceEnd = false,
+                )
+            }
+            if (ptrX >= lastChar.right) {
+                val isSentenceEnd = targetLine.endOffset >= layout.totalTextLength
+                return TrackpadHoverTarget(
+                    mode = TrackpadHoverMode.BETWEEN_CHARS,
+                    targetOffset = if (isSentenceEnd) layout.totalTextLength else targetLine.endOffset,
+                    beamX = lastChar.right,
+                    beamTop = targetLine.top,
+                    beamBottom = targetLine.bottom,
+                    isAtSentenceEnd = isSentenceEnd,
+                )
+            }
+            var matched = firstChar
+            var bestXDist = Float.MAX_VALUE
+            for (c in targetLine.chars) {
+                val d = when {
+                    ptrX < c.left -> c.left - ptrX
+                    ptrX > c.right -> ptrX - c.right
+                    else -> 0f
+                }
+                if (d < bestXDist) {
+                    bestXDist = d
+                    matched = c
+                    if (d == 0f) break
+                }
+            }
+            val snapRight = ptrX >= matched.centerX
+            val insertOffset = if (snapRight) {
+                (matched.offset + 1).coerceAtMost(layout.totalTextLength)
+            } else {
+                matched.offset
+            }
+            val beamX = if (snapRight) matched.right else matched.left
+            return TrackpadHoverTarget(
+                mode = TrackpadHoverMode.BETWEEN_CHARS,
+                targetOffset = insertOffset,
+                beamX = beamX,
+                beamTop = targetLine.top,
+                beamBottom = targetLine.bottom,
+                isAtSentenceEnd = insertOffset >= layout.totalTextLength,
+            )
+        }
+
         val hystPx = 1.5f * density
         fun gapZoneFor(c: TrackedCharBox, isPrevSameChar: Boolean): Float {
             val base = (c.width * 0.24f).coerceIn(3.5f * density, 8.5f * density)
@@ -1717,8 +1839,6 @@ internal object TrackpadHoverResolver {
             }
         }
 
-        val firstChar = targetLine.chars.first()
-        val lastChar = targetLine.chars.last()
         val firstGap = gapZoneFor(firstChar, previous?.charBox?.offset == firstChar.offset)
         val lastGap = gapZoneFor(lastChar, previous?.charBox?.offset == lastChar.offset)
 
@@ -2605,5 +2725,318 @@ internal class DirectCursorSlideAccumulator(
     }
 }
 
+/**
+ * Pure-Kotlin detector for activating Text Selection Mode when the user immediately re-presses
+ * near the lift point right after finishing a Spacebar trackpad cursor move.
+ */
+internal object PostTrackpadSelectReengageDetector {
+    const val REENGAGE_WINDOW_MS: Long = 480L
+    const val REENGAGE_RADIUS_DP: Float = 52f
 
+    fun shouldReengage(
+        releaseX: Float,
+        releaseY: Float,
+        releaseTimeMs: Long,
+        pressX: Float,
+        pressY: Float,
+        pressTimeMs: Long,
+        density: Float,
+    ): Boolean {
+        if (releaseTimeMs <= 0L) return false
+        val dt = pressTimeMs - releaseTimeMs
+        if (dt < 0L || dt > REENGAGE_WINDOW_MS) return false
+        val maxDist = REENGAGE_RADIUS_DP * density.coerceAtLeast(1f)
+        val dist = hypot((pressX - releaseX).toDouble(), (pressY - releaseY).toDouble()).toFloat()
+        return dist <= maxDist
+    }
+}
 
+/**
+ * Pure-Kotlin distance-proportional text-box edge auto-scroller for long overflowing text fields.
+ *
+ * Whenever the virtual trackpad cursor moves to/past the edge of the host editor's viewport
+ * (in CURSOR, SELECT, or DELETE_SELECT mode) AND more text exists beyond that edge, emits
+ * discrete `(dxChars, dyLines)` scroll steps whose speed scales smoothly with the cursor's
+ * overshoot distance outside the text box.
+ */
+internal class TrackpadEdgeAutoScroller {
+    private var accumX: Float = 0f
+    private var accumY: Float = 0f
+
+    var isEdgeScrolling: Boolean = false
+        private set
+
+    fun reset() {
+        accumX = 0f
+        accumY = 0f
+        isEdgeScrolling = false
+    }
+
+    companion object {
+        private const val DEADZONE_DP = 2f
+        private const val MAX_OVERSHOOT_DP = 96f
+        private const val SCREEN_FLUSH_THRESHOLD_DP = 14f
+        private const val SCREEN_FLUSH_INNER_MARGIN_DP = 8f
+        private const val MIN_LINES_PER_SEC = 2.0f
+        private const val MAX_LINES_PER_SEC = 16.0f
+        private const val MIN_CHARS_PER_SEC = 4.0f
+        private const val MAX_CHARS_PER_SEC = 28.0f
+
+        fun computeVerticalLinesPerSec(overshootPx: Float, density: Float): Float {
+            val d = density.coerceAtLeast(1f)
+            val deadzone = DEADZONE_DP * d
+            if (overshootPx <= deadzone) return 0f
+            val span = ((MAX_OVERSHOOT_DP - DEADZONE_DP) * d).coerceAtLeast(1f)
+            val t = ((overshootPx - deadzone) / span).coerceIn(0f, 1f)
+            return MIN_LINES_PER_SEC + (MAX_LINES_PER_SEC - MIN_LINES_PER_SEC) * (0.35f * t + 0.65f * t * t)
+        }
+
+        fun computeHorizontalCharsPerSec(overshootPx: Float, density: Float): Float {
+            val d = density.coerceAtLeast(1f)
+            val deadzone = DEADZONE_DP * d
+            if (overshootPx <= deadzone) return 0f
+            val span = ((MAX_OVERSHOOT_DP - DEADZONE_DP) * d).coerceAtLeast(1f)
+            val t = ((overshootPx - deadzone) / span).coerceIn(0f, 1f)
+            return MIN_CHARS_PER_SEC + (MAX_CHARS_PER_SEC - MIN_CHARS_PER_SEC) * (0.35f * t + 0.65f * t * t)
+        }
+
+        fun resolveViewportBounds(layout: TrackpadTextLayout): LineBoundsF? {
+            val eb = layout.editorBoundsWindow
+            if (eb != null && eb.width > 4f && eb.height > 4f) return eb
+            if (layout.lines.isEmpty()) return null
+            var minL = Float.MAX_VALUE
+            var minT = Float.MAX_VALUE
+            var maxR = -Float.MAX_VALUE
+            var maxB = -Float.MAX_VALUE
+            for (l in layout.lines) {
+                if (l.left < minL) minL = l.left
+                if (l.top < minT) minT = l.top
+                if (l.right > maxR) maxR = l.right
+                if (l.bottom > maxB) maxB = l.bottom
+            }
+            return if (maxR > minL && maxB > minT) LineBoundsF(minL, minT, maxR, maxB) else null
+        }
+    }
+
+    /**
+     * Advance edge auto-scroll by [dtSec] and return discrete `(dxChars, dyLines)` steps to emit now.
+     *
+     * [screenOvershootX] / [screenOvershootY] capture extra drag distance past [screenBounds] when
+     * the text box sits flush against the keyboard or screen bezel.
+     */
+    fun step(
+        ptrX: Float,
+        ptrY: Float,
+        screenOvershootX: Float,
+        screenOvershootY: Float,
+        screenBounds: LineBoundsF?,
+        layout: TrackpadTextLayout?,
+        dtSec: Float,
+        density: Float,
+    ): Pair<Int, Int> {
+        if (layout == null || dtSec <= 0f) {
+            reset()
+            return 0 to 0
+        }
+        val box = resolveViewportBounds(layout) ?: run {
+            reset()
+            return 0 to 0
+        }
+        val d = density.coerceAtLeast(1f)
+        val flushThresh = SCREEN_FLUSH_THRESHOLD_DP * d
+        val flushInner = SCREEN_FLUSH_INNER_MARGIN_DP * d
+
+        val effTop = if (screenBounds != null && box.top <= screenBounds.top + flushThresh) {
+            box.top + flushInner
+        } else {
+            box.top
+        }
+        val effBottom = if (screenBounds != null && box.bottom >= screenBounds.bottom - flushThresh) {
+            box.bottom - flushInner
+        } else {
+            box.bottom
+        }
+        val effLeft = if (screenBounds != null && box.left <= screenBounds.left + flushThresh) {
+            box.left + flushInner
+        } else {
+            box.left
+        }
+        val effRight = if (screenBounds != null && box.right >= screenBounds.right - flushThresh) {
+            box.right - flushInner
+        } else {
+            box.right
+        }
+
+        val topOvershoot = if (layout.hasTextAbove) {
+            ((effTop - ptrY).coerceAtLeast(0f) + (-screenOvershootY).coerceAtLeast(0f))
+        } else {
+            0f
+        }
+        val bottomOvershoot = if (layout.hasTextBelow) {
+            ((ptrY - effBottom).coerceAtLeast(0f) + screenOvershootY.coerceAtLeast(0f))
+        } else {
+            0f
+        }
+        val leftOvershoot = if (layout.hasTextLeft) {
+            ((effLeft - ptrX).coerceAtLeast(0f) + (-screenOvershootX).coerceAtLeast(0f))
+        } else {
+            0f
+        }
+        val rightOvershoot = if (layout.hasTextRight) {
+            ((ptrX - effRight).coerceAtLeast(0f) + screenOvershootX.coerceAtLeast(0f))
+        } else {
+            0f
+        }
+
+        val velY = when {
+            topOvershoot > 0f && topOvershoot >= bottomOvershoot ->
+                -computeVerticalLinesPerSec(topOvershoot, d)
+            bottomOvershoot > 0f ->
+                computeVerticalLinesPerSec(bottomOvershoot, d)
+            else -> 0f
+        }
+        val velX = when {
+            leftOvershoot > 0f && leftOvershoot >= rightOvershoot ->
+                -computeHorizontalCharsPerSec(leftOvershoot, d)
+            rightOvershoot > 0f ->
+                computeHorizontalCharsPerSec(rightOvershoot, d)
+            else -> 0f
+        }
+
+        if (velY == 0f) {
+            accumY = 0f
+        } else {
+            if ((velY > 0f && accumY < 0f) || (velY < 0f && accumY > 0f)) {
+                accumY = 0f
+            }
+            accumY += velY * dtSec
+        }
+
+        if (velX == 0f) {
+            accumX = 0f
+        } else {
+            if ((velX > 0f && accumX < 0f) || (velX < 0f && accumX > 0f)) {
+                accumX = 0f
+            }
+            accumX += velX * dtSec
+        }
+
+        var stepX = 0
+        var stepY = 0
+        if (abs(accumX) >= 1f) {
+            stepX = accumX.toInt().coerceIn(-4, 4)
+            accumX -= stepX
+        }
+        if (abs(accumY) >= 1f) {
+            stepY = accumY.toInt().coerceIn(-3, 3)
+            accumY -= stepY
+        }
+
+        isEdgeScrolling = (velX != 0f || velY != 0f)
+        return stepX to stepY
+    }
+}
+
+/**
+ * Pure-Kotlin geometry output for highlighting a live text selection or pending delete range
+ * across one or more visible lines in [TrackpadPointerOverlay].
+ */
+data class TrackpadSelectionVisual(
+    val rects: List<LineBoundsF>,
+    val anchorBeamX: Float? = null,
+    val anchorBeamTop: Float = 0f,
+    val anchorBeamBottom: Float = 0f,
+    val selectedCharCount: Int = 0,
+)
+
+internal object TrackpadSelectionHighlightBuilder {
+    fun build(
+        layout: TrackpadTextLayout?,
+        anchorAbs: Int?,
+        focusAbs: Int?,
+    ): TrackpadSelectionVisual {
+        if (anchorAbs == null || focusAbs == null) {
+            return TrackpadSelectionVisual(emptyList())
+        }
+        val loAbs = minOf(anchorAbs, focusAbs)
+        val hiAbs = maxOf(anchorAbs, focusAbs)
+        val count = (hiAbs - loAbs).coerceAtLeast(0)
+        if (layout == null || layout.lines.isEmpty()) {
+            return TrackpadSelectionVisual(emptyList(), selectedCharCount = count)
+        }
+
+        val base = layout.baseOffset
+        val anchorLocal = anchorAbs - base
+        var anchorBeamX: Float? = null
+        var anchorBeamTop = 0f
+        var anchorBeamBottom = 0f
+
+        for (line in layout.lines) {
+            if (anchorLocal in line.startOffset..line.endOffset) {
+                val x = resolveOffsetXOnLine(line, anchorLocal)
+                if (x != null) {
+                    anchorBeamX = x
+                    anchorBeamTop = line.top
+                    anchorBeamBottom = line.bottom
+                    break
+                }
+            }
+        }
+
+        if (count == 0) {
+            return TrackpadSelectionVisual(
+                rects = emptyList(),
+                anchorBeamX = anchorBeamX,
+                anchorBeamTop = anchorBeamTop,
+                anchorBeamBottom = anchorBeamBottom,
+                selectedCharCount = 0,
+            )
+        }
+
+        val loLocal = loAbs - base
+        val hiLocal = hiAbs - base
+        val rects = ArrayList<LineBoundsF>(layout.lines.size)
+        for (line in layout.lines) {
+            val segStart = maxOf(loLocal, line.startOffset)
+            val segEnd = minOf(hiLocal, line.endOffset)
+            if (segEnd <= segStart) continue
+            val leftX = if (segStart <= line.startOffset) {
+                line.chars.firstOrNull()?.left ?: line.left
+            } else {
+                resolveOffsetXOnLine(line, segStart) ?: line.left
+            }
+            val rightX = if (segEnd >= line.endOffset) {
+                line.chars.lastOrNull()?.right ?: line.right
+            } else {
+                resolveOffsetXOnLine(line, segEnd) ?: line.right
+            }
+            if (rightX > leftX + 0.5f) {
+                rects.add(LineBoundsF(leftX, line.top, rightX, line.bottom))
+            }
+        }
+
+        return TrackpadSelectionVisual(
+            rects = rects,
+            anchorBeamX = anchorBeamX,
+            anchorBeamTop = anchorBeamTop,
+            anchorBeamBottom = anchorBeamBottom,
+            selectedCharCount = count,
+        )
+    }
+
+    private fun resolveOffsetXOnLine(line: TrackedLine, localOffset: Int): Float? {
+        if (line.chars.isEmpty()) {
+            return when {
+                localOffset <= line.startOffset -> line.left
+                else -> line.right
+            }
+        }
+        if (localOffset <= line.startOffset) return line.chars.first().left
+        if (localOffset >= line.endOffset) return line.chars.last().right
+        for (c in line.chars) {
+            if (c.offset == localOffset) return c.left
+            if (c.offset + 1 == localOffset) return c.right
+        }
+        return line.chars.lastOrNull { it.offset < localOffset }?.right ?: line.chars.first().left
+    }
+}
