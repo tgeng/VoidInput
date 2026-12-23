@@ -91,7 +91,12 @@ import {
   isGoogleDocsUrl,
   isSyntheticGoogleDocsEvent,
 } from './google-docs-adapter';
-import { RESELECT_GRID_PAGE_SIZE, ReselectBar } from './reselect-bar';
+import {
+  RESELECT_GRID_PAGE_SIZE,
+  ReselectBar,
+  buildReselectTapeRows,
+  getActiveTapeRowIndex,
+} from './reselect-bar';
 import { AppStateManager, ShiftTapDetector } from './state';
 
 const MAX_HISTORY_CLAUSES_PER_ELEMENT = 300;
@@ -639,8 +644,6 @@ interface ReselectPreviewSession {
   centerIndex: number;
   previewIndex: number;
   dirty: boolean;
-  /** True once user explicitly flipped pages or toggled ZH/EN pane inside this open session. */
-  navigated?: boolean;
   /** Bounds (relative to clause.anchorOffset) currently covered by the previewed run */
   previewRelStart: number;
   previewRelEnd: number;
@@ -1234,7 +1237,7 @@ export class VoidInputController {
       this.flushGhostKeyToClause();
     }
     if (this.reselectBar.isVisible()) {
-      this.confirmPreviewSession();
+      this.commitFilteredOrPreviewCandidate();
     } else {
       this.pendingMouseClickPopup = null;
       this.syncReselectBarWithCaret({ force: true, autoSelectSecond: true });
@@ -3787,7 +3790,7 @@ export class VoidInputController {
         this.flushGhostKeyToClause();
       }
       const opened = this.reselectBar.isVisible()
-        ? (this.confirmPreviewSession(), true)
+        ? (this.commitFilteredOrPreviewCandidate(), true)
         : this.syncReselectBarWithCaret({ force: true });
       if (opened) {
         e.preventDefault();
@@ -3911,7 +3914,7 @@ export class VoidInputController {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation?.();
-        this.flipPreviewPage(e.key === 'PageDown' ? 1 : -1);
+        this.stepTapeRow(e.key === 'PageDown' ? 1 : -1);
         return;
       }
       this.lastZhSyllableLandedAt = 0;
@@ -3932,8 +3935,25 @@ export class VoidInputController {
       return;
     }
 
-    // 2. NEVER block ArrowLeft / ArrowRight / Home / End — native cursor movement is sacred!
-    // Moving caret away auto-confirms any active candidate preview and clears activeClauseJustTyped.
+    // 2. While reselect is open (with no selection and no Shift/Alt modifier), ArrowLeft / ArrowRight
+    //    step candidates horizontally instead of confirming & moving the caret.
+    if (
+      (e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
+      !e.shiftKey &&
+      !e.altKey &&
+      this.previewSession &&
+      this.reselectBar.isVisible() &&
+      !this.editorAdapter.hasSelection(target) &&
+      !isDropdownExpanded(target)
+    ) {
+      this.lastZhSyllableLandedAt = 0;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
+      this.stepTapeItem(e.key === 'ArrowRight' ? 1 : -1);
+      return;
+    }
+
     if (
       e.key === 'ArrowLeft' ||
       e.key === 'ArrowRight' ||
@@ -4007,8 +4027,7 @@ export class VoidInputController {
       return;
     }
 
-    // 3b. Tab / Shift+Tab toggles ZH 3x3 grid <-> EN vertical list in char reselect mode
-    // (never touches ArrowLeft/ArrowRight; flips filtered pages if filtering or no EN options exist).
+    // 3b. Tab / Shift+Tab flips rows inside open char reselect so focus never leaks out of the editor.
     if (
       e.key === 'Tab' &&
       !e.ctrlKey &&
@@ -4021,36 +4040,23 @@ export class VoidInputController {
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation?.();
-      if (this.previewSession.filterQuery.length === 0 && this.previewSession.enCount > 0) {
-        const curPane = this.reselectBar.getState().activePane;
-        this.switchPreviewPane(curPane === 'zh' ? 'en' : 'zh');
-      } else {
-        this.flipPreviewPage(e.shiftKey ? -1 : 1);
-      }
+      this.stepTapeRow(e.shiftKey ? -1 : 1);
       return;
     }
 
-    // 4. Enter confirms active preview (preventing accidental form submit if user was actively previewing)
-    // or commits active clause and lets host handle submit/newline natively
+    // 4. Enter confirms active preview (always swallowing Enter while the popup is open to prevent
+    //    accidental form submit) or commits active clause and lets host handle submit/newline natively
     if (e.key === 'Enter') {
       this.lastZhSyllableLandedAt = 0;
       if (this.previewSession) {
-        if (this.previewSession.filterQuery.length > 0) {
+        if (this.reselectBar.isVisible()) {
           e.preventDefault();
           e.stopPropagation();
           e.stopImmediatePropagation?.();
           this.commitFilteredOrPreviewCandidate();
           return;
         }
-        const wasDirtyOrNavigated =
-          this.previewSession.dirty || Boolean(this.previewSession.navigated);
         this.confirmPreviewSession();
-        if (wasDirtyOrNavigated) {
-          e.preventDefault();
-          e.stopPropagation();
-          e.stopImmediatePropagation?.();
-          return;
-        }
       }
       if (this.activeClause) {
         this.commitActiveClause(false, true);
@@ -4129,22 +4135,14 @@ export class VoidInputController {
         return;
       }
       if (this.previewSession) {
-        if (this.previewSession.filterQuery.length > 0) {
+        if (this.reselectBar.isVisible()) {
           e.preventDefault();
           e.stopPropagation();
           e.stopImmediatePropagation?.();
           this.commitFilteredOrPreviewCandidate();
           return;
         }
-        const wasDirtyOrNavigated =
-          this.previewSession.dirty || Boolean(this.previewSession.navigated);
         this.confirmPreviewSession();
-        if (wasDirtyOrNavigated) {
-          e.preventDefault();
-          e.stopPropagation();
-          e.stopImmediatePropagation?.();
-          return;
-        }
       }
       if (this.activeClause && this.isCaretAtActiveClauseEnd(target)) {
         e.preventDefault();
@@ -4158,9 +4156,9 @@ export class VoidInputController {
       return;
     }
 
-    // 6b. Open Chinese char reselect 3x3 grid shortcuts:
-    //     - `1`–`9`: immediate direct pick & lock (never intercepted when reselect is closed!)
-    //     - `=` / `-`: flip grid pages without touching ArrowLeft/ArrowRight
+    // 6b. Open Chinese char reselect sliding-tape shortcuts:
+    //     - `1`–`9`, `0`: immediate direct pick & lock on active 10-item row
+    //     - `=` / `-`: shift tape row down/up
     //     - `;` (in semicolon-using Shuangpin schemes): append `ing` key to direct-filter query
     if (
       this.previewSession &&
@@ -4171,9 +4169,10 @@ export class VoidInputController {
       !e.metaKey &&
       !e.altKey
     ) {
-      if (e.key >= '1' && e.key <= '9') {
+      if (e.key >= '0' && e.key <= '9') {
+        const slot = e.key === '0' ? 9 : Number(e.key) - 1;
         const picks = this.reselectBar.getVisiblePickOptionIndices();
-        const optIdx = picks[Number(e.key) - 1];
+        const optIdx = picks[slot];
         if (optIdx !== undefined) {
           e.preventDefault();
           e.stopPropagation();
@@ -4187,7 +4186,7 @@ export class VoidInputController {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation?.();
-        this.flipPreviewPage(e.key === '=' ? 1 : -1);
+        this.stepTapeRow(e.key === '=' ? 1 : -1);
         return;
       }
       if (
@@ -4408,7 +4407,7 @@ export class VoidInputController {
         this.reselectBar.isVisible() &&
         this.previewSession.targetMode === 'char' &&
         (this.previewSession.filterQuery.length > 0 ||
-          this.reselectBar.getState().activePane === 'zh') &&
+          this.previewSession.previewIndex >= this.previewSession.enCount) &&
         !e.shiftKey &&
         !e.ctrlKey &&
         !e.metaKey &&
@@ -10616,8 +10615,6 @@ export class VoidInputController {
       targetRaw: slot.targetRaw,
       isMultiline: this.editorAdapter.isMultiline(el),
       rect: targetRect,
-      onPaneChange: (pane) => this.switchPreviewPane(pane),
-      onPageChange: (pageDelta) => this.flipPreviewPage(pageDelta),
     });
     this.logDebug(
       'previewOpen',
@@ -10810,38 +10807,17 @@ export class VoidInputController {
     this.reselectBar.setFilter(query, matches, 0);
   }
 
-  private hasPreviewPaneMismatch(session: ReselectPreviewSession): boolean {
-    if (
-      session.targetMode !== 'char' ||
-      session.filterQuery.length > 0 ||
-      session.enCount <= 0
-    ) {
-      return false;
-    }
-    const activePane = this.reselectBar.getState().activePane;
-    return (activePane === 'en') !== (session.previewIndex < session.enCount);
-  }
-
-  /** Switch the open char reselect popup between Chinese 3x3 grid and English list without moving selection. */
-  private switchPreviewPane(pane: 'zh' | 'en'): void {
-    const session = this.previewSession;
-    if (!session || !this.reselectBar.isVisible() || session.targetMode !== 'char') return;
-    if (pane === 'en' && session.enCount <= 0) return;
-    session.navigated = true;
-    this.reselectBar.setActivePane(pane);
-  }
-
   /**
-   * Handle ArrowUp/ArrowDown/wheel while reselect is open:
-   * - In `char` mode (ZH 3x3 grid & EN 9-item vertical list): strictly flips pages without
-   *   moving the active candidate or mutating editor text (candidates are picked with digits 1–9).
-   * - In `word` drum mode: steps the centered vertical drum.
+   * Handle ArrowUp/ArrowDown/wheel/▲▼ while reselect is open:
+   * - In `char` mode: shifts the entire sliding tape by 1 row (1 EN word per row or 10 ZH chars
+   *   per horizontal row) and immediately selects & live-previews the new row's first candidate.
+   * - In `word` drum mode: steps the centered vertical drum by 1 word.
    */
   private stepPreviewOrFilter(delta: number): void {
     const session = this.previewSession;
     if (!session || !this.reselectBar.isVisible()) return;
     if (session.targetMode === 'char') {
-      this.flipPreviewPage(delta > 0 ? 1 : -1);
+      this.stepTapeRow(delta > 0 ? 1 : -1);
       return;
     }
     const opts = session.options;
@@ -10852,28 +10828,63 @@ export class VoidInputController {
     }
   }
 
-  /** Flip pages (9 items at a time) inside the active 3x3 Chinese grid or English vertical list. */
-  private flipPreviewPage(pageDelta: number): void {
+  /** Shift the active row in the sliding tape up (-1) or down (+1) and immediately preview item 1. */
+  private stepTapeRow(rowDelta: number): void {
     const session = this.previewSession;
     if (!session || !this.reselectBar.isVisible()) return;
-    session.navigated = true;
-    const state = this.reselectBar.getState();
-    const itemCount =
-      session.filterQuery.length > 0
-        ? session.filterMatches.length
-        : state.activePane === 'en'
-          ? session.enCount
-          : Math.max(0, session.options.length - session.enCount);
-    const totalPages = Math.max(1, Math.ceil(itemCount / RESELECT_GRID_PAGE_SIZE));
-    if (totalPages <= 1) return;
-    const nextPage = ((state.pageIndex + pageDelta) % totalPages + totalPages) % totalPages;
+    const rows = buildReselectTapeRows({
+      targetMode: session.targetMode,
+      optionCount: session.options.length,
+      enCount: session.enCount,
+      filterQuery: session.filterQuery,
+      filterMatchCount: session.filterMatches.length,
+      pageSize: RESELECT_GRID_PAGE_SIZE,
+    });
+    if (rows.length <= 1) return;
     if (session.filterQuery.length > 0) {
-      session.activeFilteredIndex = Math.min(
-        session.filterMatches.length - 1,
-        nextPage * RESELECT_GRID_PAGE_SIZE
-      );
+      const curRowIdx = getActiveTapeRowIndex(rows, session.activeFilteredIndex);
+      const nextRowIdx = Math.max(0, Math.min(rows.length - 1, curRowIdx + rowDelta));
+      if (nextRowIdx === curRowIdx) return;
+      const nextMatchIdx = rows[nextRowIdx].indices[0];
+      session.activeFilteredIndex = nextMatchIdx;
+      const match = session.filterMatches[nextMatchIdx];
+      if (match) {
+        this.applyPreviewOption(session, match.optionIndex);
+      }
+      this.reselectBar.setActiveFilteredIndex(nextMatchIdx);
+      return;
     }
-    this.reselectBar.setPage(nextPage);
+    const curRowIdx = getActiveTapeRowIndex(rows, session.previewIndex);
+    const nextRowIdx = Math.max(0, Math.min(rows.length - 1, curRowIdx + rowDelta));
+    if (nextRowIdx === curRowIdx) return;
+    const nextOptIdx = rows[nextRowIdx].indices[0];
+    this.applyPreviewOption(session, nextOptIdx);
+  }
+
+  /** Step horizontally (-1 / +1) across candidates in the active sliding tape or filtered matches. */
+  private stepTapeItem(delta: number): void {
+    const session = this.previewSession;
+    if (!session || !this.reselectBar.isVisible()) return;
+    if (session.filterQuery.length > 0) {
+      if (session.filterMatches.length <= 1) return;
+      const nextMatchIdx = Math.max(
+        0,
+        Math.min(session.filterMatches.length - 1, session.activeFilteredIndex + delta)
+      );
+      if (nextMatchIdx === session.activeFilteredIndex) return;
+      session.activeFilteredIndex = nextMatchIdx;
+      const match = session.filterMatches[nextMatchIdx];
+      if (match) {
+        this.applyPreviewOption(session, match.optionIndex);
+      }
+      this.reselectBar.setActiveFilteredIndex(nextMatchIdx);
+      return;
+    }
+    if (session.options.length <= 1) return;
+    const nextIdx = Math.max(0, Math.min(session.options.length - 1, session.previewIndex + delta));
+    if (nextIdx !== session.previewIndex) {
+      this.applyPreviewOption(session, nextIdx);
+    }
   }
 
   /** Commit the currently highlighted filtered match (or cancel cleanly if 0 matches). */
@@ -10999,10 +11010,6 @@ export class VoidInputController {
   private confirmPreviewSession(): void {
     this.lastZhSyllableLandedAt = 0;
     this.pendingMouseClickPopup = null;
-    if (this.previewSession && this.hasPreviewPaneMismatch(this.previewSession)) {
-      this.cancelPreviewSession();
-      return;
-    }
     const session = this.previewSession;
     this.previewSession = null;
     this.reselectBar.hide();

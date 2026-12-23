@@ -44,8 +44,28 @@ function pickCharCandidate(
   pane: 'zh' | 'en',
   matcher: (text: string) => boolean
 ): boolean {
-  if (bar.getState().activePane !== pane) {
-    fireKey(target, 'Tab');
+  if (pane === 'en') {
+    while (bar.getState().activePane !== 'en') {
+      const before = bar.getState().selectedIndex;
+      fireKey(target, 'ArrowUp');
+      if (bar.getState().selectedIndex === before) return false;
+    }
+    while (true) {
+      const st = bar.getState();
+      const cur = st.candidates[st.selectedIndex] ?? '';
+      if (matcher(cur)) {
+        fireKey(target, 'Enter');
+        return true;
+      }
+      const before = st.selectedIndex;
+      fireKey(target, 'ArrowUp');
+      if (bar.getState().selectedIndex === before) return false;
+    }
+  }
+  while (bar.getState().activePane !== 'zh') {
+    const before = bar.getState().selectedIndex;
+    fireKey(target, 'ArrowDown');
+    if (bar.getState().selectedIndex === before) return false;
   }
   const visitedPages = new Set<number>();
   while (!visitedPages.has(bar.getState().pageIndex)) {
@@ -55,7 +75,7 @@ function pickCharCandidate(
     for (let k = 0; k < picks.length; k++) {
       const text = st.candidates[picks[k]] ?? '';
       if (matcher(text)) {
-        fireKey(target, String(k + 1));
+        fireKey(target, k === 9 ? '0' : String(k + 1));
         return true;
       }
     }
@@ -216,15 +236,15 @@ describe('VoidInputController end-to-end integration', () => {
     expect(area.value).toBe(initialAreaVal);
     expect(controller.getReselectBar().isVisible()).toBe(false);
 
-    // Re-open with single Shift tap (auto-selects 2nd candidate), step with ArrowDown, then ArrowRight -> auto-confirms & locks!
+    // Re-open with single Shift tap (auto-selects 2nd candidate), confirm with Enter (ArrowRight steps candidates now)
     area.setSelectionRange(1, 1);
     fireKey(area, 'Shift');
     expect(controller.getReselectBar().isVisible()).toBe(true);
     const confirmedVal = area.value;
     expect(confirmedVal).not.toBe(initialAreaVal);
 
-    const rightEv = fireKey(area, 'ArrowRight');
-    expect(rightEv.defaultPrevented).toBe(false); // ArrowRight is NEVER blocked!
+    const enterEv = fireKey(area, 'Enter');
+    expect(enterEv.defaultPrevented).toBe(true);
     expect(controller.getReselectBar().isVisible()).toBe(false);
     expect(area.value).toBe(confirmedVal);
 
@@ -319,7 +339,9 @@ describe('VoidInputController end-to-end integration', () => {
 
       // Click a non-active, non-highlighted single-char candidate directly inside Shadow DOM
       // (bubbles + composed -> hits capture document mousedown!)
-      const cands = Array.from(capturedBarShadow!.querySelectorAll('.vi-cand'));
+      const cands = Array.from(
+        capturedBarShadow!.querySelectorAll('.vi-tape-row[data-active="true"] .vi-cand')
+      );
       const targetCand = cands.find(
         (el) =>
           el.getAttribute('data-active') !== 'true' &&
@@ -386,33 +408,34 @@ describe('VoidInputController end-to-end integration', () => {
     expect(state.zhCount).toBeGreaterThan(20);
     expect(state.candidates.length).toBeGreaterThan(25);
 
-    // Tab toggles into EN vertical list without moving selection or mutating input.value
-    const valBeforeTab = input.value;
-    fireKey(input, 'Tab');
+    // ArrowUp steps from ZH row 0 up into the #1 EN row (1 word per row) and live-previews it
+    const valBeforeUp = input.value;
+    fireKey(input, 'ArrowUp');
     document.dispatchEvent(new Event('selectionchange')); // Chrome async echo must NOT close menu!
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().activePane).toBe('en');
-    expect(bar.getState().selectedIndex).toBe(state.enCount + 1);
-    expect(input.value).toBe(valBeforeTab);
+    expect(bar.getState().selectedIndex).toBe(state.enCount - 1);
+    expect(input.value).not.toBe(valBeforeUp);
+    const enPick1 = input.value;
+    expect(/^[A-Za-z]+$/.test(enPick1)).toBe(true);
 
-    // Tab toggles back to ZH 3x3 grid; ArrowUp/ArrowDown only flip pages without moving selection
-    fireKey(input, 'Tab');
+    // ArrowDown returns to ZH row 0, then ArrowDown shifts to ZH row 1 (page 2) selecting its #1 item
+    fireKey(input, 'ArrowDown');
     expect(bar.getState().activePane).toBe('zh');
     expect(bar.getState().pageIndex).toBe(0);
     fireKey(input, 'ArrowDown');
     expect(bar.getState().pageIndex).toBe(1);
-    expect(bar.getState().selectedIndex).toBe(state.enCount + 1);
-    expect(input.value).toBe(valBeforeTab);
-    fireKey(input, 'ArrowUp');
-    expect(bar.getState().pageIndex).toBe(0);
-    expect(bar.getState().selectedIndex).toBe(state.enCount + 1);
+    expect(bar.getState().selectedIndex).toBe(bar.getState().visiblePickOptionIndices[0]);
 
-    // Digit key directly picks and commits an English candidate after Tab
-    fireKey(input, 'Tab');
-    const enPick1 = bar.getState().candidates[bar.getState().visiblePickOptionIndices[0]];
-    fireKey(input, '1');
+    // Step back up into EN #1 and confirm with Enter
+    fireKey(input, 'ArrowUp');
+    fireKey(input, 'ArrowUp');
+    expect(bar.getState().activePane).toBe('en');
+    const finalEn = input.value;
+    const enterConfirm = fireKey(input, 'Enter');
+    expect(enterConfirm.defaultPrevented).toBe(true);
     expect(bar.isVisible()).toBe(false);
-    expect(input.value).toBe(enPick1);
+    expect(input.value).toBe(finalEn);
     expect(/^[A-Za-z]+$/.test(input.value)).toBe(true);
   });
 
@@ -5779,7 +5802,7 @@ describe('VoidInputController end-to-end integration', () => {
     fireKey(input, 'Shift');
     expect(bar.isVisible()).toBe(true);
     expect(input.value).toBe('这个 dexyz');
-    fireKey(input, 'ArrowRight');
+    fireKey(input, 'Enter');
     expect(bar.isVisible()).toBe(false);
   });
 
@@ -6235,15 +6258,10 @@ describe('VoidInputController end-to-end integration', () => {
     expect(input.selectionStart).toBe(2);
 
     const spaceEv = fireKey(input, ' ');
+    expect(spaceEv.defaultPrevented).toBe(true);
     expect(bar.isVisible()).toBe(false);
     expect(input.selectionStart).toBe(2);
-    if (!spaceEv.defaultPrevented) {
-      const pos = input.selectionStart ?? input.value.length;
-      input.value = input.value.slice(0, pos) + ' ' + input.value.slice(pos);
-      input.setSelectionRange(pos + 1, pos + 1);
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    }
-    expect(input.value).toBe('de bug');
+    expect(input.value).toBe('debug');
 
     // Pass 2: fresh input, type "debug", move caret to 2, Shift 1-tap -> |Debug -> ArrowDown -> de|bug -> Escape
     input.value = '';
@@ -8448,11 +8466,11 @@ describe('VoidInputController end-to-end integration', () => {
       expect(bar.getState().selectedIndex).toBe(secondIdx);
       expect(area.value).toBe(`我们，${secondCand}`);
 
-      // ArrowUp only flips pages without moving selection; Esc restores original 1st candidate ("作")
+      // ArrowDown shifts to ZH row 1 (page 2) and immediately live-previews item 1; Esc restores original 1st candidate ("作")
       const pageBefore = bar.getState().pageIndex;
-      fireKey(area, 'ArrowUp');
+      fireKey(area, 'ArrowDown');
       expect(bar.getState().pageIndex).not.toBe(pageBefore);
-      expect(area.value).toBe(`我们，${secondCand}`);
+      expect(area.value).not.toBe(`我们，${secondCand}`);
       fireKey(area, 'Escape');
       expect(bar.isVisible()).toBe(false);
       expect(area.value).toBe('我们，作');

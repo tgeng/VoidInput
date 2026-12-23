@@ -727,7 +727,7 @@ describe('Shadow DOM standards support (v0.7.2)', () => {
         fireKey(editor, 'ArrowDown');
         const stateAfterPage = controller.getReselectBar().getState();
         expect(stateAfterPage.pageIndex).not.toBe(stateBefore.pageIndex);
-        expect(stateAfterPage.selectedIndex).toBe(stateBefore.selectedIndex);
+        expect(stateAfterPage.selectedIndex).not.toBe(stateBefore.selectedIndex);
 
         const enterEv = fireKey(editor, 'Enter');
         expect(enterEv.defaultPrevented).toBe(true);

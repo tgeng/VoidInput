@@ -7,19 +7,90 @@ import {
   isGoogleDocsInputElement,
 } from './google-docs-adapter';
 
-export const RESELECT_GRID_PAGE_SIZE = 9;
+export const RESELECT_GRID_PAGE_SIZE = 10;
+const TAPE_UPPER_MAX_ROWS = 5;
+const TAPE_LOWER_MAX_ROWS = 1;
+
+export interface ReselectTapeRow {
+  kind: 'en' | 'zh' | 'filter';
+  /** Flat option indices (for `en` and `zh`) or match indices (for `filter`). */
+  indices: number[];
+}
+
+/**
+ * Single source of truth partitioning reselect candidates into the sliding vertical tape:
+ * - While filtering Chinese (`filterQuery.length > 0`): ONLY filtered ZH rows (10 per row).
+ * - In `word` mode: 1 candidate per row.
+ * - In unfiltered `char` mode: EN options first (1 word per row, highest-ranked EN closest
+ *   to ZH), followed by ZH options packed 10 per horizontal row.
+ */
+export function buildReselectTapeRows(params: {
+  targetMode: 'char' | 'word';
+  optionCount: number;
+  enCount: number;
+  filterQuery: string;
+  filterMatchCount: number;
+  pageSize?: number;
+}): ReselectTapeRow[] {
+  const pageSize = Math.max(1, params.pageSize ?? RESELECT_GRID_PAGE_SIZE);
+  const rows: ReselectTapeRow[] = [];
+
+  if (params.filterQuery.length > 0) {
+    for (let i = 0; i < params.filterMatchCount; i += pageSize) {
+      const indices: number[] = [];
+      const end = Math.min(params.filterMatchCount, i + pageSize);
+      for (let j = i; j < end; j++) {
+        indices.push(j);
+      }
+      rows.push({ kind: 'filter', indices });
+    }
+    return rows;
+  }
+
+  if (params.targetMode === 'word') {
+    for (let i = 0; i < params.optionCount; i++) {
+      rows.push({ kind: 'en', indices: [i] });
+    }
+    return rows;
+  }
+
+  const enEnd = Math.max(0, Math.min(params.enCount, params.optionCount));
+  for (let i = 0; i < enEnd; i++) {
+    rows.push({ kind: 'en', indices: [i] });
+  }
+  for (let i = enEnd; i < params.optionCount; i += pageSize) {
+    const indices: number[] = [];
+    const end = Math.min(params.optionCount, i + pageSize);
+    for (let j = i; j < end; j++) {
+      indices.push(j);
+    }
+    rows.push({ kind: 'zh', indices });
+  }
+  return rows;
+}
+
+/** Return the row index containing `activeIndex` (0 when empty or not found). */
+export function getActiveTapeRowIndex(rows: ReselectTapeRow[], activeIndex: number): number {
+  if (rows.length === 0) return 0;
+  for (let r = 0; r < rows.length; r++) {
+    if (rows[r].indices.includes(activeIndex)) {
+      return r;
+    }
+  }
+  return Math.max(0, Math.min(rows.length - 1, activeIndex < 0 ? 0 : rows.length - 1));
+}
+
+function digitLabelForSlot(slot: number): string {
+  return slot === 9 ? '0' : String(slot + 1);
+}
 
 export interface ReselectBarOptions {
   /** Number of visible drum rows on each side of the transparent center window in word mode (default 2). */
   reelRadius?: number;
   /** Default selection callback when user clicks a candidate. */
   onSelect?: (candidateIndex: number, candidateText: string) => void;
-  /** Callback when user scrolls mouse wheel or clicks the up/down step arrows. */
+  /** Callback when user scrolls mouse wheel, clicks ▲/▼, or presses ↑/↓. */
   onStep?: (delta: number) => void;
-  /** Optional callback when user switches between Chinese 3x3 grid and English vertical list. */
-  onPaneChange?: (pane: 'zh' | 'en') => void;
-  /** Optional callback when user clicks/taps the grid footer pager. */
-  onPageChange?: (pageDelta: number) => void;
 }
 
 export interface ReselectBarShowOptions {
@@ -32,7 +103,7 @@ export interface ReselectBarShowOptions {
   enCount?: number;
   /** Number of Chinese options placed below the initial center slot */
   zhCount?: number;
-  /** 'char' for single-character Chinese 3x3 grid + English vertical list; 'word' for English/raw drum */
+  /** 'char' for sliding tape (1-per-row EN + 10-per-row ZH); 'word' for English/raw drum */
   targetMode?: 'char' | 'word';
   /** Raw Xiaohe syllable or English token currently targeted */
   targetRaw?: string;
@@ -40,8 +111,6 @@ export interface ReselectBarShowOptions {
   /** Exact screen rect of the target character/word in the input box */
   rect?: DOMRect | null;
   onSelect?: (candidateIndex: number, candidateText: string) => void;
-  onPaneChange?: (pane: 'zh' | 'en') => void;
-  onPageChange?: (pageDelta: number) => void;
 }
 
 export interface ReselectBarState {
@@ -106,18 +175,18 @@ function segmentToOptions(segment: DecodedSegment): ReselectOption[] {
 }
 
 /**
- * Borderless Direct-Overlay Inline Reselect UI mounted in `#top-layer`
+ * Borderless Direct-Overlay Sliding-Tape Reselect UI mounted in `#top-layer`
  * (`popover="manual"` + closed Shadow DOM).
  *
- * - **Center slot**: 100% transparent, click-through window aligned directly over the real
+ * - **Center anchor**: 100% transparent, click-through window aligned directly over the real
  *   character in the input box — NEVER covers or duplicates the typed text.
- * - **Upper wing**: compact English/raw pills floating cleanly above the target character (`↑`).
- * - **Lower wing**:
- *   - For Chinese single-char reselect (`targetMode === 'char'`): high-density **3×3 Glass Grid**
- *     (9 candidates per page) with `1–9` direct-pick key badges, page flipping (`Tab`/`=`/`-`),
- *     and live unified **Association Phrase + Radical/Component** direct filtering (`a–z`) showing
- *     explanation badges (e.g. `依赖`, `立早`, `弓长`, `扌手`, `口`).
- *   - For English/word reselect (`targetMode === 'word'`): compact centered vertical drum.
+ * - **Sliding vertical tape (`targetMode === 'char'`)**:
+ *   - EN options sit above ZH, 1 word per row (highest-ranked EN closest to ZH row 0).
+ *   - ZH options are packed horizontally, up to 10 candidates per row (`1–9`, `0` badges).
+ *   - Moving ↑/↓ shifts the entire tape row-by-row past the center anchor so earlier ZH rows
+ *     move above the input line and gradually push EN rows out of view.
+ *   - Typing Chinese direct-filter keys (`a–z` / `;`) resets to filtered row 0 (10 per row).
+ * - **Word drum (`targetMode === 'word'`)**: compact centered vertical drum (1 word per row).
  */
 export class ReselectBar {
   private readonly reelRadius: number;
@@ -126,8 +195,6 @@ export class ReselectBar {
     candidateText: string
   ) => void;
   private readonly onStep?: (delta: number) => void;
-  private readonly defaultOnPaneChange?: (pane: 'zh' | 'en') => void;
-  private readonly defaultOnPageChange?: (pageDelta: number) => void;
 
   private host: PopoverHostElement | null = null;
   private shadow: ShadowRoot | null = null;
@@ -144,22 +211,18 @@ export class ReselectBar {
   private currentEnCount = 0;
   private currentZhCount = 0;
   private currentTargetMode: 'char' | 'word' = 'char';
-  private activePane: 'zh' | 'en' = 'zh';
   private currentPlacement: 'below' | 'above' = 'below';
   private currentOnSelect?: (
     candidateIndex: number,
     candidateText: string
   ) => void;
-  private currentOnPaneChange?: (pane: 'zh' | 'en') => void;
-  private currentOnPageChange?: (pageDelta: number) => void;
 
   /** Unified direct-filter state (active when user types a-z inside char reselect) */
   private filterQuery = '';
   private filterMatches: ReselectFilterMatch[] = [];
   private activeFilteredIndex = 0;
-  /** Explicit page override when user flips pages via Tab / = / - without stepping selection */
   private currentPageIndex = 0;
-  /** Exact 1..9 -> optionIndex mapping for the currently rendered grid page */
+  /** Exact 1..9,0 -> optionIndex mapping for the currently active horizontal ZH/filter row */
   private visiblePickOptionIndices: number[] = [];
   private lastAnchorRect: DOMRect | null = null;
 
@@ -174,8 +237,6 @@ export class ReselectBar {
   private pendingTouchAction:
     | { kind: 'candidate'; index: number }
     | { kind: 'step'; delta: number }
-    | { kind: 'pane'; pane: 'zh' | 'en' }
-    | { kind: 'nextPage' }
     | null = null;
   private readonly handledTouchEvents = new WeakSet<Event>();
 
@@ -183,8 +244,6 @@ export class ReselectBar {
     this.reelRadius = Math.max(1, Math.min(4, options.reelRadius ?? 2));
     this.defaultOnSelect = options.onSelect;
     this.onStep = options.onStep;
-    this.defaultOnPaneChange = options.onPaneChange;
-    this.defaultOnPageChange = options.onPageChange;
   }
 
   isVisible(): boolean {
@@ -199,6 +258,26 @@ export class ReselectBar {
     return [...this.visiblePickOptionIndices];
   }
 
+  private getDerivedActivePane(): 'zh' | 'en' {
+    if (this.filterQuery.length > 0) {
+      return 'zh';
+    }
+    if (
+      this.currentEnCount > 0 &&
+      this.currentSelectedIndex >= 0 &&
+      this.currentSelectedIndex < this.currentEnCount
+    ) {
+      return 'en';
+    }
+    if (this.currentTargetMode === 'word') {
+      const opt = this.currentOptions[this.currentSelectedIndex];
+      if (!opt || opt.kind === 'en' || opt.kind === 'raw') {
+        return 'en';
+      }
+    }
+    return 'zh';
+  }
+
   getState(): ReselectBarState {
     return {
       visible: this.visible,
@@ -208,9 +287,12 @@ export class ReselectBar {
       enCount: this.currentEnCount,
       zhCount: this.currentZhCount,
       targetMode: this.currentTargetMode,
-      activePane: this.activePane,
+      activePane: this.getDerivedActivePane(),
       placement: this.currentPlacement,
-      hint: this.currentTargetMode === 'char' ? '1-9 / a-z / ↑↓翻页 / Tab中英' : '↑/↓',
+      hint:
+        this.currentTargetMode === 'char'
+          ? '←→ 选词 / ↑↓ 翻页 / 1-9,0 / a-z / Shift·Space·Enter'
+          : '↑/↓',
       layout: 'vertical',
       filterQuery: this.filterQuery,
       filteredCandidates: this.filterMatches.map((m) => ({
@@ -225,7 +307,7 @@ export class ReselectBar {
     };
   }
 
-  private isGridMode(): boolean {
+  private isTapeMode(): boolean {
     return this.currentTargetMode === 'char' || this.filterQuery.length > 0;
   }
 
@@ -370,132 +452,139 @@ export class ReselectBar {
         gap: 3px;
         pointer-events: none;
       }
-      .vi-bar[data-mode="grid"] > .vi-step-btn,
-      .vi-bar[data-mode="grid"] > .vi-meta {
-        display: none;
-      }
-      .vi-bar[data-mode="grid"][data-placement="above"] .vi-cands {
-        flex-direction: column-reverse;
-      }
-      .vi-panel {
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        gap: 4px;
-        pointer-events: none;
-      }
-      .vi-en-list,
-      .vi-grid {
-        scrollbar-width: thin;
-      }
-      .vi-bar[data-mode="drum"][data-placement="above"] .vi-cand[data-active="true"] {
+      .vi-bar[data-mode="drum"][data-placement="above"] .vi-cand[data-active="true"],
+      .vi-bar[data-mode="tape"][data-placement="above"] .vi-cand[data-active="true"][data-en-active="true"] {
         padding: 0 8px;
         background: var(--vi-chip-highlight-bg) !important;
         border: 1px solid var(--vi-chip-highlight-ring) !important;
+        pointer-events: none;
       }
-      .vi-bar[data-mode="drum"][data-placement="above"] .vi-cand[data-active="true"] .vi-text {
+      .vi-bar[data-mode="drum"][data-placement="above"] .vi-cand[data-active="true"] .vi-text,
+      .vi-bar[data-mode="tape"][data-placement="above"] .vi-cand[data-active="true"][data-en-active="true"] .vi-text {
         visibility: visible;
         color: var(--vi-chip-fg);
       }
-      .vi-tabs {
-        display: inline-flex;
-        align-items: center;
-        gap: 2px;
-        padding: 2px;
-        border-radius: 999px;
-        border: 1px solid var(--vi-grid-border);
-        background: var(--vi-grid-bg);
-        backdrop-filter: blur(12px);
-        -webkit-backdrop-filter: blur(12px);
-        pointer-events: auto;
+      .vi-bar[data-mode="tape"][data-placement="above"] .vi-cand[data-active="true"][data-en-active="false"] {
+        display: none;
       }
-      .vi-tab {
-        height: 19px;
-        padding: 0 9px;
-        border: none;
-        border-radius: 999px;
-        background: transparent;
-        color: var(--vi-meta-fg);
-        font-family: inherit;
-        font-size: 10.5px;
-        font-weight: 600;
-        line-height: 1;
-        cursor: pointer;
-        white-space: nowrap;
-        pointer-events: auto;
-        transition: background-color 70ms ease, color 70ms ease;
-      }
-      .vi-tab:hover {
-        color: var(--vi-chip-fg);
-        background: var(--vi-chip-hover-bg);
-      }
-      .vi-tab[data-active="true"] {
-        color: var(--vi-filter-fg);
-        background: var(--vi-chip-highlight-bg);
-        box-shadow: inset 0 0 0 1px var(--vi-chip-highlight-ring);
-      }
-      .vi-en-list {
+      .vi-tape-upper {
         display: flex;
         flex-direction: column;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 3px;
+        overflow: hidden;
+        pointer-events: none;
+      }
+      .vi-tape-lower {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: flex-start;
+        gap: 3px;
+        overflow: hidden;
+        pointer-events: none;
+      }
+      .vi-tape-row {
+        flex: 0 0 auto;
+        display: flex;
+        flex-direction: row;
+        flex-wrap: nowrap;
         align-items: stretch;
-        gap: 2px;
-        min-width: 132px;
-        max-width: 220px;
-        padding: 4px;
+        justify-content: flex-start;
+        gap: 3px;
+        max-width: calc(100vw - 16px);
+        overflow-x: auto;
+        scrollbar-width: none;
+        padding: 3px 4px;
         border-radius: 10px;
         border: 1px solid var(--vi-grid-border);
         background: var(--vi-grid-bg);
         backdrop-filter: blur(14px);
         -webkit-backdrop-filter: blur(14px);
-        box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16);
+        box-shadow: 0 6px 20px rgba(15, 23, 42, 0.14);
         pointer-events: auto;
       }
-      .vi-cand.vi-en-item {
-        position: relative;
-        justify-content: flex-start;
-        gap: 6px;
-        height: 24px;
-        min-width: 116px;
-        max-width: 212px;
-        padding: 0 8px 0 18px;
-        border-radius: 6px;
-        font-size: 13px;
-        color: var(--vi-chip-en-fg);
-        background: var(--vi-chip-bg);
+      .vi-tape-row::-webkit-scrollbar {
+        display: none;
       }
-      .vi-cand.vi-en-item .vi-num {
-        top: 50%;
-        left: 6px;
-        transform: translateY(-50%);
+      .vi-tape-row[data-active="false"] {
+        padding: 2px 4px;
+        border-radius: 8px;
+        box-shadow: none;
+        backdrop-filter: blur(10px);
+        -webkit-backdrop-filter: blur(10px);
       }
-      .vi-cand.vi-en-item .vi-badge {
-        margin-left: auto;
-        font-size: 9px;
+      .vi-tape-row[data-dist="1"] {
+        opacity: 0.78;
+        transform: scale(0.97);
       }
-      .vi-cand.vi-en-item:hover {
-        background: var(--vi-chip-hover-bg);
-        border-color: var(--vi-chip-highlight-ring);
+      .vi-tape-row[data-dist="2"] {
+        opacity: 0.56;
+        transform: scale(0.93);
       }
-      .vi-cand.vi-en-item[data-highlight="true"] {
-        background: var(--vi-chip-highlight-bg);
-        border-color: var(--vi-chip-highlight-ring);
+      .vi-tape-row[data-dist="3"] {
+        opacity: 0.40;
+        transform: scale(0.90);
       }
-      .vi-upper-row {
+      .vi-tape-en-row {
+        flex: 0 0 auto;
         display: flex;
         flex-direction: row;
         align-items: center;
         justify-content: center;
-        flex-wrap: nowrap;
-        gap: 3px;
-        min-height: 22px;
         pointer-events: none;
       }
-      .vi-upper-row[data-empty="true"] {
-        visibility: hidden;
-        height: 2px;
-        min-height: 2px;
+      .vi-tape-en-pill {
+        height: 21px;
+        padding: 0 8px;
+        font-size: 12px;
+        border-color: var(--vi-grid-border);
+      }
+      .vi-tape-en-row[data-dist="1"] .vi-tape-en-pill {
+        opacity: 0.90;
+      }
+      .vi-tape-en-row[data-dist="2"] .vi-tape-en-pill {
+        opacity: 0.68;
+        transform: scale(0.95);
+      }
+      .vi-tape-en-row[data-dist="3"] .vi-tape-en-pill {
+        opacity: 0.48;
+        transform: scale(0.91);
+      }
+      .vi-cand.vi-tape-cell {
+        position: relative;
+        flex: 0 0 auto;
+        flex-direction: column;
+        gap: 1px;
+        height: auto;
+        min-height: 28px;
+        min-width: 34px;
+        max-width: 96px;
+        padding: 3px 6px 3px 14px;
+        border-radius: 7px;
+        background: var(--vi-chip-bg);
+      }
+      .vi-cand.vi-tape-cell[data-compact="true"] {
+        min-height: 22px;
+        min-width: 28px;
+        padding: 1px 5px;
+        font-size: 12.5px;
+      }
+      .vi-cand.vi-tape-cell[data-has-badge="true"] {
+        min-height: 36px;
+        min-width: 48px;
+      }
+      .vi-cand.vi-tape-cell:hover {
+        background: var(--vi-chip-hover-bg);
+        border-color: var(--vi-chip-highlight-ring);
+      }
+      .vi-cand.vi-tape-cell[data-highlight="true"] {
+        background: var(--vi-chip-highlight-bg);
+        border-color: var(--vi-chip-highlight-ring);
       }
       .vi-filter-pill {
+        flex: 0 0 auto;
         display: inline-flex;
         align-items: center;
         gap: 5px;
@@ -730,15 +819,10 @@ export class ReselectBar {
             : e.deltaMode === 2
               ? e.deltaY * 240
               : e.deltaY;
-        const scrollable = this.listEl?.querySelector<HTMLElement>('.vi-en-list, .vi-grid');
-        if (scrollable && scrollable.scrollHeight > scrollable.clientHeight + 1) {
-          const canScrollDown =
-            dy > 0 && scrollable.scrollTop + scrollable.clientHeight < scrollable.scrollHeight - 1;
-          const canScrollUp = dy < 0 && scrollable.scrollTop > 1;
-          if (canScrollDown || canScrollUp) {
-            e.stopPropagation();
-            return;
-          }
+        const scrollable = this.listEl?.querySelector<HTMLElement>('.vi-tape-row[data-active="true"]');
+        if (scrollable && scrollable.scrollWidth > scrollable.clientWidth + 1 && Math.abs(e.deltaX) > Math.abs(dy)) {
+          e.stopPropagation();
+          return;
         }
         e.preventDefault();
         e.stopPropagation();
@@ -835,8 +919,6 @@ export class ReselectBar {
     pendingAction:
       | { kind: 'candidate'; index: number }
       | { kind: 'step'; delta: number }
-      | { kind: 'pane'; pane: 'zh' | 'en' }
-      | { kind: 'nextPage' }
       | null
   ): void {
     if (this.handledTouchEvents.has(e)) return;
@@ -893,60 +975,28 @@ export class ReselectBar {
     e.preventDefault();
     if (action.kind === 'candidate') {
       this.selectCandidate(action.index);
-    } else if (action.kind === 'pane') {
-      this.triggerPaneChange(action.pane);
-    } else if (action.kind === 'nextPage') {
-      this.triggerNextPage();
     } else {
       this.stepBy(action.delta);
     }
   }
 
-  private triggerPaneChange(pane: 'zh' | 'en'): void {
-    if (this.activePane === pane) return;
-    if (this.currentOnPaneChange) {
-      this.currentOnPaneChange(pane);
-    } else {
-      this.setActivePane(pane);
-    }
-  }
-
-  private triggerNextPage(): void {
-    if (this.currentOnPageChange) {
-      this.currentOnPageChange(1);
-      return;
-    }
-    const isFiltering = this.filterQuery.length > 0;
-    const enEnd = Math.max(0, Math.min(this.currentEnCount, this.currentOptions.length));
-    const showEnPane = !isFiltering && enEnd > 0 && this.activePane === 'en';
-    const itemCount = isFiltering
-      ? this.filterMatches.length
-      : showEnPane
-        ? enEnd
-        : Math.max(0, this.currentOptions.length - enEnd);
-    const totalPages = Math.max(1, Math.ceil(itemCount / RESELECT_GRID_PAGE_SIZE));
-    if (totalPages > 1) {
-      this.setPage((this.currentPageIndex + 1) % totalPages);
+  private syncHighlightedScrollHorizontal(): void {
+    const rowEl = this.listEl?.querySelector<HTMLElement>('.vi-tape-row[data-active="true"]');
+    if (!rowEl || rowEl.scrollWidth <= rowEl.clientWidth + 1) return;
+    const highlighted = rowEl.querySelector<HTMLElement>('[data-highlight="true"]');
+    if (!highlighted) return;
+    const itemLeft = highlighted.offsetLeft;
+    const itemRight = itemLeft + highlighted.offsetWidth;
+    if (itemLeft < rowEl.scrollLeft) {
+      rowEl.scrollLeft = itemLeft;
+    } else if (itemRight > rowEl.scrollLeft + rowEl.clientWidth) {
+      rowEl.scrollLeft = itemRight - rowEl.clientWidth;
     }
   }
 
   private repositionIfAnchored(): void {
     if (this.host?.ownerDocument && this.lastAnchorRect) {
       this.positionAtRect(this.host.ownerDocument, this.lastAnchorRect);
-    }
-  }
-
-  private syncHighlightedScroll(): void {
-    const innerList = this.listEl?.querySelector<HTMLElement>('.vi-en-list, .vi-grid');
-    if (!innerList || innerList.scrollHeight <= innerList.clientHeight + 1) return;
-    const highlighted = innerList.querySelector<HTMLElement>('[data-highlight="true"]');
-    if (!highlighted) return;
-    const itemTop = highlighted.offsetTop;
-    const itemBottom = itemTop + highlighted.offsetHeight;
-    if (itemTop < innerList.scrollTop) {
-      innerList.scrollTop = itemTop;
-    } else if (itemBottom > innerList.scrollTop + innerList.clientHeight) {
-      innerList.scrollTop = itemBottom - innerList.clientHeight;
     }
   }
 
@@ -1068,23 +1118,170 @@ export class ReselectBar {
     });
   }
 
-  private renderGridCandidates(doc: Document): void {
-    if (!this.barEl || !this.listEl) return;
+  private renderTapeRowElement(
+    doc: Document,
+    row: ReselectTapeRow,
+    opts: { isActive: boolean; dist: number; selectedIndex: number; activeFilteredIndex: number }
+  ): HTMLElement {
+    if (row.kind === 'en') {
+      const optIdx = row.indices[0];
+      const opt = this.currentOptions[optIdx];
+      const wrapper = doc.createElement('div');
+      wrapper.className = 'vi-tape-en-row';
+      wrapper.setAttribute('data-dist', String(Math.min(3, opts.dist)));
 
-    this.barEl.setAttribute('data-mode', 'grid');
+      const pill = doc.createElement('div');
+      pill.className = 'vi-cand vi-tape-en-pill';
+      pill.setAttribute('role', 'option');
+      pill.setAttribute('data-index', String(optIdx));
+      pill.setAttribute('data-kind', opt.kind);
+      pill.setAttribute('data-active', 'false');
+      pill.setAttribute('aria-selected', 'false');
+
+      const textSpan = doc.createElement('span');
+      textSpan.className = 'vi-text';
+      textSpan.textContent = opt.text;
+      pill.appendChild(textSpan);
+
+      this.attachInteractiveItemHandlers(pill, optIdx);
+      wrapper.appendChild(pill);
+      return wrapper;
+    }
+
+    const rowEl = doc.createElement('div');
+    rowEl.className = 'vi-tape-row';
+    rowEl.setAttribute('data-kind', row.kind);
+    rowEl.setAttribute('data-active', opts.isActive ? 'true' : 'false');
+    if (!opts.isActive) {
+      rowEl.setAttribute('data-dist', String(Math.min(3, opts.dist)));
+    }
+
+    for (let slot = 0; slot < row.indices.length; slot++) {
+      const rawIdx = row.indices[slot];
+      const isFilter = row.kind === 'filter';
+      const match = isFilter ? this.filterMatches[rawIdx] : undefined;
+      const optIdx = isFilter ? match!.optionIndex : rawIdx;
+      const opt = this.currentOptions[optIdx];
+      const text = isFilter ? match!.text : opt.text;
+      const badge = isFilter ? match!.badge : '';
+      const isHighlighted =
+        opts.isActive &&
+        (isFilter ? rawIdx === opts.activeFilteredIndex : optIdx === opts.selectedIndex);
+
+      if (opts.isActive) {
+        this.visiblePickOptionIndices.push(optIdx);
+      }
+
+      const cell = doc.createElement('div');
+      cell.className = 'vi-cand vi-tape-cell';
+      cell.setAttribute('role', 'option');
+      cell.setAttribute('data-index', String(optIdx));
+      cell.setAttribute('data-kind', isFilter ? 'char' : opt.kind);
+      cell.setAttribute('data-active', 'false');
+      cell.setAttribute('data-compact', opts.isActive ? 'false' : 'true');
+      cell.setAttribute('data-highlight', isHighlighted ? 'true' : 'false');
+      cell.setAttribute('data-has-badge', opts.isActive && badge ? 'true' : 'false');
+      cell.setAttribute('aria-selected', isHighlighted ? 'true' : 'false');
+
+      if (opts.isActive) {
+        const numSpan = doc.createElement('span');
+        numSpan.className = 'vi-num';
+        numSpan.textContent = digitLabelForSlot(slot);
+        cell.appendChild(numSpan);
+      }
+
+      const textSpan = doc.createElement('span');
+      textSpan.className = 'vi-text';
+      textSpan.textContent = text;
+      cell.appendChild(textSpan);
+
+      if (opts.isActive && badge) {
+        const badgeSpan = doc.createElement('span');
+        badgeSpan.className = 'vi-badge';
+        badgeSpan.textContent = badge;
+        cell.appendChild(badgeSpan);
+      }
+
+      this.attachInteractiveItemHandlers(cell, optIdx);
+      rowEl.appendChild(cell);
+    }
+
+    return rowEl;
+  }
+
+  private renderTapeCandidates(doc: Document): void {
+    if (!this.barEl || !this.topArrowEl || !this.listEl || !this.metaEl) return;
+
+    this.barEl.setAttribute('data-mode', 'tape');
     this.barEl.setAttribute('data-placement', this.currentPlacement);
 
     const total = this.currentOptions.length;
     const selectedIndex = Math.max(0, Math.min(this.currentSelectedIndex, total - 1));
     const isFiltering = this.filterQuery.length > 0;
     const enEnd = Math.max(0, Math.min(this.currentEnCount, total));
-    const showEnPane = !isFiltering && enEnd > 0 && this.activePane === 'en';
+
+    const rows = buildReselectTapeRows({
+      targetMode: this.currentTargetMode,
+      optionCount: total,
+      enCount: enEnd,
+      filterQuery: this.filterQuery,
+      filterMatchCount: this.filterMatches.length,
+      pageSize: RESELECT_GRID_PAGE_SIZE,
+    });
+
+    const clampedActiveFilter =
+      this.filterMatches.length > 0
+        ? Math.max(0, Math.min(this.activeFilteredIndex, this.filterMatches.length - 1))
+        : 0;
+    this.activeFilteredIndex = clampedActiveFilter;
+
+    const activeRowIdx = getActiveTapeRowIndex(
+      rows,
+      isFiltering ? clampedActiveFilter : selectedIndex
+    );
+    const activeRow = rows[activeRowIdx];
+
+    if (!activeRow) {
+      this.currentPageIndex = 0;
+    } else if (isFiltering) {
+      this.currentPageIndex = activeRowIdx;
+    } else if (activeRow.kind === 'en') {
+      this.currentPageIndex = Math.max(0, enEnd - 1 - selectedIndex);
+    } else {
+      const firstZhRow = rows.findIndex((r) => r.kind === 'zh');
+      this.currentPageIndex = Math.max(0, activeRowIdx - (firstZhRow >= 0 ? firstZhRow : 0));
+    }
 
     this.listEl.textContent = '';
     this.visiblePickOptionIndices = [];
 
-    // 1. Transparent center window aligned directly over the target character in the editor
+    const upperStart = Math.max(0, activeRowIdx - TAPE_UPPER_MAX_ROWS);
+    const lowerEnd = Math.min(rows.length, activeRowIdx + 1 + TAPE_LOWER_MAX_ROWS);
+    const hasMoreAbove = upperStart > 0;
+    const hasAbove = activeRowIdx > 0;
+    const hasBelow = activeRowIdx < rows.length - 1;
+
+    this.topArrowEl.textContent = hasMoreAbove ? `▲ ${upperStart}` : '▲';
+    this.topArrowEl.setAttribute('data-empty', hasAbove ? 'false' : 'true');
+
+    // 1. Upper sliding tape (rows above the center anchor; closest row sits flush at bottom)
+    const upperEl = doc.createElement('div');
+    upperEl.className = 'vi-tape-upper';
+    for (let r = upperStart; r < activeRowIdx; r++) {
+      upperEl.appendChild(
+        this.renderTapeRowElement(doc, rows[r], {
+          isActive: false,
+          dist: activeRowIdx - r,
+          selectedIndex,
+          activeFilteredIndex: clampedActiveFilter,
+        })
+      );
+    }
+    this.listEl.appendChild(upperEl);
+
+    // 2. Transparent center anchor aligned directly over the target character in the editor
     const centerOpt = this.currentOptions[selectedIndex];
+    const isEnActive = activeRow?.kind === 'en';
     const centerWin = doc.createElement('div');
     centerWin.className = 'vi-cand';
     centerWin.setAttribute('role', 'option');
@@ -1092,6 +1289,7 @@ export class ReselectBar {
     centerWin.setAttribute('data-dist', '0');
     centerWin.setAttribute('data-kind', centerOpt?.kind ?? 'char');
     centerWin.setAttribute('data-active', 'true');
+    centerWin.setAttribute('data-en-active', isEnActive ? 'true' : 'false');
     centerWin.setAttribute('aria-selected', 'true');
     const centerText = doc.createElement('span');
     centerText.className = 'vi-text';
@@ -1099,138 +1297,7 @@ export class ReselectBar {
     centerWin.appendChild(centerText);
     this.listEl.appendChild(centerWin);
 
-    // 2. Unified popup panel (auto-flipped cleanly above or below centerWin)
-    const panelEl = doc.createElement('div');
-    panelEl.className = 'vi-panel';
-
-    // 2a. Explicit ZH / EN active mode switcher (only when English options exist and not filtering)
-    if (!isFiltering && enEnd > 0) {
-      const tabsEl = doc.createElement('div');
-      tabsEl.className = 'vi-tabs';
-      tabsEl.setAttribute('role', 'tablist');
-
-      const zhTab = doc.createElement('button');
-      zhTab.type = 'button';
-      zhTab.className = 'vi-tab';
-      zhTab.setAttribute('role', 'tab');
-      zhTab.setAttribute('data-pane', 'zh');
-      zhTab.setAttribute('data-active', showEnPane ? 'false' : 'true');
-      zhTab.setAttribute('aria-selected', showEnPane ? 'false' : 'true');
-      zhTab.textContent = '中文';
-      zhTab.addEventListener('mousedown', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        this.triggerPaneChange('zh');
-      });
-      zhTab.addEventListener(
-        'touchstart',
-        (e) => {
-          this.handleTouchStart(e, { kind: 'pane', pane: 'zh' });
-        },
-        { passive: false }
-      );
-
-      const enTab = doc.createElement('button');
-      enTab.type = 'button';
-      enTab.className = 'vi-tab';
-      enTab.setAttribute('role', 'tab');
-      enTab.setAttribute('data-pane', 'en');
-      enTab.setAttribute('data-active', showEnPane ? 'true' : 'false');
-      enTab.setAttribute('aria-selected', showEnPane ? 'true' : 'false');
-      enTab.textContent = `EN · ${enEnd}`;
-      enTab.addEventListener('mousedown', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        this.triggerPaneChange('en');
-      });
-      enTab.addEventListener(
-        'touchstart',
-        (e) => {
-          this.handleTouchStart(e, { kind: 'pane', pane: 'en' });
-        },
-        { passive: false }
-      );
-
-      tabsEl.appendChild(zhTab);
-      tabsEl.appendChild(enTab);
-      panelEl.appendChild(tabsEl);
-    }
-
-    const footerMeta = doc.createElement('div');
-    footerMeta.className = 'vi-meta';
-    footerMeta.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      this.triggerNextPage();
-    });
-    footerMeta.addEventListener(
-      'touchstart',
-      (e) => {
-        this.handleTouchStart(e, { kind: 'nextPage' });
-      },
-      { passive: false }
-    );
-
-    // 2b. English 9-item vertical list pane
-    if (showEnPane) {
-      const totalPages = Math.max(1, Math.ceil(enEnd / RESELECT_GRID_PAGE_SIZE));
-      const page = Math.max(0, Math.min(this.currentPageIndex, totalPages - 1));
-      this.currentPageIndex = page;
-      const startRank = page * RESELECT_GRID_PAGE_SIZE;
-      const endRank = Math.min(enEnd, startRank + RESELECT_GRID_PAGE_SIZE);
-
-      const enList = doc.createElement('div');
-      enList.className = 'vi-en-list';
-
-      for (let rank = startRank; rank < endRank; rank++) {
-        // upperWing is stored reversed so index `enEnd - 1` is the #1 highest-ranked English option
-        const optIdx = enEnd - 1 - rank;
-        const opt = this.currentOptions[optIdx];
-        const keyNum = rank - startRank + 1;
-        this.visiblePickOptionIndices.push(optIdx);
-
-        const row = doc.createElement('div');
-        row.className = 'vi-cand vi-en-item';
-        row.setAttribute('role', 'option');
-        row.setAttribute('data-index', String(optIdx));
-        row.setAttribute('data-kind', opt.kind);
-        row.setAttribute('data-active', 'false');
-        row.setAttribute('data-highlight', optIdx === selectedIndex ? 'true' : 'false');
-        row.setAttribute('aria-selected', optIdx === selectedIndex ? 'true' : 'false');
-
-        const numSpan = doc.createElement('span');
-        numSpan.className = 'vi-num';
-        numSpan.textContent = String(keyNum);
-        row.appendChild(numSpan);
-
-        const textSpan = doc.createElement('span');
-        textSpan.className = 'vi-text';
-        textSpan.textContent = opt.text;
-        row.appendChild(textSpan);
-
-        if (opt.detail) {
-          const detailSpan = doc.createElement('span');
-          detailSpan.className = 'vi-badge';
-          detailSpan.textContent = opt.detail;
-          row.appendChild(detailSpan);
-        }
-
-        this.attachInteractiveItemHandlers(row, optIdx);
-        enList.appendChild(row);
-      }
-
-      panelEl.appendChild(enList);
-      footerMeta.textContent =
-        totalPages > 1
-          ? `1-${endRank - startRank} 直选 · ↑↓ 翻页 ${page + 1}/${totalPages} · Tab 中文`
-          : `1-${endRank - startRank} 直选 · Tab 中文`;
-      footerMeta.title = `[${this.currentRaw}] 1-9 直选英文 · ↑/↓ 翻页 · Tab 切中文 · Esc 取消`;
-      panelEl.appendChild(footerMeta);
-      this.listEl.appendChild(panelEl);
-      return;
-    }
-
-    // 2c. Filter status pill (only while user is typing direct-filter letters)
+    // 2b. Filter pill stays outside `.vi-tape-upper` so it remains visible even when rect.top is near 0
     if (isFiltering) {
       const pill = doc.createElement('div');
       pill.className = 'vi-filter-pill';
@@ -1241,144 +1308,63 @@ export class ReselectBar {
       countSpan.textContent =
         this.filterMatches.length > 0 ? `· ${this.filterMatches.length}` : '· 无匹配';
       pill.appendChild(countSpan);
-      panelEl.appendChild(pill);
+      this.listEl.appendChild(pill);
     }
 
-    // 2d. Chinese 3x3 Glass Grid
-    if (isFiltering) {
-      const matchTotal = this.filterMatches.length;
-      if (matchTotal === 0) {
-        const emptyEl = doc.createElement('div');
-        emptyEl.className = 'vi-grid-empty';
-        emptyEl.textContent = '无匹配 · Backspace 修改 · Esc 取消';
-        panelEl.appendChild(emptyEl);
-        this.currentPageIndex = 0;
-        footerMeta.textContent = '0 匹配 · ⌫ 修改';
-        footerMeta.title = 'Backspace 修改筛选 · Esc 恢复原字';
-        panelEl.appendChild(footerMeta);
-        this.listEl.appendChild(panelEl);
-        return;
-      }
-
-      const clampedActive = Math.max(0, Math.min(this.activeFilteredIndex, matchTotal - 1));
-      this.activeFilteredIndex = clampedActive;
-      const totalPages = Math.max(1, Math.ceil(matchTotal / RESELECT_GRID_PAGE_SIZE));
-      const page = Math.max(
-        0,
-        Math.min(Math.floor(clampedActive / RESELECT_GRID_PAGE_SIZE), totalPages - 1)
+    // 3. Active horizontal ZH / filtered row (10 per row, 1–9/0 badges)
+    if (isFiltering && this.filterMatches.length === 0) {
+      const emptyEl = doc.createElement('div');
+      emptyEl.className = 'vi-grid-empty';
+      emptyEl.textContent = '无匹配 · Backspace 修改 · Esc 取消';
+      this.listEl.appendChild(emptyEl);
+    } else if (activeRow && activeRow.kind !== 'en') {
+      this.listEl.appendChild(
+        this.renderTapeRowElement(doc, activeRow, {
+          isActive: true,
+          dist: 0,
+          selectedIndex,
+          activeFilteredIndex: clampedActiveFilter,
+        })
       );
-      this.currentPageIndex = page;
-      const start = page * RESELECT_GRID_PAGE_SIZE;
-      const end = Math.min(matchTotal, start + RESELECT_GRID_PAGE_SIZE);
+    }
 
-      const grid = doc.createElement('div');
-      grid.className = 'vi-grid';
-      grid.setAttribute('data-filtered', 'true');
-
-      for (let mi = start; mi < end; mi++) {
-        const match = this.filterMatches[mi];
-        const keyNum = mi - start + 1;
-        this.visiblePickOptionIndices.push(match.optionIndex);
-
-        const cell = doc.createElement('div');
-        cell.className = 'vi-cand vi-grid-cell';
-        cell.setAttribute('role', 'option');
-        cell.setAttribute('data-index', String(match.optionIndex));
-        cell.setAttribute('data-kind', 'char');
-        cell.setAttribute('data-active', 'false');
-        cell.setAttribute('data-highlight', mi === clampedActive ? 'true' : 'false');
-        cell.setAttribute('data-has-badge', match.badge ? 'true' : 'false');
-        cell.setAttribute('aria-selected', mi === clampedActive ? 'true' : 'false');
-
-        const numSpan = doc.createElement('span');
-        numSpan.className = 'vi-num';
-        numSpan.textContent = String(keyNum);
-        cell.appendChild(numSpan);
-
-        const textSpan = doc.createElement('span');
-        textSpan.className = 'vi-text';
-        textSpan.textContent = match.text;
-        cell.appendChild(textSpan);
-
-        if (match.badge) {
-          const badgeSpan = doc.createElement('span');
-          badgeSpan.className = 'vi-badge';
-          badgeSpan.textContent = match.badge;
-          cell.appendChild(badgeSpan);
-        }
-
-        this.attachInteractiveItemHandlers(cell, match.optionIndex);
-        grid.appendChild(cell);
+    // 4. Lower sliding tape preview rows (below active row)
+    if (activeRowIdx + 1 < lowerEnd) {
+      const lowerEl = doc.createElement('div');
+      lowerEl.className = 'vi-tape-lower';
+      for (let r = activeRowIdx + 1; r < lowerEnd; r++) {
+        lowerEl.appendChild(
+          this.renderTapeRowElement(doc, rows[r], {
+            isActive: false,
+            dist: r - activeRowIdx,
+            selectedIndex,
+            activeFilteredIndex: clampedActiveFilter,
+          })
+        );
       }
-      panelEl.appendChild(grid);
-
-      footerMeta.textContent =
-        totalPages > 1
-          ? `1-${end - start} 直选 · ↑↓ 翻页 ${page + 1}/${totalPages}`
-          : `1-${end - start} 直选 · Space 确认`;
-      footerMeta.title = '数字 1-9 直选 · ↑/↓ 翻页 · Space/Enter 确认高亮 · Backspace 修改 · Esc 取消';
-      panelEl.appendChild(footerMeta);
-      this.listEl.appendChild(panelEl);
-      return;
+      this.listEl.appendChild(lowerEl);
     }
 
-    // Unfiltered Chinese 3x3 grid (indices enEnd .. total - 1)
-    const zhTotal = Math.max(0, total - enEnd);
-    if (zhTotal === 0) {
-      this.currentPageIndex = 0;
-      footerMeta.textContent = `${selectedIndex + 1}/${total}`;
-      panelEl.appendChild(footerMeta);
-      this.listEl.appendChild(panelEl);
-      return;
+    // 5. Compact footer hint & pager indicator (click steps +1 row)
+    if (isFiltering) {
+      const totalPages = Math.max(1, rows.length);
+      this.metaEl.textContent =
+        this.filterMatches.length === 0
+          ? '0 匹配 · ⌫ 修改'
+          : `${clampedActiveFilter + 1}/${this.filterMatches.length} · ←→ 选 · ↑↓ ${activeRowIdx + 1}/${totalPages}${hasBelow ? ' ▼' : ''}`;
+      this.metaEl.title = '←→ 选词 · ↑↓ 翻页 · 1-9/0 直选 · Shift/Space/Enter 确认 · ⌫ 修改 · Esc 取消';
+    } else if (isEnActive) {
+      const enPos = enEnd - selectedIndex;
+      this.metaEl.textContent = `EN ${enPos}/${enEnd} · ↑↓ 换词 · Shift/Space/Enter 确认${hasBelow ? ' ▼' : ''}`;
+      this.metaEl.title = `[${this.currentRaw}] ↑↓ 切换英文/中文 · Shift/Space/Enter 确认 · Esc 取消`;
+    } else {
+      const firstZhRow = rows.findIndex((r) => r.kind === 'zh');
+      const zhTotalPages = Math.max(1, rows.length - (firstZhRow >= 0 ? firstZhRow : 0));
+      const zhPage = this.currentPageIndex + 1;
+      const enHint = enEnd > 0 ? ' · ↑ 英文' : '';
+      this.metaEl.textContent = `←→ 选 · ↑↓ ${zhPage}/${zhTotalPages} · 1-9/0 · a-z 筛${enHint}${hasBelow ? ' ▼' : ''}`;
+      this.metaEl.title = `[${this.currentRaw}] ←→ 选词 · ↑↓ 整页平移 · 1-9/0 直选 · a-z 组词/拆字筛选 · Shift/Space/Enter 确认 · Esc 取消`;
     }
-
-    const totalPages = Math.max(1, Math.ceil(zhTotal / RESELECT_GRID_PAGE_SIZE));
-    const page = Math.max(0, Math.min(this.currentPageIndex, totalPages - 1));
-    this.currentPageIndex = page;
-    const pageStart = enEnd + page * RESELECT_GRID_PAGE_SIZE;
-    const pageEnd = Math.min(total, pageStart + RESELECT_GRID_PAGE_SIZE);
-
-    const grid = doc.createElement('div');
-    grid.className = 'vi-grid';
-    grid.setAttribute('data-filtered', 'false');
-
-    for (let idx = pageStart; idx < pageEnd; idx++) {
-      const opt = this.currentOptions[idx];
-      const keyNum = idx - pageStart + 1;
-      this.visiblePickOptionIndices.push(idx);
-
-      const cell = doc.createElement('div');
-      cell.className = 'vi-cand vi-grid-cell';
-      cell.setAttribute('role', 'option');
-      cell.setAttribute('data-index', String(idx));
-      cell.setAttribute('data-kind', opt.kind);
-      cell.setAttribute('data-active', 'false');
-      cell.setAttribute('data-highlight', idx === selectedIndex ? 'true' : 'false');
-      cell.setAttribute('aria-selected', idx === selectedIndex ? 'true' : 'false');
-
-      const numSpan = doc.createElement('span');
-      numSpan.className = 'vi-num';
-      numSpan.textContent = String(keyNum);
-      cell.appendChild(numSpan);
-
-      const textSpan = doc.createElement('span');
-      textSpan.className = 'vi-text';
-      textSpan.textContent = opt.text;
-      cell.appendChild(textSpan);
-
-      this.attachInteractiveItemHandlers(cell, idx);
-      grid.appendChild(cell);
-    }
-    panelEl.appendChild(grid);
-
-    const hasMorePages = totalPages > 1;
-    const tabHint = enEnd > 0 ? ' · Tab 英文' : '';
-    footerMeta.textContent = hasMorePages
-      ? `a-z 组词/拆字 · ↑↓ ${page + 1}/${totalPages}${tabHint}`
-      : `1-${pageEnd - pageStart} 直选 · a-z 组词/拆字${tabHint}`;
-    footerMeta.title = `[${this.currentRaw}] 1-9 直选 · 直接敲拼音组词或拆字筛选 · ↑/↓/滚轮翻页 · Tab 切英文 · Esc 取消`;
-    panelEl.appendChild(footerMeta);
-    this.listEl.appendChild(panelEl);
   }
 
   private renderDrumCandidates(doc: Document): void {
@@ -1447,8 +1433,8 @@ export class ReselectBar {
       return;
     }
 
-    if (this.isGridMode()) {
-      this.renderGridCandidates(doc);
+    if (this.isTapeMode()) {
+      this.renderTapeCandidates(doc);
     } else {
       this.renderDrumCandidates(doc);
     }
@@ -1467,6 +1453,10 @@ export class ReselectBar {
     const vw = win?.innerWidth || 1024;
     const vh = win?.innerHeight || 768;
 
+    // Reset position before measuring so CSS shrink-to-fit never clamps width to the prior left offset
+    this.barEl.style.left = '0px';
+    this.barEl.style.top = '0px';
+
     const targetW = Math.max(20, Math.min(168, Math.round(rect.width || 16)));
     const targetH = Math.max(20, Math.min(40, Math.round((rect.height || 20) + 2)));
     this.barEl.style.setProperty('--vi-center-w', `${targetW}px`);
@@ -1474,42 +1464,68 @@ export class ReselectBar {
 
     const spaceBelow = vh - rect.bottom;
     const spaceAbove = rect.top;
-    const panelEl = this.listEl?.querySelector<HTMLElement>('.vi-panel');
-    const innerList = panelEl?.querySelector<HTMLElement>('.vi-en-list, .vi-grid');
-    if (innerList) {
-      innerList.style.maxHeight = '';
-      innerList.style.overflowY = '';
-    }
+    const upperEl = this.listEl?.querySelector<HTMLElement>('.vi-tape-upper');
+    const lowerEl = this.listEl?.querySelector<HTMLElement>('.vi-tape-lower');
+    const filterPillEl = this.listEl?.querySelector<HTMLElement>('.vi-filter-pill');
+    if (upperEl) upperEl.style.maxHeight = '';
+    if (lowerEl) lowerEl.style.maxHeight = '';
 
-    if (this.isGridMode()) {
-      const estPanelH = this.activePane === 'en' && !this.filterQuery ? 312 : 172;
-      const panelH = panelEl && panelEl.offsetHeight > 0 ? panelEl.offsetHeight : estPanelH;
-      const needed = panelH + 8;
+    if (this.isTapeMode()) {
+      const activeRowEl = this.listEl?.querySelector<HTMLElement>(
+        '.vi-tape-row[data-active="true"], .vi-grid-empty'
+      );
+      const activeWinEl = this.listEl?.querySelector<HTMLElement>('.vi-cand[data-active="true"]');
+      const isEnActive = activeWinEl?.getAttribute('data-en-active') === 'true';
+      const measuredFilterH =
+        filterPillEl ? (filterPillEl.offsetHeight > 0 ? filterPillEl.offsetHeight + 3 : 23) : 0;
+      const measuredActiveH =
+        activeRowEl && activeRowEl.offsetHeight > 0 ? activeRowEl.offsetHeight : activeRowEl ? 42 : 0;
+      const measuredMetaH = this.metaEl && this.metaEl.offsetHeight > 0 ? this.metaEl.offsetHeight : 22;
+      const measuredLowerPreviewH =
+        !activeRowEl && lowerEl ? (lowerEl.offsetHeight > 0 ? Math.min(lowerEl.offsetHeight, 34) : 28) : 0;
+      const estLowerH = measuredFilterH + (activeRowEl ? 42 : measuredLowerPreviewH) + 22;
+      const lowerNeeded = Math.max(
+        estLowerH,
+        measuredFilterH + measuredActiveH + measuredLowerPreviewH + measuredMetaH + 10
+      );
       const placement: 'below' | 'above' =
-        spaceBelow < needed && spaceAbove > spaceBelow ? 'above' : 'below';
+        spaceBelow < lowerNeeded && spaceAbove > spaceBelow ? 'above' : 'below';
       this.currentPlacement = placement;
       this.barEl.setAttribute('data-placement', placement);
 
-      const availSpace = placement === 'above' ? spaceAbove : spaceBelow;
-      if (innerList && panelH + 8 > availSpace && availSpace > 80) {
-        const innerH = innerList.offsetHeight > 0 ? innerList.offsetHeight : panelH - 48;
-        const chromeH = Math.max(0, panelH - innerH);
-        innerList.style.maxHeight = `${Math.max(48, Math.floor(availSpace - chromeH - 12))}px`;
-        innerList.style.overflowY = 'auto';
+      if (placement === 'below') {
+        if (upperEl) {
+          upperEl.style.maxHeight = `${Math.max(0, Math.floor(spaceAbove - 22))}px`;
+        }
+        if (lowerEl) {
+          const remBelow = spaceBelow - measuredFilterH - measuredActiveH - measuredMetaH - 16;
+          lowerEl.style.maxHeight = `${Math.max(0, Math.floor(remBelow))}px`;
+        }
+      } else {
+        if (lowerEl) {
+          lowerEl.style.maxHeight = '0px';
+        }
+        if (upperEl) {
+          const visibleAnchorH = isEnActive ? targetH : 0;
+          const remAbove =
+            spaceAbove - measuredFilterH - measuredActiveH - measuredMetaH - visibleAnchorH - 38;
+          upperEl.style.maxHeight = `${Math.max(0, Math.floor(remAbove))}px`;
+        }
       }
 
       const barWidth = this.barEl.offsetWidth || Math.max(120, targetW);
-      const effectivePanelH =
-        panelEl && panelEl.offsetHeight > 0 ? panelEl.offsetHeight : Math.min(panelH, Math.max(72, availSpace - 10));
-      const activeEl = this.listEl?.querySelector<HTMLElement>('.vi-cand[data-active="true"]');
+      const barHeight =
+        this.barEl.offsetHeight ||
+        (measuredFilterH + measuredActiveH + measuredMetaH + (isEnActive || placement === 'below' ? targetH : 0) + 20);
       const centerSlotCenterOffsetTop =
-        activeEl && activeEl.offsetHeight > 0
-          ? activeEl.offsetTop + activeEl.offsetHeight / 2
-          : placement === 'above'
-            ? effectivePanelH + 3 + targetH / 2
-            : targetH / 2;
+        activeWinEl && activeWinEl.offsetHeight > 0
+          ? activeWinEl.offsetTop + activeWinEl.offsetHeight / 2
+          : targetH / 2;
       const targetCenterY = rect.top + (rect.height || targetH) / 2;
-      const top = targetCenterY - centerSlotCenterOffsetTop;
+      const top =
+        placement === 'above'
+          ? Math.round(rect.top - barHeight - 4)
+          : targetCenterY - centerSlotCenterOffsetTop;
 
       const targetCenterX = rect.left + (rect.width || 0) / 2;
       const rawLeft = targetCenterX - barWidth / 2;
@@ -1517,7 +1533,7 @@ export class ReselectBar {
 
       this.barEl.style.top = `${Math.round(top)}px`;
       this.barEl.style.left = `${Math.round(left)}px`;
-      this.syncHighlightedScroll();
+      this.syncHighlightedScrollHorizontal();
       return;
     }
 
@@ -1587,25 +1603,12 @@ export class ReselectBar {
     this.currentZhCount =
       options.zhCount ?? Math.max(0, resolvedOptions.length - 1 - this.currentEnCount);
     this.currentTargetMode = options.targetMode ?? 'word';
-    this.activePane =
-      this.currentTargetMode === 'char' &&
-      this.currentEnCount > 0 &&
-      this.currentSelectedIndex < this.currentEnCount
-        ? 'en'
-        : 'zh';
     this.currentPlacement = 'below';
     this.currentOnSelect = options.onSelect ?? this.defaultOnSelect;
-    this.currentOnPaneChange = options.onPaneChange ?? this.defaultOnPaneChange;
-    this.currentOnPageChange = options.onPageChange ?? this.defaultOnPageChange;
     this.filterQuery = '';
     this.filterMatches = [];
     this.activeFilteredIndex = 0;
-    this.currentPageIndex =
-      this.activePane === 'en'
-        ? Math.floor((this.currentEnCount - 1 - this.currentSelectedIndex) / RESELECT_GRID_PAGE_SIZE)
-        : this.currentSelectedIndex >= this.currentEnCount
-          ? Math.floor((this.currentSelectedIndex - this.currentEnCount) / RESELECT_GRID_PAGE_SIZE)
-          : 0;
+    this.currentPageIndex = 0;
     this.wheelAccumY = 0;
     this.resetTouchState();
     this.visible = true;
@@ -1653,59 +1656,16 @@ export class ReselectBar {
     this.repositionIfAnchored();
   }
 
-  /** Switch between Chinese 3x3 grid and English 9-item vertical list inside char reselect mode. */
-  setActivePane(pane: 'zh' | 'en'): void {
-    if (!this.visible || !this.isGridMode()) return;
-    if (pane === 'en' && this.currentEnCount <= 0) return;
-    if (this.activePane === pane) return;
-    this.activePane = pane;
-    this.currentPageIndex = 0;
-    this.renderCandidates();
-    this.repositionIfAnchored();
-  }
-
-  /** Flip the visible 3x3 grid or 9-item English list page (clamps cleanly to available pages). */
-  setPage(pageIndex: number): void {
-    if (!this.visible || !this.isGridMode()) return;
-    if (this.filterQuery.length > 0) {
-      const totalPages = Math.max(1, Math.ceil(this.filterMatches.length / RESELECT_GRID_PAGE_SIZE));
-      const clampedPage = Math.max(0, Math.min(pageIndex, totalPages - 1));
-      this.activeFilteredIndex = clampedPage * RESELECT_GRID_PAGE_SIZE;
-      this.currentPageIndex = clampedPage;
-      this.renderCandidates();
-      this.repositionIfAnchored();
-      return;
-    }
-    const itemCount =
-      this.activePane === 'en'
-        ? this.currentEnCount
-        : Math.max(0, this.currentOptions.length - this.currentEnCount);
-    const totalPages = Math.max(1, Math.ceil(itemCount / RESELECT_GRID_PAGE_SIZE));
-    this.currentPageIndex = Math.max(0, Math.min(pageIndex, totalPages - 1));
-    this.renderCandidates();
-    this.repositionIfAnchored();
-  }
-
   updateSelection(selectedIndex: number): void {
     if (!this.visible || this.currentOptions.length === 0) {
       return;
     }
-    const clamped = Math.max(0, Math.min(selectedIndex, this.currentOptions.length - 1));
-    this.currentSelectedIndex = clamped;
-    if (!this.filterQuery && this.isGridMode()) {
-      const nextPane: 'zh' | 'en' =
-        this.currentEnCount > 0 && clamped < this.currentEnCount ? 'en' : 'zh';
-      this.activePane = nextPane;
-      if (nextPane === 'en') {
-        this.currentPageIndex = Math.floor(
-          (this.currentEnCount - 1 - clamped) / RESELECT_GRID_PAGE_SIZE
-        );
-      } else {
-        this.currentPageIndex = Math.floor((clamped - this.currentEnCount) / RESELECT_GRID_PAGE_SIZE);
-      }
-    }
+    this.currentSelectedIndex = Math.max(
+      0,
+      Math.min(selectedIndex, this.currentOptions.length - 1)
+    );
     this.renderCandidates();
-    if (this.isGridMode()) {
+    if (this.isTapeMode()) {
       this.repositionIfAnchored();
     }
   }
@@ -1740,7 +1700,6 @@ export class ReselectBar {
     this.currentSelectedIndex = -1;
     this.currentEnCount = 0;
     this.currentZhCount = 0;
-    this.activePane = 'zh';
     this.currentPlacement = 'below';
     this.filterQuery = '';
     this.filterMatches = [];
@@ -1749,8 +1708,6 @@ export class ReselectBar {
     this.visiblePickOptionIndices = [];
     this.lastAnchorRect = null;
     this.currentOnSelect = undefined;
-    this.currentOnPaneChange = undefined;
-    this.currentOnPageChange = undefined;
     if (this.barEl) {
       this.barEl.setAttribute('data-visible', 'false');
     }

@@ -394,25 +394,21 @@ describe('Google Docs Canvas Native Support (v0.3.7)', () => {
     expect(barHost?.ownerDocument).toBe(document);
     expect(harness.iframeDoc.body.contains(barHost)).toBe(false);
 
-    // ArrowDown only flips pages without moving selection or mutating Kix text
+    // ArrowDown shifts the sliding tape to ZH row 1 (page 2) and immediately live-previews item 1 on Kix Canvas
     const downEv = harness.fireUserKey('ArrowDown');
     expect(downEv.defaultPrevented).toBe(true);
     expect(controller.getReselectBar().getState().pageIndex).toBe(1);
-    expect(harness.kix.text).toBe('你好');
-    expect(harness.kix.caret).toBe(1);
-
-    // Live preview next Chinese homophone on Kix Canvas keeps Kix caret on the LEFT (offset 1)
-    const ctrlAny = controller as unknown as {
-      previewSession: { centerIndex: number };
-      applyPreviewOption: (s: unknown, idx: number) => void;
-    };
-    ctrlAny.applyPreviewOption(ctrlAny.previewSession, ctrlAny.previewSession.centerIndex + 1);
-    const previewedText = harness.kix.text;
-    expect(previewedText).not.toBe('你好');
-    expect(previewedText.length).toBe(2);
-    expect(previewedText).toBe(googleDocsAdapter.getTextAndCaret(harness.target)?.text);
+    expect(harness.kix.text).not.toBe('你好');
+    expect(harness.kix.text.length).toBe(2);
+    expect(harness.kix.text).toBe(googleDocsAdapter.getTextAndCaret(harness.target)?.text);
     expect(harness.kix.caret).toBe(1);
     expect(googleDocsAdapter.getTextAndCaret(harness.target)?.caretOffset).toBe(1);
+
+    // ArrowUp shifts back to ZH row 0 (page 1) and live-previews item 1
+    const upEv = harness.fireUserKey('ArrowUp');
+    expect(upEv.defaultPrevented).toBe(true);
+    expect(controller.getReselectBar().getState().pageIndex).toBe(0);
+    expect(harness.kix.caret).toBe(1);
 
     // Escape cancels preview and restores original "你好" with caret still at offset 1
     const escEv = harness.fireUserKey('Escape');
@@ -438,16 +434,21 @@ describe('Google Docs Canvas Native Support (v0.3.7)', () => {
     );
     harness.fireUserKey('Escape');
 
-    // Move to end of clause (你好| -> offset 2), step down (caret stays at 2), and confirm with native ArrowRight (never preventDefault)
+    // Move to end of clause (你好| -> offset 2), step down, ArrowRight steps candidate (not native caret), confirm with Enter
     const rightMoveEv = harness.fireUserKey('ArrowRight');
     expect(rightMoveEv.defaultPrevented).toBe(false);
     expect(harness.kix.caret).toBe(2);
     harness.fireUserKey(' ', { altKey: true });
     harness.fireUserKey('ArrowDown');
     expect(harness.kix.caret).toBe(2);
+    const endBeforeRight = harness.kix.text;
+    const rightStepEv = harness.fireUserKey('ArrowRight');
+    expect(rightStepEv.defaultPrevented).toBe(true);
+    expect(controller.getReselectBar().isVisible()).toBe(true);
+    expect(harness.kix.text).not.toBe(endBeforeRight);
     const endChosen = harness.kix.text;
-    const rightConfirmEv = harness.fireUserKey('ArrowRight');
-    expect(rightConfirmEv.defaultPrevented).toBe(false);
+    const enterConfirmEv = harness.fireUserKey('Enter');
+    expect(enterConfirmEv.defaultPrevented).toBe(true);
     expect(controller.getReselectBar().isVisible()).toBe(false);
     expect(harness.kix.text).toBe(endChosen);
   });

@@ -227,24 +227,24 @@ describe('Chrome 3x3 Reselect Grid + 1-9 Pick + Direct Filter Integration', () =
     const st0 = bar.getState();
     expect(st0.targetMode).toBe('char');
     expect(st0.pageSize).toBe(RESELECT_GRID_PAGE_SIZE);
-    expect(st0.visiblePickOptionIndices).toHaveLength(9);
+    expect(st0.pageSize).toBe(10);
+    expect(st0.visiblePickOptionIndices).toHaveLength(10);
     expect(st0.pageIndex).toBe(0);
 
-    // ArrowDown flips to page 2 (next 9 candidates) without moving selection, ArrowUp flips back to page 1
-    const selectedBeforePage = st0.selectedIndex;
-    const valBeforePage = area.value;
+    // ArrowDown shifts the sliding tape to page 2 (10 items) and immediately selects item 1 of page 2
     const downEv = fireKey(area, 'ArrowDown');
     expect(downEv.defaultPrevented).toBe(true);
     expect(bar.getState().pageIndex).toBe(1);
-    expect(bar.getState().selectedIndex).toBe(selectedBeforePage);
-    expect(area.value).toBe(valBeforePage);
     const page2Picks = bar.getState().visiblePickOptionIndices;
     expect(page2Picks[0]).not.toBe(st0.visiblePickOptionIndices[0]);
+    expect(bar.getState().selectedIndex).toBe(page2Picks[0]);
+    expect(area.value).toBe(st0.candidates[page2Picks[0]]);
 
+    // ArrowUp shifts back to page 1 and selects item 1 of page 1
     const upEv = fireKey(area, 'ArrowUp');
     expect(upEv.defaultPrevented).toBe(true);
     expect(bar.getState().pageIndex).toBe(0);
-    expect(bar.getState().selectedIndex).toBe(selectedBeforePage);
+    expect(bar.getState().selectedIndex).toBe(st0.visiblePickOptionIndices[0]);
 
     fireKey(area, 'ArrowDown');
     expect(bar.getState().pageIndex).toBe(1);
@@ -257,20 +257,32 @@ describe('Chrome 3x3 Reselect Grid + 1-9 Pick + Direct Filter Integration', () =
     expect(minusEv.defaultPrevented).toBe(true);
     expect(bar.getState().pageIndex).toBe(1);
 
-    // Pressing digit '4' directly commits & locks the 4th item on page 2 and closes menu
-    const expectedText = st0.candidates[page2Picks[3]];
-    const pickEv = fireKey(area, '4');
+    // Pressing digit '0' directly commits & locks the 10th item on page 2 (if present) or '4'
+    const pickSlot = page2Picks.length === 10 ? 9 : 3;
+    const pickKey = pickSlot === 9 ? '0' : '4';
+    const expectedText = st0.candidates[page2Picks[pickSlot]];
+    const pickEv = fireKey(area, pickKey);
     expect(pickEv.defaultPrevented).toBe(true);
     expect(bar.isVisible()).toBe(false);
     expect(area.value).toBe(expectedText);
     expect(controller.getTrackedClauses(area)[0].segments[0].userLocked).toBe(true);
 
-    // Re-open and verify ArrowLeft / ArrowRight are NEVER blocked
+    // Re-open: ArrowLeft / ArrowRight step candidates while open (never leak caret move);
+    // once closed, ArrowLeft / ArrowRight pass through untouched!
     fireKey(area, 'Shift');
     expect(bar.isVisible()).toBe(true);
+    const beforeStepIdx = bar.getState().selectedIndex;
     const leftEv = fireKey(area, 'ArrowLeft');
-    expect(leftEv.defaultPrevented).toBe(false);
+    expect(leftEv.defaultPrevented).toBe(true);
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getState().selectedIndex).toBe(beforeStepIdx - 1);
+    const rightEv = fireKey(area, 'ArrowRight');
+    expect(rightEv.defaultPrevented).toBe(true);
+    expect(bar.getState().selectedIndex).toBe(beforeStepIdx);
+    fireKey(area, 'Escape');
     expect(bar.isVisible()).toBe(false);
+    const closedLeft = fireKey(area, 'ArrowLeft');
+    expect(closedLeft.defaultPrevented).toBe(false);
   });
 
   it('supports direct-filter mode end-to-end: lizc -> 章, gsih -> 张, kz -> 吧, ld -> 依, plus Backspace & Esc', () => {
@@ -345,7 +357,7 @@ describe('Chrome 3x3 Reselect Grid + 1-9 Pick + Direct Filter Integration', () =
     expect(area.value).toBe(origYi);
   });
 
-  it('expands English candidates to 9 in a vertical list with ZH/EN active mode toggle and auto-flips above when near bottom', () => {
+  it('slides EN rows (1 per row) above 10-per-row ZH tape, shifts ZH page 1 upward on ArrowDown, resets to filtered page 1, and auto-flips above', () => {
     const origAttachShadow = HTMLElement.prototype.attachShadow;
     let capturedShadow: ShadowRoot | null = null;
     HTMLElement.prototype.attachShadow = function (init: ShadowRootInit) {
@@ -358,7 +370,7 @@ describe('Chrome 3x3 Reselect Grid + 1-9 Pick + Direct Filter Integration', () =
 
     const origInnerHeight = window.innerHeight;
     try {
-      typeString(area, 'le');
+      typeString(area, 'yi');
       const origZh = area.value;
       area.setSelectionRange(origZh.length, origZh.length);
       fireKey(area, 'Shift');
@@ -367,52 +379,122 @@ describe('Chrome 3x3 Reselect Grid + 1-9 Pick + Direct Filter Integration', () =
       expect(bar.isVisible()).toBe(true);
       expect(capturedShadow).not.toBeNull();
 
-      // Starts in ZH 3x3 grid (Shift auto-selects 2nd candidate) with 9 English options available
-      const zhState = bar.getState();
-      expect(zhState.activePane).toBe('zh');
-      expect(zhState.enCount).toBe(9);
-      expect(zhState.selectedIndex).toBe(zhState.enCount + 1);
-      expect(capturedShadow!.querySelector('.vi-grid')).not.toBeNull();
-      expect(capturedShadow!.querySelector('.vi-en-list')).toBeNull();
+      // Starts on ZH row 0 (10 items horizontal) with EN 1-per-row pills stacked in upper tape
+      const st0 = bar.getState();
+      expect(st0.activePane).toBe('zh');
+      expect(st0.enCount).toBeGreaterThan(0);
+      expect(st0.selectedIndex).toBe(st0.enCount + 1);
+      expect(st0.visiblePickOptionIndices).toHaveLength(10);
+      expect(capturedShadow!.querySelectorAll('.vi-tape-upper .vi-tape-en-row').length).toBeGreaterThan(0);
+      expect(capturedShadow!.querySelector('.vi-tape-row[data-active="true"]')).not.toBeNull();
+      expect(capturedShadow!.querySelectorAll('.vi-tape-row[data-active="true"] .vi-tape-cell')).toHaveLength(10);
 
-      // Tab switches into EN vertical list (#1 at top) without moving selectedIndex or mutating editor text
-      const valAtOpen = area.value;
-      const tabToEn = fireKey(area, 'Tab');
-      expect(tabToEn.defaultPrevented).toBe(true);
-      const enState = bar.getState();
-      expect(enState.activePane).toBe('en');
-      expect(enState.selectedIndex).toBe(zhState.selectedIndex);
-      expect(area.value).toBe(valAtOpen);
-      expect(enState.visiblePickOptionIndices).toHaveLength(9);
-      expect(enState.visiblePickOptionIndices[0]).toBe(enState.enCount - 1);
-      expect(capturedShadow!.querySelector('.vi-en-list')).not.toBeNull();
-      expect(capturedShadow!.querySelector('.vi-grid')).toBeNull();
-
-      // ArrowUp / ArrowDown in EN pane do NOT move selectedIndex or switch back to ZH
+      // ArrowDown shifts the whole tape UP 1 row:
+      // ZH row 0 moves into .vi-tape-upper above the center anchor, pushing EN rows up by 1 row
+      const enCountBeforeDown = capturedShadow!.querySelectorAll('.vi-tape-upper .vi-tape-en-row').length;
       fireKey(area, 'ArrowDown');
-      expect(bar.getState().activePane).toBe('en');
-      expect(bar.getState().selectedIndex).toBe(zhState.selectedIndex);
-      expect(area.value).toBe(valAtOpen);
-      fireKey(area, 'ArrowUp');
-      expect(bar.getState().activePane).toBe('en');
-      expect(bar.getState().selectedIndex).toBe(zhState.selectedIndex);
-      expect(area.value).toBe(valAtOpen);
+      expect(bar.getState().pageIndex).toBe(1);
+      expect(capturedShadow!.querySelectorAll('.vi-tape-upper .vi-tape-row[data-kind="zh"]')).toHaveLength(1);
+      expect(capturedShadow!.querySelectorAll('.vi-tape-upper .vi-tape-en-row').length).toBe(
+        Math.max(0, enCountBeforeDown - 1)
+      );
 
-      // Tab toggles back to ZH 3x3 grid without mutating editor text
-      const tabToZh = fireKey(area, 'Tab');
-      expect(tabToZh.defaultPrevented).toBe(true);
-      expect(bar.getState().activePane).toBe('zh');
-      expect(area.value).toBe(valAtOpen);
-      expect(capturedShadow!.querySelector('.vi-grid')).not.toBeNull();
+      // Keep pressing ArrowDown until EN rows are completely pushed out of the upper tape
+      for (let i = 0; i < 6; i++) {
+        fireKey(area, 'ArrowDown');
+      }
+      expect(capturedShadow!.querySelectorAll('.vi-tape-upper .vi-tape-en-row')).toHaveLength(0);
 
-      // Mouse click on EN tab toggles back to EN vertical list, then pressing '2' commits #2
-      const enTab = capturedShadow!.querySelector('.vi-tab[data-pane="en"]') as HTMLElement;
-      expect(enTab).not.toBeNull();
-      enTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+      // Typing a Chinese filter key resets cleanly to filtered ZH row 0 (page 1, no EN rows)
+      fireKey(area, 'l');
+      const filtSt = bar.getState();
+      expect(filtSt.filterQuery).toBe('l');
+      expect(filtSt.pageIndex).toBe(0);
+      expect(capturedShadow!.querySelector('.vi-filter-pill')).not.toBeNull();
+      expect(capturedShadow!.querySelectorAll('.vi-tape-upper .vi-tape-en-row')).toHaveLength(0);
+      expect(capturedShadow!.querySelectorAll('.vi-tape-upper .vi-tape-row')).toHaveLength(0);
+
+      // ArrowRight / ArrowDown navigate filtered results with live preview
+      if (filtSt.filteredCandidates.length > 1) {
+        fireKey(area, 'ArrowRight');
+        expect(bar.getState().activeFilteredIndex).toBe(1);
+        expect(area.value).toBe(filtSt.filteredCandidates[1].text);
+      }
+
+      // Backspace clears filter back to unfiltered EN+ZH tape; Esc reverts original text
+      fireKey(area, 'Backspace');
+      expect(bar.getState().filterQuery).toBe('');
+      fireKey(area, 'Escape');
+      expect(area.value).toBe(origZh);
+
+      // ArrowUp from ZH row 0 steps up into the #1 EN row (1 word per row) and live-previews it
+      area.setSelectionRange(origZh.length, origZh.length);
+      fireKey(area, ' ', { altKey: true });
+      const upToEn = fireKey(area, 'ArrowUp');
+      expect(upToEn.defaultPrevented).toBe(true);
+      const enSt = bar.getState();
+      expect(enSt.activePane).toBe('en');
+      expect(enSt.selectedIndex).toBe(enSt.enCount - 1);
+      expect(enSt.visiblePickOptionIndices).toHaveLength(0);
+      expect(area.value).toBe(enSt.candidates[enSt.enCount - 1]);
+
+      // Confirm EN word with Shift tap
+      const chosenEn = area.value;
+      fireKey(area, 'Shift');
+      expect(bar.isVisible()).toBe(false);
+      expect(area.value).toBe(chosenEn);
+      expect(controller.getTrackedClauses(area)[0].segments[0].userLocked).toBe(true);
+
+      // Re-open on English token -> focus automatically starts on EN row
+      area.setSelectionRange(chosenEn.length, chosenEn.length);
+      fireKey(area, ' ', { altKey: true });
+      expect(bar.isVisible()).toBe(true);
       expect(bar.getState().activePane).toBe('en');
-      const expectedEn2 = enState.candidates[enState.visiblePickOptionIndices[1]];
 
-      // Test vertical auto-flip near bottom vs near top
+      // Typing a-z while on an EN row commits EN and streams the letter instead of Chinese filter
+      const letterInEn = fireKey(area, 'a');
+      expect(letterInEn.defaultPrevented).toBe(true);
+      expect(bar.isVisible()).toBe(false);
+      expect(bar.getState().filterQuery).toBe('');
+      expect(area.value.startsWith(chosenEn)).toBe(true);
+      const emittedTail = area.value.slice(chosenEn.length);
+      expect(emittedTail.length > 0 || controller.getActiveClause()?.ghostKey === 'a').toBe(true);
+
+      // Alt+Space confirms highlighted filtered match (not stale pre-filter candidate)
+      fireKey(area, 'Enter');
+      area.value = '';
+      area.setSelectionRange(0, 0);
+      typeString(area, 'yi');
+      fireKey(area, 'Shift');
+      fireKey(area, 'l');
+      fireKey(area, 'd');
+      const topFilterText = bar.getState().filteredCandidates[0]?.text;
+      expect(topFilterText).toBeTruthy();
+      const altSpaceEv = fireKey(area, ' ', { altKey: true });
+      expect(altSpaceEv.defaultPrevented).toBe(true);
+      expect(bar.isVisible()).toBe(false);
+      expect(area.value).toBe(topFilterText);
+
+      // Shift+ArrowLeft and Alt+ArrowRight are NOT swallowed while tape is open
+      area.setSelectionRange(area.value.length, area.value.length);
+      fireKey(area, 'Shift');
+      expect(bar.isVisible()).toBe(true);
+      const shiftLeftEv = fireKey(area, 'ArrowLeft', { shiftKey: true });
+      expect(shiftLeftEv.defaultPrevented).toBe(false);
+      expect(bar.isVisible()).toBe(false);
+
+      area.setSelectionRange(area.value.length, area.value.length);
+      fireKey(area, 'Shift');
+      expect(bar.isVisible()).toBe(true);
+      const altRightEv = fireKey(area, 'ArrowRight', { altKey: true });
+      expect(altRightEv.defaultPrevented).toBe(false);
+      expect(bar.isVisible()).toBe(false);
+
+      // Auto-flip above when anchored near viewport bottom vs below near top
+      area.value = '';
+      area.setSelectionRange(0, 0);
+      typeString(area, 'le');
+      fireKey(area, 'Shift');
       Object.defineProperty(window, 'innerHeight', { value: 768, configurable: true });
       const barEl = capturedShadow!.querySelector('.vi-bar') as HTMLElement;
       bar.updatePosition({
@@ -443,97 +525,6 @@ describe('Chrome 3x3 Reselect Grid + 1-9 Pick + Direct Filter Integration', () =
       } as DOMRect);
       expect(bar.getState().placement).toBe('below');
       expect(barEl.getAttribute('data-placement')).toBe('below');
-
-      const pickEv = fireKey(area, '2');
-      expect(pickEv.defaultPrevented).toBe(true);
-      expect(bar.isVisible()).toBe(false);
-      expect(area.value).toBe(expectedEn2);
-      expect(controller.getTrackedClauses(area)[0].segments[0].userLocked).toBe(true);
-
-      // Word/drum mode also flips above when anchored near the viewport bottom
-      bar.show({
-        element: area,
-        segment: {
-          id: 'w0',
-          raw: 'test',
-          text: 'test',
-          alternatives: ['test', 'Test', 'text'],
-          selectedIndex: 0,
-          confidence: 1,
-          spaceBefore: false,
-          uncertain: false,
-          userLocked: false,
-          lang: 'en',
-        },
-        targetMode: 'word',
-        isMultiline: true,
-        rect: {
-          left: 200,
-          right: 240,
-          top: 725,
-          bottom: 747,
-          width: 40,
-          height: 22,
-          x: 200,
-          y: 725,
-          toJSON: () => ({}),
-        } as DOMRect,
-      });
-      expect(bar.getState().placement).toBe('above');
-      expect(Number.parseInt(barEl.style.top, 10)).toBeLessThan(725);
-
-      // Short viewport: drum mode above placement allows negative top rather than clamping over rect
-      Object.defineProperty(window, 'innerHeight', { value: 220, configurable: true });
-      bar.updatePosition({
-        left: 200,
-        right: 240,
-        top: 130,
-        bottom: 150,
-        width: 40,
-        height: 20,
-        x: 200,
-        y: 130,
-        toJSON: () => ({}),
-      } as DOMRect);
-      expect(bar.getState().placement).toBe('above');
-      expect(Number.parseInt(barEl.style.top, 10)).toBeLessThan(0);
-      bar.hide();
-
-      // Filtered footer pager click stays synced with controller.activeFilteredIndex & Space commits Page-2 item
-      Object.defineProperty(window, 'innerHeight', { value: 768, configurable: true });
-      area.value = '';
-      area.setSelectionRange(0, 0);
-      typeString(area, 'yi');
-      fireKey(area, 'Shift');
-      fireKey(area, 'l');
-      const filtSt0 = bar.getState();
-      expect(filtSt0.filteredCandidates.length).toBeGreaterThan(9);
-      const expectedPage2First = filtSt0.filteredCandidates[9].text;
-      const footerPager = capturedShadow!.querySelector('.vi-panel .vi-meta') as HTMLElement;
-      expect(footerPager).not.toBeNull();
-      footerPager.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
-      expect(bar.getState().pageIndex).toBe(1);
-      expect(bar.getState().activeFilteredIndex).toBe(9);
-      fireKey(area, ' ');
-      expect(bar.isVisible()).toBe(false);
-      expect(area.value).toBe(expectedPage2First);
-
-      // Touch tap on EN tab switches pane (not swallowed by barEl touchstart preventDefault)
-      area.value = '';
-      area.setSelectionRange(0, 0);
-      typeString(area, 'le');
-      fireKey(area, 'Shift');
-      expect(bar.getState().activePane).toBe('zh');
-      const enTabTouch = capturedShadow!.querySelector('.vi-tab[data-pane="en"]') as HTMLElement;
-      const makeTouchEv = (type: string) => {
-        const ev = new Event(type, { bubbles: true, cancelable: true }) as unknown as TouchEvent;
-        Object.defineProperty(ev, 'touches', { value: type === 'touchend' ? [] : [{ clientY: 100 }] });
-        Object.defineProperty(ev, 'changedTouches', { value: [{ clientY: 100 }] });
-        return ev;
-      };
-      enTabTouch.dispatchEvent(makeTouchEv('touchstart'));
-      enTabTouch.dispatchEvent(makeTouchEv('touchend'));
-      expect(bar.getState().activePane).toBe('en');
       fireKey(area, 'Escape');
     } finally {
       Object.defineProperty(window, 'innerHeight', { value: origInnerHeight, configurable: true });
@@ -541,70 +532,36 @@ describe('Chrome 3x3 Reselect Grid + 1-9 Pick + Direct Filter Integration', () =
     }
   });
 
-  it('guards Enter/Space/a-z against hidden-pane commits and accidental Enter form submit after Tab or ArrowDown', () => {
+  it('confirms and swallows Enter/Space/Shift while sliding tape is open (never leaks form submit or stray space)', () => {
     const bar = controller.getReselectBar();
-
-    // 1. Alt+Space -> Tab (EN) -> Enter: swallows Enter and keeps original text
     typeString(area, 'womf');
     const origWomf = area.value;
+
+    // Alt+Space -> Enter swallows Enter and keeps text
     area.setSelectionRange(origWomf.length, origWomf.length);
     fireKey(area, ' ', { altKey: true });
     expect(bar.isVisible()).toBe(true);
-    fireKey(area, 'Tab');
-    expect(bar.getState().activePane).toBe('en');
-    const enterAfterTab = fireKey(area, 'Enter');
-    expect(enterAfterTab.defaultPrevented).toBe(true);
+    const enterEv = fireKey(area, 'Enter');
+    expect(enterEv.defaultPrevented).toBe(true);
     expect(bar.isVisible()).toBe(false);
     expect(area.value).toBe(origWomf);
 
-    // 2. Alt+Space -> ArrowDown (page 2) -> Enter: swallows Enter and keeps original text
+    // Alt+Space -> Space swallows Space and keeps text
     area.setSelectionRange(origWomf.length, origWomf.length);
     fireKey(area, ' ', { altKey: true });
-    expect(bar.isVisible()).toBe(true);
-    fireKey(area, 'ArrowDown');
-    expect(bar.getState().pageIndex).toBe(1);
-    const enterAfterPage = fireKey(area, 'Enter');
-    expect(enterAfterPage.defaultPrevented).toBe(true);
+    const spaceEv = fireKey(area, ' ');
+    expect(spaceEv.defaultPrevented).toBe(true);
     expect(bar.isVisible()).toBe(false);
     expect(area.value).toBe(origWomf);
 
-    // 3. Shift (auto-selects ZH #2) -> Tab (EN) -> Enter reverts hidden ZH #2 instead of locking it
-    area.value = '';
-    area.setSelectionRange(0, 0);
-    typeString(area, 'le');
-    const origLe = area.value;
-    area.setSelectionRange(origLe.length, origLe.length);
+    // Shift -> ArrowRight -> Shift confirms the newly previewed candidate and locks it
+    area.setSelectionRange(origWomf.length, origWomf.length);
     fireKey(area, 'Shift');
-    expect(area.value).not.toBe(origLe);
-    fireKey(area, 'Tab');
-    expect(bar.getState().activePane).toBe('en');
-    const enterMismatch = fireKey(area, 'Enter');
-    expect(enterMismatch.defaultPrevented).toBe(true);
-    expect(bar.isVisible()).toBe(false);
-    expect(area.value).toBe(origLe);
-    expect(controller.getTrackedClauses(area)[0]?.segments[0]?.userLocked).toBe(false);
-
-    // 4. Shift -> Tab (EN) -> Space reverts hidden ZH #2 and swallows Space
-    area.setSelectionRange(origLe.length, origLe.length);
+    fireKey(area, 'ArrowRight');
+    const expected = area.value;
+    expect(expected).not.toBe(origWomf);
     fireKey(area, 'Shift');
-    expect(area.value).not.toBe(origLe);
-    fireKey(area, 'Tab');
-    const spaceMismatch = fireKey(area, ' ');
-    expect(spaceMismatch.defaultPrevented).toBe(true);
     expect(bar.isVisible()).toBe(false);
-    expect(area.value).toBe(origLe);
-
-    // 5. Shift -> Tab (EN) -> 'a' skips Chinese direct filter, reverts hidden ZH #2, and streams 'a'
-    area.setSelectionRange(origLe.length, origLe.length);
-    fireKey(area, 'Shift');
-    expect(area.value).not.toBe(origLe);
-    fireKey(area, 'Tab');
-    expect(bar.getState().activePane).toBe('en');
-    const letterEv = fireKey(area, 'a');
-    expect(letterEv.defaultPrevented).toBe(true);
-    expect(bar.isVisible()).toBe(false);
-    expect(bar.getState().filterQuery).toBe('');
-    expect(area.value.startsWith(origLe)).toBe(true);
-    expect(area.value.length).toBeGreaterThan(origLe.length);
+    expect(area.value).toBe(expected);
   });
 });
