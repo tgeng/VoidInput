@@ -2685,6 +2685,143 @@ class SpatialAndHoneycombTest {
         assertTrue(empty.rects.isEmpty())
         assertEquals(80f, empty.anchorBeamX!!, 0.01f)
     }
+
+    @Test
+    fun modifierHoldStateMachineHandlesChordedTapGlideCommitAndQuickTap() {
+        val sm = ModifierHoldStateMachine()
+
+        // 1. Shift quick tap from OFF -> stays ON (shiftOnce = true)
+        assertTrue(sm.onShiftHoldStart(currentShift = false))
+        assertTrue(sm.isShiftHeld)
+        assertTrue(sm.onShiftHoldEnd(currentShift = true, committedByGlide = false, slidOutside = false))
+        assertFalse(sm.isShiftHeld)
+
+        // 2. Shift quick tap from ON -> toggles OFF
+        assertTrue(sm.onShiftHoldStart(currentShift = true))
+        assertFalse(sm.onShiftHoldEnd(currentShift = true, committedByGlide = false, slidOutside = false))
+
+        // 3. Shift chorded 2-finger typing: hold Shift -> tap A, B -> Shift stays ON while held,
+        //    then snaps back to OFF as soon as Shift is released!
+        assertTrue(sm.onShiftHoldStart(currentShift = false))
+        assertTrue(sm.onLetterCommitted()) // keep Shift active while physically held
+        assertTrue(sm.onLetterCommitted()) // second uppercase letter in same hold
+        assertFalse(sm.onShiftHoldEnd(currentShift = true, committedByGlide = false, slidOutside = false))
+        assertFalse(sm.isShiftHeld)
+
+        // 4. Shift hold-and-glide: slide onto a letter and lift up -> snaps back to OFF
+        assertTrue(sm.onShiftHoldStart(currentShift = false))
+        assertFalse(sm.onShiftHoldEnd(currentShift = true, committedByGlide = true, slidOutside = false))
+
+        // 5. Shift hold-and-cancel: slide off into empty space -> reverts to pre-hold state (OFF)
+        assertTrue(sm.onShiftHoldStart(currentShift = false))
+        assertFalse(sm.onShiftHoldEnd(currentShift = true, committedByGlide = false, slidOutside = true))
+
+        // 6. Symbol (?123) quick tap from ALPHA -> stays on SYMBOLS
+        assertEquals(KeyboardLayer.SYMBOLS, sm.onLayerHoldStart(KeyboardLayer.ALPHA, KeyboardLayer.SYMBOLS))
+        assertTrue(sm.isLayerHeld)
+        assertEquals(
+            KeyboardLayer.SYMBOLS,
+            sm.onLayerHoldEnd(KeyboardLayer.SYMBOLS, committedByGlide = false, slidOutside = false),
+        )
+        assertFalse(sm.isLayerHeld)
+
+        // 7. Symbol (?123) chorded 2-finger tap: hold ?123 -> tap '(' and ')' -> release snaps to ALPHA!
+        assertEquals(KeyboardLayer.SYMBOLS, sm.onLayerHoldStart(KeyboardLayer.ALPHA, KeyboardLayer.SYMBOLS))
+        assertTrue(sm.onSymbolCommitted())
+        assertTrue(sm.onSymbolCommitted())
+        assertEquals(
+            KeyboardLayer.ALPHA,
+            sm.onLayerHoldEnd(KeyboardLayer.SYMBOLS, committedByGlide = false, slidOutside = false),
+        )
+
+        // 8. Symbol (?123) hold-and-glide onto '@' -> commits & snaps immediately back to ALPHA!
+        assertEquals(KeyboardLayer.SYMBOLS, sm.onLayerHoldStart(KeyboardLayer.ALPHA, KeyboardLayer.SYMBOLS))
+        assertEquals(
+            KeyboardLayer.ALPHA,
+            sm.onLayerHoldEnd(KeyboardLayer.SYMBOLS, committedByGlide = true, slidOutside = false),
+        )
+
+        // 9. Symbol (?123) hold-and-cancel into empty margin -> reverts to ALPHA
+        assertEquals(KeyboardLayer.SYMBOLS, sm.onLayerHoldStart(KeyboardLayer.ALPHA, KeyboardLayer.SYMBOLS))
+        assertEquals(
+            KeyboardLayer.ALPHA,
+            sm.onLayerHoldEnd(KeyboardLayer.SYMBOLS, committedByGlide = false, slidOutside = true),
+        )
+
+        // 10. Extended symbol (=\<) hold-and-glide from SYMBOLS -> SYMBOLS_EXT -> snaps back to SYMBOLS
+        assertEquals(KeyboardLayer.SYMBOLS_EXT, sm.onLayerHoldStart(KeyboardLayer.SYMBOLS, KeyboardLayer.SYMBOLS_EXT))
+        assertEquals(
+            KeyboardLayer.SYMBOLS,
+            sm.onLayerHoldEnd(KeyboardLayer.SYMBOLS_EXT, committedByGlide = true, slidOutside = false),
+        )
+    }
+
+    @Test
+    fun spatialAndSymbolGlideHitTestingRejectsOutsidePointsAndSeparatesLayers() {
+        val model = SpatialTouchModel()
+        model.updateKeyGeometry(KeyGeometry("q", centerX = 50f, centerY = 40f, width = 80f, height = 60f))
+        model.updateKeyGeometry(KeyGeometry("a", centerX = 70f, centerY = 110f, width = 80f, height = 60f))
+
+        // Inside key boxes
+        assertEquals("q", model.findKeyAtPoint(50f, 40f))
+        assertEquals("a", model.findKeyAtPoint(70f, 110f))
+        // Far outside letter pad (e.g. Shift / Spacebar / off-screen) must return null so glide cancels cleanly
+        assertNull(model.findKeyAtPoint(50f, 250f))
+        assertNull(model.findKeyAtPoint(500f, 40f))
+
+        // Symbol hit testing respects active KeyboardLayer (SYMBOLS vs SYMBOLS_EXT never collide)
+        val bounds = mapOf(
+            (KeyboardLayer.SYMBOLS to "@") to androidx.compose.ui.geometry.Rect(10f, 100f, 90f, 160f),
+            (KeyboardLayer.SYMBOLS_EXT to "~") to androidx.compose.ui.geometry.Rect(10f, 100f, 90f, 160f),
+            (KeyboardLayer.SYMBOLS to "#") to androidx.compose.ui.geometry.Rect(96f, 100f, 176f, 160f),
+        )
+        assertEquals("@", findSymbolAtRootPoint(50f, 130f, KeyboardLayer.SYMBOLS, bounds))
+        assertEquals("~", findSymbolAtRootPoint(50f, 130f, KeyboardLayer.SYMBOLS_EXT, bounds))
+        assertEquals("#", findSymbolAtRootPoint(130f, 130f, KeyboardLayer.SYMBOLS, bounds))
+        assertNull(findSymbolAtRootPoint(50f, 300f, KeyboardLayer.SYMBOLS, bounds))
+    }
+
+    @Test
+    fun selectionEdgeAdjusterMovesLeftAndRightBoundsSafelyAcrossSingleAndMultiLineText() {
+        val text = "hello\nworld\nvoidinput"
+        // Line 0: 0..5 ("hello"), Line 1: 6..11 ("world"), Line 2: 12..21 ("voidinput")
+
+        // Expand left edge left by 2 chars: [8, 11) -> [6, 11)
+        assertEquals(
+            Pair(6, 11),
+            SelectionEdgeAdjuster.stepEdge(8, 11, text, baseOffset = 0, isLeftEdge = true, dxChars = -2, dyLines = 0),
+        )
+
+        // Shrink left edge right: never crosses selEnd - 1 (keeps >= 1 char selected)
+        assertEquals(
+            Pair(10, 11),
+            SelectionEdgeAdjuster.stepEdge(8, 11, text, baseOffset = 0, isLeftEdge = true, dxChars = 9, dyLines = 0),
+        )
+
+        // Expand right edge right by 4 chars: [6, 11) -> [6, 15)
+        assertEquals(
+            Pair(6, 15),
+            SelectionEdgeAdjuster.stepEdge(6, 11, text, baseOffset = 0, isLeftEdge = false, dxChars = 4, dyLines = 0),
+        )
+
+        // Shrink right edge left: never crosses selStart + 1
+        assertEquals(
+            Pair(6, 7),
+            SelectionEdgeAdjuster.stepEdge(6, 11, text, baseOffset = 0, isLeftEdge = false, dxChars = -9, dyLines = 0),
+        )
+
+        // Multi-line vertical jump: move left edge up 1 line from col 2 on line 1 (offset 8) -> col 2 on line 0 (offset 2)
+        assertEquals(
+            Pair(2, 11),
+            SelectionEdgeAdjuster.stepEdge(8, 11, text, baseOffset = 0, isLeftEdge = true, dxChars = 0, dyLines = -1),
+        )
+
+        // Multi-line vertical jump: move right edge down 1 line from col 3 on line 1 (offset 9) -> col 3 on line 2 (offset 15)
+        assertEquals(
+            Pair(6, 15),
+            SelectionEdgeAdjuster.stepEdge(6, 9, text, baseOffset = 0, isLeftEdge = false, dxChars = 0, dyLines = 1),
+        )
+    }
 }
 
 

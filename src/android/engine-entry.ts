@@ -6173,6 +6173,154 @@ export class AndroidVoidInputEngine {
       ...(insertAfterText ? { insertAfterText } : {}),
     };
   }
+
+  /**
+   * Force-reinterpret a user-selected span strictly as Chinese (`'zh'`) or English (`'en'`).
+   *
+   * Recovery strategy:
+   * 1. Scan active composing segments and `committedHistory` (most recent first) to recover the
+   *    EXACT verbatim typed keystrokes (`seg.raw`) for the selected text whenever available.
+   * 2. For `'en'`: output recovered verbatim raw keystrokes (with canonical lexicon casing when
+   *    appropriate) and teach `UserLexicon` so future typing remembers the word; fall back to
+   *    scheme-aware reverse conversion (`recoverEnglishFromChineseText`) for older/pasted text.
+   * 3. For `'zh'`: force-decode the recovered raw keystrokes (or selected ASCII/mixed text)
+   *    strictly through the Chinese Viterbi/Bigram decoder (`forceDecodeChineseText`), bypassing
+   *    English competition and OOV protection.
+   */
+  forceReinterpretSelection(
+    selectedText: string,
+    mode: 'zh' | 'en',
+    leftContext = ''
+  ): { text: string; changed: boolean; userLexiconDirty: boolean } {
+    const decoder = this.decoder;
+    if (!selectedText || !decoder) {
+      return { text: selectedText, changed: false, userLexiconDirty: false };
+    }
+
+    const findVerbatimRawInSegments = (segments: DecodedSegment[]): string | null => {
+      if (segments.length === 0) return null;
+      const rendered = renderSegmentsWithSpans(segments, this.settings.autoSpaceCjkLatin);
+      const matchIdx = rendered.text.lastIndexOf(selectedText);
+      if (matchIdx < 0) return null;
+      const matchEnd = matchIdx + selectedText.length;
+
+      let rawBuf = '';
+      let matchedAny = false;
+      for (let i = 0; i < rendered.spans.length; i++) {
+        const sp = rendered.spans[i];
+        const seg = segments[i];
+        if (!seg) continue;
+        if (sp.end <= matchIdx || sp.start >= matchEnd) continue;
+        matchedAny = true;
+        if (sp.start >= matchIdx && sp.end <= matchEnd) {
+          if (rawBuf.length > 0 && seg.spaceBefore) {
+            rawBuf += ' ';
+          }
+          rawBuf += seg.raw;
+        } else {
+          // Partial overlap inside a multi-char Chinese phrase segment: slice matching syllables
+          const overlapStart = Math.max(0, matchIdx - sp.start);
+          const overlapEnd = Math.min(seg.text.length, matchEnd - sp.start);
+          const textChars = Array.from(seg.text);
+          if (
+            seg.lang === 'zh' &&
+            !decoder.getPinyinScheme().includes('quanpin') &&
+            seg.raw.length === textChars.length * 2
+          ) {
+            rawBuf += seg.raw.slice(overlapStart * 2, overlapEnd * 2);
+          } else {
+            rawBuf += seg.text.slice(overlapStart, overlapEnd);
+          }
+        }
+      }
+      return matchedAny && rawBuf.length > 0 ? rawBuf : null;
+    };
+
+    let recoveredRaw: string | null = findVerbatimRawInSegments(this.clause?.segments ?? []);
+    if (!recoveredRaw) {
+      for (let h = this.committedHistory.length - 1; h >= 0; h--) {
+        const rec = this.committedHistory[h];
+        const found = findVerbatimRawInSegments(rec.segments);
+        if (found) {
+          recoveredRaw = found;
+          break;
+        }
+      }
+    }
+
+    let userLexiconDirty = false;
+    let outText: string;
+
+    if (mode === 'en') {
+      if (recoveredRaw) {
+        const trimmedRaw = recoveredRaw.trim();
+        const lex = decoder.getLexiconData();
+        const canonical =
+          /^[a-z]+$/.test(trimmedRaw) && lex.english[trimmedRaw]
+            ? lex.english[trimmedRaw][0]
+            : trimmedRaw;
+        outText = recoveredRaw.replace(trimmedRaw, canonical);
+        if (/^[a-zA-Z][a-zA-Z0-9_-]{1,31}$/.test(canonical)) {
+          this.userLexicon.recordSelection(canonical.toLowerCase(), canonical);
+          this.userLexiconDirty = true;
+          userLexiconDirty = true;
+        }
+      } else {
+        outText = decoder.recoverEnglishFromChineseText(selectedText);
+        const trimmed = outText.trim();
+        if (trimmed !== selectedText && /^[a-zA-Z][a-zA-Z0-9_-]{1,31}$/.test(trimmed)) {
+          this.userLexicon.recordSelection(trimmed.toLowerCase(), trimmed);
+          this.userLexiconDirty = true;
+          userLexiconDirty = true;
+        }
+      }
+    } else {
+      // mode === 'zh'
+      const sourceForZh = recoveredRaw ?? selectedText;
+      const decoded = decoder.forceDecodeChineseText(sourceForZh, leftContext);
+      outText = decoded || selectedText;
+      // Record newly force-decoded Chinese result into committedHistory so user can still tweak any char
+      if (outText && outText !== selectedText) {
+        const cleanedRaw = sourceForZh.replace(/\s+/g, '').toLowerCase();
+        const seg: DecodedSegment = {
+          id: `force_zh_${Date.now()}`,
+          raw: cleanedRaw || outText,
+          text: outText,
+          lang: 'zh',
+          alternatives: [outText, sourceForZh].filter(Boolean),
+          selectedIndex: 0,
+          confidence: 0.92,
+          uncertain: false,
+          userLocked: true,
+          spaceBefore: false,
+        };
+        const tokens = rebuildTokensFromSegments([seg]);
+        this.committedHistory.push({
+          id: ++this.committedIdCounter,
+          renderedText: outText,
+          trailingSuffix: '',
+          leftContext: snapPrefixForKvCache(leftContext, 240, 120),
+          isPropagationTarget: false,
+          segments: [seg],
+          spans: [{ segmentId: seg.id, index: 0, start: 0, end: outText.length, prefixSpaceLen: 0 }],
+          tokens,
+          tokenTouchStreams: tokens.map(() => null),
+        });
+        if (this.committedHistory.length > AndroidVoidInputEngine.MAX_COMMITTED_HISTORY) {
+          this.committedHistory.splice(
+            0,
+            this.committedHistory.length - AndroidVoidInputEngine.MAX_COMMITTED_HISTORY
+          );
+        }
+      }
+    }
+
+    return {
+      text: outText,
+      changed: outText.length > 0 && outText !== selectedText,
+      userLexiconDirty,
+    };
+  }
 }
 
 // Mount global JSON-RPC singleton for QuickJS on Android
@@ -6421,6 +6569,15 @@ const rpc = {
       currentTextAfterCursor ?? ''
     );
     return JSON.stringify(res);
+  },
+  forceReinterpretSelection(
+    selectedText: string,
+    mode: 'zh' | 'en',
+    leftContext = ''
+  ): string {
+    return JSON.stringify(
+      engine.forceReinterpretSelection(selectedText, mode, leftContext)
+    );
   },
 };
 

@@ -1,5 +1,8 @@
 package com.voidinput.android
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.res.Configuration
@@ -123,6 +126,7 @@ class VoidInputImeService :
     private var latestKnownCandidatesStart: Int = -1
     private var latestKnownCandidatesEnd: Int = -1
     private var pendingCursorCatcherForTap: Boolean = false
+    private val modifierHold = ModifierHoldStateMachine()
 
     private val prefsChangeListener =
         SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
@@ -1055,6 +1059,23 @@ class VoidInputImeService :
             return
         }
 
+        val liveSelCount = if (newSelStart >= 0 && newSelEnd >= 0) {
+            kotlin.math.abs(newSelEnd - newSelStart)
+        } else {
+            0
+        }
+        val nextHasSel = liveSelCount > 0
+        if (uiState.hasTextSelection != nextHasSel || uiState.selectedCharCount != liveSelCount) {
+            uiState = uiState.copy(
+                hasTextSelection = nextHasSel,
+                selectedCharCount = liveSelCount,
+                shiftOnce = if (nextHasSel) false else uiState.shiftOnce,
+            )
+            if (nextHasSel) {
+                modifierHold.reset()
+            }
+        }
+
         // If user moved cursor or selected text away from the end of active composing (e.g. tapped
         // earlier in text while an uncertain word still had an underline), finish composing in place
         // immediately so typing inserts right at the new cursor instead of jumping back to the end!
@@ -1236,6 +1257,7 @@ class VoidInputImeService :
         latestKnownSelEnd = attribute?.initialSelEnd ?: -1
         latestKnownCandidatesStart = -1
         latestKnownCandidatesEnd = -1
+        modifierHold.reset()
         selectionReselectJob?.cancel()
         midSentenceReconcileJob?.cancel()
         midSentencePreBefore = null
@@ -1314,6 +1336,12 @@ class VoidInputImeService :
             trackpadMode = TrackpadInteractionMode.CURSOR,
             trackpadSelectionAnchorAbs = null,
             trackpadSelectionFocusAbs = null,
+            hasTextSelection = latestKnownSelStart >= 0 && latestKnownSelEnd >= 0 && latestKnownSelStart != latestKnownSelEnd,
+            selectedCharCount = if (latestKnownSelStart >= 0 && latestKnownSelEnd >= 0) {
+                kotlin.math.abs(latestKnownSelEnd - latestKnownSelStart)
+            } else {
+                0
+            },
             liveCursorX = null,
             liveCursorY = null,
             trackpadCursorX = null,
@@ -1584,6 +1612,7 @@ class VoidInputImeService :
 
     override fun onFinishInput() {
         super.onFinishInput()
+        modifierHold.reset()
         rescoreJob?.cancel()
         quanpinGhostSettleJob?.cancel()
         midSentenceReconcileJob?.cancel()
@@ -1639,6 +1668,8 @@ class VoidInputImeService :
             trackpadMode = TrackpadInteractionMode.CURSOR,
             trackpadSelectionAnchorAbs = null,
             trackpadSelectionFocusAbs = null,
+            hasTextSelection = false,
+            selectedCharCount = 0,
             liveCursorX = null,
             liveCursorY = null,
             trackpadCursorX = null,
@@ -2523,7 +2554,8 @@ class VoidInputImeService :
             cancelActiveLocalOpenJev(liveOnly = true)
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             val wasShift = uiState.shiftOnce
-            if (wasShift) {
+            val keepShiftForHold = modifierHold.onLetterCommitted()
+            if (wasShift && !keepShiftForHold) {
                 uiState = uiState.copy(shiftOnce = false)
             }
 
@@ -2551,7 +2583,8 @@ class VoidInputImeService :
             quanpinGhostSettleJob?.cancel()
             cancelActiveLocalOpenJev(liveOnly = true)
             lastInternalEditAtMs = SystemClock.uptimeMillis()
-            if (uiState.shiftOnce) {
+            val keepShiftForHold = modifierHold.onLetterCommitted()
+            if (uiState.shiftOnce && !keepShiftForHold) {
                 uiState = uiState.copy(shiftOnce = false)
             }
             flushSpatialCalibration()
@@ -2633,6 +2666,7 @@ class VoidInputImeService :
         }
 
         override fun onSymbol(ch: String) {
+            modifierHold.onSymbolCommitted()
             disarmTapCatchers(clearLastTap = true)
             dismissReselectUiIfNeeded()
             midSentenceReconcileJob?.cancel()
@@ -2828,8 +2862,35 @@ class VoidInputImeService :
             uiState = uiState.copy(shiftOnce = !uiState.shiftOnce)
         }
 
+        override fun onShiftHoldStart() {
+            if (uiState.reselectActive) {
+                dismissReselectUiIfNeeded()
+                serviceScope.launch {
+                    if (engine.isInitialized) {
+                        engine.closeReselect()
+                    }
+                }
+            }
+            val nextShift = modifierHold.onShiftHoldStart(uiState.shiftOnce)
+            if (uiState.shiftOnce != nextShift) {
+                uiState = uiState.copy(shiftOnce = nextShift)
+            }
+        }
+
+        override fun onShiftHoldEnd(committedByGlide: Boolean, slidOutside: Boolean) {
+            val nextShift = modifierHold.onShiftHoldEnd(
+                currentShift = uiState.shiftOnce,
+                committedByGlide = committedByGlide,
+                slidOutside = slidOutside,
+            )
+            if (uiState.shiftOnce != nextShift) {
+                uiState = uiState.copy(shiftOnce = nextShift)
+            }
+        }
+
         override fun onToggleMode() {
             if (uiState.mode == ActivationMode.BYPASSED) return
+            modifierHold.reset()
             val hadReselect = uiState.reselectActive
             dismissReselectUiIfNeeded()
             lastInternalEditAtMs = SystemClock.uptimeMillis()
@@ -2853,6 +2914,7 @@ class VoidInputImeService :
         }
 
         override fun onToggleLayer() {
+            modifierHold.reset()
             if (uiState.reselectActive) {
                 dismissReselectUiIfNeeded()
                 serviceScope.launch {
@@ -2869,7 +2931,40 @@ class VoidInputImeService :
             uiState = uiState.copy(layer = next, shiftOnce = false)
         }
 
+        override fun onSymbolLayerHoldStart() {
+            if (uiState.reselectActive) {
+                dismissReselectUiIfNeeded()
+                serviceScope.launch {
+                    if (engine.isInitialized) {
+                        engine.closeReselect()
+                    }
+                }
+            }
+            val target = if (uiState.layer == KeyboardLayer.ALPHA) {
+                KeyboardLayer.SYMBOLS
+            } else {
+                KeyboardLayer.ALPHA
+            }
+            val next = modifierHold.onLayerHoldStart(
+                currentLayer = uiState.layer,
+                targetLayer = target,
+            )
+            uiState = uiState.copy(layer = next, shiftOnce = false)
+        }
+
+        override fun onSymbolLayerHoldEnd(committedByGlide: Boolean, slidOutside: Boolean) {
+            val next = modifierHold.onLayerHoldEnd(
+                currentLayer = uiState.layer,
+                committedByGlide = committedByGlide,
+                slidOutside = slidOutside,
+            )
+            if (uiState.layer != next) {
+                uiState = uiState.copy(layer = next, shiftOnce = false)
+            }
+        }
+
         override fun onToggleSymbolPage() {
+            modifierHold.reset()
             if (uiState.reselectActive) {
                 dismissReselectUiIfNeeded()
                 serviceScope.launch {
@@ -2884,6 +2979,320 @@ class VoidInputImeService :
                 KeyboardLayer.SYMBOLS
             }
             uiState = uiState.copy(layer = next, shiftOnce = false)
+        }
+
+        override fun onSymbolPageHoldStart() {
+            if (uiState.reselectActive) {
+                dismissReselectUiIfNeeded()
+                serviceScope.launch {
+                    if (engine.isInitialized) {
+                        engine.closeReselect()
+                    }
+                }
+            }
+            val target = if (uiState.layer == KeyboardLayer.SYMBOLS) {
+                KeyboardLayer.SYMBOLS_EXT
+            } else {
+                KeyboardLayer.SYMBOLS
+            }
+            val next = modifierHold.onLayerHoldStart(
+                currentLayer = uiState.layer,
+                targetLayer = target,
+            )
+            uiState = uiState.copy(layer = next, shiftOnce = false)
+        }
+
+        override fun onSymbolPageHoldEnd(committedByGlide: Boolean, slidOutside: Boolean) {
+            val next = modifierHold.onLayerHoldEnd(
+                currentLayer = uiState.layer,
+                committedByGlide = committedByGlide,
+                slidOutside = slidOutside,
+            )
+            if (uiState.layer != next) {
+                uiState = uiState.copy(layer = next, shiftOnce = false)
+            }
+        }
+
+        override fun onPaste() {
+            disarmTapCatchers(clearLastTap = true)
+            dismissReselectUiIfNeeded()
+            rescoreJob?.cancel()
+            quanpinGhostSettleJob?.cancel()
+            midSentenceReconcileJob?.cancel()
+            midSentencePreBefore = null
+            cancelActiveLocalOpenJev(liveOnly = true)
+            val ic = currentInputConnection ?: return
+            serviceScope.launch {
+                flushPendingLettersBeforeControl()
+                if (uiState.hasActiveClause && engine.isInitialized) {
+                    val committed = engine.commit(preserveSpace = false)
+                    if (committed.handled) {
+                        applySnapshotToInputConnection(committed, allowRescore = false)
+                    } else {
+                        engine.clearComposingKeepHistory()
+                    }
+                }
+                isApplyingEngineEdit = true
+                lastInternalEditAtMs = SystemClock.uptimeMillis()
+                try {
+                    val handled = try {
+                        ic.performContextMenuAction(android.R.id.paste)
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (!handled) {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        val clipText = cm?.primaryClip?.takeIf { it.itemCount > 0 }
+                            ?.getItemAt(0)?.coerceToText(this@VoidInputImeService)?.toString()
+                        if (!clipText.isNullOrEmpty()) {
+                            ic.commitText(clipText, 1)
+                        }
+                    }
+                } finally {
+                    lastInternalEditAtMs = SystemClock.uptimeMillis()
+                    isApplyingEngineEdit = false
+                }
+                uiState = uiState.copy(
+                    hasTextSelection = false,
+                    selectedCharCount = 0,
+                    ghostKey = "",
+                    composingText = "",
+                    hasActiveClause = false,
+                )
+            }
+        }
+
+        override fun onCopySelection() {
+            val ic = currentInputConnection ?: return
+            val selected = try {
+                ic.getSelectedText(0)?.toString()
+            } catch (_: Throwable) {
+                null
+            }
+            isApplyingEngineEdit = true
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
+            try {
+                val handled = try {
+                    ic.performContextMenuAction(android.R.id.copy)
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!handled && !selected.isNullOrEmpty()) {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("VoidInput", selected))
+                }
+                val endPos = maxOf(latestKnownSelStart, latestKnownSelEnd)
+                if (endPos >= 0) {
+                    ic.setSelection(endPos, endPos)
+                    latestKnownSelStart = endPos
+                    latestKnownSelEnd = endPos
+                }
+            } finally {
+                lastInternalEditAtMs = SystemClock.uptimeMillis()
+                isApplyingEngineEdit = false
+            }
+            uiState = uiState.copy(hasTextSelection = false, selectedCharCount = 0)
+        }
+
+        override fun onCutSelection() {
+            val ic = currentInputConnection ?: return
+            val selected = try {
+                ic.getSelectedText(0)?.toString()
+            } catch (_: Throwable) {
+                null
+            }
+            isApplyingEngineEdit = true
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
+            try {
+                val handled = try {
+                    ic.performContextMenuAction(android.R.id.cut)
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!handled) {
+                    if (!selected.isNullOrEmpty()) {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("VoidInput", selected))
+                    }
+                    ic.commitText("", 1)
+                }
+                val startPos = minOf(latestKnownSelStart, latestKnownSelEnd).coerceAtLeast(0)
+                latestKnownSelStart = startPos
+                latestKnownSelEnd = startPos
+            } finally {
+                lastInternalEditAtMs = SystemClock.uptimeMillis()
+                isApplyingEngineEdit = false
+            }
+            cachedClauseLeftContext = null
+            uiState = uiState.copy(hasTextSelection = false, selectedCharCount = 0)
+        }
+
+        override fun onDeleteSelection() {
+            val ic = currentInputConnection ?: return
+            isApplyingEngineEdit = true
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
+            try {
+                ic.commitText("", 1)
+                val startPos = minOf(latestKnownSelStart, latestKnownSelEnd).coerceAtLeast(0)
+                latestKnownSelStart = startPos
+                latestKnownSelEnd = startPos
+            } finally {
+                lastInternalEditAtMs = SystemClock.uptimeMillis()
+                isApplyingEngineEdit = false
+            }
+            cachedClauseLeftContext = null
+            uiState = uiState.copy(hasTextSelection = false, selectedCharCount = 0)
+        }
+
+        override fun onCancelSelection() {
+            val ic = currentInputConnection ?: return
+            val endPos = maxOf(latestKnownSelStart, latestKnownSelEnd)
+            isApplyingEngineEdit = true
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
+            try {
+                if (endPos >= 0) {
+                    ic.setSelection(endPos, endPos)
+                    latestKnownSelStart = endPos
+                    latestKnownSelEnd = endPos
+                } else {
+                    val ext = try {
+                        ic.getExtractedText(ExtractedTextRequest(), 0)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (ext != null && ext.selectionEnd >= 0) {
+                        ic.setSelection(ext.selectionEnd, ext.selectionEnd)
+                        latestKnownSelStart = ext.selectionEnd
+                        latestKnownSelEnd = ext.selectionEnd
+                    }
+                }
+            } finally {
+                lastInternalEditAtMs = SystemClock.uptimeMillis()
+                isApplyingEngineEdit = false
+            }
+            uiState = uiState.copy(hasTextSelection = false, selectedCharCount = 0)
+        }
+
+        override fun onWrapSelection(left: String, right: String) {
+            val ic = currentInputConnection ?: return
+            val selected = try {
+                ic.getSelectedText(0)?.toString()
+            } catch (_: Throwable) {
+                null
+            }
+            if (selected.isNullOrEmpty()) {
+                uiState = uiState.copy(hasTextSelection = false, selectedCharCount = 0)
+                return
+            }
+            val wrapped = "$left$selected$right"
+            isApplyingEngineEdit = true
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
+            try {
+                ic.commitText(wrapped, 1)
+                val startPos = minOf(latestKnownSelStart, latestKnownSelEnd)
+                if (startPos >= 0) {
+                    val afterPos = startPos + wrapped.length
+                    latestKnownSelStart = afterPos
+                    latestKnownSelEnd = afterPos
+                }
+            } finally {
+                lastInternalEditAtMs = SystemClock.uptimeMillis()
+                isApplyingEngineEdit = false
+            }
+            cachedClauseLeftContext = null
+            uiState = uiState.copy(hasTextSelection = false, selectedCharCount = 0)
+        }
+
+        override fun onAdjustSelectionEdge(isLeftEdge: Boolean, dxChars: Int, dyLines: Int) {
+            val ic = currentInputConnection ?: return
+            val ext = try {
+                ic.getExtractedText(ExtractedTextRequest(), 0)
+            } catch (_: Throwable) {
+                null
+            }
+            val curStart = when {
+                ext != null && ext.selectionStart >= 0 && ext.selectionEnd >= 0 && ext.selectionStart != ext.selectionEnd ->
+                    minOf(ext.selectionStart, ext.selectionEnd)
+                latestKnownSelStart >= 0 && latestKnownSelEnd >= 0 ->
+                    minOf(latestKnownSelStart, latestKnownSelEnd)
+                else -> return
+            }
+            val curEnd = when {
+                ext != null && ext.selectionStart >= 0 && ext.selectionEnd >= 0 && ext.selectionStart != ext.selectionEnd ->
+                    maxOf(ext.selectionStart, ext.selectionEnd)
+                latestKnownSelStart >= 0 && latestKnownSelEnd >= 0 ->
+                    maxOf(latestKnownSelStart, latestKnownSelEnd)
+                else -> return
+            }
+            val liveWin = readLiveTextWindow(ic)
+            val fullText = ext?.text?.toString() ?: liveWin?.fullText.orEmpty()
+            val baseOffset = when {
+                ext != null -> 0
+                liveWin != null && liveWin.hasAbsoluteOffsets -> liveWin.baseOffset
+                else -> 0
+            }
+            val (nextStart, nextEnd) = SelectionEdgeAdjuster.stepEdge(
+                selStart = curStart,
+                selEnd = curEnd,
+                fullText = fullText,
+                baseOffset = baseOffset,
+                isLeftEdge = isLeftEdge,
+                dxChars = dxChars,
+                dyLines = dyLines,
+            )
+            if (nextStart == curStart && nextEnd == curEnd) return
+            applyFocusSafeRangeSelection(ic, nextStart, nextEnd)
+            latestKnownSelStart = nextStart
+            latestKnownSelEnd = nextEnd
+            uiState = uiState.copy(
+                hasTextSelection = nextEnd > nextStart,
+                selectedCharCount = (nextEnd - nextStart).coerceAtLeast(0),
+            )
+        }
+
+        override fun onForceReinterpretSelection(mode: String) {
+            val ic = currentInputConnection ?: return
+            val selected = try {
+                ic.getSelectedText(0)?.toString()
+            } catch (_: Throwable) {
+                null
+            }
+            if (selected.isNullOrEmpty() || !engine.isInitialized) {
+                uiState = uiState.copy(hasTextSelection = false, selectedCharCount = 0)
+                return
+            }
+            val leftCtx = try {
+                ic.getTextBeforeCursor(60, 0)?.toString().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            serviceScope.launch {
+                val res = engine.forceReinterpretSelection(selected, mode, leftCtx)
+                if (res.changed && res.text.isNotEmpty()) {
+                    isApplyingEngineEdit = true
+                    lastInternalEditAtMs = SystemClock.uptimeMillis()
+                    try {
+                        ic.commitText(res.text, 1)
+                        val startPos = minOf(latestKnownSelStart, latestKnownSelEnd)
+                        if (startPos >= 0) {
+                            val afterPos = startPos + res.text.length
+                            latestKnownSelStart = afterPos
+                            latestKnownSelEnd = afterPos
+                        }
+                    } finally {
+                        lastInternalEditAtMs = SystemClock.uptimeMillis()
+                        isApplyingEngineEdit = false
+                    }
+                    cachedClauseLeftContext = null
+                    if (res.userLexiconDirty) {
+                        val exported = engine.exportUserLexiconJson()
+                        if (!exported.isNullOrBlank()) {
+                            prefs.saveUserLexiconJson(exported)
+                        }
+                    }
+                }
+                uiState = uiState.copy(hasTextSelection = false, selectedCharCount = 0)
+            }
         }
 
         override fun onOpenReselect(caretOffset: Int?, anchorX: Float?, anchorY: Float?) {
@@ -3641,6 +4050,15 @@ class VoidInputImeService :
                         latestKnownSelStart = selStart
                         latestKnownSelEnd = selEnd
                         lastTextTapSelStart = selEnd
+                        val selCount = (selEnd - selStart).coerceAtLeast(0)
+                        uiState = uiState.copy(
+                            hasTextSelection = selCount > 0,
+                            selectedCharCount = selCount,
+                            shiftOnce = if (selCount > 0) false else uiState.shiftOnce,
+                        )
+                        if (selCount > 0) {
+                            modifierHold.reset()
+                        }
                         requestRichCursorUpdates()
                     } else {
                         // DELETE_SELECT: ONLY delete here on finger release!

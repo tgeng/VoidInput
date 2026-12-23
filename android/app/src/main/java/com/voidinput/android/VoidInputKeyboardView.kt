@@ -128,9 +128,29 @@ interface KeyboardCallbacks {
     fun onBackspace(isRepeat: Boolean = false)
     fun onEnter()
     fun onShiftTap()
+    fun onShiftHoldStart() {
+        onShiftTap()
+    }
+    fun onShiftHoldEnd(committedByGlide: Boolean, slidOutside: Boolean) {}
     fun onToggleMode()
     fun onToggleLayer()
+    fun onSymbolLayerHoldStart() {
+        onToggleLayer()
+    }
+    fun onSymbolLayerHoldEnd(committedByGlide: Boolean, slidOutside: Boolean) {}
     fun onToggleSymbolPage()
+    fun onSymbolPageHoldStart() {
+        onToggleSymbolPage()
+    }
+    fun onSymbolPageHoldEnd(committedByGlide: Boolean, slidOutside: Boolean) {}
+    fun onPaste() {}
+    fun onCopySelection() {}
+    fun onCutSelection() {}
+    fun onDeleteSelection() {}
+    fun onCancelSelection() {}
+    fun onWrapSelection(left: String, right: String) {}
+    fun onAdjustSelectionEdge(isLeftEdge: Boolean, dxChars: Int, dyLines: Int) {}
+    fun onForceReinterpretSelection(mode: String) {}
     fun onOpenReselect(caretOffset: Int? = null, anchorX: Float? = null, anchorY: Float? = null)
     fun onPreviewCandidate(index: Int?)
     fun onConfirmPreview()
@@ -1794,6 +1814,11 @@ fun VoidInputKeyboardView(
     var backspaceBoundsRoot by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
     var swipeTrail by remember { mutableStateOf<List<SwipePoint>>(emptyList()) }
     var swipeVisualActive by remember { mutableStateOf(false) }
+    var shiftGlideHoveredKey by remember { mutableStateOf<String?>(null) }
+    var glideHoveredSymbol by remember { mutableStateOf<String?>(null) }
+    val symbolKeyBoundsRoot = remember {
+        mutableStateMapOf<Pair<KeyboardLayer, String>, androidx.compose.ui.geometry.Rect>()
+    }
     val latestShiftOnce by rememberUpdatedState(state.shiftOnce)
     val latestMode by rememberUpdatedState(state.mode)
 
@@ -1861,6 +1886,23 @@ fun VoidInputKeyboardView(
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
+            val showSelectionEditMode = state.hasTextSelection && !state.trackpadActive && !state.reselectActive
+            if (showSelectionEditMode) {
+                SelectionEditKeyboardPanel(
+                    selectedCharCount = state.selectedCharCount,
+                    isSplit = isSplit,
+                    centerGap = centerGap,
+                    keyHeight = keyHeight,
+                    rowGap = if ((isFloating && floatingHeightScale < 0.82f) || (isDockedSplit && dockedSplitLayout.heightScale < 0.84f)) {
+                        3.dp
+                    } else {
+                        5.dp
+                    },
+                    palette = palette,
+                    hapticEnabled = hapticEnabled,
+                    callbacks = callbacks,
+                )
+            } else {
             if (state.layer == KeyboardLayer.ALPHA) {
                 // Unified Multi-Touch Spatial Keypad Surface (handles pure (x, y) coords for all 26 keys!)
                 Box(
@@ -2017,7 +2059,13 @@ fun VoidInputKeyboardView(
                             }
                         }
                 ) {
-                    val pressedSet = if (swipeVisualActive) emptySet() else activePointerKeys.values.toSet()
+                    val pressedSet = if (swipeVisualActive) {
+                        emptySet()
+                    } else if (shiftGlideHoveredKey != null) {
+                        activePointerKeys.values.toSet() + shiftGlideHoveredKey!!
+                    } else {
+                        activePointerKeys.values.toSet()
+                    }
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(5.dp),
@@ -2067,18 +2115,39 @@ fun VoidInputKeyboardView(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            FuncKey(
-                                label = if (state.shiftOnce) "⇧" else "↑",
+                            HoldGlideShiftKey(
+                                shiftActive = state.shiftOnce,
                                 bg = if (state.shiftOnce) palette.accentBg else palette.funcKeyBg,
                                 fg = if (state.shiftOnce) palette.accentText else palette.keyText,
                                 height = keyHeight,
-                                modifier = Modifier
-                                    .weight(1.45f)
-                                    .onGloballyPositioned { shiftBoundsRoot = it.boundsInRoot() },
-                                onClick = {
+                                spatialModel = spatialModel,
+                                padOriginRoot = alphaPadRootPos,
+                                isSplit = isSplit,
+                                hapticEnabled = hapticEnabled,
+                                onBoundsChanged = { shiftBoundsRoot = it },
+                                onGlideHoverChanged = { shiftGlideHoveredKey = it },
+                                onHoldStart = {
                                     tapHaptic()
-                                    callbacks.onShiftTap()
+                                    callbacks.onShiftHoldStart()
                                 },
+                                onCommitGlideLetter = { primaryKey, dist, padX, padY ->
+                                    spatialModel.recordKeyTap(primaryKey)
+                                    tapHaptic()
+                                    callbacks.onSpatialLetter(
+                                        primaryKey = primaryKey,
+                                        distribution = dist,
+                                        padX = padX,
+                                        padY = padY,
+                                        isSplit = isSplit,
+                                    )
+                                },
+                                onHoldEnd = { committedByGlide, slidOutside ->
+                                    callbacks.onShiftHoldEnd(
+                                        committedByGlide = committedByGlide,
+                                        slidOutside = slidOutside,
+                                    )
+                                },
+                                modifier = Modifier.weight(1.45f),
                             )
 
                             ALPHA_ROW_3.subList(0, 4).forEach { raw ->
@@ -2196,6 +2265,10 @@ fun VoidInputKeyboardView(
                     centerGap = centerGap,
                     keyHeight = keyHeight,
                     palette = palette,
+                    hoveredSymbol = glideHoveredSymbol,
+                    onKeyBoundsChanged = { sym, rect ->
+                        symbolKeyBoundsRoot[state.layer to sym] = rect
+                    },
                     onPress = { sym ->
                         tapHaptic()
                         callbacks.onSymbol(sym)
@@ -2208,6 +2281,10 @@ fun VoidInputKeyboardView(
                     centerGap = centerGap,
                     keyHeight = keyHeight,
                     palette = palette,
+                    hoveredSymbol = glideHoveredSymbol,
+                    onKeyBoundsChanged = { sym, rect ->
+                        symbolKeyBoundsRoot[state.layer to sym] = rect
+                    },
                     onPress = { sym ->
                         tapHaptic()
                         callbacks.onSymbol(sym)
@@ -2218,24 +2295,46 @@ fun VoidInputKeyboardView(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    FuncKey(
+                    HoldGlideSymbolToggleKey(
                         label = if (isExtSymbols) "?123" else "=\\<",
+                        currentLayer = state.layer,
+                        enableHoldGlide = state.layer == KeyboardLayer.SYMBOLS,
                         bg = palette.funcKeyBg,
                         fg = palette.keyText,
                         height = keyHeight,
-                        modifier = Modifier.weight(1.45f),
-                        onClick = {
+                        symbolKeyBoundsRoot = symbolKeyBoundsRoot,
+                        hapticEnabled = hapticEnabled,
+                        onGlideHoverChanged = { glideHoveredSymbol = it },
+                        onTapFallback = {
                             tapHaptic()
                             callbacks.onToggleSymbolPage()
                         },
+                        onHoldStart = {
+                            tapHaptic()
+                            callbacks.onSymbolPageHoldStart()
+                        },
+                        onCommitGlideSymbol = { sym ->
+                            tapHaptic()
+                            callbacks.onSymbol(sym)
+                        },
+                        onHoldEnd = { committedByGlide, slidOutside ->
+                            callbacks.onSymbolPageHoldEnd(
+                                committedByGlide = committedByGlide,
+                                slidOutside = slidOutside,
+                            )
+                        },
+                        modifier = Modifier.weight(1.45f),
                     )
                     row3.subList(0, 4).forEach { sym ->
+                        val isHovered = glideHoveredSymbol == sym
                         FuncKey(
                             label = sym,
-                            bg = palette.keyBg,
-                            fg = palette.keyText,
+                            bg = if (isHovered) palette.accentBg else palette.keyBg,
+                            fg = if (isHovered) palette.accentText else palette.keyText,
                             height = keyHeight,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .onGloballyPositioned { symbolKeyBoundsRoot[state.layer to sym] = it.boundsInRoot() },
                             onClick = {
                                 tapHaptic()
                                 callbacks.onSymbol(sym)
@@ -2246,12 +2345,15 @@ fun VoidInputKeyboardView(
                         Spacer(modifier = Modifier.width(centerGap))
                     }
                     row3.subList(4, 7).forEach { sym ->
+                        val isHovered = glideHoveredSymbol == sym
                         FuncKey(
                             label = sym,
-                            bg = palette.keyBg,
-                            fg = palette.keyText,
+                            bg = if (isHovered) palette.accentBg else palette.keyBg,
+                            fg = if (isHovered) palette.accentText else palette.keyText,
                             height = keyHeight,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .onGloballyPositioned { symbolKeyBoundsRoot[state.layer to sym] = it.boundsInRoot() },
                             onClick = {
                                 tapHaptic()
                                 callbacks.onSymbol(sym)
@@ -2316,32 +2418,66 @@ fun VoidInputKeyboardView(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                FuncKey(
+                HoldGlideSymbolToggleKey(
                     label = if (state.layer == KeyboardLayer.ALPHA) "?123" else "ABC",
+                    currentLayer = state.layer,
+                    enableHoldGlide = state.layer == KeyboardLayer.ALPHA,
                     bg = palette.funcKeyBg,
                     fg = palette.keyText,
                     height = keyHeight,
-                    modifier = Modifier.weight(1.35f),
-                    onClick = {
+                    symbolKeyBoundsRoot = symbolKeyBoundsRoot,
+                    hapticEnabled = hapticEnabled,
+                    onGlideHoverChanged = { glideHoveredSymbol = it },
+                    onTapFallback = {
                         tapHaptic()
                         callbacks.onToggleLayer()
                     },
+                    onHoldStart = {
+                        tapHaptic()
+                        callbacks.onSymbolLayerHoldStart()
+                    },
+                    onCommitGlideSymbol = { sym ->
+                        tapHaptic()
+                        callbacks.onSymbol(sym)
+                    },
+                    onHoldEnd = { committedByGlide, slidOutside ->
+                        callbacks.onSymbolLayerHoldEnd(
+                            committedByGlide = committedByGlide,
+                            slidOutside = slidOutside,
+                        )
+                    },
+                    modifier = Modifier.weight(1.35f),
                 )
 
-                FuncKey(
+                val commaSym = if (isExtSymbols) "<" else ","
+                val commaHovered = state.layer != KeyboardLayer.ALPHA && glideHoveredSymbol == commaSym
+                CommaSwipePasteKey(
                     label = when {
                         isExtSymbols -> "<"
                         state.layer == KeyboardLayer.SYMBOLS -> ","
                         state.mode == ActivationMode.ACTIVE -> "，"
                         else -> ","
                     },
-                    bg = palette.funcKeyBg,
-                    fg = palette.keyText,
+                    bg = if (commaHovered) palette.accentBg else palette.funcKeyBg,
+                    fg = if (commaHovered) palette.accentText else palette.keyText,
+                    accentBg = palette.accentBg,
+                    accentFg = palette.accentText,
+                    hintColor = palette.hintText,
                     height = keyHeight,
-                    modifier = Modifier.weight(0.95f),
-                    onClick = {
+                    hapticEnabled = hapticEnabled,
+                    modifier = Modifier
+                        .weight(0.95f)
+                        .onGloballyPositioned {
+                            if (state.layer != KeyboardLayer.ALPHA) {
+                                symbolKeyBoundsRoot[state.layer to commaSym] = it.boundsInRoot()
+                            }
+                        },
+                    onTap = {
                         tapHaptic()
-                        callbacks.onSymbol(if (isExtSymbols) "<" else ",")
+                        callbacks.onSymbol(commaSym)
+                    },
+                    onSwipeUpPaste = {
+                        callbacks.onPaste()
                     },
                 )
 
@@ -2417,6 +2553,8 @@ fun VoidInputKeyboardView(
                     renderSpaceSlider(spaceLabel, Modifier.weight(4.2f))
                 }
 
+                val periodSym = if (isExtSymbols) ">" else "."
+                val periodHovered = state.layer != KeyboardLayer.ALPHA && glideHoveredSymbol == periodSym
                 FuncKey(
                     label = when {
                         isExtSymbols -> ">"
@@ -2424,13 +2562,19 @@ fun VoidInputKeyboardView(
                         state.mode == ActivationMode.ACTIVE -> "。"
                         else -> "."
                     },
-                    bg = palette.funcKeyBg,
-                    fg = palette.keyText,
+                    bg = if (periodHovered) palette.accentBg else palette.funcKeyBg,
+                    fg = if (periodHovered) palette.accentText else palette.keyText,
                     height = keyHeight,
-                    modifier = Modifier.weight(0.95f),
+                    modifier = Modifier
+                        .weight(0.95f)
+                        .onGloballyPositioned {
+                            if (state.layer != KeyboardLayer.ALPHA) {
+                                symbolKeyBoundsRoot[state.layer to periodSym] = it.boundsInRoot()
+                            }
+                        },
                     onClick = {
                         tapHaptic()
-                        callbacks.onSymbol(if (isExtSymbols) ">" else ".")
+                        callbacks.onSymbol(periodSym)
                     },
                 )
 
@@ -2446,6 +2590,7 @@ fun VoidInputKeyboardView(
                     },
                 )
             }
+            } // end else (!showSelectionEditMode)
 
             if (isFloating) {
                 Spacer(modifier = Modifier.height(2.dp))
@@ -3047,6 +3192,8 @@ private fun SplitableSymbolRow(
     centerGap: Dp,
     keyHeight: Dp,
     palette: KeyboardPalette,
+    hoveredSymbol: String? = null,
+    onKeyBoundsChanged: (String, androidx.compose.ui.geometry.Rect) -> Unit = { _, _ -> },
     onPress: (String) -> Unit,
 ) {
     Row(
@@ -3055,12 +3202,15 @@ private fun SplitableSymbolRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         leftKeys.forEach { sym ->
+            val isHovered = hoveredSymbol == sym
             FuncKey(
                 label = sym,
-                bg = palette.keyBg,
-                fg = palette.keyText,
+                bg = if (isHovered) palette.accentBg else palette.keyBg,
+                fg = if (isHovered) palette.accentText else palette.keyText,
                 height = keyHeight,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .onGloballyPositioned { onKeyBoundsChanged(sym, it.boundsInRoot()) },
                 onClick = { onPress(sym) },
             )
         }
@@ -3068,15 +3218,316 @@ private fun SplitableSymbolRow(
             Spacer(modifier = Modifier.width(centerGap))
         }
         rightKeys.forEach { sym ->
+            val isHovered = hoveredSymbol == sym
             FuncKey(
                 label = sym,
-                bg = palette.keyBg,
-                fg = palette.keyText,
+                bg = if (isHovered) palette.accentBg else palette.keyBg,
+                fg = if (isHovered) palette.accentText else palette.keyText,
                 height = keyHeight,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .onGloballyPositioned { onKeyBoundsChanged(sym, it.boundsInRoot()) },
                 onClick = { onPress(sym) },
             )
         }
+    }
+}
+
+internal fun findSymbolAtRootPoint(
+    rootX: Float,
+    rootY: Float,
+    layer: KeyboardLayer,
+    bounds: Map<Pair<KeyboardLayer, String>, androidx.compose.ui.geometry.Rect>,
+    marginPx: Float = 6f,
+): String? {
+    var bestSym: String? = null
+    var bestDistSq = Float.MAX_VALUE
+    for ((key, rect) in bounds) {
+        if (key.first != layer) continue
+        if (rootX >= rect.left - marginPx &&
+            rootX <= rect.right + marginPx &&
+            rootY >= rect.top - marginPx &&
+            rootY <= rect.bottom + marginPx
+        ) {
+            val cx = (rect.left + rect.right) * 0.5f
+            val cy = (rect.top + rect.bottom) * 0.5f
+            val dx = rootX - cx
+            val dy = rootY - cy
+            val distSq = dx * dx + dy * dy
+            if (distSq < bestDistSq) {
+                bestDistSq = distSq
+                bestSym = key.second
+            }
+        }
+    }
+    return bestSym
+}
+
+/**
+ * Shift key supporting all three rapid-input gestures:
+ * 1. Quick tap: toggles Shift (`OFF <-> ON`).
+ * 2. Chorded hold-and-tap: press DOWN switches to uppercase immediately; other finger types
+ *    uppercase letters while held; releasing Shift returns to lowercase.
+ * 3. Hold-and-glide: press DOWN on Shift, slide directly onto any letter key, and lift UP to
+ *    commit that uppercase letter and immediately return to lowercase.
+ */
+@Composable
+private fun HoldGlideShiftKey(
+    shiftActive: Boolean,
+    bg: Color,
+    fg: Color,
+    height: Dp,
+    spatialModel: SpatialTouchModel,
+    padOriginRoot: Offset,
+    isSplit: Boolean,
+    hapticEnabled: Boolean,
+    onBoundsChanged: (androidx.compose.ui.geometry.Rect) -> Unit,
+    onGlideHoverChanged: (String?) -> Unit,
+    onHoldStart: () -> Unit,
+    onCommitGlideLetter: (String, List<TouchKeyProb>, Float, Float) -> Unit,
+    onHoldEnd: (committedByGlide: Boolean, slidOutside: Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val keyGapMarginPx = with(density) { 4.dp.toPx() }
+    val latestPadOrigin by rememberUpdatedState(padOriginRoot)
+    val latestIsSplit by rememberUpdatedState(isSplit)
+    val latestHaptic by rememberUpdatedState(hapticEnabled)
+    val latestOnHover by rememberUpdatedState(onGlideHoverChanged)
+    val latestOnHoldStart by rememberUpdatedState(onHoldStart)
+    val latestOnCommit by rememberUpdatedState(onCommitGlideLetter)
+    val latestOnHoldEnd by rememberUpdatedState(onHoldEnd)
+    var selfBoundsRoot by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
+
+    Box(
+        modifier = modifier
+            .height(height)
+            .clip(RoundedCornerShape(7.dp))
+            .background(bg)
+            .onGloballyPositioned { coords ->
+                val rect = coords.boundsInRoot()
+                selfBoundsRoot = rect
+                onBoundsChanged(rect)
+            }
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    val pointerId = down.id
+                    latestOnHoldStart()
+
+                    var hoveredKey: String? = null
+                    var lastQueryX = 0f
+                    var lastQueryY = 0f
+                    var slidOutside = false
+                    var completedUp = false
+
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            val rootPos = selfBoundsRoot.topLeft + change.position
+                            val insideSelf = selfBoundsRoot.contains(rootPos)
+                            if (!insideSelf) {
+                                slidOutside = true
+                            }
+                            val queryX = rootPos.x - latestPadOrigin.x
+                            val queryY = rootPos.y - latestPadOrigin.y
+                            val candidate = if (insideSelf) {
+                                null
+                            } else {
+                                spatialModel.findKeyAtPoint(queryX, queryY, marginPx = keyGapMarginPx)
+                            }
+                            if (candidate != hoveredKey) {
+                                hoveredKey = candidate
+                                latestOnHover(candidate)
+                                if (candidate != null && latestHaptic) {
+                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                }
+                            }
+                            if (candidate != null) {
+                                lastQueryX = queryX
+                                lastQueryY = queryY
+                            }
+                            if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                                change.consume()
+                                completedUp = true
+                                val commitKey = hoveredKey
+                                latestOnHover(null)
+                                if (commitKey != null) {
+                                    val dist = spatialModel.classifyTouch(
+                                        x = lastQueryX,
+                                        y = lastQueryY,
+                                        isSplit = latestIsSplit,
+                                        uppercase = true,
+                                    )
+                                    val primary = commitKey.uppercase()
+                                    val normalizedDist = if (dist.firstOrNull()?.key.equals(primary, ignoreCase = true)) {
+                                        dist
+                                    } else {
+                                        listOf(TouchKeyProb(primary, 1.0))
+                                    }
+                                    latestOnCommit(primary, normalizedDist, lastQueryX, lastQueryY)
+                                    latestOnHoldEnd(true, false)
+                                } else {
+                                    latestOnHoldEnd(false, slidOutside && !insideSelf)
+                                }
+                                break
+                            }
+                            change.consume()
+                        }
+                    } finally {
+                        latestOnHover(null)
+                        if (!completedUp) {
+                            latestOnHoldEnd(false, true)
+                        }
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = if (shiftActive) "⇧" else "↑",
+            color = fg,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+        )
+    }
+}
+
+/**
+ * Symbol toggle key (`?123` / `ABC` or `=\<` / `?123`) supporting:
+ * 1. Quick tap: toggles between layers cleanly.
+ * 2. Chorded hold-and-tap: pressing DOWN switches immediately to the target symbol layer so the
+ *    other finger can tap symbols; releasing snaps right back to the original layer.
+ * 3. Hold-and-glide: press DOWN, slide directly onto any symbol key, and lift UP to commit that
+ *    symbol and snap immediately back to the original layer.
+ */
+@Composable
+private fun HoldGlideSymbolToggleKey(
+    label: String,
+    currentLayer: KeyboardLayer,
+    enableHoldGlide: Boolean,
+    bg: Color,
+    fg: Color,
+    height: Dp,
+    symbolKeyBoundsRoot: Map<Pair<KeyboardLayer, String>, androidx.compose.ui.geometry.Rect>,
+    hapticEnabled: Boolean,
+    onGlideHoverChanged: (String?) -> Unit,
+    onTapFallback: () -> Unit,
+    onHoldStart: () -> Unit,
+    onCommitGlideSymbol: (String) -> Unit,
+    onHoldEnd: (committedByGlide: Boolean, slidOutside: Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val keyGapMarginPx = with(density) { 4.dp.toPx() }
+    val latestLayer by rememberUpdatedState(currentLayer)
+    val latestEnableHoldGlide by rememberUpdatedState(enableHoldGlide)
+    val latestHaptic by rememberUpdatedState(hapticEnabled)
+    val latestOnHover by rememberUpdatedState(onGlideHoverChanged)
+    val latestOnTapFallback by rememberUpdatedState(onTapFallback)
+    val latestOnHoldStart by rememberUpdatedState(onHoldStart)
+    val latestOnCommit by rememberUpdatedState(onCommitGlideSymbol)
+    val latestOnHoldEnd by rememberUpdatedState(onHoldEnd)
+    var selfBoundsRoot by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
+
+    Box(
+        modifier = modifier
+            .height(height)
+            .clip(RoundedCornerShape(7.dp))
+            .background(bg)
+            .onGloballyPositioned { selfBoundsRoot = it.boundsInRoot() }
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    val pointerId = down.id
+                    if (!latestEnableHoldGlide) {
+                        // Returning from SYMBOLS -> ALPHA (or SYMBOLS_EXT -> SYMBOLS): simple tap
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                                change.consume()
+                                val rootPos = selfBoundsRoot.topLeft + change.position
+                                if (selfBoundsRoot.inflate(keyGapMarginPx * 3f).contains(rootPos)) {
+                                    latestOnTapFallback()
+                                }
+                                break
+                            }
+                            change.consume()
+                        }
+                        return@awaitEachGesture
+                    }
+
+                    latestOnHoldStart()
+                    var hoveredSym: String? = null
+                    var slidOutside = false
+                    var completedUp = false
+
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            val rootPos = selfBoundsRoot.topLeft + change.position
+                            val insideSelf = selfBoundsRoot.contains(rootPos)
+                            if (!insideSelf) {
+                                slidOutside = true
+                            }
+                            val candidate = if (insideSelf) {
+                                null
+                            } else {
+                                findSymbolAtRootPoint(
+                                    rootX = rootPos.x,
+                                    rootY = rootPos.y,
+                                    layer = latestLayer,
+                                    bounds = symbolKeyBoundsRoot,
+                                    marginPx = keyGapMarginPx,
+                                )
+                            }
+                            if (candidate != hoveredSym) {
+                                hoveredSym = candidate
+                                latestOnHover(candidate)
+                                if (candidate != null && latestHaptic) {
+                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                }
+                            }
+                            if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                                change.consume()
+                                completedUp = true
+                                val commitSym = hoveredSym
+                                latestOnHover(null)
+                                if (commitSym != null) {
+                                    latestOnCommit(commitSym)
+                                    latestOnHoldEnd(true, false)
+                                } else {
+                                    latestOnHoldEnd(false, slidOutside && !insideSelf)
+                                }
+                                break
+                            }
+                            change.consume()
+                        }
+                    } finally {
+                        latestOnHover(null)
+                        if (!completedUp) {
+                            latestOnHoldEnd(false, true)
+                        }
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = fg,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+        )
     }
 }
 
@@ -3104,6 +3555,515 @@ private fun FuncKey(
             fontWeight = FontWeight.Medium,
             maxLines = 1,
         )
+    }
+}
+
+/**
+ * Comma key supporting normal tap (`,` / `，` / `<`) AND swipe-up to Paste (`↑` → `onPaste`).
+ */
+@Composable
+private fun CommaSwipePasteKey(
+    label: String,
+    bg: Color,
+    fg: Color,
+    accentBg: Color,
+    accentFg: Color,
+    hintColor: Color,
+    height: Dp,
+    hapticEnabled: Boolean,
+    onTap: () -> Unit,
+    onSwipeUpPaste: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val swipeUpThresholdPx = with(density) { 18.dp.toPx() }
+    val latestOnTap by rememberUpdatedState(onTap)
+    val latestOnPaste by rememberUpdatedState(onSwipeUpPaste)
+    val latestHaptic by rememberUpdatedState(hapticEnabled)
+    var pasteArmed by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = modifier
+            .height(height)
+            .clip(RoundedCornerShape(7.dp))
+            .background(if (pasteArmed) accentBg else bg)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    val pointerId = down.id
+                    val startY = down.position.y
+                    var armed = false
+                    var cancelled = false
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            val dy = change.position.y - startY
+                            val nextArmed = dy <= -swipeUpThresholdPx
+                            if (nextArmed != armed) {
+                                armed = nextArmed
+                                pasteArmed = nextArmed
+                                if (nextArmed && latestHaptic) {
+                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                }
+                            }
+                            if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                                change.consume()
+                                pasteArmed = false
+                                if (armed) {
+                                    if (latestHaptic) {
+                                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                    }
+                                    latestOnPaste()
+                                } else if (!cancelled) {
+                                    latestOnTap()
+                                }
+                                break
+                            }
+                            change.consume()
+                        }
+                    } finally {
+                        cancelled = true
+                        pasteArmed = false
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = if (pasteArmed) "粘贴" else label,
+            color = if (pasteArmed) accentFg else fg,
+            fontSize = if (pasteArmed) 11.5.sp else 15.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+        )
+        if (!pasteArmed) {
+            Text(
+                text = "贴",
+                color = hintColor.copy(alpha = 0.62f),
+                fontSize = 8.sp,
+                lineHeight = 9.sp,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 2.dp, end = 3.dp),
+            )
+        }
+    }
+}
+
+/**
+ * Interactive press-and-drag scrub pad for fine-tuning either the LEFT (`selectionStart`)
+ * or RIGHT (`selectionEnd`) boundary of the current text selection in real time.
+ */
+@Composable
+private fun SelectionEdgeScrubPad(
+    isLeftEdge: Boolean,
+    selectedCharCount: Int,
+    height: Dp,
+    palette: KeyboardPalette,
+    hapticEnabled: Boolean,
+    onStep: (dxChars: Int, dyLines: Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val stepXPx = with(density) { 12.dp.toPx() }
+    val stepYPx = with(density) { 26.dp.toPx() }
+    val latestOnStep by rememberUpdatedState(onStep)
+    val latestHaptic by rememberUpdatedState(hapticEnabled)
+    var scrubbing by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = modifier
+            .height(height)
+            .clip(RoundedCornerShape(8.dp))
+            .background(
+                if (scrubbing) {
+                    palette.accentBg.copy(alpha = 0.28f)
+                } else {
+                    palette.funcKeyBg
+                }
+            )
+            .border(
+                width = if (scrubbing) 1.5.dp else 1.dp,
+                color = if (scrubbing) palette.accentBg else palette.hintText.copy(alpha = 0.25f),
+                shape = RoundedCornerShape(8.dp),
+            )
+            .pointerInput(isLeftEdge) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    val pointerId = down.id
+                    var lastPos = down.position
+                    val accum = DirectCursorSlideAccumulator(stepXPx = stepXPx, stepYPx = stepYPx)
+                    scrubbing = true
+                    if (latestHaptic) {
+                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    }
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            val delta = change.position - lastPos
+                            lastPos = change.position
+                            val (dx, dy) = accum.accumulate(delta.x, delta.y)
+                            if (dx != 0 || dy != 0) {
+                                if (latestHaptic) {
+                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                }
+                                latestOnStep(dx, dy)
+                            }
+                            if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                                change.consume()
+                                break
+                            }
+                            change.consume()
+                        }
+                    } finally {
+                        scrubbing = false
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        val label = when {
+            scrubbing && isLeftEdge -> "◀ 调左端 · ${selectedCharCount}字 ▶"
+            scrubbing -> "◀ 调右端 · ${selectedCharCount}字 ▶"
+            isLeftEdge -> "◀ 滑动调左端 ▶"
+            else -> "◀ 滑动调右端 ▶"
+        }
+        Text(
+            text = label,
+            color = if (scrubbing) palette.accentBg else palette.keyText,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+    }
+}
+
+/**
+ * 4-row Selection Edit Mode keyboard (exact same height as normal 4-row keyboard — zero jump!):
+ * - Row 1: 复制 · 剪切 · 删除 · 取消选取
+ * - Row 2: ASCII brackets & quotes wrap `()`, `[]`, `{}`, `<>`, `''`, `""`, `` `` ``
+ * - Row 3: 强制中文 · 强制英文 + Chinese brackets & quotes wrap `（）`, `【】`, `《》`, `“”`, `「」`
+ * - Row 4: Left-edge & Right-edge press-and-drag selection scrub handles
+ */
+@Composable
+private fun SelectionEditKeyboardPanel(
+    selectedCharCount: Int,
+    isSplit: Boolean,
+    centerGap: Dp,
+    keyHeight: Dp,
+    rowGap: Dp,
+    palette: KeyboardPalette,
+    hapticEnabled: Boolean,
+    callbacks: KeyboardCallbacks,
+) {
+    val view = LocalView.current
+    val dark = isSystemInDarkTheme()
+    val destructiveBg = if (dark) Color(0xFF4C1D24) else Color(0xFFFEE2E2)
+    val destructiveFg = if (dark) Color(0xFFFCA5A5) else Color(0xFFB91C1C)
+    val forceBg = if (dark) Color(0xFF1E3A5F) else Color(0xFFDBEAFE)
+    val forceFg = if (dark) Color(0xFF93C5FD) else Color(0xFF1D4ED8)
+
+    fun tapHaptic() {
+        if (hapticEnabled) {
+            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        }
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(rowGap),
+    ) {
+        // Row 1: Core actions
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FuncKey(
+                label = "复制",
+                bg = palette.accentBg,
+                fg = palette.accentText,
+                height = keyHeight,
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    tapHaptic()
+                    callbacks.onCopySelection()
+                },
+            )
+            FuncKey(
+                label = "剪切",
+                bg = palette.keyBg,
+                fg = palette.keyText,
+                height = keyHeight,
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    tapHaptic()
+                    callbacks.onCutSelection()
+                },
+            )
+            if (isSplit) {
+                Spacer(modifier = Modifier.width(centerGap))
+            }
+            FuncKey(
+                label = "删除",
+                bg = destructiveBg,
+                fg = destructiveFg,
+                height = keyHeight,
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    tapHaptic()
+                    callbacks.onDeleteSelection()
+                },
+            )
+            FuncKey(
+                label = "取消选取",
+                bg = palette.funcKeyBg,
+                fg = palette.keyText,
+                height = keyHeight,
+                modifier = Modifier.weight(1.1f),
+                onClick = {
+                    tapHaptic()
+                    callbacks.onCancelSelection()
+                },
+            )
+        }
+
+        // Row 2: ASCII brackets & quotes wrap
+        val asciiWraps = listOf(
+            "( )" to ("(" to ")"),
+            "[ ]" to ("[" to "]"),
+            "{ }" to ("{" to "}"),
+            "< >" to ("<" to ">"),
+            "' '" to ("'" to "'"),
+            "\" \"" to ("\"" to "\""),
+            "` `" to ("`" to "`"),
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            asciiWraps.subList(0, 4).forEach { (lbl, pair) ->
+                FuncKey(
+                    label = lbl,
+                    bg = palette.keyBg,
+                    fg = palette.keyText,
+                    height = keyHeight,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        tapHaptic()
+                        callbacks.onWrapSelection(pair.first, pair.second)
+                    },
+                )
+            }
+            if (isSplit) {
+                Spacer(modifier = Modifier.width(centerGap))
+            }
+            asciiWraps.subList(4, 7).forEach { (lbl, pair) ->
+                FuncKey(
+                    label = lbl,
+                    bg = palette.keyBg,
+                    fg = palette.keyText,
+                    height = keyHeight,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        tapHaptic()
+                        callbacks.onWrapSelection(pair.first, pair.second)
+                    },
+                )
+            }
+        }
+
+        // Row 3: Force ZH / EN re-interpretation + Chinese brackets/quotes wrap
+        val zhWraps = listOf(
+            "（）" to ("（" to "）"),
+            "【】" to ("【" to "】"),
+            "《》" to ("《" to "》"),
+            "“”" to ("“" to "”"),
+            "「」" to ("「" to "」"),
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FuncKey(
+                label = "转中文",
+                bg = forceBg,
+                fg = forceFg,
+                height = keyHeight,
+                modifier = Modifier.weight(1.35f),
+                onClick = {
+                    tapHaptic()
+                    callbacks.onForceReinterpretSelection("zh")
+                },
+            )
+            FuncKey(
+                label = "转英文",
+                bg = forceBg,
+                fg = forceFg,
+                height = keyHeight,
+                modifier = Modifier.weight(1.35f),
+                onClick = {
+                    tapHaptic()
+                    callbacks.onForceReinterpretSelection("en")
+                },
+            )
+            if (isSplit) {
+                Spacer(modifier = Modifier.width(centerGap))
+            }
+            zhWraps.forEach { (lbl, pair) ->
+                FuncKey(
+                    label = lbl,
+                    bg = palette.keyBg,
+                    fg = palette.keyText,
+                    height = keyHeight,
+                    modifier = Modifier.weight(0.95f),
+                    onClick = {
+                        tapHaptic()
+                        callbacks.onWrapSelection(pair.first, pair.second)
+                    },
+                )
+            }
+        }
+
+        // Row 4: Left-edge & Right-edge scrub handles
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SelectionEdgeScrubPad(
+                isLeftEdge = true,
+                selectedCharCount = selectedCharCount,
+                height = keyHeight,
+                palette = palette,
+                hapticEnabled = hapticEnabled,
+                onStep = { dx, dy -> callbacks.onAdjustSelectionEdge(true, dx, dy) },
+                modifier = Modifier.weight(1f),
+            )
+            if (isSplit) {
+                Spacer(modifier = Modifier.width(centerGap))
+            }
+            SelectionEdgeScrubPad(
+                isLeftEdge = false,
+                selectedCharCount = selectedCharCount,
+                height = keyHeight,
+                palette = palette,
+                hapticEnabled = hapticEnabled,
+                onStep = { dx, dy -> callbacks.onAdjustSelectionEdge(false, dx, dy) },
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SplitHalfSelectionEditContent(
+    isLeftHalf: Boolean,
+    selectedCharCount: Int,
+    keyHeight: Dp,
+    rowGap: Dp,
+    palette: KeyboardPalette,
+    hapticEnabled: Boolean,
+    callbacks: KeyboardCallbacks,
+) {
+    val view = LocalView.current
+    val dark = isSystemInDarkTheme()
+    val destructiveBg = if (dark) Color(0xFF4C1D24) else Color(0xFFFEE2E2)
+    val destructiveFg = if (dark) Color(0xFFFCA5A5) else Color(0xFFB91C1C)
+    val forceBg = if (dark) Color(0xFF1E3A5F) else Color(0xFFDBEAFE)
+    val forceFg = if (dark) Color(0xFF93C5FD) else Color(0xFF1D4ED8)
+
+    fun tapHaptic() {
+        if (hapticEnabled) {
+            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        }
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(rowGap),
+    ) {
+        if (isLeftHalf) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                FuncKey("复制", palette.accentBg, palette.accentText, keyHeight, Modifier.weight(1f)) {
+                    tapHaptic(); callbacks.onCopySelection()
+                }
+                FuncKey("剪切", palette.keyBg, palette.keyText, keyHeight, Modifier.weight(1f)) {
+                    tapHaptic(); callbacks.onCutSelection()
+                }
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                listOf("( )" to ("(" to ")"), "[ ]" to ("[" to "]"), "{ }" to ("{" to "}"), "< >" to ("<" to ">")).forEach { (lbl, pair) ->
+                    FuncKey(lbl, palette.keyBg, palette.keyText, keyHeight, Modifier.weight(1f)) {
+                        tapHaptic(); callbacks.onWrapSelection(pair.first, pair.second)
+                    }
+                }
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                FuncKey("转中文", forceBg, forceFg, keyHeight, Modifier.weight(1.4f)) {
+                    tapHaptic(); callbacks.onForceReinterpretSelection("zh")
+                }
+                FuncKey("（）", palette.keyBg, palette.keyText, keyHeight, Modifier.weight(1f)) {
+                    tapHaptic(); callbacks.onWrapSelection("（", "）")
+                }
+                FuncKey("【】", palette.keyBg, palette.keyText, keyHeight, Modifier.weight(1f)) {
+                    tapHaptic(); callbacks.onWrapSelection("【", "】")
+                }
+            }
+            SelectionEdgeScrubPad(
+                isLeftEdge = true,
+                selectedCharCount = selectedCharCount,
+                height = keyHeight,
+                palette = palette,
+                hapticEnabled = hapticEnabled,
+                onStep = { dx, dy -> callbacks.onAdjustSelectionEdge(true, dx, dy) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        } else {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                FuncKey("删除", destructiveBg, destructiveFg, keyHeight, Modifier.weight(1f)) {
+                    tapHaptic(); callbacks.onDeleteSelection()
+                }
+                FuncKey("取消选取", palette.funcKeyBg, palette.keyText, keyHeight, Modifier.weight(1.15f)) {
+                    tapHaptic(); callbacks.onCancelSelection()
+                }
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                listOf("' '" to ("'" to "'"), "\" \"" to ("\"" to "\""), "` `" to ("`" to "`"), "「」" to ("「" to "」")).forEach { (lbl, pair) ->
+                    FuncKey(lbl, palette.keyBg, palette.keyText, keyHeight, Modifier.weight(1f)) {
+                        tapHaptic(); callbacks.onWrapSelection(pair.first, pair.second)
+                    }
+                }
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                FuncKey("转英文", forceBg, forceFg, keyHeight, Modifier.weight(1.4f)) {
+                    tapHaptic(); callbacks.onForceReinterpretSelection("en")
+                }
+                FuncKey("《》", palette.keyBg, palette.keyText, keyHeight, Modifier.weight(1f)) {
+                    tapHaptic(); callbacks.onWrapSelection("《", "》")
+                }
+                FuncKey("“”", palette.keyBg, palette.keyText, keyHeight, Modifier.weight(1f)) {
+                    tapHaptic(); callbacks.onWrapSelection("“", "”")
+                }
+            }
+            SelectionEdgeScrubPad(
+                isLeftEdge = false,
+                selectedCharCount = selectedCharCount,
+                height = keyHeight,
+                palette = palette,
+                hapticEnabled = hapticEnabled,
+                onStep = { dx, dy -> callbacks.onAdjustSelectionEdge(false, dx, dy) },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
 }
 
@@ -4444,6 +5404,11 @@ private fun IpadSplitFloatingKeyboard(
     )
 
     val halfWidthDp = with(density) { halfWidthPx.toDp() }
+    var splitShiftGlideHoveredKey by remember { mutableStateOf<String?>(null) }
+    var splitGlideHoveredSymbol by remember { mutableStateOf<String?>(null) }
+    val splitSymbolKeyBoundsRoot = remember {
+        mutableStateMapOf<Pair<KeyboardLayer, String>, androidx.compose.ui.geometry.Rect>()
+    }
 
     if (showSplitFallbackStrip) {
         val stripWidthPx = (rootWidthPx - with(density) { 24.dp.toPx() })
@@ -4528,6 +5493,11 @@ private fun IpadSplitFloatingKeyboard(
                 onTrackpadPointerChanged = onTrackpadPointerChanged,
                 onDirectSlideFinished = onDirectSlideFinished,
                 onSteerPointerChanged = onSteerPointerChanged,
+                shiftGlideHoveredKey = splitShiftGlideHoveredKey,
+                onShiftGlideHoverChanged = { splitShiftGlideHoveredKey = it },
+                glideHoveredSymbol = splitGlideHoveredSymbol,
+                onGlideSymbolHoverChanged = { splitGlideHoveredSymbol = it },
+                symbolKeyBoundsRoot = splitSymbolKeyBoundsRoot,
                 callbacks = callbacks,
             )
 
@@ -4716,6 +5686,11 @@ private fun IpadSplitFloatingKeyboard(
                 onTrackpadPointerChanged = onTrackpadPointerChanged,
                 onDirectSlideFinished = onDirectSlideFinished,
                 onSteerPointerChanged = onSteerPointerChanged,
+                shiftGlideHoveredKey = splitShiftGlideHoveredKey,
+                onShiftGlideHoverChanged = { splitShiftGlideHoveredKey = it },
+                glideHoveredSymbol = splitGlideHoveredSymbol,
+                onGlideSymbolHoverChanged = { splitGlideHoveredSymbol = it },
+                symbolKeyBoundsRoot = splitSymbolKeyBoundsRoot,
                 callbacks = callbacks,
             )
 
@@ -4890,6 +5865,11 @@ private fun SplitHalfKeyboardContent(
     onTrackpadPointerChanged: (Boolean, Offset?, Offset, TrackpadInteractionMode) -> Unit,
     onDirectSlideFinished: (Offset) -> Unit = {},
     onSteerPointerChanged: (Offset?) -> Unit,
+    shiftGlideHoveredKey: String? = null,
+    onShiftGlideHoverChanged: (String?) -> Unit = {},
+    glideHoveredSymbol: String? = null,
+    onGlideSymbolHoverChanged: (String?) -> Unit = {},
+    symbolKeyBoundsRoot: MutableMap<Pair<KeyboardLayer, String>, androidx.compose.ui.geometry.Rect> = mutableMapOf(),
     callbacks: KeyboardCallbacks,
 ) {
     val view = LocalView.current
@@ -4917,6 +5897,18 @@ private fun SplitHalfKeyboardContent(
             .padding(horizontal = 4.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(rowGap),
     ) {
+        val showSplitSelectionEdit = state.hasTextSelection && !trackpadActive && !state.reselectActive
+        if (showSplitSelectionEdit) {
+            SplitHalfSelectionEditContent(
+                isLeftHalf = isLeftHalf,
+                selectedCharCount = state.selectedCharCount,
+                keyHeight = keyHeight,
+                rowGap = rowGap,
+                palette = palette,
+                hapticEnabled = hapticEnabled,
+                callbacks = callbacks,
+            )
+        } else {
         if (state.layer == KeyboardLayer.ALPHA) {
             // Spatial Multi-Touch Keypad Surface registering & classifying in unified ROOT coordinates!
             Box(
@@ -5067,7 +6059,13 @@ private fun SplitHalfKeyboardContent(
                         }
                     },
             ) {
-                val pressedSet = if (splitSwipeVisualActive) emptySet() else activePointerKeys.values.toSet()
+                val pressedSet = if (splitSwipeVisualActive) {
+                    emptySet()
+                } else if (shiftGlideHoveredKey != null) {
+                    activePointerKeys.values.toSet() + shiftGlideHoveredKey
+                } else {
+                    activePointerKeys.values.toSet()
+                }
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(rowGap),
@@ -5131,18 +6129,39 @@ private fun SplitHalfKeyboardContent(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (isLeftHalf) {
-                            FuncKey(
-                                label = if (state.shiftOnce) "⇧" else "↑",
+                            HoldGlideShiftKey(
+                                shiftActive = state.shiftOnce,
                                 bg = if (state.shiftOnce) palette.accentBg else palette.funcKeyBg,
                                 fg = if (state.shiftOnce) palette.accentText else palette.keyText,
                                 height = keyHeight,
-                                modifier = Modifier
-                                    .weight(1.25f)
-                                    .onGloballyPositioned { edgeButtonBoundsRoot = it.boundsInRoot() },
-                                onClick = {
+                                spatialModel = spatialModel,
+                                padOriginRoot = Offset.Zero,
+                                isSplit = true,
+                                hapticEnabled = hapticEnabled,
+                                onBoundsChanged = { edgeButtonBoundsRoot = it },
+                                onGlideHoverChanged = onShiftGlideHoverChanged,
+                                onHoldStart = {
                                     tapHaptic()
-                                    callbacks.onShiftTap()
+                                    callbacks.onShiftHoldStart()
                                 },
+                                onCommitGlideLetter = { primaryKey, dist, padX, padY ->
+                                    spatialModel.recordKeyTap(primaryKey)
+                                    tapHaptic()
+                                    callbacks.onSpatialLetter(
+                                        primaryKey = primaryKey,
+                                        distribution = dist,
+                                        padX = padX,
+                                        padY = padY,
+                                        isSplit = true,
+                                    )
+                                },
+                                onHoldEnd = { committedByGlide, slidOutside ->
+                                    callbacks.onShiftHoldEnd(
+                                        committedByGlide = committedByGlide,
+                                        slidOutside = slidOutside,
+                                    )
+                                },
+                                modifier = Modifier.weight(1.25f),
                             )
                         }
 
@@ -5239,12 +6258,15 @@ private fun SplitHalfKeyboardContent(
                 horizontalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 r1.forEach { sym ->
+                    val isHovered = glideHoveredSymbol == sym
                     FuncKey(
                         label = sym,
-                        bg = palette.keyBg,
-                        fg = palette.keyText,
+                        bg = if (isHovered) palette.accentBg else palette.keyBg,
+                        fg = if (isHovered) palette.accentText else palette.keyText,
                         height = keyHeight,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .onGloballyPositioned { symbolKeyBoundsRoot[state.layer to sym] = it.boundsInRoot() },
                         onClick = {
                             tapHaptic()
                             callbacks.onSymbol(sym)
@@ -5258,12 +6280,15 @@ private fun SplitHalfKeyboardContent(
                 horizontalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 r2.forEach { sym ->
+                    val isHovered = glideHoveredSymbol == sym
                     FuncKey(
                         label = sym,
-                        bg = palette.keyBg,
-                        fg = palette.keyText,
+                        bg = if (isHovered) palette.accentBg else palette.keyBg,
+                        fg = if (isHovered) palette.accentText else palette.keyText,
                         height = keyHeight,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .onGloballyPositioned { symbolKeyBoundsRoot[state.layer to sym] = it.boundsInRoot() },
                         onClick = {
                             tapHaptic()
                             callbacks.onSymbol(sym)
@@ -5278,26 +6303,48 @@ private fun SplitHalfKeyboardContent(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (isLeftHalf) {
-                    FuncKey(
+                    HoldGlideSymbolToggleKey(
                         label = if (isPage2) "?123" else "=\\<",
+                        currentLayer = state.layer,
+                        enableHoldGlide = state.layer == KeyboardLayer.SYMBOLS,
                         bg = palette.funcKeyBg,
                         fg = palette.keyText,
                         height = keyHeight,
-                        modifier = Modifier.weight(1.25f),
-                        onClick = {
+                        symbolKeyBoundsRoot = symbolKeyBoundsRoot,
+                        hapticEnabled = hapticEnabled,
+                        onGlideHoverChanged = onGlideSymbolHoverChanged,
+                        onTapFallback = {
                             tapHaptic()
                             callbacks.onToggleSymbolPage()
                         },
+                        onHoldStart = {
+                            tapHaptic()
+                            callbacks.onSymbolPageHoldStart()
+                        },
+                        onCommitGlideSymbol = { sym ->
+                            tapHaptic()
+                            callbacks.onSymbol(sym)
+                        },
+                        onHoldEnd = { committedByGlide, slidOutside ->
+                            callbacks.onSymbolPageHoldEnd(
+                                committedByGlide = committedByGlide,
+                                slidOutside = slidOutside,
+                            )
+                        },
+                        modifier = Modifier.weight(1.25f),
                     )
                 }
 
                 r3.forEach { sym ->
+                    val isHovered = glideHoveredSymbol == sym
                     FuncKey(
                         label = sym,
-                        bg = palette.keyBg,
-                        fg = palette.keyText,
+                        bg = if (isHovered) palette.accentBg else palette.keyBg,
+                        fg = if (isHovered) palette.accentText else palette.keyText,
                         height = keyHeight,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .onGloballyPositioned { symbolKeyBoundsRoot[state.layer to sym] = it.boundsInRoot() },
                         onClick = {
                             tapHaptic()
                             callbacks.onSymbol(sym)
@@ -5380,26 +6427,65 @@ private fun SplitHalfKeyboardContent(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (isLeftHalf) {
-                FuncKey(
+                HoldGlideSymbolToggleKey(
                     label = if (state.layer == KeyboardLayer.ALPHA) "?123" else "ABC",
+                    currentLayer = state.layer,
+                    enableHoldGlide = state.layer == KeyboardLayer.ALPHA,
                     bg = palette.funcKeyBg,
                     fg = palette.keyText,
                     height = keyHeight,
-                    modifier = Modifier.weight(1.3f),
-                    onClick = {
+                    symbolKeyBoundsRoot = symbolKeyBoundsRoot,
+                    hapticEnabled = hapticEnabled,
+                    onGlideHoverChanged = onGlideSymbolHoverChanged,
+                    onTapFallback = {
                         tapHaptic()
                         callbacks.onToggleLayer()
                     },
-                )
-                FuncKey(
-                    label = if (state.layer == KeyboardLayer.ALPHA && state.mode == ActivationMode.ACTIVE) "，" else ",",
-                    bg = palette.keyBg,
-                    fg = palette.keyText,
-                    height = keyHeight,
-                    modifier = Modifier.weight(0.95f),
-                    onClick = {
+                    onHoldStart = {
                         tapHaptic()
-                        callbacks.onSymbol(",")
+                        callbacks.onSymbolLayerHoldStart()
+                    },
+                    onCommitGlideSymbol = { sym ->
+                        tapHaptic()
+                        callbacks.onSymbol(sym)
+                    },
+                    onHoldEnd = { committedByGlide, slidOutside ->
+                        callbacks.onSymbolLayerHoldEnd(
+                            committedByGlide = committedByGlide,
+                            slidOutside = slidOutside,
+                        )
+                    },
+                    modifier = Modifier.weight(1.3f),
+                )
+                val splitCommaSym = if (state.layer == KeyboardLayer.SYMBOLS_EXT) "<" else ","
+                val splitCommaHovered = state.layer != KeyboardLayer.ALPHA && glideHoveredSymbol == splitCommaSym
+                CommaSwipePasteKey(
+                    label = when {
+                        state.layer == KeyboardLayer.SYMBOLS_EXT -> "<"
+                        state.layer == KeyboardLayer.SYMBOLS -> ","
+                        state.mode == ActivationMode.ACTIVE -> "，"
+                        else -> ","
+                    },
+                    bg = if (splitCommaHovered) palette.accentBg else palette.keyBg,
+                    fg = if (splitCommaHovered) palette.accentText else palette.keyText,
+                    accentBg = palette.accentBg,
+                    accentFg = palette.accentText,
+                    hintColor = palette.hintText,
+                    height = keyHeight,
+                    hapticEnabled = hapticEnabled,
+                    modifier = Modifier
+                        .weight(0.95f)
+                        .onGloballyPositioned {
+                            if (state.layer != KeyboardLayer.ALPHA) {
+                                symbolKeyBoundsRoot[state.layer to splitCommaSym] = it.boundsInRoot()
+                            }
+                        },
+                    onTap = {
+                        tapHaptic()
+                        callbacks.onSymbol(splitCommaSym)
+                    },
+                    onSwipeUpPaste = {
+                        callbacks.onPaste()
                     },
                 )
                 SpaceCursorSliderKey(
@@ -5497,15 +6583,28 @@ private fun SplitHalfKeyboardContent(
                         callbacks.onMoveCursor2D(dx, dy)
                     },
                 )
+                val splitPeriodSym = if (state.layer == KeyboardLayer.SYMBOLS_EXT) ">" else "."
+                val splitPeriodHovered = state.layer != KeyboardLayer.ALPHA && glideHoveredSymbol == splitPeriodSym
                 FuncKey(
-                    label = if (state.layer == KeyboardLayer.ALPHA && state.mode == ActivationMode.ACTIVE) "。" else ".",
-                    bg = palette.keyBg,
-                    fg = palette.keyText,
+                    label = when {
+                        state.layer == KeyboardLayer.SYMBOLS_EXT -> ">"
+                        state.layer == KeyboardLayer.SYMBOLS -> "."
+                        state.mode == ActivationMode.ACTIVE -> "。"
+                        else -> "."
+                    },
+                    bg = if (splitPeriodHovered) palette.accentBg else palette.keyBg,
+                    fg = if (splitPeriodHovered) palette.accentText else palette.keyText,
                     height = keyHeight,
-                    modifier = Modifier.weight(0.95f),
+                    modifier = Modifier
+                        .weight(0.95f)
+                        .onGloballyPositioned {
+                            if (state.layer != KeyboardLayer.ALPHA) {
+                                symbolKeyBoundsRoot[state.layer to splitPeriodSym] = it.boundsInRoot()
+                            }
+                        },
                     onClick = {
                         tapHaptic()
-                        callbacks.onSymbol(".")
+                        callbacks.onSymbol(splitPeriodSym)
                     },
                 )
                 FuncKey(
@@ -5521,6 +6620,7 @@ private fun SplitHalfKeyboardContent(
                 )
             }
         }
+        } // end else (!showSplitSelectionEdit)
     }
 
     KeyboardTrackpadVeilOverlay(

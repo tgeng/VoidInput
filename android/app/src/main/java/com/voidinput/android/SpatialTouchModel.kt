@@ -260,6 +260,30 @@ class SpatialTouchModel {
     }
 
     /**
+     * Hit-test `(x, y)` strictly against registered key bounding boxes (expanded by [marginPx]
+     * to bridge tiny inter-key gaps). Returns `null` when the pointer lies outside the letter pad
+     * (e.g. back on Shift, Spacebar, or off-keyboard), making Shift hold-and-glide cancel cleanly.
+     */
+    fun findKeyAtPoint(x: Float, y: Float, marginPx: Float = 6f): String? {
+        var bestKey: String? = null
+        var bestDistSq = Float.MAX_VALUE
+        for ((key, geom) in keyGeometries) {
+            val halfW = geom.width * 0.5f + marginPx
+            val halfH = geom.height * 0.5f + marginPx
+            val dx = x - geom.centerX
+            val dy = y - geom.centerY
+            if (kotlin.math.abs(dx) <= halfW && kotlin.math.abs(dy) <= halfH) {
+                val distSq = dx * dx + dy * dy
+                if (distSq < bestDistSq) {
+                    bestDistSq = distSq
+                    bestKey = key
+                }
+            }
+        }
+        return bestKey
+    }
+
+    /**
      * Online Bayesian Gaussian calibration: updates `intendedKey`'s mean offset `(dx, dy)` AND
      * full 2×2 covariance `(varX, varY, covXY)` separately for folded compact vs unfolded split posture.
      */

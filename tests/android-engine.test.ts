@@ -2378,6 +2378,42 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     engine.onPunctuation('。');
     assertJiaoNotJue(engine.openReselectForCommittedText('', '觉。'), 'zh:jiao');
   });
+
+  it('force-reinterprets selected spans strictly as Chinese or English (with history raw recovery & UserLexicon learning)', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon);
+
+    // 1. Force-decode botched ASCII/spaced Xiaohe span strictly as Chinese
+    const zh1 = engine.forceReinterpretSelection('womf jbtm', 'zh', '');
+    expect(zh1.changed).toBe(true);
+    expect(zh1.text).toBe('我们今天');
+
+    const zh2 = engine.forceReinterpretSelection('name', 'zh', '如果这样的话');
+    expect(zh2.changed).toBe(true);
+    expect(zh2.text).toBe('那么');
+
+    // 2. Force-recover verbatim English from committedHistory (and teach UserLexicon!)
+    for (const ch of 'code') engine.onLetter(ch);
+    const committed = engine.commit(false);
+    const committedText = committed.commitText ?? '';
+    if (committedText && /^[\u4e00-\u9fff]+$/.test(committedText)) {
+      const enFromHist = engine.forceReinterpretSelection(committedText, 'en', '');
+      expect(enFromHist.changed).toBe(true);
+      expect(enFromHist.text.toLowerCase()).toBe('code');
+      expect(enFromHist.userLexiconDirty).toBe(true);
+    }
+
+    // 3. Fallback reverse scheme conversion on pasted/untracked Chinese -> English
+    const enFallback = engine.forceReinterpretSelection('那么', 'en', '');
+    expect(enFallback.changed).toBe(true);
+    expect(enFallback.text).toBe('name');
+
+    // 4. Quanpin mode: force-decode ASCII as Chinese
+    engine.updateSettings({ inputScheme: 'quanpin' });
+    const qpZh = engine.forceReinterpretSelection('womenjintian', 'zh', '');
+    expect(qpZh.changed).toBe(true);
+    expect(qpZh.text).toBe('我们今天');
+  });
 });
 
 

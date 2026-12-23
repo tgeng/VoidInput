@@ -91,6 +91,9 @@ data class KeyboardUiState(
     val trackpadMode: TrackpadInteractionMode = TrackpadInteractionMode.CURSOR,
     val trackpadSelectionAnchorAbs: Int? = null,
     val trackpadSelectionFocusAbs: Int? = null,
+    /** True when the host editor currently has a non-empty text selection -> switches keyboard to Selection Edit Mode */
+    val hasTextSelection: Boolean = false,
+    val selectedCharCount: Int = 0,
     val liveCursorX: Float? = null,
     val liveCursorY: Float? = null,
     val trackpadCursorX: Float? = null,
@@ -178,6 +181,187 @@ object EditorInfoClassifier {
             EditorInfo.IME_ACTION_NEXT -> EnterAction.NEXT
             EditorInfo.IME_ACTION_DONE -> EnterAction.DONE
             else -> EnterAction.NEWLINE
+        }
+    }
+}
+
+/**
+ * Pure state machine governing chorded hold-and-tap AND single-finger hold-and-glide
+ * for Shift (`⇧`) and Symbol layer toggles (`?123` / `=\<`).
+ *
+ * Why: Enables iOS/Gboard-grade rapid uppercase & symbol entry without breaking standard taps:
+ * - Press DOWN on Shift / `?123` / `=\<` switches the keyboard immediately to the target layer.
+ * - Another finger tapping letter/symbol keys commits uppercase/symbols while keeping the hold
+ *   layer active (`usedChord = true`); releasing the modifier snaps straight back to ALPHA/lowercase.
+ * - Dragging the modifier finger directly onto a target key and lifting up commits that key
+ *   (`committedByGlide = true`) and snaps straight back to ALPHA/lowercase.
+ * - A quick tap without chord or slide preserves standard toggle semantics (`OFF <-> ON`,
+ *   `ALPHA <-> SYMBOLS`, `SYMBOLS <-> SYMBOLS_EXT`).
+ */
+class ModifierHoldStateMachine {
+    var isShiftHeld: Boolean = false
+        private set
+    private var shiftPreState: Boolean = false
+    private var shiftUsedChord: Boolean = false
+
+    var isLayerHeld: Boolean = false
+        private set
+    private var layerHoldReturnTo: KeyboardLayer = KeyboardLayer.ALPHA
+    private var layerHoldTarget: KeyboardLayer = KeyboardLayer.SYMBOLS
+    private var layerUsedChord: Boolean = false
+
+    fun reset() {
+        isShiftHeld = false
+        shiftPreState = false
+        shiftUsedChord = false
+        isLayerHeld = false
+        layerHoldReturnTo = KeyboardLayer.ALPHA
+        layerHoldTarget = KeyboardLayer.SYMBOLS
+        layerUsedChord = false
+    }
+
+    /** Called immediately on finger DOWN on Shift. Returns the next `shiftOnce` value (`true`). */
+    fun onShiftHoldStart(currentShift: Boolean): Boolean {
+        isShiftHeld = true
+        shiftPreState = currentShift
+        shiftUsedChord = false
+        return true
+    }
+
+    /**
+     * Called when a letter (or swipe word) is committed.
+     * Returns `true` if Shift is physically held and should stay active for further chorded letters.
+     */
+    fun onLetterCommitted(): Boolean {
+        if (!isShiftHeld) return false
+        shiftUsedChord = true
+        return true
+    }
+
+    /**
+     * Called when the Shift pointer lifts UP (or is cancelled).
+     * Returns the resulting `shiftOnce` state.
+     */
+    fun onShiftHoldEnd(
+        currentShift: Boolean,
+        committedByGlide: Boolean,
+        slidOutside: Boolean,
+    ): Boolean {
+        if (!isShiftHeld) return currentShift
+        val wasChord = shiftUsedChord
+        val pre = shiftPreState
+        isShiftHeld = false
+        shiftUsedChord = false
+        return when {
+            committedByGlide || wasChord -> false
+            slidOutside -> pre
+            else -> !pre
+        }
+    }
+
+    /**
+     * Called immediately on finger DOWN on `?123` (from ALPHA) or `=\<` (from SYMBOLS).
+     * Returns the layer to display immediately while held.
+     */
+    fun onLayerHoldStart(currentLayer: KeyboardLayer, targetLayer: KeyboardLayer): KeyboardLayer {
+        isLayerHeld = true
+        layerHoldReturnTo = currentLayer
+        layerHoldTarget = targetLayer
+        layerUsedChord = false
+        return targetLayer
+    }
+
+    /** Called when any symbol/digit/punctuation is committed while a symbol layer key is held. */
+    fun onSymbolCommitted(): Boolean {
+        if (!isLayerHeld) return false
+        layerUsedChord = true
+        return true
+    }
+
+    /**
+     * Called when the `?123` / `=\<` pointer lifts UP (or is cancelled).
+     * Returns the resulting `KeyboardLayer`.
+     */
+    fun onLayerHoldEnd(
+        currentLayer: KeyboardLayer,
+        committedByGlide: Boolean,
+        slidOutside: Boolean,
+    ): KeyboardLayer {
+        if (!isLayerHeld) return currentLayer
+        val wasChord = layerUsedChord
+        val returnTo = layerHoldReturnTo
+        val target = layerHoldTarget
+        isLayerHeld = false
+        layerUsedChord = false
+        return when {
+            committedByGlide || wasChord || slidOutside -> returnTo
+            else -> target
+        }
+    }
+}
+
+/**
+ * Pure helper for adjusting either the LEFT (`selectionStart`) or RIGHT (`selectionEnd`) boundary
+ * of an active text selection via the Selection Edit Panel's two scrub handles.
+ *
+ * Keeps at least 1 character selected during edge scrubbing so the left and right edges never
+ * accidentally cross and dismiss Selection Edit Mode mid-drag.
+ */
+object SelectionEdgeAdjuster {
+    fun stepEdge(
+        selStart: Int,
+        selEnd: Int,
+        fullText: String,
+        baseOffset: Int,
+        isLeftEdge: Boolean,
+        dxChars: Int,
+        dyLines: Int,
+    ): Pair<Int, Int> {
+        val lo = minOf(selStart, selEnd).coerceAtLeast(0)
+        val hi = maxOf(selStart, selEnd).coerceAtLeast(lo)
+        if (dxChars == 0 && dyLines == 0) return Pair(lo, hi)
+
+        val windowMaxAbs = if (fullText.isNotEmpty()) baseOffset + fullText.length else Int.MAX_VALUE
+        val targetAbs = if (isLeftEdge) lo else hi
+        var nextAbs = targetAbs
+
+        if (dyLines != 0 && fullText.isNotEmpty()) {
+            val localPos = (targetAbs - baseOffset).coerceIn(0, fullText.length)
+            val lineStarts = ArrayList<Int>(16)
+            lineStarts.add(0)
+            for (i in fullText.indices) {
+                if (fullText[i] == '\n') {
+                    lineStarts.add(i + 1)
+                }
+            }
+            var curLine = 0
+            for (li in lineStarts.indices) {
+                if (lineStarts[li] <= localPos) curLine = li else break
+            }
+            val col = localPos - lineStarts[curLine]
+            val nextLine = (curLine + dyLines).coerceIn(0, lineStarts.lastIndex)
+            val nextLineStart = lineStarts[nextLine]
+            val nextLineEnd = if (nextLine + 1 < lineStarts.size) {
+                (lineStarts[nextLine + 1] - 1).coerceAtLeast(nextLineStart)
+            } else {
+                fullText.length
+            }
+            val nextLocal = (nextLineStart + col).coerceIn(nextLineStart, nextLineEnd)
+            nextAbs = baseOffset + nextLocal
+        }
+
+        if (dxChars != 0) {
+            nextAbs += dxChars
+        }
+
+        return if (isLeftEdge) {
+            val maxLeft = (hi - 1).coerceAtLeast(0)
+            val clampedLeft = nextAbs.coerceIn(0, maxLeft)
+            Pair(clampedLeft, hi)
+        } else {
+            val minRight = (lo + 1).coerceAtMost(windowMaxAbs)
+            val clampedRight = nextAbs.coerceIn(minRight, windowMaxAbs)
+            Pair(lo, clampedRight)
         }
     }
 }

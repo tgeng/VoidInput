@@ -11092,6 +11092,153 @@ export class JointDecoder {
       relCaret: safeCaret - wordStart,
     };
   }
+
+  /**
+   * Force-decode an arbitrary selected text span strictly as Chinese under the active input scheme
+   * (bypassing English word competition and OOV English protection). Used as a one-tap recovery
+   * fallback when a long typed Chinese span was mis-decoded as English/raw letters.
+   */
+  forceDecodeChineseText(input: string, leftContext = ''): string {
+    if (!input) return input;
+    const decodeLatinChunk = (rawChunk: string, ctx: string): string | null => {
+      const lower = rawChunk.toLowerCase();
+      if (!lower) return null;
+      const trySolve = (s: string): string | null => {
+        if (!s || s.length < 2) return null;
+        if (!this.isQuanpin && !this.adapter.isCodeString(s)) return null;
+        if (this.isQuanpin && !/^[a-z']+$/.test(s)) return null;
+        const wordItem: WordItem = {
+          tokenIndex: 0,
+          raw: s,
+          lower: s,
+          spaceBefore: false,
+          isTrailing: false,
+          streamStart: 0,
+          streamEnd: s.length,
+        };
+        const direct = this.solveChineseHypothesis(wordItem);
+        if (direct?.segments?.length) {
+          return direct.segments.map((seg) => seg.text).join('');
+        }
+        // Retry with synthetic zh prior for short tokens that had 1 illegal pair
+        const withPrior = this.solveChineseHypothesis(wordItem, [
+          { start: 0, end: s.length, raw: s, text: '', lang: 'zh' },
+        ]);
+        if (withPrior?.segments?.length) {
+          return withPrior.segments.map((seg) => seg.text).join('');
+        }
+        return null;
+      };
+
+      // If the chunk contains multiple space-separated Latin words (e.g. "womf jbtm"),
+      // try decoding them joined first for fluent cross-word Bigram/Trigram segmentation.
+      const joined = lower.replace(/\s+/g, '');
+      if (joined !== lower && joined.length >= 2) {
+        const joinedRes = trySolve(joined);
+        if (joinedRes) return joinedRes;
+      }
+
+      // Decode token-by-token preserving spaces between non-decodable tokens
+      const parts = rawChunk.split(/(\s+)/);
+      let anyChanged = false;
+      const out: string[] = [];
+      let runningCtx = ctx;
+      for (const part of parts) {
+        if (!part || /^\s+$/.test(part)) {
+          out.push(part);
+          continue;
+        }
+        const decoded = trySolve(part.toLowerCase());
+        if (decoded) {
+          // Collapse ASCII separator spaces between consecutive newly-decoded CJK words
+          if (out.length > 0 && /^\s+$/.test(out[out.length - 1])) {
+            out.pop();
+          }
+          out.push(decoded);
+          runningCtx = (runningCtx + decoded).slice(-16);
+          anyChanged = true;
+        } else {
+          out.push(part);
+        }
+      }
+      void runningCtx;
+      return anyChanged ? out.join('') : null;
+    };
+
+    // Split into contiguous Latin+space runs vs CJK/punctuation/digit runs
+    const tokenRe = /([A-Za-z;']+(?:\s+[A-Za-z;']+)*)/g;
+    let result = '';
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = tokenRe.exec(input)) !== null) {
+      const prefix = input.slice(lastIndex, match.index);
+      result += prefix;
+      const latinRun = match[0];
+      const decoded = decodeLatinChunk(latinRun, (leftContext + result).slice(-16));
+      if (decoded) {
+        // Strip single auto-inserted space directly between preceding CJK and newly decoded CJK
+        if (result.endsWith(' ') && /[\u4e00-\u9fff]\s$/.test(result)) {
+          result = result.slice(0, -1);
+        }
+        result += decoded;
+      } else {
+        result += latinRun;
+      }
+      lastIndex = match.index + latinRun.length;
+    }
+    if (lastIndex < input.length) {
+      let tail = input.slice(lastIndex);
+      if (tail.startsWith(' ') && /[\u4e00-\u9fff]$/.test(result) && /^ [\u4e00-\u9fff]/.test(tail)) {
+        tail = tail.slice(1);
+      }
+      result += tail;
+    }
+    return result;
+  }
+
+  /**
+   * Convert a Chinese text span back into its Latin/English keystroke spelling under the active
+   * input scheme (used when selected garbled Chinese is no longer present in `committedHistory`).
+   */
+  recoverEnglishFromChineseText(input: string): string {
+    if (!input) return input;
+    // Build lazy char -> top canonical Xiaohe code lookup from lexicon.chars
+    const bestCode = new Map<string, [string, number]>();
+    for (const [code, entries] of Object.entries(this.lexicon.chars)) {
+      for (const [ch, freq] of entries) {
+        const cur = bestCode.get(ch);
+        if (!cur || freq > cur[1]) {
+          bestCode.set(ch, [code, freq]);
+        }
+      }
+    }
+    const qp = this.isQuanpin ? getQuanpinIndex() : null;
+    let out = '';
+    for (const ch of Array.from(input)) {
+      if (/^[\u4e00-\u9fff]$/.test(ch)) {
+        const canon = bestCode.get(ch)?.[0];
+        if (canon) {
+          const typed = this.isQuanpin
+            ? qp?.fromCanonicalSyllable(canon) ?? canon
+            : this.adapter.fromCanonicalPair(canon) ?? canon;
+          out += typed;
+        } else {
+          out += ch;
+        }
+      } else {
+        out += ch;
+      }
+    }
+    // Restore canonical English casing for known lexicon English words (e.g. "react" -> "React")
+    const trimmed = out.trim();
+    if (/^[a-z]+$/.test(trimmed)) {
+      const enEntry = this.lexicon.english[trimmed];
+      if (enEntry) {
+        return out.replace(trimmed, enEntry[0]);
+      }
+    }
+    return out;
+  }
 }
 
 /** Predicate adjectives & verbs common in Chinese `X不X` questions (爽不爽, 行不行, 卡不卡, 稳不稳...). */

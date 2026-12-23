@@ -76,6 +76,12 @@ data class SchemeMeta(
     val keyHints: Map<String, String>,
 )
 
+data class ForceReinterpretResult(
+    val text: String,
+    val changed: Boolean,
+    val userLexiconDirty: Boolean,
+)
+
 /**
  * Thread-safe bridge hosting VoidInput's exact TypeScript `JointDecoder` + `SpatialTouchDecoder`
  * + `UserLexicon` bundle (`assets/voidinput-core.js`) inside an in-process QuickJS runtime,
@@ -644,6 +650,27 @@ class VoidInputEngineBridge(private val context: Context) {
         )
         if (raw == "null" || raw.isBlank()) return@withContext null
         parseSnapshot(raw)
+    }
+
+    suspend fun forceReinterpretSelection(
+        selectedText: String,
+        mode: String,
+        leftContext: String = "",
+    ): ForceReinterpretResult = withContext(jsDispatcher) {
+        val qjs = quickJs ?: return@withContext ForceReinterpretResult(selectedText, false, false)
+        val raw = qjs.evaluate<String>(
+            "VoidInputEngine.forceReinterpretSelection(${JSONObject.quote(selectedText)}, ${JSONObject.quote(mode)}, ${JSONObject.quote(leftContext)})"
+        )
+        val obj = try {
+            JSONObject(raw)
+        } catch (_: Exception) {
+            return@withContext ForceReinterpretResult(selectedText, false, false)
+        }
+        ForceReinterpretResult(
+            text = obj.optString("text", selectedText),
+            changed = obj.optBoolean("changed", false),
+            userLexiconDirty = obj.optBoolean("userLexiconDirty", false),
+        )
     }
 
     fun close() {
