@@ -639,6 +639,8 @@ interface ReselectPreviewSession {
   centerIndex: number;
   previewIndex: number;
   dirty: boolean;
+  /** True once user explicitly flipped pages or toggled ZH/EN pane inside this open session. */
+  navigated?: boolean;
   /** Bounds (relative to clause.anchorOffset) currently covered by the previewed run */
   previewRelStart: number;
   previewRelEnd: number;
@@ -4005,7 +4007,8 @@ export class VoidInputController {
       return;
     }
 
-    // 3b. Tab / Shift+Tab flips pages inside the 3x3 Chinese reselect grid (never touches ArrowLeft/ArrowRight)
+    // 3b. Tab / Shift+Tab toggles ZH 3x3 grid <-> EN vertical list in char reselect mode
+    // (never touches ArrowLeft/ArrowRight; flips filtered pages if filtering or no EN options exist).
     if (
       e.key === 'Tab' &&
       !e.ctrlKey &&
@@ -4018,7 +4021,12 @@ export class VoidInputController {
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation?.();
-      this.flipPreviewPage(e.shiftKey ? -1 : 1);
+      if (this.previewSession.filterQuery.length === 0 && this.previewSession.enCount > 0) {
+        const curPane = this.reselectBar.getState().activePane;
+        this.switchPreviewPane(curPane === 'zh' ? 'en' : 'zh');
+      } else {
+        this.flipPreviewPage(e.shiftKey ? -1 : 1);
+      }
       return;
     }
 
@@ -4034,9 +4042,10 @@ export class VoidInputController {
           this.commitFilteredOrPreviewCandidate();
           return;
         }
-        const wasDirty = this.previewSession.dirty;
+        const wasDirtyOrNavigated =
+          this.previewSession.dirty || Boolean(this.previewSession.navigated);
         this.confirmPreviewSession();
-        if (wasDirty) {
+        if (wasDirtyOrNavigated) {
           e.preventDefault();
           e.stopPropagation();
           e.stopImmediatePropagation?.();
@@ -4127,9 +4136,10 @@ export class VoidInputController {
           this.commitFilteredOrPreviewCandidate();
           return;
         }
-        const wasDirty = this.previewSession.dirty;
+        const wasDirtyOrNavigated =
+          this.previewSession.dirty || Boolean(this.previewSession.navigated);
         this.confirmPreviewSession();
-        if (wasDirty) {
+        if (wasDirtyOrNavigated) {
           e.preventDefault();
           e.stopPropagation();
           e.stopImmediatePropagation?.();
@@ -4398,7 +4408,7 @@ export class VoidInputController {
         this.reselectBar.isVisible() &&
         this.previewSession.targetMode === 'char' &&
         (this.previewSession.filterQuery.length > 0 ||
-          this.previewSession.previewIndex >= this.previewSession.enCount) &&
+          this.reselectBar.getState().activePane === 'zh') &&
         !e.shiftKey &&
         !e.ctrlKey &&
         !e.metaKey &&
@@ -10800,63 +10810,42 @@ export class VoidInputController {
     this.reselectBar.setFilter(query, matches, 0);
   }
 
-  /** Switch the open char reselect popup explicitly between Chinese 3x3 grid and English list. */
+  private hasPreviewPaneMismatch(session: ReselectPreviewSession): boolean {
+    if (
+      session.targetMode !== 'char' ||
+      session.filterQuery.length > 0 ||
+      session.enCount <= 0
+    ) {
+      return false;
+    }
+    const activePane = this.reselectBar.getState().activePane;
+    return (activePane === 'en') !== (session.previewIndex < session.enCount);
+  }
+
+  /** Switch the open char reselect popup between Chinese 3x3 grid and English list without moving selection. */
   private switchPreviewPane(pane: 'zh' | 'en'): void {
     const session = this.previewSession;
     if (!session || !this.reselectBar.isVisible() || session.targetMode !== 'char') return;
-    if (pane === 'en') {
-      if (session.enCount <= 0) return;
-      this.applyPreviewOption(session, session.enCount - 1);
-    } else {
-      this.applyPreviewOption(session, session.centerIndex);
-    }
+    if (pane === 'en' && session.enCount <= 0) return;
+    session.navigated = true;
+    this.reselectBar.setActivePane(pane);
   }
 
-  /** Step through either filtered matches or full candidate options via ArrowUp/ArrowDown/wheel. */
+  /**
+   * Handle ArrowUp/ArrowDown/wheel while reselect is open:
+   * - In `char` mode (ZH 3x3 grid & EN 9-item vertical list): strictly flips pages without
+   *   moving the active candidate or mutating editor text (candidates are picked with digits 1–9).
+   * - In `word` drum mode: steps the centered vertical drum.
+   */
   private stepPreviewOrFilter(delta: number): void {
     const session = this.previewSession;
     if (!session || !this.reselectBar.isVisible()) return;
-    if (session.filterQuery.length > 0) {
-      if (session.filterMatches.length > 0) {
-        const next = Math.max(
-          0,
-          Math.min(session.filterMatches.length - 1, session.activeFilteredIndex + delta)
-        );
-        if (next !== session.activeFilteredIndex) {
-          session.activeFilteredIndex = next;
-          this.reselectBar.setActiveFilteredIndex(next);
-        }
-      }
+    if (session.targetMode === 'char') {
+      this.flipPreviewPage(delta > 0 ? 1 : -1);
       return;
     }
     const opts = session.options;
     if (opts.length <= 1) return;
-
-    if (session.targetMode === 'char') {
-      const state = this.reselectBar.getState();
-      if (state.activePane === 'en') {
-        // EN list displays highest-ranked `enCount - 1` at top (#1) down to `0` (#N) at bottom.
-        if (delta > 0) {
-          const nextIdx = session.previewIndex - 1;
-          if (nextIdx >= 0) {
-            this.applyPreviewOption(session, nextIdx);
-          }
-        } else {
-          const nextIdx = session.previewIndex + 1;
-          if (nextIdx < session.enCount) {
-            this.applyPreviewOption(session, nextIdx);
-          } else {
-            this.switchPreviewPane('zh');
-          }
-        }
-        return;
-      }
-      if (delta < 0 && session.previewIndex <= session.enCount && session.enCount > 0) {
-        this.switchPreviewPane('en');
-        return;
-      }
-    }
-
     const nextIdx = Math.max(0, Math.min(opts.length - 1, session.previewIndex + delta));
     if (nextIdx !== session.previewIndex) {
       this.applyPreviewOption(session, nextIdx);
@@ -10867,6 +10856,7 @@ export class VoidInputController {
   private flipPreviewPage(pageDelta: number): void {
     const session = this.previewSession;
     if (!session || !this.reselectBar.isVisible()) return;
+    session.navigated = true;
     const state = this.reselectBar.getState();
     const itemCount =
       session.filterQuery.length > 0
@@ -11009,6 +10999,10 @@ export class VoidInputController {
   private confirmPreviewSession(): void {
     this.lastZhSyllableLandedAt = 0;
     this.pendingMouseClickPopup = null;
+    if (this.previewSession && this.hasPreviewPaneMismatch(this.previewSession)) {
+      this.cancelPreviewSession();
+      return;
+    }
     const session = this.previewSession;
     this.previewSession = null;
     this.reselectBar.hide();

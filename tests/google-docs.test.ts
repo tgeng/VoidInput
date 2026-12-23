@@ -394,10 +394,19 @@ describe('Google Docs Canvas Native Support (v0.3.7)', () => {
     expect(barHost?.ownerDocument).toBe(document);
     expect(harness.iframeDoc.body.contains(barHost)).toBe(false);
 
-    // ArrowDown previews next Chinese homophone live on Kix Canvas (may dynamically re-link context)
-    // and keeps Kix caret on the LEFT of the targeted char (offset 1, NOT jumping right to 2)!
+    // ArrowDown only flips pages without moving selection or mutating Kix text
     const downEv = harness.fireUserKey('ArrowDown');
     expect(downEv.defaultPrevented).toBe(true);
+    expect(controller.getReselectBar().getState().pageIndex).toBe(1);
+    expect(harness.kix.text).toBe('你好');
+    expect(harness.kix.caret).toBe(1);
+
+    // Live preview next Chinese homophone on Kix Canvas keeps Kix caret on the LEFT (offset 1)
+    const ctrlAny = controller as unknown as {
+      previewSession: { centerIndex: number };
+      applyPreviewOption: (s: unknown, idx: number) => void;
+    };
+    ctrlAny.applyPreviewOption(ctrlAny.previewSession, ctrlAny.previewSession.centerIndex + 1);
     const previewedText = harness.kix.text;
     expect(previewedText).not.toBe('你好');
     expect(previewedText.length).toBe(2);
@@ -413,12 +422,11 @@ describe('Google Docs Canvas Native Support (v0.3.7)', () => {
     expect(googleDocsAdapter.getTextAndCaret(harness.target)?.caretOffset).toBe(1);
     expect(controller.getReselectBar().isVisible()).toBe(false);
 
-    // Re-open from LEFT, step down once, confirm with Enter -> caret stays at 1 so re-pressing Alt+Space edits same char!
+    // Re-open from LEFT, pick 2nd candidate with digit key -> caret stays at 1 so re-pressing Alt+Space edits same char!
     harness.fireUserKey(' ', { altKey: true });
-    harness.fireUserKey('ArrowDown');
+    harness.fireUserKey('2');
     const chosenText = harness.kix.text;
     expect(harness.kix.caret).toBe(1);
-    harness.fireUserKey('Enter');
     expect(controller.getReselectBar().isVisible()).toBe(false);
     expect(harness.kix.text).toBe(chosenText);
     expect(harness.kix.caret).toBe(1);

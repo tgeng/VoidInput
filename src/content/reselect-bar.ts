@@ -210,7 +210,7 @@ export class ReselectBar {
       targetMode: this.currentTargetMode,
       activePane: this.activePane,
       placement: this.currentPlacement,
-      hint: this.currentTargetMode === 'char' ? '1-9 / a-z / ↑↓' : '↑/↓',
+      hint: this.currentTargetMode === 'char' ? '1-9 / a-z / ↑↓翻页 / Tab中英' : '↑/↓',
       layout: 'vertical',
       filterQuery: this.filterQuery,
       filteredCandidates: this.filterMatches.map((m) => ({
@@ -1222,9 +1222,9 @@ export class ReselectBar {
       panelEl.appendChild(enList);
       footerMeta.textContent =
         totalPages > 1
-          ? `1-${endRank - startRank} 直选 · ${page + 1}/${totalPages} · ↑ 回中文`
-          : `1-${endRank - startRank} 直选 · ↑ 回中文 · ↓ 选词`;
-      footerMeta.title = `[${this.currentRaw}] 1-9 直选英文 · ↑/↓ 选择 · ↑ 顶部回中文 · Tab 翻页 · Esc 取消`;
+          ? `1-${endRank - startRank} 直选 · ↑↓ 翻页 ${page + 1}/${totalPages} · Tab 中文`
+          : `1-${endRank - startRank} 直选 · Tab 中文`;
+      footerMeta.title = `[${this.currentRaw}] 1-9 直选英文 · ↑/↓ 翻页 · Tab 切中文 · Esc 取消`;
       panelEl.appendChild(footerMeta);
       this.listEl.appendChild(panelEl);
       return;
@@ -1314,9 +1314,9 @@ export class ReselectBar {
 
       footerMeta.textContent =
         totalPages > 1
-          ? `1-${end - start} 选 · ${page + 1}/${totalPages} 页 · Tab 翻页`
+          ? `1-${end - start} 直选 · ↑↓ 翻页 ${page + 1}/${totalPages}`
           : `1-${end - start} 直选 · Space 确认`;
-      footerMeta.title = '数字 1-9 直选 · Space/Enter 确认高亮 · Backspace 修改 · Esc 取消';
+      footerMeta.title = '数字 1-9 直选 · ↑/↓ 翻页 · Space/Enter 确认高亮 · Backspace 修改 · Esc 取消';
       panelEl.appendChild(footerMeta);
       this.listEl.appendChild(panelEl);
       return;
@@ -1372,10 +1372,11 @@ export class ReselectBar {
     panelEl.appendChild(grid);
 
     const hasMorePages = totalPages > 1;
+    const tabHint = enEnd > 0 ? ' · Tab 英文' : '';
     footerMeta.textContent = hasMorePages
-      ? `a-z 组词/拆字 · ${page + 1}/${totalPages} ▼`
-      : `1-${pageEnd - pageStart} 直选 · a-z 组词/拆字`;
-    footerMeta.title = `[${this.currentRaw}] 1-9 直选 · 直接敲拼音组词或拆字筛选 · Tab/滚轮翻页 · ↑ 英文 · Esc 取消`;
+      ? `a-z 组词/拆字 · ↑↓ ${page + 1}/${totalPages}${tabHint}`
+      : `1-${pageEnd - pageStart} 直选 · a-z 组词/拆字${tabHint}`;
+    footerMeta.title = `[${this.currentRaw}] 1-9 直选 · 直接敲拼音组词或拆字筛选 · ↑/↓/滚轮翻页 · Tab 切英文 · Esc 取消`;
     panelEl.appendChild(footerMeta);
     this.listEl.appendChild(panelEl);
   }

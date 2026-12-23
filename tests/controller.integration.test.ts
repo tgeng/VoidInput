@@ -38,6 +38,32 @@ function typeString(target: HTMLElement, keys: string): void {
   }
 }
 
+function pickCharCandidate(
+  target: HTMLElement,
+  bar: ReselectBar,
+  pane: 'zh' | 'en',
+  matcher: (text: string) => boolean
+): boolean {
+  if (bar.getState().activePane !== pane) {
+    fireKey(target, 'Tab');
+  }
+  const visitedPages = new Set<number>();
+  while (!visitedPages.has(bar.getState().pageIndex)) {
+    const st = bar.getState();
+    visitedPages.add(st.pageIndex);
+    const picks = st.visiblePickOptionIndices;
+    for (let k = 0; k < picks.length; k++) {
+      const text = st.candidates[picks[k]] ?? '';
+      if (matcher(text)) {
+        fireKey(target, String(k + 1));
+        return true;
+      }
+    }
+    fireKey(target, 'ArrowDown');
+  }
+  return false;
+}
+
 describe('VoidInputController end-to-end integration', () => {
   let controller: VoidInputController;
   const lexicon = loadTestLexicon();
@@ -360,23 +386,34 @@ describe('VoidInputController end-to-end integration', () => {
     expect(state.zhCount).toBeGreaterThan(20);
     expect(state.candidates.length).toBeGreaterThan(25);
 
-    // Pressing ↑ twice moves back to center, then into Upper Wing (English / raw)
-    fireKey(input, 'ArrowUp');
-    fireKey(input, 'ArrowUp');
+    // Tab toggles into EN vertical list without moving selection or mutating input.value
+    const valBeforeTab = input.value;
+    fireKey(input, 'Tab');
     document.dispatchEvent(new Event('selectionchange')); // Chrome async echo must NOT close menu!
     expect(bar.isVisible()).toBe(true);
-    expect(bar.getState().selectedIndex).toBe(state.enCount - 1);
-    expect(/^[A-Za-z]+$/.test(input.value)).toBe(true);
+    expect(bar.getState().activePane).toBe('en');
+    expect(bar.getState().selectedIndex).toBe(state.enCount + 1);
+    expect(input.value).toBe(valBeforeTab);
 
-    // Pressing ↑ from EN #1 switches back to ZH center, then ↓ twice reaches enCount + 2
-    fireKey(input, 'ArrowUp');
-    fireKey(input, 'ArrowDown');
-    fireKey(input, 'ArrowDown');
-    document.dispatchEvent(new Event('selectionchange'));
-    expect(bar.isVisible()).toBe(true);
+    // Tab toggles back to ZH 3x3 grid; ArrowUp/ArrowDown only flip pages without moving selection
+    fireKey(input, 'Tab');
     expect(bar.getState().activePane).toBe('zh');
-    expect(bar.getState().selectedIndex).toBe(state.enCount + 2);
-    expect(/[\u4e00-\u9fff]/.test(input.value)).toBe(true);
+    expect(bar.getState().pageIndex).toBe(0);
+    fireKey(input, 'ArrowDown');
+    expect(bar.getState().pageIndex).toBe(1);
+    expect(bar.getState().selectedIndex).toBe(state.enCount + 1);
+    expect(input.value).toBe(valBeforeTab);
+    fireKey(input, 'ArrowUp');
+    expect(bar.getState().pageIndex).toBe(0);
+    expect(bar.getState().selectedIndex).toBe(state.enCount + 1);
+
+    // Digit key directly picks and commits an English candidate after Tab
+    fireKey(input, 'Tab');
+    const enPick1 = bar.getState().candidates[bar.getState().visiblePickOptionIndices[0]];
+    fireKey(input, '1');
+    expect(bar.isVisible()).toBe(false);
+    expect(input.value).toBe(enPick1);
+    expect(/^[A-Za-z]+$/.test(input.value)).toBe(true);
   });
 
   it('preserves explicit Space after Chinese, switches smoothly to English without flickering, and keeps jev verbatim', () => {
@@ -593,19 +630,11 @@ describe('VoidInputController end-to-end integration', () => {
     }
     expect(input.value).toBe('上面是');
 
-    // Tap Shift to open single-char drum on "是", press ArrowUp to pick "UI"
+    // Tap Shift to open single-char menu on "是", switch to EN via Tab and pick "UI" with digit key
     fireKey(input, 'Shift');
     const bar = controller.getReselectBar();
     expect(bar.isVisible()).toBe(true);
-    let pickedUi = false;
-    for (let step = 0; step < 5; step++) {
-      fireKey(input, 'ArrowUp');
-      const st = bar.getState();
-      if (st.candidates[st.selectedIndex]?.toLowerCase() === 'ui') {
-        pickedUi = true;
-        break;
-      }
-    }
+    const pickedUi = pickCharCandidate(input, bar, 'en', (t) => t.toLowerCase() === 'ui');
     expect(pickedUi).toBe(true);
     expect(input.value).toMatch(/^上面\s*UI$/i);
     const chosenPrefix = input.value;
@@ -717,18 +746,8 @@ describe('VoidInputController end-to-end integration', () => {
     input.setSelectionRange(4, 4);
     fireKey(input, 'Shift');
     expect(bar.isVisible()).toBe(true);
-    let pickedDa = false;
-    for (let step = 0; step < 30; step++) {
-      const st = bar.getState();
-      if (st.candidates[st.selectedIndex] === '打') {
-        pickedDa = true;
-        break;
-      }
-      fireKey(input, 'ArrowDown');
-    }
+    const pickedDa = pickCharCandidate(input, bar, 'zh', (t) => t === '打');
     expect(pickedDa).toBe(true);
-    // Confirm selection via Enter
-    fireKey(input, 'Enter');
     expect(input.value[3]).toBe('打');
 
     // 2. Now move caret EARLIER to the 3rd char (index 2, "泰"/"太": 我们|泰打) and manually pick "太".
@@ -737,17 +756,8 @@ describe('VoidInputController end-to-end integration', () => {
     input.setSelectionRange(2, 2);
     fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
-    let pickedTai = false;
-    for (let step = 0; step < 30; step++) {
-      const st = bar.getState();
-      if (st.candidates[st.selectedIndex] === '太') {
-        pickedTai = true;
-        break;
-      }
-      fireKey(input, 'ArrowDown');
-    }
+    const pickedTai = pickCharCandidate(input, bar, 'zh', (t) => t === '太');
     expect(pickedTai).toBe(true);
-    fireKey(input, 'Enter');
     expect(input.value.slice(2, 4)).toBe('太打');
 
     // 3. Now move caret even EARLIER to the 2nd char (index 1, "们": 我|们太打) and manually pick "门":
@@ -755,17 +765,8 @@ describe('VoidInputController end-to-end integration', () => {
     input.setSelectionRange(1, 1);
     fireKey(input, ' ', { altKey: true, code: 'Space' });
     expect(bar.isVisible()).toBe(true);
-    let pickedMen = false;
-    for (let step = 0; step < 30; step++) {
-      const st = bar.getState();
-      if (st.candidates[st.selectedIndex] === '门') {
-        pickedMen = true;
-        break;
-      }
-      fireKey(input, 'ArrowDown');
-    }
+    const pickedMen = pickCharCandidate(input, bar, 'zh', (t) => t === '门');
     expect(pickedMen).toBe(true);
-    fireKey(input, 'Enter');
     expect(input.value).toBe('我门太打');
   });
 
@@ -871,18 +872,10 @@ describe('VoidInputController end-to-end integration', () => {
     typeString(input, 'womf');
     expect(input.value).toBe('我们');
 
-    // Edit #1: Tap Shift on "们" -> pick "门" ("我门"), confirm
+    // Edit #1: Tap Shift on "们" -> pick "门" ("我门") via digit key
     fireKey(input, 'Shift');
-    let pickedFirst = input.value === '我门';
-    for (let step = 0; !pickedFirst && step < 10; step++) {
-      fireKey(input, 'ArrowDown');
-      if (input.value === '我门') {
-        pickedFirst = true;
-        break;
-      }
-    }
+    const pickedFirst = pickCharCandidate(input, controller.getReselectBar(), 'zh', (t) => t === '门');
     expect(pickedFirst).toBe(true);
-    fireKey(input, 'Enter');
     expect(input.value).toBe('我门');
 
     // Simulate idle flush committing the tentative first edit ("门")
@@ -891,16 +884,8 @@ describe('VoidInputController end-to-end integration', () => {
 
     // Edit #2: User changes mind on the SAME word -> tap Shift on "门" and pick "闷" ("我闷")
     fireKey(input, 'Shift');
-    let pickedSecond = input.value === '我闷';
-    for (let step = 0; !pickedSecond && step < 12; step++) {
-      fireKey(input, 'ArrowDown');
-      if (input.value === '我闷') {
-        pickedSecond = true;
-        break;
-      }
-    }
+    const pickedSecond = pickCharCandidate(input, controller.getReselectBar(), 'zh', (t) => t === '闷');
     expect(pickedSecond).toBe(true);
-    fireKey(input, 'Enter');
     expect(input.value).toBe('我闷');
 
     // Flush again: intermediate "门" MUST be completely rewound; ONLY final "闷" is remembered!
@@ -1333,7 +1318,11 @@ describe('VoidInputController end-to-end integration', () => {
 
     try {
       const beforeCalls = updatePosSpy.mock.calls.length;
-      fireKey(richEd, 'ArrowDown');
+      const ctrlAny = controller as unknown as {
+        previewSession: { previewIndex: number };
+        applyPreviewOption: (s: unknown, idx: number) => void;
+      };
+      ctrlAny.applyPreviewOption(ctrlAny.previewSession, bar.getState().selectedIndex + 1);
       // Synchronous call(s) saw stale DOM ('是', top=100)
       const syncCalls = updatePosSpy.mock.calls.length;
       expect(syncCalls).toBeGreaterThan(beforeCalls);
@@ -1789,22 +1778,18 @@ describe('VoidInputController end-to-end integration', () => {
       typeString(richEd, 'code yz bug');
       expect(richEd.querySelector('p')!.textContent).toBe('错的 有 bug');
 
-      // Move caret onto "错的" (offset 2), switch to "code" via ArrowUp -> "code 有 bug",
-      // then switch back to "错的" -> "错的 有 bug" (both in place, never appended to end!)
+      // Move caret onto "错的" (offset 2), switch to "code" via Tab + digit key -> "code 有 bug"
       setCaretInP(2);
       fireKey(richEd, 'Shift');
       expect(controller.getReselectBar().isVisible()).toBe(true);
-      let pickedCode = false;
-      for (let i = 0; i < 6; i++) {
-        fireKey(richEd, 'ArrowUp');
-        if (richEd.querySelector('p')!.textContent === 'code 有 bug') {
-          pickedCode = true;
-          break;
-        }
-      }
+      const pickedCode = pickCharCandidate(
+        richEd,
+        controller.getReselectBar(),
+        'en',
+        (t) => t === 'code'
+      );
       expect(pickedCode).toBe(true);
       expect(richEd.querySelector('p')!.textContent).toBe('code 有 bug');
-      fireKey(richEd, 'Enter');
 
       // Now switch "code" -> "错的" in "code 有 bug" via ReselectBar in place!
       setCaretInP(4);
@@ -1857,12 +1842,11 @@ describe('VoidInputController end-to-end integration', () => {
     try {
       fireKey(richEd, ' ', { altKey: true, code: 'Space' });
       expect(controller.getReselectBar().isVisible()).toBe(true);
-      fireKey(richEd, 'ArrowDown');
+      fireKey(richEd, '2');
       // DOM was mutated to '我们错' (mismatched), so replaceRange returned false:
       // no raw DOM double-insert, and clause.renderedText stayed '我们'!
       expect(richEd.querySelector('p')!.textContent).toBe('我们错');
       expect(womfClause.renderedText).toBe('我们');
-      fireKey(richEd, 'Escape');
     } finally {
       richEd.removeEventListener('beforeinput', onBrokenBeforeInput);
       document.execCommand = origExec;
@@ -1948,12 +1932,28 @@ describe('VoidInputController end-to-end integration', () => {
       expect(observedSuppressStates.length).toBeGreaterThan(0);
       expect(observedSuppressStates.every(Boolean)).toBe(true);
 
-      // Stepping preview with ArrowDown triggers synchronous selectionchange inside replaceRange;
-      // previewSession must NOT close!
+      // Preview replacement via applyPreviewOption triggers synchronous selectionchange inside replaceRange;
+      // ArrowDown only flips pages now. previewSession must NOT close on either!
       fireKey(ce, 'Shift');
       expect(controller.getReselectBar().isVisible()).toBe(true);
-      observedSuppressStates.length = 0;
       fireKey(ce, 'ArrowDown');
+      expect(controller.getReselectBar().isVisible()).toBe(true);
+      observedSuppressStates.length = 0;
+      const previewSess = (
+        controller as unknown as {
+          previewSession: { previewIndex: number; centerIndex: number; options: unknown[] };
+          applyPreviewOption: (s: unknown, idx: number) => void;
+        }
+      );
+      const nextIdx =
+        previewSess.previewSession.previewIndex === previewSess.previewSession.centerIndex
+          ? Math.min(
+              previewSess.previewSession.options.length - 1,
+              previewSess.previewSession.centerIndex + 1
+            )
+          : previewSess.previewSession.centerIndex;
+      previewSess.applyPreviewOption(previewSess.previewSession, nextIdx);
+      expect(observedSuppressStates.length).toBeGreaterThan(0);
       expect(observedSuppressStates.every(Boolean)).toBe(true);
       expect(controller.getReselectBar().isVisible()).toBe(true);
       fireKey(ce, 'Escape');
@@ -2017,18 +2017,17 @@ describe('VoidInputController end-to-end integration', () => {
       fireKey(ce, ' ', { altKey: true, code: 'Space' });
       expect(controller.getReselectBar().isVisible()).toBe(true);
 
-      // Simulate external DOM prefix insertion ("前缀：") before pressing ArrowDown -> anchor shifts 0 -> 3!
+      // Simulate external DOM prefix insertion ("前缀：") before picking candidate '2' -> anchor shifts 0 -> 3!
       const p = ce.querySelector('p')!;
       p.textContent = '前缀：我们';
       setCaret(p.firstChild as Text, 5);
 
-      fireKey(ce, 'ArrowDown');
+      fireKey(ce, '2');
       const updatedText = p.textContent ?? '';
       expect(updatedText.startsWith('前缀：我')).toBe(true);
       expect(updatedText).not.toBe('前缀：我们');
       // Target caret MUST be adjusted by +3 (offset 5, end of '我X'), NOT stuck at offset 2 inside '前缀：'!
       expect(EditorAdapter.getTextAndCaret(ce)?.caretOffset).toBe(5);
-      fireKey(ce, 'Enter');
     } finally {
       document.removeEventListener('selectionchange', syncSpy);
     }
@@ -2420,12 +2419,13 @@ describe('VoidInputController end-to-end integration', () => {
       fireKey(input, 'Escape');
       expect(input.value).toBe('我们用 React');
 
-      // Caret on "我们" (我|们用 React): Alt+Space + 1 ArrowUp (or Shift + 2 ArrowUp) offers "womf", NEVER wipes to "womfysreact"
+      // Caret on "我们" (我|们用 React): Shift + Tab -> pick "womf", NEVER wipes to "womfysreact"
       input.setSelectionRange(1, 1);
       fireKey(input, 'Shift');
       expect(controller.getReselectBar().isVisible()).toBe(true);
-      fireKey(input, 'ArrowUp');
-      fireKey(input, 'ArrowUp');
+      expect(
+        pickCharCandidate(input, controller.getReselectBar(), 'en', (t) => t.includes('womf'))
+      ).toBe(true);
       expect(input.value).not.toBe('womfysreact');
       expect(input.value).toContain('womf');
       expect(input.value).toContain('React');
@@ -2558,12 +2558,12 @@ describe('VoidInputController end-to-end integration', () => {
 
       input.setSelectionRange(0, 0); // caret on '我' (|我用 build)
       fireKey(input, 'Shift');
-      fireKey(input, 'ArrowUp');
-      fireKey(input, 'ArrowUp');
+      expect(
+        pickCharCandidate(input, controller.getReselectBar(), 'en', (t) => t === 'wo')
+      ).toBe(true);
       expect(input.value).not.toBe('woysbuild');
       expect(input.value).toContain('wo');
       expect(input.value).toContain('build');
-      fireKey(input, 'Escape');
 
       fireKey(input, 'Enter');
       input.value = '';
@@ -3035,17 +3035,10 @@ describe('VoidInputController end-to-end integration', () => {
     fireKey(input, 'Shift');
     expect(controller.getReselectBar().isVisible()).toBe(true);
     const bar = controller.getReselectBar();
-    // Pick '行' from secondary reading 'hh' / 'xk'
-    let pickedHang = false;
-    for (let i = 0; i < 40; i++) {
-      fireKey(input, 'ArrowDown');
-      if (input.value === '我去银行') {
-        pickedHang = true;
-        break;
-      }
-    }
+    // Pick '行' from secondary reading 'hh' / 'xk' via paging + digit key
+    const pickedHang = pickCharCandidate(input, bar, 'zh', (t) => t === '行');
     expect(pickedHang).toBe(true);
-    fireKey(input, 'Enter');
+    expect(input.value).toBe('我去银行');
 
     // Confirmed edit promoted synthesized clause into clauseHistory!
     const tracked = controller.getTrackedClauses(input);
@@ -3884,18 +3877,10 @@ describe('VoidInputController end-to-end integration', () => {
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('是');
     expect(bar.getState().raw).toBe('ui');
-    // Verify ArrowDown switches '是' -> '时' without touching '旧的文字'
-    let switchedShi = false;
-    for (let i = 0; i < 6; i++) {
-      fireKey(area, 'ArrowDown');
-      if (area.value === '这时旧的文字') {
-        switchedShi = true;
-        break;
-      }
-    }
+    // Verify digit pick switches '是' -> '时' without touching '旧的文字'
+    const switchedShi = pickCharCandidate(area, bar, 'zh', (t) => t === '时');
     expect(switchedShi).toBe(true);
-    fireKey(area, 'Escape');
-    expect(area.value).toBe('这是旧的文字');
+    expect(area.value).toBe('这时旧的文字');
 
     // Also test active typing at end of text ("我们打错|") -> targets '错' (LEFT!)
     fireKey(area, 'Enter');
@@ -3943,9 +3928,9 @@ describe('VoidInputController end-to-end integration', () => {
       }
     ).previewSession;
     expect(privSession0).toMatchObject({ highlightRelStart: 0, highlightRelEnd: 1 });
-    fireKey(area, 'ArrowDown');
+    expect(pickCharCandidate(area, bar, 'zh', (t) => t === '握')).toBe(true);
     expect(area.value).toBe('握们');
-    fireKey(area, 'Escape');
+    expect(pickCharCandidate(area, (fireKey(area, ' ', { altKey: true, code: 'Space' }), bar), 'zh', (t) => t === '我')).toBe(true);
     expect(area.value).toBe('我们');
 
     // Mid-phrase: 我|们
@@ -3959,9 +3944,10 @@ describe('VoidInputController end-to-end integration', () => {
       }
     ).previewSession;
     expect(privSession1).toMatchObject({ highlightRelStart: 1, highlightRelEnd: 2 });
-    fireKey(area, 'ArrowDown');
+    expect(pickCharCandidate(area, bar, 'zh', (t) => t === '门')).toBe(true);
     expect(area.value).toBe('我门');
-    fireKey(area, 'Escape');
+    fireKey(area, ' ', { altKey: true, code: 'Space' });
+    expect(pickCharCandidate(area, bar, 'zh', (t) => t === '们')).toBe(true);
     expect(area.value).toBe('我们');
 
     // 4. Moved caret at end of text ("我们|") -> left fallback selects '们'
@@ -5859,17 +5845,8 @@ describe('VoidInputController end-to-end integration', () => {
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('我');
 
-    fireKey(input, 'ArrowDown');
-    const pickedAfterDown = input.value[2];
-    expect(pickedAfterDown).not.toBe('我');
-    expect(input.value).toBe(`今天${pickedAfterDown}`);
-    expect(input.selectionStart).toBe(2);
-
-    // Step another candidate and confirm with Enter -> caret remains at 2
-    fireKey(input, 'ArrowDown');
-    const pickedSecond = input.value[2];
-    expect(input.selectionStart).toBe(2);
-    fireKey(input, 'Enter');
+    const pickedSecond = bar.getState().candidates[bar.getState().visiblePickOptionIndices[1]];
+    fireKey(input, '2');
     expect(bar.isVisible()).toBe(false);
     expect(input.value).toBe(`今天${pickedSecond}`);
     expect(input.selectionStart).toBe(2);
@@ -5881,7 +5858,7 @@ describe('VoidInputController end-to-end integration', () => {
     fireKey(input, 'Escape');
     expect(input.selectionStart).toBe(2);
 
-    // 1b. Length-changing Chinese -> Upper-wing raw/EN: 今天|测试 -> ArrowUp -> 今天 |ceui (caret at 3 = LEFT of ceui) -> Escape -> 今天|测试 (caret at 2)
+    // 1b. Length-changing Chinese -> Upper-wing raw/EN: 今天|测试 -> Tab + pick ceui (caret at LEFT of ceui)
     fireKey(input, 'Enter');
     input.value = '';
     input.setSelectionRange(0, 0);
@@ -5895,31 +5872,7 @@ describe('VoidInputController end-to-end integration', () => {
     expect(bar.isVisible()).toBe(true);
     expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('测');
 
-    let foundCeui = false;
-    for (let step = 0; step < 6; step++) {
-      fireKey(input, 'ArrowUp');
-      if (input.value.includes('ceui')) {
-        foundCeui = true;
-        break;
-      }
-    }
-    expect(foundCeui).toBe(true);
-    const ceuiStart = input.value.indexOf('ceui');
-    expect(input.selectionStart).toBe(ceuiStart);
-
-    // Escape reverts back to 今天测试 and restores exact pre-preview caret at 2
-    fireKey(input, 'Escape');
-    expect(input.value).toBe('今天测试');
-    expect(input.selectionStart).toBe(2);
-
-    // Re-open, pick ceui, and confirm with Space -> caret stays at LEFT of ceui, re-open targets ceui
-    fireKey(input, ' ', { altKey: true, code: 'Space' });
-    for (let step = 0; step < 6; step++) {
-      fireKey(input, 'ArrowUp');
-      if (input.value.includes('ceui')) break;
-    }
-    expect(input.selectionStart).toBe(input.value.indexOf('ceui'));
-    fireKey(input, ' ');
+    expect(pickCharCandidate(input, bar, 'en', (t) => t === 'ceui')).toBe(true);
     expect(bar.isVisible()).toBe(false);
     expect(input.selectionStart).toBe(input.value.indexOf('ceui'));
     fireKey(input, ' ', { altKey: true, code: 'Space' });
@@ -6204,8 +6157,12 @@ describe('VoidInputController end-to-end integration', () => {
       expect(lexBar.isVisible()).toBe(true);
       expect(lexBar.getState().candidates[lexBar.getState().selectedIndex]).toBe('我');
 
-      // ArrowDown in Lexical async -> EditorAdapter restores caret from 3 back to 2 (LEFT of replaced char)!
-      fireKey(combo, 'ArrowDown');
+      // Preview in Lexical async -> EditorAdapter restores caret from 3 back to 2 (LEFT of replaced char)!
+      const ctrlAnyLex = controller as unknown as {
+        previewSession: { enCount: number };
+        applyPreviewOption: (s: unknown, idx: number) => void;
+      };
+      ctrlAnyLex.applyPreviewOption(ctrlAnyLex.previewSession, lexBar.getState().selectedIndex + 1);
       await flushLexMicrotasks();
       const afterLexDown = EditorAdapter.getTextAndCaret(combo);
       expect(afterLexDown?.text).not.toBe('今天我');
@@ -6219,17 +6176,15 @@ describe('VoidInputController end-to-end integration', () => {
       expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '今天我', caretOffset: 2 });
       expect(lexBar.isVisible()).toBe(false);
 
-      // Re-open, step with ArrowDown, confirm with Enter -> caret remains at 2, re-open edits same char!
+      // Re-open and pick 2nd candidate with digit key -> caret remains at 2, re-open edits same char!
       fireKey(combo, ' ', { altKey: true, code: 'Space' });
       expect(lexBar.isVisible()).toBe(true);
-      fireKey(combo, 'ArrowDown');
+      fireKey(combo, '2');
       await flushLexMicrotasks();
       expect(EditorAdapter.getTextAndCaret(combo)).toEqual({
         text: `今天${lexPreviewedChar}`,
         caretOffset: 2,
       });
-
-      fireKey(combo, 'Enter');
       expect(lexBar.isVisible()).toBe(false);
       expect(EditorAdapter.getTextAndCaret(combo)?.caretOffset).toBe(2);
 
@@ -6432,10 +6387,8 @@ describe('VoidInputController end-to-end integration', () => {
         fireKey(combo, ' ', { altKey: true, code: 'Space' });
       }
       expect(lexBar.isVisible()).toBe(true);
-      fireKey(combo, 'ArrowUp');
+      expect(pickCharCandidate(combo, lexBar, 'en', (t) => t === 'de')).toBe(true);
       await flushLexMicrotasks();
-      expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '今天de', caretOffset: 2 });
-      fireKey(combo, 'Enter');
       expect(lexBar.isVisible()).toBe(false);
       expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '今天de', caretOffset: 2 });
 
@@ -6445,8 +6398,12 @@ describe('VoidInputController end-to-end integration', () => {
       await flushLexMicrotasks();
       expect(EditorAdapter.getTextAndCaret(combo)).toEqual({ text: '今天的', caretOffset: 2 });
 
-      // Step up back to centerIndex, then press Escape IMMEDIATELY before flushing microtasks
-      fireKey(combo, 'ArrowUp');
+      // Preview back to centerIndex, then press Escape IMMEDIATELY before flushing microtasks
+      const ctrlAny = controller as unknown as {
+        previewSession: { centerIndex: number };
+        applyPreviewOption: (s: unknown, idx: number) => void;
+      };
+      ctrlAny.applyPreviewOption(ctrlAny.previewSession, ctrlAny.previewSession.centerIndex);
       fireKey(combo, 'Escape');
       await flushLexMicrotasks();
 
@@ -6813,11 +6770,10 @@ describe('VoidInputController end-to-end integration', () => {
     area.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
 
     typeReal(area, 'biruwfyixx my_var. xl');
-    fireKey(area, 'ArrowDown'); // pick 像? Shift+ArrowDown selects 像
     fireKey(area, 'Shift');
-    fireKey(area, 'ArrowDown');
-    fireKey(area, 'ArrowDown');
-    fireKey(area, 'Enter');
+    expect(
+      pickCharCandidate(area, controller.getReselectBar(), 'zh', (t) => t === '像')
+    ).toBe(true);
     typeReal(area, 'xmzd');
     await new Promise((r) => setTimeout(r, 80));
     expect(area.value).toBe('比如问一下 my_var。像现在');
@@ -8492,10 +8448,11 @@ describe('VoidInputController end-to-end integration', () => {
       expect(bar.getState().selectedIndex).toBe(secondIdx);
       expect(area.value).toBe(`我们，${secondCand}`);
 
-      // ArrowUp steps back to original 1st candidate ("作"); Esc restores "我们，作"
+      // ArrowUp only flips pages without moving selection; Esc restores original 1st candidate ("作")
+      const pageBefore = bar.getState().pageIndex;
       fireKey(area, 'ArrowUp');
-      expect(area.value).toBe('我们，作');
-      expect(bar.getState().candidates[bar.getState().selectedIndex]).toBe('作');
+      expect(bar.getState().pageIndex).not.toBe(pageBefore);
+      expect(area.value).toBe(`我们，${secondCand}`);
       fireKey(area, 'Escape');
       expect(bar.isVisible()).toBe(false);
       expect(area.value).toBe('我们，作');
