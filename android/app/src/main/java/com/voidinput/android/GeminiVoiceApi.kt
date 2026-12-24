@@ -323,9 +323,9 @@ object FastVoiceAudioEncoder {
  *    OR the chunk reaches `MAX_CHUNK_MS` during a non-stop long monologue.
  */
 class SpeechPauseTracker(
-    private val minChunkMs: Long = 3500L,
-    private val pauseSilenceMs: Long = 850L,
-    private val maxChunkMs: Long = 18_000L,
+    private val minChunkMs: Long = 2500L,
+    private val pauseSilenceMs: Long = 550L,
+    private val maxChunkMs: Long = 16_000L,
     private val speechThreshold: Float = 0.16f,
     private val silenceThreshold: Float = 0.12f,
 ) {
@@ -852,6 +852,67 @@ object GeminiVoiceClient {
         val elapsed = SystemClock.uptimeMillis() - t0
         Log.i(TAG, "Gemini text cleanup ($cleanModel, ${elapsed}ms): rawLen=${trimmedRaw.length} -> outLen=${cleaned.length}")
         VoicePolishResult(text = cleaned, usedLlm = true, latencyMs = elapsed)
+    }
+
+    /**
+     * Streams Gemini's rambling cleanup & punctuation of raw ASR text via
+     * `streamGenerateContent?alt=sse` (~200-400ms TTFT, skips server audio encoding completely!).
+     */
+    suspend fun polishTranscriptTextStreaming(
+        rawTranscript: String,
+        apiKey: String,
+        model: String,
+        baseUrl: String = "",
+        leftContext: String = "",
+        onDelta: suspend (String) -> Unit,
+    ): VoicePolishResult? = withContext(Dispatchers.IO) {
+        val trimmedRaw = rawTranscript.trim()
+        val cleanKey = apiKey.trim()
+        val cleanModel = model.trim().ifEmpty { VoidInputPrefs.DEFAULT_VOICE_GEMINI_MODEL }
+        if (trimmedRaw.isEmpty() || cleanKey.isEmpty()) return@withContext null
+
+        val t0 = SystemClock.uptimeMillis()
+        val prompt = buildString {
+            append(RamblingCleanupPrompt.SYSTEM_INSTRUCTION)
+            val ctx = leftContext.trim().takeLast(48)
+            if (ctx.isNotEmpty()) {
+                append("\n前文语境（不要重复输出）：").append(ctx)
+            }
+            append("\n\n").append(RamblingCleanupPrompt.buildUserPayload(trimmedRaw))
+        }
+        val parts = JSONArray().apply {
+            put(JSONObject().put("text", prompt))
+        }
+        val rootUrl = GeminiModelCatalog.normalizeBaseUrl(baseUrl)
+        val cleanModelId = cleanModel.removePrefix("models/").trim()
+        val endpoint = "$rootUrl/v1beta/models/$cleanModelId:streamGenerateContent?alt=sse"
+        val maxTokens = ((trimmedRaw.length * 2) + 128).coerceIn(128, 1024)
+
+        val thinkingMode = resolveThinkingConfigMode(cleanModelId)
+        val firstAttempt = executeStreamRequest(
+            endpoint = endpoint,
+            apiKey = cleanKey,
+            payloadJson = buildGeneratePayload(parts, maxTokens, thinkingMode).toString(),
+            onDelta = onDelta,
+        )
+        val streamedText = if (firstAttempt.httpCode == 400 && thinkingMode != ThinkingConfigMode.NONE) {
+            executeStreamRequest(
+                endpoint = endpoint,
+                apiKey = cleanKey,
+                payloadJson = buildGeneratePayload(parts, maxTokens, ThinkingConfigMode.NONE).toString(),
+                onDelta = onDelta,
+            ).fullText
+        } else {
+            firstAttempt.fullText
+        }
+
+        if (streamedText == null) return@withContext null
+        val elapsed = SystemClock.uptimeMillis() - t0
+        Log.i(
+            TAG,
+            "Gemini SSE text ($cleanModelId, ${elapsed}ms): rawLen=${trimmedRaw.length} -> outLen=${streamedText.length}",
+        )
+        VoicePolishResult(text = streamedText.trim(), usedLlm = true, latencyMs = elapsed)
     }
 
     suspend fun fetchAvailableModelsAndTest(

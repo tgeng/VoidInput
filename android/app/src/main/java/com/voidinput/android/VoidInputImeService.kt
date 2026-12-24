@@ -5228,6 +5228,12 @@ class VoidInputImeService :
             return
         }
 
+        if (activeVoiceRoute == VoiceExecutionRoute.ASR_THEN_GEMINI_TEXT) {
+            val prewarmBaseUrl = settings.voiceGeminiBaseUrl
+            serviceScope.launch {
+                GeminiVoiceClient.prewarmConnection(prewarmBaseUrl)
+            }
+        }
         if (activeVoiceRoute != VoiceExecutionRoute.ASR_RAW_ONLY && localReady) {
             voicePolisher.warmupAsync(serviceScope, activeVoiceModelPath)
         }
@@ -5257,8 +5263,34 @@ class VoidInputImeService :
 
             if (routeAtFinish == VoiceExecutionRoute.GEMINI_AUDIO_DIRECT) {
                 val (finalIdx, finalPcm) = pcmWavRecorder?.stopAndDrainFinalPcm() ?: (0 to null)
+                val capturedKey = settings.voiceGeminiApiKey
+                val capturedModel = settings.voiceGeminiModel
+                val capturedBaseUrl = settings.voiceGeminiBaseUrl
 
-                // 1. Immediately commit any background VAD chunks that already finished uploading while speaking!
+                // Check whether any background VAD chunk is still in-flight at release time.
+                // If yes, launch the final chunk's AAC encode + HTTP upload IMMEDIATELY in parallel
+                // so we NEVER stack serial wait times across chunks!
+                val hasPendingBgChunk = (0 until finalIdx).any { idx ->
+                    val d = voiceChunkResults[idx]
+                    d != null && !d.isCompleted && !d.isCancelled
+                }
+
+                val parallelFinalJob: Deferred<VoicePolishResult?>? = if (hasPendingBgChunk && finalPcm != null) {
+                    serviceScope.async(Dispatchers.IO) {
+                        val encoded = FastVoiceAudioEncoder.encodePcm16Mono(finalPcm)
+                        GeminiVoiceClient.transcribeEncodedAudio(
+                            audio = encoded,
+                            apiKey = capturedKey,
+                            model = capturedModel,
+                            baseUrl = capturedBaseUrl,
+                            leftContext = leftContext,
+                        )
+                    }
+                } else {
+                    null
+                }
+
+                // 1. Commit any background VAD chunks in order (0ms if already finished in RAM!)
                 var lastCommittedChar: Char? = leftContext.lastOrNull()
                 var committedAny = false
                 val committedPrefix = StringBuilder()
@@ -5277,9 +5309,21 @@ class VoidInputImeService :
                 }
                 cancelInFlightVoiceChunks()
 
-                // 2. Compress final trailing audio to ~10x smaller ADTS AAC and stream tokens live into editor!
+                // 2. Commit final trailing audio: either from already-in-flight parallel job OR via live SSE streaming!
                 var finalFailed = false
-                if (finalPcm != null) {
+                if (parallelFinalJob != null) {
+                    val res = runCatching { parallelFinalJob.await() }.getOrNull()
+                    val tailText = res?.text?.trim().orEmpty()
+                    if (tailText.isNotEmpty()) {
+                        val piece = joinChunkBoundary(lastCommittedChar, tailText)
+                        if (ic != null) {
+                            commitVoiceResultText(ic, piece)
+                        }
+                        committedAny = true
+                    } else if (res == null) {
+                        finalFailed = true
+                    }
+                } else if (finalPcm != null) {
                     val encoded = withContext(Dispatchers.IO) {
                         FastVoiceAudioEncoder.encodePcm16Mono(finalPcm)
                     }
@@ -5287,9 +5331,9 @@ class VoidInputImeService :
                     var firstStreamDelta = true
                     val streamResult = GeminiVoiceClient.transcribeEncodedAudioStreaming(
                         audio = encoded,
-                        apiKey = settings.voiceGeminiApiKey,
-                        model = settings.voiceGeminiModel,
-                        baseUrl = settings.voiceGeminiBaseUrl,
+                        apiKey = capturedKey,
+                        model = capturedModel,
+                        baseUrl = capturedBaseUrl,
                         leftContext = streamContext,
                         onDelta = { delta ->
                             withContext(Dispatchers.Main) {
@@ -5331,11 +5375,59 @@ class VoidInputImeService :
                 resetVoiceIdleState()
                 return@launch
             }
-            val rawTranscript = recognizer.finishAndCollectFinalTranscript(waitMs = 750L)
+            val rawTranscript = recognizer.finishAndCollectFinalTranscript(waitMs = 380L)
                 .ifBlank { uiState.voiceTranscript.trim() }
             if (rawTranscript.isBlank()) {
                 resetVoiceIdleState()
                 return@launch
+            }
+
+            if (routeAtFinish == VoiceExecutionRoute.ASR_THEN_GEMINI_TEXT &&
+                VoiceNetworkMonitor.isOnline(this@VoidInputImeService)
+            ) {
+                // Fast SSE text streaming (~200-400ms TTFT, skips server audio encoder completely!)
+                val streamedBuilder = StringBuilder()
+                val streamRes = GeminiVoiceClient.polishTranscriptTextStreaming(
+                    rawTranscript = rawTranscript,
+                    apiKey = settings.voiceGeminiApiKey,
+                    model = settings.voiceGeminiModel,
+                    baseUrl = settings.voiceGeminiBaseUrl,
+                    leftContext = leftContext,
+                    onDelta = { delta ->
+                        withContext(Dispatchers.Main) {
+                            if (delta.isNotEmpty()) {
+                                streamedBuilder.append(delta)
+                                if (ic != null) {
+                                    commitVoiceResultText(ic, delta)
+                                }
+                            }
+                        }
+                    },
+                )
+                val streamedFinal = streamedBuilder.toString().trim()
+                if (streamRes != null && streamedFinal.isNotEmpty()) {
+                    val modifiedByLlm = streamedFinal != rawTranscript
+                    if (modifiedByLlm) {
+                        lastVoiceRawTranscript = rawTranscript
+                        lastVoicePolishedText = streamedFinal
+                        scheduleVoiceRevertChipExpire()
+                    } else {
+                        clearVoiceRevertChip()
+                    }
+                    uiState = uiState.copy(
+                        voiceStage = VoiceDictationStage.IDLE,
+                        voiceCancelHovered = false,
+                        voiceTranscript = "",
+                        voiceAudioLevel = 0f,
+                        voiceCanRevertRaw = modifiedByLlm,
+                        hasTextSelection = false,
+                        selectedCharCount = 0,
+                    )
+                    cachedClauseLeftContext = null
+                    requestRichCursorUpdates()
+                    return@launch
+                }
+                // Stream failed before outputting anything -> fall through transparently to local GGUF!
             }
 
             val polish: VoicePolishResult = when (routeAtFinish) {
@@ -5345,21 +5437,6 @@ class VoidInputImeService :
                         usedLlm = false,
                         latencyMs = 0L,
                     )
-                }
-                VoiceExecutionRoute.ASR_THEN_GEMINI_TEXT -> {
-                    val cloud = if (VoiceNetworkMonitor.isOnline(this@VoidInputImeService)) {
-                        GeminiVoiceClient.polishTranscriptText(
-                            rawTranscript = rawTranscript,
-                            apiKey = settings.voiceGeminiApiKey,
-                            model = settings.voiceGeminiModel,
-                            baseUrl = settings.voiceGeminiBaseUrl,
-                            leftContext = leftContext,
-                        )
-                    } else {
-                        null
-                    }
-                    // Automatic offline/error fallback to local GGUF model!
-                    cloud ?: voicePolisher.polishRamblingTranscript(modelPath, rawTranscript, leftContext)
                 }
                 else -> {
                     voicePolisher.polishRamblingTranscript(modelPath, rawTranscript, leftContext)
