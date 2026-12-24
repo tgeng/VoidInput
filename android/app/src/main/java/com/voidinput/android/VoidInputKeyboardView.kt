@@ -5620,7 +5620,7 @@ private fun SpaceCursorSliderKey(
                                         latestOnForceSelectionToggle(true)
                                         android.util.Log.d(
                                             "VoidInputForce",
-                                            "PRESS_DOWN trend=${"%+.1f%%".format(forceStep.shortWindowDeltaRatio * 100f)} travel=${"%.1f".format(forceStep.recentTravelDp)}dp fused=${"%.3f".format(forceStep.filteredForce)} req=+${"%.1f%%".format(forceStep.pressThreshold * 100f)} p=${"%.3f".format(rawPressure)} maj=${"%.1f".format(rawMajor)}",
+                                            "PRESS_DOWN trend=${"%+.1f%%".format(forceStep.shortWindowDeltaRatio * 100f)} dp=${"+%.2f".format(forceStep.absPressRise)} dA=${"+%.0f".format(forceStep.absAreaRiseDp2)}dp2 travel=${"%.1f".format(forceStep.recentTravelDp)}dp req=+${"%.1f%%".format(forceStep.pressThreshold * 100f)} p=${"%.3f".format(rawPressure)} maj=${"%.1f".format(rawMajor)}",
                                         )
                                     }
                                     ForceTouchEvent.RELEASE_UP -> {

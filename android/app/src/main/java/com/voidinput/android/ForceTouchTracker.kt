@@ -193,6 +193,10 @@ data class ForceTouchStepResult(
     val baseline: Float,
     val pressThreshold: Float,
     val releaseThreshold: Float,
+    /** Absolute physical pressure rise across the matched short window (for telemetry/logging). */
+    val absPressRise: Float = 0f,
+    /** Absolute 2D ellipse area rise in dp^2 across the matched short window (for telemetry/logging). */
+    val absAreaRiseDp2: Float = 0f,
 )
 
 /**
@@ -260,7 +264,7 @@ private data class ForceHistoryPoint(
  */
 class ForceTouchTracker(
     private var calibration: ForceTouchCalibration = ForceTouchCalibration.DEFAULT,
-    private val settleMs: Long = 135L,
+    private val settleMs: Long = 220L,
     private val windowMs: Long = 220L,
     private val minLookbackMs: Long = 30L,
     private val pressHoldMs: Long = 16L,
@@ -495,20 +499,30 @@ class ForceTouchTracker(
         val areaDenomFloor = if (singleChannelFallback) 0.18f else 100f
         val pressDenomFloor = if (maxObservedPressure > 1.05f) 0.5f else 0.08f
 
+        val absAreaRise = if (hasExpandLookback && areaValid) (emaArea - minArea).coerceAtLeast(0f) else 0f
+        val absPressRise = if (hasExpandLookback && pressValid) (emaPress - minPress).coerceAtLeast(0f) else 0f
         val dAreaRel = if (hasExpandLookback && areaValid) {
-            ((emaArea - minArea) / minArea.coerceAtLeast(areaDenomFloor)).coerceAtLeast(0f)
+            (absAreaRise / minArea.coerceAtLeast(areaDenomFloor)).coerceAtLeast(0f)
         } else {
             0f
         }
         val dPressRel = if (hasExpandLookback && pressValid) {
-            ((emaPress - minPress) / minPress.coerceAtLeast(pressDenomFloor)).coerceAtLeast(0f)
+            (absPressRise / minPress.coerceAtLeast(pressDenomFloor)).coerceAtLeast(0f)
         } else {
             0f
         }
 
+        // Physical minimum absolute delta floors (scaled gently by user sensitivityScale):
+        // Prevents tiny feather-light landing/settling bumps right after typing (e.g. p=1.6->1.95,
+        // maj=145->160 -> Δp=+0.30, ΔA=+380dp²) from being amplified into >15% by tiny baselines!
+        val sensFloorScale = calibration.sensitivityScale.coerceIn(0.65f, 1.45f)
+        val minAbsPressRise = (if (maxObservedPressure > 1.05f) 0.38f else 0.09f) * sensFloorScale
+        val minAbsAreaRise = (if (singleChannelFallback) 0.025f else 460f) * sensFloorScale
+
         // Saturation-aware dual-channel fusion:
         // On Pixel 11 (`0..4.05`), pressure saturates at ~4.048 when holding firmly with flat thumb-pad,
-        // while 2D area keeps expanding cleanly. Below saturation, require BOTH channels to agree!
+        // while 2D area keeps expanding cleanly. Below saturation, require BOTH channels to agree
+        // AND exceed physical minimum absolute rise floors!
         val pressureSaturated = if (maxObservedPressure > 1.05f) {
             emaPress >= 3.85f
         } else {
@@ -522,16 +536,17 @@ class ForceTouchTracker(
                 score = 0.50f * dPressRel + 0.50f * dAreaRel
                 channelsAgree = score >= reqExpand &&
                     dPressRel >= reqExpand * 0.55f &&
-                    dAreaRel >= reqExpand * 0.55f
+                    dAreaRel >= reqExpand * 0.55f &&
+                    absPressRise >= minAbsPressRise &&
+                    absAreaRise >= minAbsAreaRise
             }
             areaValid -> {
                 score = dAreaRel
-                val absFloorOk = if (singleChannelFallback) (emaArea - minArea) >= 0.025f else (emaArea - minArea) >= 120f
-                channelsAgree = score >= reqExpand && absFloorOk
+                channelsAgree = score >= reqExpand && absAreaRise >= minAbsAreaRise
             }
             pressValid -> {
                 score = dPressRel
-                channelsAgree = score >= reqExpand
+                channelsAgree = score >= reqExpand && absPressRise >= minAbsPressRise
             }
             else -> {
                 score = 0f
@@ -583,6 +598,8 @@ class ForceTouchTracker(
             baseline = fusedForDisplay,
             pressThreshold = reqExpand,
             releaseThreshold = reqContract,
+            absPressRise = absPressRise,
+            absAreaRiseDp2 = absAreaRise,
         )
     }
 }

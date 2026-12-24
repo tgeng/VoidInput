@@ -3200,31 +3200,49 @@ class SpatialAndHoneycombTest {
             tDrift += 16L
         }
 
-        // 2. Fingertip posture (small resting ellipse 160x110, p=2.2) + natural press (+22% 2D area & +20% p) -> PRESS_DOWN!
+        // 2. Fingertip posture (small resting ellipse 160x110, p=2.2) + genuine press (+0.55 pressure, +750dp² area) -> PRESS_DOWN!
         val tipTracker = ForceTouchTracker(calibration = cal)
         var t = 0L
         var x = 100f
-        repeat(10) { // settle 160ms
+        repeat(15) { // settle >= 220ms
             assertEquals(ForceTouchEvent.NONE, tipTracker.onSample(t, x, 100f, 2.20f, 160f, 110f, density).event)
             t += 16L
             x += 3f
         }
         var tipPressed = false
         repeat(8) {
-            val res = tipTracker.onSample(t, x, 100f, 2.75f, 178f, 124f, density)
+            val res = tipTracker.onSample(t, x, 100f, 2.78f, 180f, 128f, density)
             if (res.event == ForceTouchEvent.PRESS_DOWN) tipPressed = true
             t += 16L
         }
         assertTrue(tipPressed)
         assertEquals(ForceTouchState.PRESSED, tipTracker.currentState)
 
+        // 2b. Feather-light post-typing graze settling (p=1.65 -> 1.92, maj=145 -> 157: high % but tiny Δp=0.27 & ΔA=340dp²)
+        //     MUST NOT false-trigger PRESS_DOWN!
+        val grazeTracker = ForceTouchTracker(calibration = cal)
+        t = 0L
+        x = 100f
+        repeat(15) {
+            assertEquals(ForceTouchEvent.NONE, grazeTracker.onSample(t, x, 100f, 1.65f, 145f, 105f, density).event)
+            t += 16L
+            x += 2f
+        }
+        repeat(8) {
+            val res = grazeTracker.onSample(t, x, 100f, 1.92f, 157f, 112f, density)
+            assertEquals("Feather-light settling bump must never false-trigger selection", ForceTouchEvent.NONE, res.event)
+            assertEquals(ForceTouchState.HOVER, res.state)
+            t += 16L
+            x += 2f
+        }
+
         // 3. Flat thumb-pad posture ALREADY near Pixel 11 pressure ceiling (p=4.048 saturated!) + 2D area bulge
-        //    (210x150 -> 232x168, +23.7% area while p stays flat at 4.048) -> saturation fallback fires PRESS_DOWN,
+        //    (210x150 -> 234x168, +1,320dp² area while p stays flat at 4.048) -> saturation fallback fires PRESS_DOWN,
         //    and ONCE PRESSED it LATCHES permanently until finger lift (`reset()`) even if force drops to barely touching!
         val padTracker = ForceTouchTracker(calibration = cal)
         t = 0L
         x = 100f
-        repeat(10) {
+        repeat(15) {
             assertEquals(ForceTouchEvent.NONE, padTracker.onSample(t, x, 100f, 4.048f, 210f, 150f, density).event)
             t += 16L
             x += 3f
@@ -3253,7 +3271,7 @@ class SpatialAndHoneycombTest {
         val tiltTracker = ForceTouchTracker(calibration = cal)
         t = 0L
         x = 100f
-        repeat(10) {
+        repeat(15) {
             tiltTracker.onSample(t, x, 100f, 2.50f, 180f, 130f, density)
             t += 16L
         }
@@ -3283,7 +3301,7 @@ class SpatialAndHoneycombTest {
         val slideTracker = ForceTouchTracker(calibration = cal)
         t = 0L
         x = 50f
-        repeat(10) {
+        repeat(15) {
             assertEquals(ForceTouchEvent.NONE, slideTracker.onSample(t, x, 100f, 2.50f, 185f, 128f, density).event)
             t += 16L
             x += 16f // ~6.5dp/frame -> ~410dp/s
