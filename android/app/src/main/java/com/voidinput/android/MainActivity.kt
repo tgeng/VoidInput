@@ -1768,11 +1768,13 @@ private fun ForceTouchCalibrationCard(
                                         tracker.updateCalibration(latestCalibration)
                                         val sampleXPx = if (s.xPx != 0f || s.yPx != 0f) s.xPx else change.position.x
                                         val sampleYPx = if (s.xPx != 0f || s.yPx != 0f) s.yPx else change.position.y
-                                        val step = tracker.onFusedForceSample(
+                                        val step = tracker.onSample(
                                             timeMs = s.eventTimeMs,
                                             xPx = sampleXPx,
                                             yPx = sampleYPx,
-                                            fusedForce = fused,
+                                            pressure = s.pressure,
+                                            touchMajorPx = s.touchMajorPx,
+                                            touchMinorPx = s.touchMinorPx,
                                             density = density.density,
                                         )
                                         lastStep = step
@@ -1787,12 +1789,15 @@ private fun ForceTouchCalibrationCard(
                                             inTargetNow -> "ON_TARGET"
                                             else -> "GLIDE"
                                         }
-                                        // Update peak expansion during the post-hit tail so early triggers still record full press peak
-                                        if (inTail && lastHitIdx in roundHits.indices && postHitBaseS > 0.05f) {
-                                            val tailExp = ((localEmaS - postHitBaseS) / postHitBaseS.coerceAtLeast(0.18f)).coerceAtLeast(0f)
+                                        // Update peak expansion during the post-hit tail using v3 2D-area+pressure score
+                                        if (inTail && lastHitIdx in roundHits.indices) {
+                                            val tailScore = maxOf(
+                                                step.shortWindowDeltaRatio,
+                                                if (postHitBaseS > 0.05f) ((localEmaS - postHitBaseS) / postHitBaseS.coerceAtLeast(0.18f)).coerceAtLeast(0f) else 0f,
+                                            )
                                             val prevHit = roundHits[lastHitIdx]
-                                            if (tailExp > prevHit.pressExpandPeak) {
-                                                roundHits[lastHitIdx] = prevHit.copy(pressExpandPeak = tailExp)
+                                            if (tailScore > prevHit.pressExpandPeak) {
+                                                roundHits[lastHitIdx] = prevHit.copy(pressExpandPeak = tailScore)
                                             }
                                         }
 

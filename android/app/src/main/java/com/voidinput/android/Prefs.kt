@@ -170,22 +170,27 @@ class VoidInputPrefs(context: Context) {
             ?.filter { it.isNotEmpty() }
             ?: emptyList()
 
+        val savedCalVersion = prefs.getInt(KEY_FORCE_CAL_VERSION, 0)
         val savedRelease = prefs.getFloat(KEY_FORCE_RELEASE_RATIO, ForceTouchCalibration.DEFAULT_RELEASE_CONTRACT_RATIO)
-        // Migrate legacy v1 releaseRatio (>= 0.31) cleanly to v2 short-window contraction ratio
-        val migratedRelease = if (savedRelease > 0.30f) {
-            ForceTouchCalibration.DEFAULT_RELEASE_CONTRACT_RATIO
+        // Migrate legacy v1/v2 diameter-based calibrations cleanly to v3 2D-area + pressure defaults
+        val forceTouchCalibration = if (savedCalVersion < CURRENT_FORCE_CAL_VERSION) {
+            ForceTouchCalibration(
+                pressDelta = ForceTouchCalibration.DEFAULT_PRESS_EXPAND_RATIO,
+                releaseRatio = ForceTouchCalibration.DEFAULT_RELEASE_CONTRACT_RATIO,
+                sensitivityScale = prefs.getFloat(KEY_FORCE_SENSITIVITY, 1.0f).coerceIn(0.65f, 1.45f),
+                calibratedSamples = 0,
+            )
         } else {
-            savedRelease.coerceIn(0.065f, 0.30f)
+            ForceTouchCalibration(
+                pressDelta = prefs.getFloat(KEY_FORCE_PRESS_DELTA, ForceTouchCalibration.DEFAULT_PRESS_EXPAND_RATIO)
+                    .coerceIn(0.07f, 0.30f),
+                releaseRatio = savedRelease.coerceIn(0.065f, 0.30f),
+                sensitivityScale = prefs.getFloat(KEY_FORCE_SENSITIVITY, 1.0f).coerceIn(0.65f, 1.45f),
+                calibratedSamples = prefs.getInt(KEY_FORCE_SAMPLES, 0).coerceAtLeast(0),
+                glideReference = prefs.getFloat(KEY_FORCE_GLIDE_REF, 0.05f),
+                pressReference = prefs.getFloat(KEY_FORCE_PRESS_REF, 0.24f),
+            )
         }
-        val forceTouchCalibration = ForceTouchCalibration(
-            pressDelta = prefs.getFloat(KEY_FORCE_PRESS_DELTA, ForceTouchCalibration.DEFAULT_PRESS_EXPAND_RATIO)
-                .coerceIn(0.075f, 0.36f),
-            releaseRatio = migratedRelease,
-            sensitivityScale = prefs.getFloat(KEY_FORCE_SENSITIVITY, 1.0f).coerceIn(0.65f, 1.45f),
-            calibratedSamples = prefs.getInt(KEY_FORCE_SAMPLES, 0).coerceAtLeast(0),
-            glideReference = prefs.getFloat(KEY_FORCE_GLIDE_REF, 0.05f),
-            pressReference = prefs.getFloat(KEY_FORCE_PRESS_REF, 0.24f),
-        )
 
         return VoidInputAndroidSettings(
             showXiaoheHints = prefs.getBoolean(KEY_XIAOHE_HINTS, true),
@@ -256,6 +261,7 @@ class VoidInputPrefs(context: Context) {
                 KEY_VOICE_CACHED_MODELS,
                 settings.voiceCachedModels.map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString(",")
             )
+            .putInt(KEY_FORCE_CAL_VERSION, CURRENT_FORCE_CAL_VERSION)
             .putFloat(KEY_FORCE_PRESS_DELTA, settings.forceTouchCalibration.pressDelta)
             .putFloat(KEY_FORCE_RELEASE_RATIO, settings.forceTouchCalibration.releaseRatio)
             .putFloat(KEY_FORCE_SENSITIVITY, settings.forceTouchCalibration.sensitivityScale)
@@ -380,6 +386,8 @@ class VoidInputPrefs(context: Context) {
         private const val KEY_VOICE_GEMINI_MODEL = "voice_gemini_model"
         private const val KEY_VOICE_GEMINI_BASE_URL = "voice_gemini_base_url"
         private const val KEY_VOICE_CACHED_MODELS = "voice_cached_models"
+        private const val CURRENT_FORCE_CAL_VERSION = 3
+        private const val KEY_FORCE_CAL_VERSION = "force_touch_cal_version"
         private const val KEY_FORCE_PRESS_DELTA = "force_touch_press_delta"
         private const val KEY_FORCE_RELEASE_RATIO = "force_touch_release_ratio"
         private const val KEY_FORCE_SENSITIVITY = "force_touch_sensitivity"

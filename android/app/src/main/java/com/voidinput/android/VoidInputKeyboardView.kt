@@ -803,7 +803,29 @@ fun VoidInputImeRootView(
                 if (!trackpadActiveLocal) return
                 trackpadModeLocal = if (pressed) TrackpadInteractionMode.SELECT else TrackpadInteractionMode.CURSOR
                 forceReleaseAnchorThumbPos = if (pressed) null else trackpadThumbPos
-                val resolvedHover = hoverTarget ?: trackpadHoverTarget
+                // Pre-press centroid-roll compensation: pressing down flattens the thumb pad and
+                // rolls the touch centroid sideways by ~4-10dp during the ~50ms press edge; roll
+                // the anchor back to the pre-press hover coordinate so selection locks on the
+                // EXACT character the user aimed at!
+                val resolvedHover = if (pressed && hoverTarget == null && trackpadPointerPos != null) {
+                    val curPtr = trackpadPointerPos!!
+                    val (stableX, stableY) = liftStabilizer.resolveStableLiftPosition(
+                        upTimeMs = SystemClock.uptimeMillis(),
+                        currentX = curPtr.x,
+                        currentY = curPtr.y,
+                        density = density.density,
+                    )
+                    TrackpadHoverResolver.resolve(
+                        ptrX = stableX,
+                        ptrY = stableY,
+                        layout = state.trackpadTextLayout,
+                        density = density.density,
+                        previous = trackpadHoverTarget,
+                        boundaryOnly = true,
+                    )
+                } else {
+                    hoverTarget ?: trackpadHoverTarget
+                }
                 callbacks.onTrackpadForceSelectionChanged(
                     pressed = pressed,
                     hoverTarget = resolvedHover,
