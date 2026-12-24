@@ -1,10 +1,15 @@
 package com.voidinput.android
 
+import android.Manifest
+import android.app.NotificationManager
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Paint
 import android.graphics.Rect
@@ -35,6 +40,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.ComposeView
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -188,6 +194,22 @@ class VoidInputImeService :
     /** 450ms settle timer for complete extendable Quanpin ghost tails (e.g. `ni` -> `你`). */
     private var quanpinGhostSettleJob: Job? = null
 
+    /** Built-in rambling voice dictation (continuous zh+en ASR + on-device Gemini Nano cleanup) */
+    private var voiceRecognizer: ContinuousVoiceRecognizer? = null
+    private val voicePolisher = GeminiNanoVoicePolisher()
+    private var voiceFinishJob: Job? = null
+    private var voiceRevertExpireJob: Job? = null
+    private var lastVoiceRawTranscript: String? = null
+    private var lastVoicePolishedText: String? = null
+
+    /** Live listener for Android Do Not Disturb / Bedtime Sleep Mode to auto-mute key haptics */
+    private var dndReceiverRegistered: Boolean = false
+    private val dndFilterReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            refreshEffectiveHapticEnabled()
+        }
+    }
+
     private var uiState by mutableStateOf(KeyboardUiState())
 
     private fun isActiveFloatingMode(config: Configuration = resources.configuration): Boolean {
@@ -209,6 +231,7 @@ class VoidInputImeService :
             splitJson = prefs.loadSpatialOffsetsJson(isSplit = true),
         )
         val initialScheme = ShuangpinSchemeOption.fromId(settings.inputScheme)
+        val initialEffectiveHaptic = settings.hapticEnabled && !VoidKeyHaptics.isSystemDndOrSleepActive(this)
         uiState = uiState.copy(
             showXiaoheHints = settings.showXiaoheHints,
             schemeShortName = initialScheme.shortName,
@@ -220,7 +243,12 @@ class VoidInputImeService :
             floatingCompactLayout = prefs.loadFloatingLayout(isSplit = false),
             floatingSplitLayout = prefs.loadFloatingLayout(isSplit = true),
             dockedSplitLayout = prefs.loadDockedSplitLayout(),
+            effectiveHapticEnabled = initialEffectiveHaptic,
         )
+        registerDndHapticReceiver()
+        voicePolisher.warmupAsync(serviceScope) { ready, label ->
+            uiState = uiState.copy(voiceNanoReady = ready, voiceStatusHint = label)
+        }
 
         engine = VoidInputEngineBridge(this)
         serviceScope.launch {
@@ -261,7 +289,7 @@ class VoidInputImeService :
                 VoidInputImeRootView(
                     state = uiState,
                     spatialModel = spatialModel,
-                    hapticEnabled = settings.hapticEnabled,
+                    hapticEnabled = uiState.effectiveHapticEnabled,
                     callbacks = keyboardCallbacks,
                 )
             }
@@ -1405,6 +1433,7 @@ class VoidInputImeService :
         }
         clearTransientOverlaysForWindowChange()
         reloadSettingsIfChanged()
+        refreshEffectiveHapticEnabled()
         warmUpLocalModelIfReady()
         requestRichCursorUpdates()
         scheduleCursorCoordsMissingProbe(delayMs = 260L)
@@ -1460,7 +1489,12 @@ class VoidInputImeService :
             uiState.isManipulatingFloatingKeyboard ||
             uiState.trackpadTextLayout != null ||
             uiState.trackpadCursorX != null ||
-            uiState.trackpadCursorY != null
+            uiState.trackpadCursorY != null ||
+            uiState.voiceStage != VoiceDictationStage.IDLE
+        if (uiState.voiceStage != VoiceDictationStage.IDLE) {
+            voiceFinishJob?.cancel()
+            voiceRecognizer?.cancel()
+        }
         if (needsUiReset) {
             uiState = uiState.copy(
                 reselectActive = false,
@@ -1474,6 +1508,10 @@ class VoidInputImeService :
                 trackpadCursorY = null,
                 trackpadTextLayout = null,
                 isManipulatingFloatingKeyboard = false,
+                voiceStage = VoiceDictationStage.IDLE,
+                voiceCancelHovered = false,
+                voiceTranscript = "",
+                voiceAudioLevel = 0f,
             )
             window?.window?.decorView?.requestLayout()
         }
@@ -1577,6 +1615,7 @@ class VoidInputImeService :
             splitMode = settings.splitMode,
             floatingKeyboard = settings.floatingKeyboard,
             splitFloatingKeyboard = settings.splitFloatingKeyboard,
+            effectiveHapticEnabled = settings.hapticEnabled && !VoidKeyHaptics.isSystemDndOrSleepActive(this),
         )
         if (layoutChanged) {
             floatingTouchableRects = emptyList()
@@ -1699,7 +1738,13 @@ class VoidInputImeService :
     }
 
     override fun onDestroy() {
+        unregisterDndHapticReceiver()
         prefs.unregisterChangeListener(prefsChangeListener)
+        voiceFinishJob?.cancel()
+        voiceRevertExpireJob?.cancel()
+        voiceRecognizer?.cancel()
+        voiceRecognizer = null
+        voicePolisher.close()
         rescoreJob?.cancel()
         quanpinGhostSettleJob?.cancel()
         midSentenceReconcileJob?.cancel()
@@ -3068,30 +3113,47 @@ class VoidInputImeService :
         }
 
         override fun onLaunchVoiceInput() {
-            disarmTapCatchers(clearLastTap = true)
-            dismissReselectUiIfNeeded()
-            rescoreJob?.cancel()
-            quanpinGhostSettleJob?.cancel()
-            midSentenceReconcileJob?.cancel()
-            midSentencePreBefore = null
-            cancelActiveLocalOpenJev(liveOnly = true)
-            serviceScope.launch {
-                flushPendingLettersBeforeControl()
-                if (uiState.hasActiveClause && engine.isInitialized) {
-                    val committed = engine.commit(preserveSpace = false)
-                    if (committed.handled) {
-                        applySnapshotToInputConnection(committed, allowRescore = false)
-                    } else {
-                        engine.clearComposingKeepHistory()
-                    }
+            startBuiltInVoiceDictation(lockedImmediately = true)
+        }
+
+        override fun onVoiceGestureStart() {
+            startBuiltInVoiceDictation(lockedImmediately = false)
+        }
+
+        override fun onVoiceCancelHoverChanged(hovered: Boolean) {
+            if (uiState.voiceStage == VoiceDictationStage.LISTENING_PTT && uiState.voiceCancelHovered != hovered) {
+                uiState = uiState.copy(voiceCancelHovered = hovered)
+            }
+        }
+
+        override fun onVoiceGestureRelease(heldDurationMs: Long, inCancelZone: Boolean) {
+            if (uiState.voiceStage != VoiceDictationStage.LISTENING_PTT) return
+            when (VoiceGestureStateMachine.resolveReleaseAction(heldDurationMs, inCancelZone)) {
+                VoiceReleaseAction.CANCEL -> cancelBuiltInVoiceDictation()
+                VoiceReleaseAction.LOCK_HANDS_FREE -> {
                     uiState = uiState.copy(
-                        ghostKey = "",
-                        composingText = "",
-                        hasActiveClause = false,
+                        voiceStage = VoiceDictationStage.LISTENING_LOCKED,
+                        voiceCancelHovered = false,
                     )
                 }
-                launchSystemGoogleVoiceIme()
+                VoiceReleaseAction.FINISH_AND_SAVE -> finishBuiltInVoiceDictation()
             }
+        }
+
+        override fun onVoiceFinishAndSave() {
+            if (uiState.voiceStage == VoiceDictationStage.LISTENING_LOCKED ||
+                uiState.voiceStage == VoiceDictationStage.LISTENING_PTT
+            ) {
+                finishBuiltInVoiceDictation()
+            }
+        }
+
+        override fun onVoiceCancel() {
+            cancelBuiltInVoiceDictation()
+        }
+
+        override fun onVoiceRevertRaw() {
+            revertLastVoiceRawTranscript()
         }
 
         override fun onCopySelection() {
@@ -4917,6 +4979,266 @@ class VoidInputImeService :
 
         lastTextTapSelStart = curAbs
         return true
+    }
+
+    private fun registerDndHapticReceiver() {
+        if (dndReceiverRegistered) return
+        try {
+            val filter = IntentFilter(NotificationManager.ACTION_INTERRUPTION_FILTER_CHANGED)
+            ContextCompat.registerReceiver(
+                this,
+                dndFilterReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            dndReceiverRegistered = true
+        } catch (e: Throwable) {
+            android.util.Log.w("VoidInputIme", "Failed to register DND receiver", e)
+        }
+    }
+
+    private fun unregisterDndHapticReceiver() {
+        if (!dndReceiverRegistered) return
+        try {
+            unregisterReceiver(dndFilterReceiver)
+        } catch (_: Throwable) {
+        }
+        dndReceiverRegistered = false
+    }
+
+    private fun refreshEffectiveHapticEnabled() {
+        val next = settings.hapticEnabled && !VoidKeyHaptics.isSystemDndOrSleepActive(this)
+        if (uiState.effectiveHapticEnabled != next) {
+            uiState = uiState.copy(effectiveHapticEnabled = next)
+        }
+    }
+
+    private fun hasRecordAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun startBuiltInVoiceDictation(lockedImmediately: Boolean) {
+        disarmTapCatchers(clearLastTap = true)
+        dismissReselectUiIfNeeded()
+        rescoreJob?.cancel()
+        quanpinGhostSettleJob?.cancel()
+        midSentenceReconcileJob?.cancel()
+        midSentencePreBefore = null
+        cancelActiveLocalOpenJev(liveOnly = true)
+        voiceFinishJob?.cancel()
+        clearVoiceRevertChip()
+
+        if (!hasRecordAudioPermission()) {
+            try {
+                val intent = Intent(this, VoicePermissionActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+            } catch (e: Throwable) {
+                android.util.Log.w("VoidInputIme", "Failed to launch VoicePermissionActivity", e)
+                Toast.makeText(this, "请在系统设置中授予忘筌麦克风权限", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        val recognizer = voiceRecognizer ?: ContinuousVoiceRecognizer(
+            context = this,
+            onTranscriptUpdated = { liveText ->
+                if (uiState.voiceStage == VoiceDictationStage.LISTENING_PTT ||
+                    uiState.voiceStage == VoiceDictationStage.LISTENING_LOCKED
+                ) {
+                    uiState = uiState.copy(voiceTranscript = liveText)
+                }
+            },
+            onAudioLevel = { level ->
+                if (uiState.voiceStage == VoiceDictationStage.LISTENING_PTT ||
+                    uiState.voiceStage == VoiceDictationStage.LISTENING_LOCKED
+                ) {
+                    uiState = uiState.copy(voiceAudioLevel = level)
+                }
+            },
+            onErrorHint = { err ->
+                Toast.makeText(this, err, Toast.LENGTH_SHORT).show()
+                cancelBuiltInVoiceDictation()
+            },
+        ).also { voiceRecognizer = it }
+
+        if (!recognizer.isAvailable()) {
+            // Device lacks SpeechRecognizer service -> fall back cleanly to system Google Voice IME
+            launchSystemGoogleVoiceIme()
+            return
+        }
+
+        // Warm up AICore Gemini Nano immediately while user speaks so post-speech cleanup is instant
+        voicePolisher.warmupAsync(serviceScope) { ready, label ->
+            uiState = uiState.copy(voiceNanoReady = ready, voiceStatusHint = label)
+        }
+
+        val initialStage = if (lockedImmediately) {
+            VoiceDictationStage.LISTENING_LOCKED
+        } else {
+            VoiceDictationStage.LISTENING_PTT
+        }
+        val primaryLang = if (uiState.mode == ActivationMode.INACTIVE) "en-US" else "zh-CN"
+
+        uiState = uiState.copy(
+            voiceStage = initialStage,
+            voiceCancelHovered = false,
+            voiceTranscript = "",
+            voiceAudioLevel = 0.1f,
+            voiceNanoReady = voicePolisher.isAvailable,
+            voiceStatusHint = voicePolisher.statusLabel,
+        )
+
+        serviceScope.launch {
+            flushPendingLettersBeforeControl()
+            if (uiState.hasActiveClause && engine.isInitialized) {
+                val committed = engine.commit(preserveSpace = false)
+                if (committed.handled) {
+                    applySnapshotToInputConnection(committed, allowRescore = false)
+                } else {
+                    engine.clearComposingKeepHistory()
+                }
+                uiState = uiState.copy(
+                    ghostKey = "",
+                    composingText = "",
+                    hasActiveClause = false,
+                )
+            }
+            if (uiState.voiceStage == VoiceDictationStage.LISTENING_PTT ||
+                uiState.voiceStage == VoiceDictationStage.LISTENING_LOCKED
+            ) {
+                if (!recognizer.start(primaryLang)) {
+                    cancelBuiltInVoiceDictation()
+                }
+            }
+        }
+    }
+
+    private fun finishBuiltInVoiceDictation() {
+        voiceFinishJob?.cancel()
+        val recognizer = voiceRecognizer
+        if (recognizer == null) {
+            cancelBuiltInVoiceDictation()
+            return
+        }
+        uiState = uiState.copy(
+            voiceStage = VoiceDictationStage.PROCESSING,
+            voiceCancelHovered = false,
+            voiceAudioLevel = 0f,
+        )
+        voiceFinishJob = serviceScope.launch {
+            val rawTranscript = recognizer.finishAndCollectFinalTranscript(waitMs = 700L)
+                .ifBlank { uiState.voiceTranscript.trim() }
+            if (rawTranscript.isBlank()) {
+                uiState = uiState.copy(
+                    voiceStage = VoiceDictationStage.IDLE,
+                    voiceCancelHovered = false,
+                    voiceTranscript = "",
+                    voiceAudioLevel = 0f,
+                )
+                return@launch
+            }
+            uiState = uiState.copy(voiceTranscript = rawTranscript)
+            val ic = currentInputConnection
+            val leftContext = try {
+                ic?.getTextBeforeCursor(48, 0)?.toString().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            val polish = voicePolisher.polishRamblingTranscript(rawTranscript, leftContext)
+            val finalText = polish.text.ifBlank { rawTranscript }
+
+            if (ic != null) {
+                isApplyingEngineEdit = true
+                lastInternalEditAtMs = SystemClock.uptimeMillis()
+                try {
+                    ic.commitText(finalText, 1)
+                } finally {
+                    lastInternalEditAtMs = SystemClock.uptimeMillis()
+                    isApplyingEngineEdit = false
+                }
+            }
+
+            val modifiedByNano = polish.usedNano && finalText != rawTranscript
+            if (modifiedByNano) {
+                lastVoiceRawTranscript = rawTranscript
+                lastVoicePolishedText = finalText
+                scheduleVoiceRevertChipExpire()
+            } else {
+                clearVoiceRevertChip()
+            }
+
+            uiState = uiState.copy(
+                voiceStage = VoiceDictationStage.IDLE,
+                voiceCancelHovered = false,
+                voiceTranscript = "",
+                voiceAudioLevel = 0f,
+                voiceNanoReady = voicePolisher.isAvailable,
+                voiceCanRevertRaw = modifiedByNano,
+                hasTextSelection = false,
+                selectedCharCount = 0,
+            )
+            cachedClauseLeftContext = null
+            requestRichCursorUpdates()
+        }
+    }
+
+    private fun cancelBuiltInVoiceDictation() {
+        voiceFinishJob?.cancel()
+        voiceFinishJob = null
+        voiceRecognizer?.cancel()
+        uiState = uiState.copy(
+            voiceStage = VoiceDictationStage.IDLE,
+            voiceCancelHovered = false,
+            voiceTranscript = "",
+            voiceAudioLevel = 0f,
+        )
+    }
+
+    private fun scheduleVoiceRevertChipExpire() {
+        voiceRevertExpireJob?.cancel()
+        voiceRevertExpireJob = serviceScope.launch {
+            delay(8000L)
+            clearVoiceRevertChip()
+        }
+    }
+
+    private fun clearVoiceRevertChip() {
+        voiceRevertExpireJob?.cancel()
+        voiceRevertExpireJob = null
+        lastVoiceRawTranscript = null
+        lastVoicePolishedText = null
+        if (uiState.voiceCanRevertRaw) {
+            uiState = uiState.copy(voiceCanRevertRaw = false)
+        }
+    }
+
+    private fun revertLastVoiceRawTranscript() {
+        val raw = lastVoiceRawTranscript ?: return
+        val polished = lastVoicePolishedText ?: return
+        val ic = currentInputConnection ?: return
+        clearVoiceRevertChip()
+        isApplyingEngineEdit = true
+        lastInternalEditAtMs = SystemClock.uptimeMillis()
+        try {
+            val before = ic.getTextBeforeCursor(polished.length + 4, 0)?.toString().orEmpty()
+            if (before.endsWith(polished)) {
+                ic.beginBatchEdit()
+                try {
+                    ic.deleteSurroundingText(polished.length, 0)
+                    ic.commitText(raw, 1)
+                } finally {
+                    ic.endBatchEdit()
+                }
+            }
+        } finally {
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
+            isApplyingEngineEdit = false
+        }
+        cachedClauseLeftContext = null
+        requestRichCursorUpdates()
     }
 
     private fun collectVoiceImeCandidates(

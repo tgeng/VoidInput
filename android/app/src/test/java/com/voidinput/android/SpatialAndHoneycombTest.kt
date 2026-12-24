@@ -2916,6 +2916,132 @@ class SpatialAndHoneycombTest {
             VoiceImeResolver.pickBest(listOf(thirdPartyVoice, implicitGoogleTts)),
         )
     }
+
+    @Test
+    fun voiceGestureStateMachineHandlesPushToTalkCancelAndQuickLock() {
+        // Releasing in Cancel zone ALWAYS cancels, regardless of hold duration
+        assertEquals(
+            VoiceReleaseAction.CANCEL,
+            VoiceGestureStateMachine.resolveReleaseAction(heldDurationMs = 120L, inCancelZone = true),
+        )
+        assertEquals(
+            VoiceReleaseAction.CANCEL,
+            VoiceGestureStateMachine.resolveReleaseAction(heldDurationMs = 2400L, inCancelZone = true),
+        )
+
+        // Quick swipe-up & release outside Cancel locks into Hands-Free mode
+        assertEquals(
+            VoiceReleaseAction.LOCK_HANDS_FREE,
+            VoiceGestureStateMachine.resolveReleaseAction(heldDurationMs = 180L, inCancelZone = false),
+        )
+        assertEquals(
+            VoiceReleaseAction.LOCK_HANDS_FREE,
+            VoiceGestureStateMachine.resolveReleaseAction(
+                heldDurationMs = VoiceGestureStateMachine.QUICK_RELEASE_LOCK_MS - 1,
+                inCancelZone = false,
+            ),
+        )
+
+        // Holding >= threshold and releasing outside Cancel finishes & saves
+        assertEquals(
+            VoiceReleaseAction.FINISH_AND_SAVE,
+            VoiceGestureStateMachine.resolveReleaseAction(
+                heldDurationMs = VoiceGestureStateMachine.QUICK_RELEASE_LOCK_MS,
+                inCancelZone = false,
+            ),
+        )
+        assertEquals(
+            VoiceReleaseAction.FINISH_AND_SAVE,
+            VoiceGestureStateMachine.resolveReleaseAction(heldDurationMs = 3200L, inCancelZone = false),
+        )
+    }
+
+    @Test
+    fun voiceTranscriptJoinerAndRamblingSanitizerHandleMixedZhEnCleanly() {
+        // CJK segments join without awkward spaces, English segments keep a single space
+        assertEquals(
+            "明天下午四点半开会",
+            VoiceTranscriptJoiner.join(listOf("明天下午", "四点半开会")),
+        )
+        assertEquals(
+            "check the API latency tomorrow",
+            VoiceTranscriptJoiner.join(listOf("check the API", "latency tomorrow")),
+        )
+        assertEquals(
+            "帮我把这个PR合并一下",
+            VoiceTranscriptJoiner.join(listOf("帮我把这个", "PR"), partial = "合并一下"),
+        )
+
+        // Short filler-free text skips LLM; text with fillers or length > 3 runs cleanup
+        assertTrue(RamblingCleanupPrompt.shouldSkipCleanup("好的"))
+        assertFalse(RamblingCleanupPrompt.shouldSkipCleanup("嗯好的"))
+        assertFalse(RamblingCleanupPrompt.shouldSkipCleanup("明天下午三点不对四点半开会"))
+
+        // Sanitizer strips accidental quotes/labels and rejects assistant meta-chatter
+        assertEquals(
+            "明天下午四点半开会。",
+            RamblingCleanupPrompt.sanitizeOutput(
+                raw = "嗯明天下午三点不对四点半开会",
+                candidate = "整理结果：“明天下午四点半开会。”",
+            ),
+        )
+        assertEquals(
+            "嗯明天下午三点不对四点半开会",
+            RamblingCleanupPrompt.sanitizeOutput(
+                raw = "嗯明天下午三点不对四点半开会",
+                candidate = "好的，我已经为您整理好了：明天下午四点半开会。",
+            ),
+        )
+    }
+
+    @Test
+    fun hapticPolicyRespectsUserToggleAndAutoMutesInDndOrSleepMode() {
+        // Normal daytime: interruptionFilter = ALL (1), zenMode = 0 -> enabled when user enables it
+        assertTrue(
+            HapticPolicy.shouldEmitKeyHaptic(
+                userEnabled = true,
+                interruptionFilter = android.app.NotificationManager.INTERRUPTION_FILTER_ALL,
+                zenMode = 0,
+            ),
+        )
+        assertFalse(
+            HapticPolicy.shouldEmitKeyHaptic(
+                userEnabled = false,
+                interruptionFilter = android.app.NotificationManager.INTERRUPTION_FILTER_ALL,
+                zenMode = 0,
+            ),
+        )
+
+        // DND / Bedtime Sleep Mode (PRIORITY, ALARMS, NONE, or zenMode > 0) -> strictly muted!
+        assertFalse(
+            HapticPolicy.shouldEmitKeyHaptic(
+                userEnabled = true,
+                interruptionFilter = android.app.NotificationManager.INTERRUPTION_FILTER_PRIORITY,
+                zenMode = 0,
+            ),
+        )
+        assertFalse(
+            HapticPolicy.shouldEmitKeyHaptic(
+                userEnabled = true,
+                interruptionFilter = android.app.NotificationManager.INTERRUPTION_FILTER_NONE,
+                zenMode = 0,
+            ),
+        )
+        assertFalse(
+            HapticPolicy.shouldEmitKeyHaptic(
+                userEnabled = true,
+                interruptionFilter = android.app.NotificationManager.INTERRUPTION_FILTER_ALARMS,
+                zenMode = 0,
+            ),
+        )
+        assertFalse(
+            HapticPolicy.shouldEmitKeyHaptic(
+                userEnabled = true,
+                interruptionFilter = android.app.NotificationManager.INTERRUPTION_FILTER_ALL,
+                zenMode = 1,
+            ),
+        )
+    }
 }
 
 

@@ -336,7 +336,7 @@ private fun VoidInputSetupScreen(
                         onCheckedChange = { updateSettings(settings.copy(showXiaoheHints = it)) },
                     )
                     SettingSwitchRow(
-                        title = "按键触感震动",
+                        title = "按键触感震动（免打扰/睡眠自动静音）",
                         checked = settings.hapticEnabled,
                         onCheckedChange = { updateSettings(settings.copy(hapticEnabled = it)) },
                     )

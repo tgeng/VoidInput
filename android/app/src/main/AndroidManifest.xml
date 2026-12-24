@@ -3,6 +3,17 @@
 
     <!-- Only used when user explicitly configures a local/LAN/Tailscale OpenJev server URL -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Used for built-in smart rambling voice dictation (on-device Google ASR + AICore Gemini Nano) -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Crisp low-latency key haptics (auto-muted in DND / Sleep Mode) -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <!-- Required on Android 11+ to query the system SpeechRecognizer service -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
 
     <application
         android:allowBackup="true"
@@ -30,6 +41,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".VoicePermissionActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <service
             android:name=".VoidInputImeService"

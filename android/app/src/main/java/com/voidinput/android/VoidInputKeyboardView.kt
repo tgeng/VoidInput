@@ -40,7 +40,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -145,6 +147,12 @@ interface KeyboardCallbacks {
     fun onSymbolPageHoldEnd(committedByGlide: Boolean, slidOutside: Boolean) {}
     fun onPaste() {}
     fun onLaunchVoiceInput() {}
+    fun onVoiceGestureStart() {}
+    fun onVoiceCancelHoverChanged(hovered: Boolean) {}
+    fun onVoiceGestureRelease(heldDurationMs: Long, inCancelZone: Boolean) {}
+    fun onVoiceFinishAndSave() {}
+    fun onVoiceCancel() {}
+    fun onVoiceRevertRaw() {}
     fun onCopySelection() {}
     fun onCutSelection() {}
     fun onDeleteSelection() {}
@@ -400,7 +408,7 @@ fun VoidInputImeRootView(
 
     fun hoverTickHaptic() {
         if (hapticEnabled) {
-            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
         }
     }
 
@@ -418,7 +426,7 @@ fun VoidInputImeRootView(
             }
             else -> {
                 if (hapticEnabled) {
-                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.KEY_TAP)
                 }
                 callbacks.onSelectCandidate(idx)
             }
@@ -1048,7 +1056,7 @@ fun VoidInputImeRootView(
                                     )
                                     .clickable {
                                         if (hapticEnabled) {
-                                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                            VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.KEY_TAP)
                                         }
                                         callbacks.onToggleMode()
                                     }
@@ -1125,7 +1133,7 @@ fun VoidInputImeRootView(
                                         .clip(RoundedCornerShape(6.dp))
                                         .clickable {
                                             if (hapticEnabled) {
-                                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                                VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.KEY_TAP)
                                             }
                                             callbacks.onFloatingLayoutChanged(
                                                 false,
@@ -1144,7 +1152,7 @@ fun VoidInputImeRootView(
                                         .clip(RoundedCornerShape(6.dp))
                                         .clickable {
                                             if (hapticEnabled) {
-                                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                                VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.KEY_TAP)
                                             }
                                             callbacks.onToggleFloatingKeyboard(false)
                                         }
@@ -1158,7 +1166,7 @@ fun VoidInputImeRootView(
                                         .clip(RoundedCornerShape(6.dp))
                                         .clickable {
                                             if (hapticEnabled) {
-                                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                                VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.KEY_TAP)
                                             }
                                             callbacks.onOpenSettings()
                                         }
@@ -1353,7 +1361,7 @@ fun VoidInputImeRootView(
                                 catcherGestureActive = true
 
                                 if (hapticEnabled) {
-                                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                    VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.KEY_TAP)
                                 }
                                 // Pass tapX/tapY = null so Honeycomb always targets the exact caret
                                 // character previewed on the pill rather than the elevated pill Y!
@@ -1546,7 +1554,7 @@ fun VoidInputImeRootView(
                                 var releasedCleanly = false
 
                                 if (hapticEnabled) {
-                                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                    VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.LONG_PRESS)
                                 }
 
                                 if (latestDirectSlideMode) {
@@ -1804,7 +1812,7 @@ fun VoidInputKeyboardView(
 
     fun tapHaptic() {
         if (hapticEnabled) {
-            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.KEY_TAP)
         }
     }
 
@@ -1820,6 +1828,7 @@ fun VoidInputKeyboardView(
     val symbolKeyBoundsRoot = remember {
         mutableStateMapOf<Pair<KeyboardLayer, String>, androidx.compose.ui.geometry.Rect>()
     }
+    var voiceCancelZoneBoundsRoot by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
     val latestShiftOnce by rememberUpdatedState(state.shiftOnce)
     val latestMode by rememberUpdatedState(state.mode)
 
@@ -2212,7 +2221,7 @@ fun VoidInputKeyboardView(
                                 },
                                 onRelativeSelectStep = { dx, dy ->
                                     if (hapticEnabled) {
-                                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                        VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                                     }
                                     callbacks.onTrackpadRelativeSelectStep(dx, dy, TrackpadInteractionMode.DELETE_SELECT)
                                 },
@@ -2236,7 +2245,7 @@ fun VoidInputKeyboardView(
                                 },
                                 onActivateHaptic = {
                                     if (hapticEnabled) {
-                                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                        VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.LONG_PRESS)
                                     }
                                 },
                                 modifier = Modifier
@@ -2382,7 +2391,7 @@ fun VoidInputKeyboardView(
                         },
                         onRelativeSelectStep = { dx, dy ->
                             if (hapticEnabled) {
-                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                             }
                             callbacks.onTrackpadRelativeSelectStep(dx, dy, TrackpadInteractionMode.DELETE_SELECT)
                         },
@@ -2406,7 +2415,7 @@ fun VoidInputKeyboardView(
                         },
                         onActivateHaptic = {
                             if (hapticEnabled) {
-                                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.LONG_PRESS)
                             }
                         },
                         modifier = Modifier.weight(1.45f),
@@ -2521,7 +2530,7 @@ fun VoidInputKeyboardView(
                         },
                         onHoneycombSelectCandidate = { idx ->
                             if (hapticEnabled) {
-                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.KEY_TAP)
                             }
                             callbacks.onSelectCandidate(idx)
                         },
@@ -2536,17 +2545,17 @@ fun VoidInputKeyboardView(
                         },
                         onTrackpadActivateHaptic = {
                             if (hapticEnabled) {
-                                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.LONG_PRESS)
                             }
                         },
                         onHoverTickHaptic = {
                             if (hapticEnabled) {
-                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                             }
                         },
                         onCursorMove2D = { dx, dy ->
                             if (hapticEnabled) {
-                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                             }
                             callbacks.onMoveCursor2D(dx, dy)
                         },
@@ -2564,14 +2573,13 @@ fun VoidInputKeyboardView(
 
                 val periodSym = if (isExtSymbols) ">" else "."
                 val periodHovered = state.layer != KeyboardLayer.ALPHA && glideHoveredSymbol == periodSym
-                SwipeUpActionKey(
+                SwipeUpVoiceKey(
                     label = when {
                         isExtSymbols -> ">"
                         state.layer == KeyboardLayer.SYMBOLS -> "."
                         state.mode == ActivationMode.ACTIVE -> "。"
                         else -> "."
                     },
-                    armedLabel = "语音",
                     cornerHint = "语",
                     bg = if (periodHovered) palette.accentBg else palette.funcKeyBg,
                     fg = if (periodHovered) palette.accentText else palette.keyText,
@@ -2580,6 +2588,7 @@ fun VoidInputKeyboardView(
                     hintColor = palette.hintText,
                     height = keyHeight,
                     hapticEnabled = hapticEnabled,
+                    cancelZoneBoundsRoot = voiceCancelZoneBoundsRoot,
                     modifier = Modifier
                         .weight(0.95f)
                         .onGloballyPositioned {
@@ -2591,8 +2600,14 @@ fun VoidInputKeyboardView(
                         tapHaptic()
                         callbacks.onSymbol(periodSym)
                     },
-                    onSwipeUpAction = {
-                        callbacks.onLaunchVoiceInput()
+                    onVoiceStart = {
+                        callbacks.onVoiceGestureStart()
+                    },
+                    onVoiceCancelHoverChanged = { hovered ->
+                        callbacks.onVoiceCancelHoverChanged(hovered)
+                    },
+                    onVoiceRelease = { heldMs, inCancel ->
+                        callbacks.onVoiceGestureRelease(heldMs, inCancel)
                     },
                 )
 
@@ -2665,6 +2680,27 @@ fun VoidInputKeyboardView(
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
+                        }
+
+                        if (state.voiceCanRevertRaw) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(palette.accentBg.copy(alpha = 0.14f))
+                                    .clickable {
+                                        tapHaptic()
+                                        callbacks.onVoiceRevertRaw()
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "↺ 还原原话",
+                                    color = palette.accentBg,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
                         }
                     }
 
@@ -2836,14 +2872,25 @@ fun VoidInputKeyboardView(
             onHoneycombCancel = { callbacks.onCancelPreview() },
             onActivateHaptic = {
                 if (hapticEnabled) {
-                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.LONG_PRESS)
                 }
             },
             onHoverTickHaptic = {
                 if (hapticEnabled) {
-                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                 }
             },
+            modifier = Modifier.matchParentSize(),
+        )
+
+        VoiceDictationOverlay(
+            state = state,
+            palette = palette,
+            hapticEnabled = hapticEnabled,
+            compact = isFloating,
+            onCancelZoneBoundsChanged = { bounds -> voiceCancelZoneBoundsRoot = bounds },
+            onFinishAndSave = { callbacks.onVoiceFinishAndSave() },
+            onCancel = { callbacks.onVoiceCancel() },
             modifier = Modifier.matchParentSize(),
         )
         }
@@ -2872,7 +2919,7 @@ private fun DockedSplitResizeToolbar(
 
     fun tick() {
         if (hapticEnabled) {
-            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.KEY_TAP)
         }
     }
 
@@ -3361,7 +3408,7 @@ private fun HoldGlideShiftKey(
                                 hoveredKey = candidate
                                 latestOnHover(candidate)
                                 if (candidate != null && latestHaptic) {
-                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                                 }
                             }
                             if (candidate != null) {
@@ -3511,7 +3558,7 @@ private fun HoldGlideSymbolToggleKey(
                                 hoveredSym = candidate
                                 latestOnHover(candidate)
                                 if (candidate != null && latestHaptic) {
-                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                                 }
                             }
                             if (change.changedToUpIgnoreConsumed() || !change.pressed) {
@@ -3626,7 +3673,7 @@ private fun SwipeUpActionKey(
                                 armed = nextArmed
                                 actionArmed = nextArmed
                                 if (nextArmed && latestHaptic) {
-                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                                 }
                             }
                             if (change.changedToUpIgnoreConsumed() || !change.pressed) {
@@ -3634,7 +3681,7 @@ private fun SwipeUpActionKey(
                                 actionArmed = false
                                 if (armed) {
                                     if (latestHaptic) {
-                                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                        VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.KEY_TAP)
                                     }
                                     latestOnSwipeUp()
                                 } else if (!cancelled) {
@@ -3669,6 +3716,393 @@ private fun SwipeUpActionKey(
                     .align(Alignment.TopEnd)
                     .padding(top = 2.dp, end = 3.dp),
             )
+        }
+    }
+}
+
+/**
+ * Period key supporting:
+ * 1. Normal tap: inserts `.` / `。` / `>`.
+ * 2. Swipe up (`>= 18dp`) & hold: immediately enters Push-to-Talk voice dictation with the unified
+ *    [VoiceDictationOverlay]. Dragging into the Cancel zone and releasing cancels; releasing outside
+ *    stops recording, runs on-device Gemini Nano rambling cleanup, and inserts text.
+ * 3. Quick swipe up & release (`< 450ms` outside Cancel): locks into Hands-Free dictation using the
+ *    EXACT same unified overlay until the user taps Save or Cancel.
+ */
+@Composable
+private fun SwipeUpVoiceKey(
+    label: String,
+    cornerHint: String,
+    bg: Color,
+    fg: Color,
+    accentBg: Color,
+    accentFg: Color,
+    hintColor: Color,
+    height: Dp,
+    hapticEnabled: Boolean,
+    cancelZoneBoundsRoot: androidx.compose.ui.geometry.Rect?,
+    onTap: () -> Unit,
+    onVoiceStart: () -> Unit,
+    onVoiceCancelHoverChanged: (Boolean) -> Unit,
+    onVoiceRelease: (heldDurationMs: Long, inCancelZone: Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val swipeUpThresholdPx = with(density) { 18.dp.toPx() }
+    val cancelSlackPx = with(density) { 16.dp.toPx() }
+    val latestOnTap by rememberUpdatedState(onTap)
+    val latestOnVoiceStart by rememberUpdatedState(onVoiceStart)
+    val latestOnCancelHover by rememberUpdatedState(onVoiceCancelHoverChanged)
+    val latestOnVoiceRelease by rememberUpdatedState(onVoiceRelease)
+    val latestHaptic by rememberUpdatedState(hapticEnabled)
+    val latestCancelBounds by rememberUpdatedState(cancelZoneBoundsRoot)
+    var keyRootOrigin by remember { mutableStateOf(Offset.Zero) }
+    val latestKeyRootOrigin by rememberUpdatedState(keyRootOrigin)
+    var voiceArmed by remember { mutableStateOf(false) }
+
+    Box(
+        modifier = modifier
+            .height(height)
+            .clip(RoundedCornerShape(7.dp))
+            .background(if (voiceArmed) accentBg else bg)
+            .onGloballyPositioned { coords ->
+                keyRootOrigin = coords.positionInRoot()
+            }
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    val pointerId = down.id
+                    val startY = down.position.y
+                    var voiceStarted = false
+                    var voiceStartedAtMs = 0L
+                    var inCancelZone = false
+                    var completed = false
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            val dy = change.position.y - startY
+
+                            if (!voiceStarted && dy <= -swipeUpThresholdPx) {
+                                voiceStarted = true
+                                voiceArmed = true
+                                voiceStartedAtMs = SystemClock.uptimeMillis()
+                                VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.SUBTLE_TICK)
+                                latestOnVoiceStart()
+                            }
+
+                            if (voiceStarted) {
+                                val fingerRoot = latestKeyRootOrigin + change.position
+                                val cancelRect = latestCancelBounds
+                                val nextInCancel = if (cancelRect != null) {
+                                    // Generous hit area: inside Cancel button (+16dp halo) or anywhere above it in left column
+                                    val expanded = cancelRect.inflate(cancelSlackPx)
+                                    expanded.contains(fingerRoot) ||
+                                        (fingerRoot.x <= cancelRect.right + cancelSlackPx &&
+                                            fingerRoot.y <= cancelRect.bottom + cancelSlackPx)
+                                } else {
+                                    false
+                                }
+                                if (nextInCancel != inCancelZone) {
+                                    inCancelZone = nextInCancel
+                                    VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.SUBTLE_TICK)
+                                    latestOnCancelHover(inCancelZone)
+                                }
+                            }
+
+                            if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                                change.consume()
+                                completed = true
+                                voiceArmed = false
+                                if (voiceStarted) {
+                                    val heldMs = (SystemClock.uptimeMillis() - voiceStartedAtMs).coerceAtLeast(0L)
+                                    VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.KEY_TAP)
+                                    latestOnVoiceRelease(heldMs, inCancelZone)
+                                } else {
+                                    latestOnTap()
+                                }
+                                break
+                            }
+                            change.consume()
+                        }
+                    } finally {
+                        voiceArmed = false
+                        if (voiceStarted && !completed) {
+                            latestOnVoiceRelease(0L, true)
+                        }
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = if (voiceArmed) "语音" else label,
+            color = if (voiceArmed) accentFg else fg,
+            fontSize = if (voiceArmed) 11.5.sp else 15.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+        )
+        if (!voiceArmed && cornerHint.isNotEmpty()) {
+            Text(
+                text = cornerHint,
+                color = hintColor.copy(alpha = 0.62f),
+                fontSize = 8.sp,
+                lineHeight = 9.sp,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 2.dp, end = 3.dp),
+            )
+        }
+    }
+}
+
+/**
+ * Unified Voice Dictation overlay shared identically across BOTH Push-to-Talk (hold `.` swipe-up)
+ * and Hands-Free Locked (quick `.` swipe-up & release) modes.
+ *
+ * Rendered over the keyboard so [SwipeUpVoiceKey] stays mounted for the entire Push-to-Talk drag.
+ */
+@Composable
+private fun VoiceDictationOverlay(
+    state: KeyboardUiState,
+    palette: KeyboardPalette,
+    hapticEnabled: Boolean,
+    compact: Boolean,
+    onCancelZoneBoundsChanged: (androidx.compose.ui.geometry.Rect?) -> Unit,
+    onFinishAndSave: () -> Unit,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (state.voiceStage == VoiceDictationStage.IDLE) return
+
+    val view = LocalView.current
+    val isPtt = state.voiceStage == VoiceDictationStage.LISTENING_PTT
+    val isLocked = state.voiceStage == VoiceDictationStage.LISTENING_LOCKED
+    val isProcessing = state.voiceStage == VoiceDictationStage.PROCESSING
+    val cancelHovered = isPtt && state.voiceCancelHovered
+    val transcriptScroll = rememberScrollState()
+
+    LaunchedEffect(state.voiceTranscript) {
+        transcriptScroll.scrollTo(transcriptScroll.maxValue)
+    }
+
+    val cancelActiveRed = Color(0xFFD93025)
+    val cancelBg = when {
+        cancelHovered -> cancelActiveRed
+        else -> cancelActiveRed.copy(alpha = 0.16f)
+    }
+    val cancelFg = when {
+        cancelHovered -> Color.White
+        else -> cancelActiveRed
+    }
+    val saveBg = when {
+        cancelHovered -> palette.funcKeyBg.copy(alpha = 0.65f)
+        isProcessing -> palette.accentBg.copy(alpha = 0.72f)
+        else -> palette.accentBg
+    }
+    val saveFg = when {
+        cancelHovered -> palette.hintText
+        else -> palette.accentText
+    }
+
+    Box(
+        modifier = modifier
+            .background(palette.bg.copy(alpha = 0.96f))
+            .then(
+                if (!isPtt) {
+                    Modifier.pointerInput(Unit) {
+                        // Absorb stray background taps in locked/processing mode so underlying keys never fire
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false).consume()
+                        }
+                    }
+                } else {
+                    Modifier
+                }
+            )
+            .padding(horizontal = if (compact) 10.dp else 14.dp, vertical = if (compact) 8.dp else 10.dp),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            // Top bar: pulsing live mic dot + reactive audio waveform + status + Gemini Nano badge
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val dotColor = when {
+                        cancelHovered -> cancelActiveRed
+                        isProcessing -> palette.accentBg
+                        else -> Color(0xFFE53935)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .clip(CircleShape)
+                            .background(dotColor),
+                    )
+                    // 5-bar reactive audio level meter
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.5.dp),
+                    ) {
+                        val level = if (isProcessing) 0.35f else state.voiceAudioLevel.coerceIn(0.08f, 1f)
+                        val weights = floatArrayOf(0.55f, 0.95f, 1.0f, 0.85f, 0.5f)
+                        for (w in weights) {
+                            val barH = (5f + 13f * level * w).dp
+                            Box(
+                                modifier = Modifier
+                                    .width(3.dp)
+                                    .height(barH)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(
+                                        if (cancelHovered) cancelActiveRed.copy(alpha = 0.7f) else palette.accentBg
+                                    ),
+                            )
+                        }
+                    }
+                    val statusText = when {
+                        cancelHovered -> "松手取消语音输入"
+                        isProcessing -> "✦ Gemini Nano 智能整理中..."
+                        isPtt -> "按住说话 · 移至左侧取消"
+                        else -> "自由听写中 · 中英混说"
+                    }
+                    Text(
+                        text = statusText,
+                        color = if (cancelHovered) cancelActiveRed else palette.keyText,
+                        fontSize = if (compact) 11.5.sp else 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                if (state.voiceNanoReady || state.voiceStatusHint.isNotEmpty()) {
+                    val badge = if (state.voiceNanoReady) "✦ Nano" else state.voiceStatusHint
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(palette.accentBg.copy(alpha = 0.14f))
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = badge,
+                            color = palette.accentBg,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+
+            // Center live transcript box (auto-scrolls to newest words while rambling)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(vertical = 8.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.keyBg.copy(alpha = 0.85f))
+                    .border(
+                        width = 1.dp,
+                        color = if (cancelHovered) cancelActiveRed.copy(alpha = 0.55f) else palette.funcKeyBg,
+                        shape = RoundedCornerShape(12.dp),
+                    )
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                val displayText = state.voiceTranscript.ifBlank {
+                    when {
+                        cancelHovered -> "松手将放弃本次录音"
+                        isProcessing -> "正在整理口语内容..."
+                        else -> "请直接说话，支持中英混说与随口停顿纠正..."
+                    }
+                }
+                Text(
+                    text = displayText,
+                    color = if (state.voiceTranscript.isBlank()) palette.hintText else palette.keyText,
+                    fontSize = if (compact) 13.5.sp else 15.sp,
+                    lineHeight = if (compact) 19.sp else 22.sp,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(transcriptScroll),
+                )
+            }
+
+            // Bottom unified dual action row (IDENTICAL layout in Push-to-Talk AND Hands-Free modes!)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // Left zone: Cancel drop-target (PTT) / Cancel button (Locked)
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(if (compact) 46.dp else 52.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(cancelBg)
+                        .border(
+                            width = if (cancelHovered) 1.5.dp else 1.dp,
+                            color = cancelActiveRed.copy(alpha = if (cancelHovered) 0.95f else 0.45f),
+                            shape = RoundedCornerShape(12.dp),
+                        )
+                        .onGloballyPositioned { coords ->
+                            onCancelZoneBoundsChanged(coords.boundsInRoot())
+                        }
+                        .clickable(enabled = !isPtt) {
+                            VoidKeyHaptics.emit(view, hapticEnabled, VoidKeyHaptics.Kind.KEY_TAP)
+                            onCancel()
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = when {
+                            cancelHovered -> "✕ 松手取消"
+                            isPtt -> "✕ 滑到此处取消"
+                            else -> "✕ 结束并取消"
+                        },
+                        color = cancelFg,
+                        fontSize = if (compact) 12.5.sp else 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+
+                // Right zone: Finish & Save indicator (PTT) / Finish & Save button (Locked)
+                Box(
+                    modifier = Modifier
+                        .weight(1.25f)
+                        .height(if (compact) 46.dp else 52.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(saveBg)
+                        .clickable(enabled = isLocked) {
+                            VoidKeyHaptics.emit(view, hapticEnabled, VoidKeyHaptics.Kind.KEY_TAP)
+                            onFinishAndSave()
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = when {
+                            isProcessing -> "✦ 智能整理中..."
+                            isPtt -> "✓ 松手结束并保存"
+                            else -> "✓ 结束并保存"
+                        },
+                        color = saveFg,
+                        fontSize = if (compact) 12.5.sp else 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+            }
         }
     }
 }
@@ -3745,7 +4179,7 @@ private fun SelectionEdgeScrubPad(
                     var curFingerRoot = Offset(lockedOrig.x + down.position.x, lockedOrig.y + down.position.y)
                     scrubbing = true
                     if (latestHaptic) {
-                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.KEY_TAP)
                     }
 
                     if (latestDirectMode) {
@@ -3760,7 +4194,7 @@ private fun SelectionEdgeScrubPad(
                                 val (dx, dy) = accum.accumulate(delta.x, delta.y)
                                 if (dx != 0 || dy != 0) {
                                     if (latestHaptic) {
-                                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                        VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                                     }
                                     latestOnDirectStep(dx, dy)
                                 }
@@ -3887,7 +4321,7 @@ private fun SelectionEditKeyboardPanel(
 
     fun tapHaptic() {
         if (hapticEnabled) {
-            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.KEY_TAP)
         }
     }
 
@@ -4111,7 +4545,7 @@ private fun SplitHalfSelectionEditContent(
 
     fun tapHaptic() {
         if (hapticEnabled) {
-            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.KEY_TAP)
         }
     }
 
@@ -5466,7 +5900,7 @@ private fun IpadSplitFloatingKeyboard(
 
     fun tapHaptic() {
         if (hapticEnabled) {
-            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.KEY_TAP)
         }
     }
 
@@ -6018,11 +6452,12 @@ private fun SplitHalfKeyboardContent(
 
     fun tapHaptic() {
         if (hapticEnabled) {
-            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.KEY_TAP)
         }
     }
 
     var halfPadRootPos by remember { mutableStateOf(Offset.Zero) }
+    var splitVoiceCancelZoneBoundsRoot by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
     val activePointerKeys = remember { mutableStateMapOf<PointerId, String>() }
     var edgeButtonBoundsRoot by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
     var splitSwipeTrail by remember { mutableStateOf<List<SwipePoint>>(emptyList()) }
@@ -6341,7 +6776,7 @@ private fun SplitHalfKeyboardContent(
                                 },
                                 onRelativeSelectStep = { dx, dy ->
                                     if (hapticEnabled) {
-                                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                        VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                                     }
                                     callbacks.onTrackpadRelativeSelectStep(dx, dy, TrackpadInteractionMode.DELETE_SELECT)
                                 },
@@ -6365,7 +6800,7 @@ private fun SplitHalfKeyboardContent(
                                 },
                                 onActivateHaptic = {
                                     if (hapticEnabled) {
-                                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                        VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.LONG_PRESS)
                                     }
                                 },
                                 modifier = Modifier
@@ -6514,7 +6949,7 @@ private fun SplitHalfKeyboardContent(
                         },
                         onRelativeSelectStep = { dx, dy ->
                             if (hapticEnabled) {
-                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                             }
                             callbacks.onTrackpadRelativeSelectStep(dx, dy, TrackpadInteractionMode.DELETE_SELECT)
                         },
@@ -6538,7 +6973,7 @@ private fun SplitHalfKeyboardContent(
                         },
                         onActivateHaptic = {
                             if (hapticEnabled) {
-                                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.LONG_PRESS)
                             }
                         },
                         modifier = Modifier.weight(1.45f),
@@ -6653,7 +7088,7 @@ private fun SplitHalfKeyboardContent(
                     },
                     onHoneycombSelectCandidate = { idx ->
                         if (hapticEnabled) {
-                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.KEY_TAP)
                         }
                         callbacks.onSelectCandidate(idx)
                     },
@@ -6668,17 +7103,17 @@ private fun SplitHalfKeyboardContent(
                     },
                     onTrackpadActivateHaptic = {
                         if (hapticEnabled) {
-                            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.LONG_PRESS)
                         }
                     },
                     onHoverTickHaptic = {
                         if (hapticEnabled) {
-                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                         }
                     },
                     onCursorMove2D = { dx, dy ->
                         if (hapticEnabled) {
-                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                         }
                         callbacks.onMoveCursor2D(dx, dy)
                     },
@@ -6701,7 +7136,7 @@ private fun SplitHalfKeyboardContent(
                     },
                     onHoneycombSelectCandidate = { idx ->
                         if (hapticEnabled) {
-                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.KEY_TAP)
                         }
                         callbacks.onSelectCandidate(idx)
                     },
@@ -6716,31 +7151,30 @@ private fun SplitHalfKeyboardContent(
                     },
                     onTrackpadActivateHaptic = {
                         if (hapticEnabled) {
-                            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.LONG_PRESS)
                         }
                     },
                     onHoverTickHaptic = {
                         if (hapticEnabled) {
-                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                         }
                     },
                     onCursorMove2D = { dx, dy ->
                         if (hapticEnabled) {
-                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                         }
                         callbacks.onMoveCursor2D(dx, dy)
                     },
                 )
                 val splitPeriodSym = if (state.layer == KeyboardLayer.SYMBOLS_EXT) ">" else "."
                 val splitPeriodHovered = state.layer != KeyboardLayer.ALPHA && glideHoveredSymbol == splitPeriodSym
-                SwipeUpActionKey(
+                SwipeUpVoiceKey(
                     label = when {
                         state.layer == KeyboardLayer.SYMBOLS_EXT -> ">"
                         state.layer == KeyboardLayer.SYMBOLS -> "."
                         state.mode == ActivationMode.ACTIVE -> "。"
                         else -> "."
                     },
-                    armedLabel = "语音",
                     cornerHint = "语",
                     bg = if (splitPeriodHovered) palette.accentBg else palette.keyBg,
                     fg = if (splitPeriodHovered) palette.accentText else palette.keyText,
@@ -6749,6 +7183,7 @@ private fun SplitHalfKeyboardContent(
                     hintColor = palette.hintText,
                     height = keyHeight,
                     hapticEnabled = hapticEnabled,
+                    cancelZoneBoundsRoot = splitVoiceCancelZoneBoundsRoot,
                     modifier = Modifier
                         .weight(0.95f)
                         .onGloballyPositioned {
@@ -6760,8 +7195,14 @@ private fun SplitHalfKeyboardContent(
                         tapHaptic()
                         callbacks.onSymbol(splitPeriodSym)
                     },
-                    onSwipeUpAction = {
-                        callbacks.onLaunchVoiceInput()
+                    onVoiceStart = {
+                        callbacks.onVoiceGestureStart()
+                    },
+                    onVoiceCancelHoverChanged = { hovered ->
+                        callbacks.onVoiceCancelHoverChanged(hovered)
+                    },
+                    onVoiceRelease = { heldMs, inCancel ->
+                        callbacks.onVoiceGestureRelease(heldMs, inCancel)
                     },
                 )
                 FuncKey(
@@ -6806,16 +7247,29 @@ private fun SplitHalfKeyboardContent(
         onHoneycombCancel = { callbacks.onCancelPreview() },
         onActivateHaptic = {
             if (hapticEnabled) {
-                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.LONG_PRESS)
             }
         },
         onHoverTickHaptic = {
             if (hapticEnabled) {
-                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
             }
         },
         modifier = Modifier.matchParentSize(),
     )
+
+    if (!isLeftHalf) {
+        VoiceDictationOverlay(
+            state = state,
+            palette = palette,
+            hapticEnabled = hapticEnabled,
+            compact = true,
+            onCancelZoneBoundsChanged = { bounds -> splitVoiceCancelZoneBoundsRoot = bounds },
+            onFinishAndSave = { callbacks.onVoiceFinishAndSave() },
+            onCancel = { callbacks.onVoiceCancel() },
+            modifier = Modifier.matchParentSize(),
+        )
+    }
     }
 }
 
@@ -6977,7 +7431,7 @@ private fun FallbackCandidateStrip(
                     .border(chipBorder, RoundedCornerShape(15.dp))
                     .clickable {
                         if (hapticEnabled) {
-                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.KEY_TAP)
                         }
                         if (!isCenter) {
                             onSelect(opt.index)

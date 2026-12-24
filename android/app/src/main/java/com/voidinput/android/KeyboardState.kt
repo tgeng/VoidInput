@@ -130,6 +130,16 @@ data class KeyboardUiState(
     val isManipulatingFloatingKeyboard: Boolean = false,
     val engineReady: Boolean = false,
     val openjevConnected: Boolean = false,
+    /** Effective haptic state after factoring in system Do Not Disturb / Bedtime Sleep Mode */
+    val effectiveHapticEnabled: Boolean = true,
+    /** Built-in rambling voice dictation overlay state (unified across Push-to-Talk & Hands-Free) */
+    val voiceStage: VoiceDictationStage = VoiceDictationStage.IDLE,
+    val voiceCancelHovered: Boolean = false,
+    val voiceTranscript: String = "",
+    val voiceAudioLevel: Float = 0f,
+    val voiceNanoReady: Boolean = false,
+    val voiceCanRevertRaw: Boolean = false,
+    val voiceStatusHint: String = "",
 )
 
 object EditorInfoClassifier {
