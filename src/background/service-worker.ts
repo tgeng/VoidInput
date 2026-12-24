@@ -57,9 +57,24 @@ export function clearInFlightRescores(): void {
 const HANDLED_MESSAGE_TYPES = new Set<RuntimeMessage['type']>([
   'RESCORE_CLAUSE',
   'CANCEL_RESCORE',
+  'LOG_CORRECTION',
   'GET_BACKEND_STATUS',
   'SETTINGS_UPDATED',
 ]);
+
+function buildLoopbackCorrectionsUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]') {
+      return null;
+    }
+    return new URL('/v1/corrections', parsed.origin).toString();
+  } catch {
+    return null;
+  }
+}
 
 function getSenderScopePrefix(sender?: chrome.runtime.MessageSender): string {
   const tabPart = typeof sender?.tab?.id === 'number' ? sender.tab.id : 'default';
@@ -93,6 +108,7 @@ export async function handleRuntimeMessage(
 ): Promise<
   | RuntimeResponseMap['RESCORE_CLAUSE']
   | RuntimeResponseMap['CANCEL_RESCORE']
+  | RuntimeResponseMap['LOG_CORRECTION']
   | RuntimeResponseMap['GET_BACKEND_STATUS']
   | RuntimeResponseMap['SETTINGS_UPDATED']
   | null
@@ -175,6 +191,36 @@ export async function handleRuntimeMessage(
         rescorer.cancelOpenJevByPrefix(prefix);
       }
       return { ok: true };
+    }
+
+    case 'LOG_CORRECTION': {
+      if (sender?.tab?.incognito) {
+        return { ok: false };
+      }
+      const settings = await loadSettings();
+      if (!settings.logCorrections) {
+        return { ok: false };
+      }
+      const correctionsUrl = buildLoopbackCorrectionsUrl((settings.openjevUrl || '').trim());
+      if (!correctionsUrl || typeof fetch !== 'function') {
+        return { ok: false };
+      }
+      try {
+        const res = await fetch(correctionsUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(message.payload),
+          redirect: 'error',
+          credentials: 'omit',
+          signal:
+            typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+              ? AbortSignal.timeout(1500)
+              : undefined,
+        });
+        return { ok: res.ok };
+      } catch {
+        return { ok: false };
+      }
     }
 
     case 'GET_BACKEND_STATUS': {

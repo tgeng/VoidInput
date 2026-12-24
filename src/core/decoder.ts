@@ -10245,7 +10245,12 @@ export class JointDecoder {
           const initText = getInitialTextForRawRange(segRawStart, segRawEnd);
           if (initText !== null && initText !== seg.text) {
             const rawLower = seg.raw.toLowerCase();
-            toLearn.push({ raw: rawLower, text: seg.text, prevText: prevTokenText });
+            toLearn.push({
+              raw: rawLower,
+              text: seg.text,
+              prevText: prevTokenText,
+              replacedText: initText,
+            });
             if (seg.lang === 'en' && !isPureZhSeg({ ...seg, lang: 'zh' })) {
               // Do not record rejected odd-raw guesses when reverting 1-drop ASCII
             } else {
@@ -10386,6 +10391,7 @@ export class JointDecoder {
           raw: tok.raw,
           text: tok.text,
           prevText: ctxPrev,
+          ...(initText !== null ? { replacedText: initText } : {}),
         });
         if (initText && initText !== tok.text && !(isGluedAsciiSegAt(idx - 1) && /^[A-Za-z]+$/.test(initText))) {
           rejected.push({
@@ -11414,6 +11420,8 @@ export interface EditedClauseLearnItem {
   raw: string;
   text: string;
   prevText?: string;
+  /** Original pre-edit text replaced by this learned item (distinct from `prevText` left-context). */
+  replacedText?: string;
 }
 
 export interface EditedClauseExtractionResult {

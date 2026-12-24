@@ -53,6 +53,7 @@ export const DEFAULT_SETTINGS: VoidInputSettings = {
   openjevUrl: 'http://127.0.0.1:8765',
   openjevModel: 'openjev-local',
   openjevMinConfidence: 0.55,
+  logCorrections: false,
   ollamaUrl: 'http://127.0.0.1:11434',
   ollamaModel: 'qwen2.5:0.5b',
   rescoreDelayMs: 150,

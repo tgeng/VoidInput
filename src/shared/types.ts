@@ -38,6 +38,8 @@ export interface VoidInputSettings {
   openjevModel: string;
   /** Minimum calibrated probability (0..1) required for OpenJev to auto-patch a segment */
   openjevMinConfidence: number;
+  /** Opt-in: append finalized reselect corrections to local OpenJev server (`corrections.jsonl`, 0600). */
+  logCorrections?: boolean;
   ollamaUrl: string;
   ollamaModel: string;
   rescoreDelayMs: number;
@@ -369,6 +371,45 @@ export interface RescoreResponse {
   jointPairsEvaluated?: number;
   /** True when this request was aborted because a newer request superseded it */
   aborted?: boolean;
+}
+
+export interface CorrectionLogSegment {
+  raw: string;
+  text: string;
+  lang: SegmentLang;
+  spaceBefore?: boolean;
+  aiResolved?: boolean;
+  aiPass2Verified?: boolean;
+}
+
+export interface CorrectionLogOverride {
+  rawStart: number;
+  rawEnd: number;
+  raw: string;
+  text: string;
+  lang: SegmentLang;
+  confidence?: number;
+  pass2Verified?: boolean;
+}
+
+export interface CorrectionLogEdit {
+  raw: string;
+  from: string;
+  to: string;
+}
+
+export interface CorrectionLogEntry {
+  correctionId: string;
+  ts: number;
+  scheme: InputSchemeId;
+  source: 'reselect';
+  leftContext: string;
+  initialText: string;
+  finalText: string;
+  initialSegments: CorrectionLogSegment[];
+  finalSegments: CorrectionLogSegment[];
+  aiOverrides: CorrectionLogOverride[];
+  edits: CorrectionLogEdit[];
 }
 
 export interface BackendHealthStatus {

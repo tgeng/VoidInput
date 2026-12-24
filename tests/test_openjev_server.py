@@ -1779,5 +1779,147 @@ class TestSpanBeamSearch(unittest.TestCase):
         self.assertFalse(res_empty.get("beam_searched", False))
 
 
+class CorrectionLogEndpointTests(unittest.TestCase):
+    """Tests for opt-in POST /v1/corrections local 0600 JSONL endpoint."""
+
+    def _call_asgi(
+        self,
+        app: Any,
+        method: str,
+        path: str,
+        body: bytes,
+        client_host: str = "127.0.0.1",
+        headers: Optional[List[Tuple[bytes, bytes]]] = None,
+    ) -> Tuple[int, Dict[str, Any]]:
+        sent_status = 500
+        chunks: List[bytes] = []
+        sent_req = False
+
+        async def receive() -> Dict[str, Any]:
+            nonlocal sent_req
+            if not sent_req:
+                sent_req = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        async def send(msg: Dict[str, Any]) -> None:
+            nonlocal sent_status
+            if msg["type"] == "http.response.start":
+                sent_status = int(msg["status"])
+            elif msg["type"] == "http.response.body":
+                chunks.append(msg.get("body", b""))
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": b"",
+            "headers": headers or [(b"content-type", b"application/json")],
+            "client": (client_host, 12345),
+            "server": ("127.0.0.1", 8765),
+        }
+        asyncio.run(app(scope, receive, send))
+        return sent_status, json.loads(b"".join(chunks).decode("utf-8"))
+
+    def test_corrections_endpoint_appends_0600_and_enforces_guards(self) -> None:
+        if not OJ._is_importable("fastapi") or not OJ._is_importable("pydantic"):
+            self.skipTest("fastapi/pydantic not installed in test env")
+        import tempfile
+
+        dummy_engine = types.SimpleNamespace(
+            backend_name="dummy",
+            model_name="dummy",
+            default_mode="logprob",
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = Path(tmpdir) / "nested" / "corrections.jsonl"
+            app = OJ.create_app(dummy_engine, quiet=True, corrections_log_path=str(log_path))
+
+            valid_payload = {
+                "correctionId": "c1",
+                "ts": 1234,
+                "scheme": "xiaohe",
+                "source": "reselect",
+                "leftContext": "几 MiB ",
+                "initialText": "左",
+                "finalText": "做",
+                "initialSegments": [{"raw": "zo", "text": "左", "lang": "zh"}],
+                "finalSegments": [{"raw": "zo", "text": "做", "lang": "zh"}],
+                "aiOverrides": [],
+                "edits": [{"raw": "zo", "from": "左", "to": "做"}],
+            }
+            valid_bytes = json.dumps(valid_payload, ensure_ascii=False).encode("utf-8")
+
+            # Valid loopback request without Origin succeeds and writes 0600 file
+            status, resp = self._call_asgi(app, "POST", "/v1/corrections", valid_bytes)
+            self.assertEqual(status, 200)
+            self.assertTrue(resp.get("ok"))
+            self.assertTrue(log_path.exists())
+            self.assertEqual(log_path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(log_path.parent.stat().st_mode & 0o777, 0o700)
+
+            # IPv4-mapped IPv6 loopback allowed
+            status_v6, _ = self._call_asgi(
+                app,
+                "POST",
+                "/v1/corrections",
+                valid_bytes,
+                client_host="::ffff:127.0.0.1",
+            )
+            self.assertEqual(status_v6, 200)
+
+            # Chrome-extension Origin allowed
+            status2, _ = self._call_asgi(
+                app,
+                "POST",
+                "/v1/corrections",
+                valid_bytes,
+                headers=[
+                    (b"content-type", b"application/json"),
+                    (b"origin", b"chrome-extension://abcdefghijklmnop"),
+                ],
+            )
+            self.assertEqual(status2, 200)
+
+            lines = log_path.read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertEqual(json.loads(lines[0])["finalText"], "做")
+
+            # Non-loopback client rejected
+            status_ext, _ = self._call_asgi(
+                app, "POST", "/v1/corrections", valid_bytes, client_host="10.0.0.2"
+            )
+            self.assertEqual(status_ext, 403)
+
+            # Untrusted web Origin rejected
+            status_origin, _ = self._call_asgi(
+                app,
+                "POST",
+                "/v1/corrections",
+                valid_bytes,
+                headers=[
+                    (b"content-type", b"application/json"),
+                    (b"origin", b"https://evil.example"),
+                ],
+            )
+            self.assertEqual(status_origin, 403)
+
+            # Oversized payload rejected
+            big_bytes = b" " * (OJ.MAX_CORRECTION_BODY_BYTES + 1)
+            status_big, _ = self._call_asgi(app, "POST", "/v1/corrections", big_bytes)
+            self.assertEqual(status_big, 413)
+
+            # No-op diff rejected
+            noop = {**valid_payload, "finalText": "左"}
+            status_noop, _ = self._call_asgi(
+                app, "POST", "/v1/corrections", json.dumps(noop).encode("utf-8")
+            )
+            self.assertEqual(status_noop, 400)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -40,6 +40,7 @@ const aiBackendEl = byId<HTMLSelectElement>('aiBackend');
 const openjevUrlEl = byId<HTMLInputElement>('openjevUrl');
 const openjevModelEl = byId<HTMLInputElement>('openjevModel');
 const openjevMinConfidenceEl = byId<HTMLInputElement>('openjevMinConfidence');
+const logCorrectionsEl = byId<HTMLInputElement>('logCorrections');
 const ollamaUrlEl = byId<HTMLInputElement>('ollamaUrl');
 const ollamaModelEl = byId<HTMLInputElement>('ollamaModel');
 const rescoreDelayMsEl = byId<HTMLInputElement>('rescoreDelayMs');
@@ -110,6 +111,7 @@ function populateSettingsForm(settings: VoidInputSettings): void {
   openjevUrlEl.value = settings.openjevUrl;
   openjevModelEl.value = settings.openjevModel;
   openjevMinConfidenceEl.value = String(settings.openjevMinConfidence);
+  logCorrectionsEl.checked = Boolean(settings.logCorrections);
   ollamaUrlEl.value = settings.ollamaUrl;
   ollamaModelEl.value = settings.ollamaModel;
   rescoreDelayMsEl.value = String(settings.rescoreDelayMs);
@@ -392,6 +394,10 @@ function bindEvents(): void {
       : 0.55;
     openjevMinConfidenceEl.value = String(clamped);
     void persistPatch({ openjevMinConfidence: clamped });
+  });
+
+  logCorrectionsEl.addEventListener('change', () => {
+    void persistPatch({ logCorrections: logCorrectionsEl.checked });
   });
 
   ollamaUrlEl.addEventListener('change', () => {

@@ -35,10 +35,13 @@ from collections import OrderedDict
 import contextlib
 from dataclasses import dataclass, field as dc_field
 import importlib.util
+import ipaddress
+import json
 import math
 import os
 import platform
 import re
+import stat
 import sys
 import threading
 import time
@@ -2905,7 +2908,35 @@ def format_system_one_log_line(result: Dict[str, Any], question_count: int) -> s
     return f"[{ts}] [OpenJev] /v1/systemone q={question_count} latency_ms={latency_ms} {summary}".rstrip()
 
 
-def create_app(engine: BaseOpenJevEngine, quiet: bool = False) -> Any:
+DEFAULT_CORRECTIONS_LOG = os.path.expanduser("~/voidinput-openjev/corrections.jsonl")
+MAX_CORRECTION_BODY_BYTES = 65536
+
+
+def _is_loopback_host(host: str) -> bool:
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or (
+        isinstance(ip, ipaddress.IPv6Address)
+        and ip.ipv4_mapped is not None
+        and ip.ipv4_mapped.is_loopback
+    )
+
+
+def _is_trusted_correction_origin(origin: Optional[str]) -> bool:
+    return origin is None or origin.startswith("chrome-extension://")
+
+
+def create_app(
+    engine: BaseOpenJevEngine,
+    quiet: bool = False,
+    corrections_log_path: Optional[str] = None,
+) -> Any:
     import anyio
     from fastapi import FastAPI, Request
     from fastapi.middleware.cors import CORSMiddleware
@@ -2917,6 +2948,10 @@ def create_app(engine: BaseOpenJevEngine, quiet: bool = False) -> Any:
 
     app = FastAPI(title="VoidInput Local OpenJev Server", version="0.1.0")
     in_flight_by_clause: Dict[str, threading.Event] = {}
+    corrections_lock = threading.Lock()
+    resolved_corrections_path = os.path.expanduser(
+        corrections_log_path or DEFAULT_CORRECTIONS_LOG
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -2934,11 +2969,20 @@ def create_app(engine: BaseOpenJevEngine, quiet: bool = False) -> Any:
                 return
 
             raw_headers = scope.get("headers") or ()
+            path = scope.get("path") or ""
+            origin_val: Optional[str] = None
+            for k, v in raw_headers:
+                if k.lower() == b"origin":
+                    origin_val = v.decode("latin-1", errors="ignore")
+                    break
+            is_untrusted_correction_origin = (
+                path == "/v1/corrections" and not _is_trusted_correction_origin(origin_val)
+            )
             has_pna_or_origin = scope.get("method") == "OPTIONS" or any(
                 k.lower() in (b"access-control-request-private-network", b"origin")
                 for k, _ in raw_headers
             )
-            if not has_pna_or_origin:
+            if not has_pna_or_origin or is_untrusted_correction_origin:
                 await self.asgi_app(scope, receive, send)
                 return
 
@@ -3021,6 +3065,97 @@ def create_app(engine: BaseOpenJevEngine, quiet: bool = False) -> Any:
             print(format_system_one_log_line(result, len(req.questions)), flush=True)
         return result
 
+    @app.post("/v1/corrections")
+    async def log_correction(request: Request) -> Any:
+        client_host = request.client.host if request.client else ""
+        if not _is_loopback_host(client_host):
+            return JSONResponse({"ok": False, "error": "loopback_only"}, status_code=403)
+        origin = request.headers.get("origin")
+        if not _is_trusted_correction_origin(origin):
+            return JSONResponse({"ok": False, "error": "origin_forbidden"}, status_code=403)
+
+        content_length_hdr = request.headers.get("content-length")
+        if content_length_hdr:
+            try:
+                if int(content_length_hdr) > MAX_CORRECTION_BODY_BYTES:
+                    return JSONResponse({"ok": False, "error": "payload_too_large"}, status_code=413)
+            except ValueError:
+                return JSONResponse({"ok": False, "error": "invalid_content_length"}, status_code=400)
+
+        chunks: List[bytes] = []
+        total_bytes = 0
+        async for chunk in request.stream():
+            total_bytes += len(chunk)
+            if total_bytes > MAX_CORRECTION_BODY_BYTES:
+                return JSONResponse({"ok": False, "error": "payload_too_large"}, status_code=413)
+            chunks.append(chunk)
+        body = b"".join(chunks)
+
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
+        if not isinstance(payload, dict):
+            return JSONResponse({"ok": False, "error": "invalid_payload"}, status_code=400)
+
+        source = payload.get("source")
+        initial_text = payload.get("initialText")
+        final_text = payload.get("finalText")
+        initial_segments = payload.get("initialSegments")
+        final_segments = payload.get("finalSegments")
+        edits = payload.get("edits")
+        if (
+            source != "reselect"
+            or not isinstance(initial_text, str)
+            or not isinstance(final_text, str)
+            or not initial_text
+            or not final_text
+            or initial_text == final_text
+            or not isinstance(initial_segments, list)
+            or not isinstance(final_segments, list)
+            or not isinstance(edits, list)
+        ):
+            return JSONResponse({"ok": False, "error": "invalid_fields"}, status_code=400)
+
+        try:
+            line = json.dumps(
+                payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            ) + "\n"
+        except (TypeError, ValueError):
+            return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
+        line_bytes = line.encode("utf-8")
+
+        def _append_line() -> None:
+            parent = os.path.dirname(resolved_corrections_path)
+            if parent:
+                if os.path.islink(parent):
+                    raise OSError("refusing symlink parent directory")
+                os.makedirs(parent, mode=0o700, exist_ok=True)
+                os.chmod(parent, 0o700)
+            with corrections_lock:
+                flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(resolved_corrections_path, flags, 0o600)
+                try:
+                    os.fchmod(fd, 0o600)
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o077) != 0:
+                        raise OSError("unsafe corrections log file")
+                    view = memoryview(line_bytes)
+                    written = 0
+                    while written < len(view):
+                        n = os.write(fd, view[written:])
+                        if n <= 0:
+                            raise OSError("short write to corrections log")
+                        written += n
+                finally:
+                    os.close(fd)
+
+        try:
+            await anyio.to_thread.run_sync(_append_line)
+        except OSError:
+            return JSONResponse({"ok": False, "error": "write_failed"}, status_code=500)
+        return {"ok": True}
+
     return app
 
 
@@ -3073,6 +3208,11 @@ def main() -> None:
         action="store_true",
         help="Disable Stage-1 surprisal audit triage (score every question unconditionally)",
     )
+    parser.add_argument(
+        "--corrections-log",
+        default=DEFAULT_CORRECTIONS_LOG,
+        help="Path to local 0600 JSONL file for opt-in POST /v1/corrections logging",
+    )
     args = parser.parse_args()
 
     backend = select_backend(args)
@@ -3117,8 +3257,8 @@ def main() -> None:
             triage_enabled=triage_enabled,
         )
 
-    print(f"[OpenJev] Ready on http://{args.host}:{args.port} (/v1/systemone, /health)", flush=True)
-    app = create_app(engine, quiet=args.quiet)
+    print(f"[OpenJev] Ready on http://{args.host}:{args.port} (/v1/systemone, /v1/corrections, /health)", flush=True)
+    app = create_app(engine, quiet=args.quiet, corrections_log_path=args.corrections_log)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 

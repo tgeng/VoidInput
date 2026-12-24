@@ -597,6 +597,17 @@
 
         <div class="field-row">
           <div class="field-info">
+            <div class="field-label">本地记录重选修正 (JSONL)</div>
+            <div class="field-help">默认关闭。开启后仅在手动重选候选词时，异步写入本地 OpenJev 服务的 <code>~/voidinput-openjev/corrections.jsonl</code>（权限 <code>0600</code>），跳过无痕窗口与密码/支付框，绝不上传远程。</div>
+          </div>
+          <label class="switch">
+            <input id="logCorrections" type="checkbox" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="field-row">
+          <div class="field-info">
             <div class="field-label">Ollama 服务地址</div>
             <div class="field-help">默认 <code>http://127.0.0.1:11434</code>（确保 Ollama 已开启本地访问权限）。</div>
           </div>

@@ -58,6 +58,9 @@ import type {
   AIBackendUsed,
   AiSpanOverride,
   AiSpanPrior,
+  CorrectionLogEntry,
+  CorrectionLogOverride,
+  CorrectionLogSegment,
   DecodedSegment,
   HotwordBundle,
   InputSchemeId,
@@ -139,6 +142,10 @@ export interface ActiveClause {
   aiOverrides: AiSpanOverride[];
   /** Pre-edit segment snapshot captured ONCE before the first manual correction on this clause */
   initialSnapshot?: ClauseInitialSegmentSnapshot[];
+  /** Rich pre-edit segment snapshot (incl. AI attribution) for opt-in local correction logging */
+  initialCorrectionSegments?: CorrectionLogSegment[];
+  /** Pre-edit Layer 2 overrides captured before the first manual correction on this clause */
+  initialCorrectionOverrides?: CorrectionLogOverride[];
   /** Learned UserLexicon words that surfaced in Layer 1 on this clause (for mistake demotion) */
   surfacedUserWords?: SurfacedUserWord[];
   /** True when this clause has pending manual edits awaiting debounced final-state learning */
@@ -636,6 +643,7 @@ interface ReselectPreviewSession {
   initialRelCaret: number;
   baseSegments: DecodedSegment[];
   baseSpans: RenderedSpan[];
+  baseAiOverrides?: AiSpanOverride[];
   baseRenderedText: string;
   baseRenderedLength: number;
   baseTrailingSpace: boolean;
@@ -3109,6 +3117,8 @@ export class VoidInputController {
       clause.lockedChoices = nextLocked;
       clause.tokens = nextTokens;
       clause.initialSnapshot = undefined;
+      clause.initialCorrectionSegments = undefined;
+      clause.initialCorrectionOverrides = undefined;
       clause.surfacedUserWords = undefined;
       clause.revision += 1;
       this.pendingPatches.delete(clause);
@@ -10578,6 +10588,7 @@ export class VoidInputController {
       initialRelCaret: relCaret,
       baseSegments: cloneSegments(clause.segments),
       baseSpans: cloneSpans(clause.spans),
+      baseAiOverrides: clause.aiOverrides.map((ov) => ({ ...ov })),
       baseRenderedText: clause.renderedText,
       baseRenderedLength: clause.renderedLength,
       baseTrailingSpace: clause.trailingSpace,
@@ -11019,6 +11030,11 @@ export class VoidInputController {
     const opt = session.options[session.previewIndex];
     if (session.dirty && opt) {
       this.captureInitialLearningState(session.clause, session.baseSegments);
+      this.captureInitialCorrectionState(
+        session.clause,
+        session.baseSegments,
+        session.baseAiOverrides ?? session.clause.aiOverrides
+      );
 
       const appliedCount = Math.max(1, session.appliedChosenCount ?? 1);
       const sliceEnd = Math.min(session.clause.segments.length, opt.startSegIndex + appliedCount);
@@ -12579,6 +12595,36 @@ export class VoidInputController {
   }
 
   /**
+   * Capture pre-edit segment & AI-override snapshots for opt-in local correction logging
+   * strictly on confirmed edits (never on preview-open) so `Esc` + continued typing or
+   * subsequent Layer 2 AI patches cannot corrupt or erase the pre-edit state.
+   */
+  private captureInitialCorrectionState(
+    clause: ActiveClause,
+    sourceSegments: DecodedSegment[],
+    sourceOverrides: AiSpanOverride[]
+  ): void {
+    if (clause.initialCorrectionSegments) return;
+    clause.initialCorrectionSegments = sourceSegments.map((s) => ({
+      raw: s.raw,
+      text: s.text,
+      lang: s.lang,
+      ...(s.spaceBefore ? { spaceBefore: true } : {}),
+      ...(s.aiResolved ? { aiResolved: true } : {}),
+      ...(s.aiPass2Verified ? { aiPass2Verified: true } : {}),
+    }));
+    clause.initialCorrectionOverrides = sourceOverrides.map((ov) => ({
+      rawStart: ov.rawStart,
+      rawEnd: ov.rawEnd,
+      raw: ov.raw,
+      text: ov.text,
+      lang: ov.lang,
+      ...(typeof ov.confidence === 'number' ? { confidence: ov.confidence } : {}),
+      ...(ov.pass2Verified ? { pass2Verified: true } : {}),
+    }));
+  }
+
+  /**
    * Mark any already-learned UserLexicon words present in `sourceSegments` as having recently
    * surfaced in Layer 1 output (used later to detect low-count accidental words when edited).
    */
@@ -12717,6 +12763,82 @@ export class VoidInputController {
         'userLearn',
         `learned=[${committed.map((c) => `${c.raw}->${c.text}`).join(',')}] demoted=[${demotedLabels.join(',')}]`
       );
+      if (committed.length > 0) {
+        this.emitCorrectionLog(clause, committed, learnCtx.leftContext, now);
+      }
+    }
+  }
+
+  private isSensitiveCorrectionTarget(el: HTMLElement): boolean {
+    if (el.tagName.toUpperCase() === 'INPUT') {
+      const rawType = (el.getAttribute('type') ?? (el as HTMLInputElement).type ?? '')
+        .trim()
+        .toLowerCase();
+      if (rawType === 'password') return true;
+    }
+    const autocomplete = (el.getAttribute('autocomplete') ?? '').trim().toLowerCase();
+    if (!autocomplete) return false;
+    for (const token of autocomplete.split(/\s+/)) {
+      if (
+        token === 'one-time-code' ||
+        token === 'current-password' ||
+        token === 'new-password' ||
+        token.startsWith('cc-')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private emitCorrectionLog(
+    clause: ActiveClause,
+    committed: EditedClauseLearnItem[],
+    leftContext: string,
+    ts: number
+  ): void {
+    if (!this.settings.logCorrections) return;
+    if (this.isSensitiveCorrectionTarget(clause.element)) return;
+    const initialSegs = clause.initialCorrectionSegments;
+    if (!initialSegs || initialSegs.length === 0) return;
+
+    const initialText = initialSegs.map((s) => s.text).join('');
+    const finalText = clause.segments.map((s) => s.text).join('');
+    if (!initialText || !finalText || initialText === finalText) return;
+
+    const finalSegs: CorrectionLogSegment[] = clause.segments.map((s) => ({
+      raw: s.raw,
+      text: s.text,
+      lang: s.lang,
+      ...(s.spaceBefore ? { spaceBefore: true } : {}),
+      ...(s.aiResolved ? { aiResolved: true } : {}),
+      ...(s.aiPass2Verified ? { aiPass2Verified: true } : {}),
+    }));
+    const entry: CorrectionLogEntry = {
+      correctionId: clause.id || `clause_${this.instanceId}_${ts}`,
+      ts,
+      scheme: this.decoder.getPinyinScheme(),
+      source: 'reselect',
+      leftContext: (leftContext || '').slice(-80),
+      initialText,
+      finalText,
+      initialSegments: initialSegs,
+      finalSegments: finalSegs,
+      aiOverrides: clause.initialCorrectionOverrides ?? [],
+      edits: committed.map((c) => ({
+        raw: c.raw,
+        from: c.replacedText ?? '',
+        to: c.text,
+      })),
+    };
+    if (typeof chrome === 'undefined' || typeof chrome.runtime?.sendMessage !== 'function') {
+      return;
+    }
+    const msg: RuntimeMessage = { type: 'LOG_CORRECTION', payload: entry };
+    try {
+      void Promise.resolve(chrome.runtime.sendMessage(msg)).catch(() => undefined);
+    } catch {
+      // Never block typing if extension background is unavailable
     }
   }
 
