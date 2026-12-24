@@ -129,6 +129,8 @@ data class KeyboardUiState(
     val openjevConnected: Boolean = false,
     /** Effective haptic state after factoring in system Do Not Disturb / Bedtime Sleep Mode */
     val effectiveHapticEnabled: Boolean = true,
+    /** Trackpad & Force Touch tactile confirmation stays active even in DND / Sleep Mode. */
+    val trackpadHapticEnabled: Boolean = true,
     /** Personalized Force Touch trackpad hysteresis calibration */
     val forceTouchCalibration: ForceTouchCalibration = ForceTouchCalibration.DEFAULT,
     /** Built-in rambling voice dictation overlay state (unified across Push-to-Talk & Hands-Free) */

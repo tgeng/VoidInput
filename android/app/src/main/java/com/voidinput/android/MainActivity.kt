@@ -67,8 +67,11 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -366,7 +369,7 @@ private fun VoidInputSetupScreen(
                         onCheckedChange = { updateSettings(settings.copy(showXiaoheHints = it)) },
                     )
                     SettingSwitchRow(
-                        title = "按键触感震动（免打扰/睡眠自动静音）",
+                        title = "按键触感震动（睡眠模式仅静音打字，保留触控板）",
                         checked = settings.hapticEnabled,
                         onCheckedChange = { updateSettings(settings.copy(hapticEnabled = it)) },
                     )
@@ -552,10 +555,11 @@ private fun VoidInputSetupScreen(
                 }
             }
 
-            // Interactive Mac Force Touch Trackpad Training & Calibration Card
+            // Interactive Mac Force Touch Numbered-Target Course & Telemetry Calibration Card
+            // Trackpad haptics intentionally bypass Sleep/DND Mode so force-click feedback always works.
             ForceTouchCalibrationCard(
                 calibration = settings.forceTouchCalibration,
-                hapticEnabled = settings.hapticEnabled && !VoidKeyHaptics.isSystemDndOrSleepActive(context),
+                hapticEnabled = settings.hapticEnabled,
                 onCalibrationChanged = { nextCal ->
                     updateSettings(settings.copy(forceTouchCalibration = nextCal))
                 },
@@ -1299,6 +1303,7 @@ private fun ForceTouchCalibrationCard(
     hapticEnabled: Boolean,
     onCalibrationChanged: (ForceTouchCalibration) -> Unit,
 ) {
+    val context = LocalContext.current
     val view = LocalView.current
     val density = LocalDensity.current
     val primaryColor = MaterialTheme.colorScheme.primary
@@ -1307,46 +1312,144 @@ private fun ForceTouchCalibrationCard(
     val onSurface = MaterialTheme.colorScheme.onSurface
     val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
 
+    val telemetryFile = remember(context) { ForceTouchTelemetryStorage.resolveFile(context) }
+    val sessionId = remember { "s_${System.currentTimeMillis()}" }
+
     val latestCalibration by rememberUpdatedState(calibration)
     val latestHaptic by rememberUpdatedState(hapticEnabled)
     val latestOnCalibrationChanged by rememberUpdatedState(onCalibrationChanged)
 
-    // 0 = free test mode, 1 = 3-round guided calibration mode
-    var trainingActive by remember { mutableStateOf(false) }
-    var trainingRoundIdx by remember { mutableIntStateOf(0) }
-    // Sub-step within each round: 0 = light glide, 1 = press down & drag, 2 = lighten without lifting
-    var trainingStep by remember { mutableIntStateOf(0) }
-    var recordedRounds by remember { mutableStateOf<List<ForceTouchTrainingRound>>(emptyList()) }
+    // false = "collect" (data collection & auto-calibration), true = "verify" (strict live tracker test)
+    var verifyMode by remember { mutableStateOf(false) }
+    var targets by remember { mutableStateOf(TargetCourseGenerator.generateTargets(count = 5)) }
+    var activeTargetIdx by remember { mutableIntStateOf(0) } // 0..4 (5 = awaiting tail flush)
+    var sessionRoundNum by remember { mutableIntStateOf(1) }
+    var savedSummary by remember { mutableStateOf(ForceTouchTelemetryStorage.readSummary(telemetryFile)) }
     var statusMessage by remember { mutableStateOf("") }
 
+    var canvasWidthPx by remember { mutableFloatStateOf(1f) }
+    var canvasHeightPx by remember { mutableFloatStateOf(1f) }
+    var cursorNormX by remember { mutableFloatStateOf(0.5f) }
+    var cursorNormY by remember { mutableFloatStateOf(0.5f) }
+    var cursorInTarget by remember { mutableStateOf(false) }
+    var fingerActive by remember { mutableStateOf(false) }
+    var falseTriggerFlashUntilMs by remember { mutableStateOf(0L) }
+    var roundFalseTriggersCount by remember { mutableIntStateOf(0) }
+
     var liveTrendRatio by remember { mutableFloatStateOf(0f) }
-    var livePressed by remember { mutableStateOf(false) }
     var livePressureRaw by remember { mutableFloatStateOf(0f) }
     var liveMajorDp by remember { mutableFloatStateOf(0f) }
-    var livePointerPos by remember { mutableStateOf<Offset?>(null) }
+    var liveMinorDp by remember { mutableFloatStateOf(0f) }
 
-    val latestTrainingActive by rememberUpdatedState(trainingActive)
-    val latestRoundIdx by rememberUpdatedState(trainingRoundIdx)
-    val latestRecordedRounds by rememberUpdatedState(recordedRounds)
+    // Mutable per-round buffers persisted across finger lifts within the same 1..5 round
+    val roundFrames = remember { mutableListOf<TelemetryFrameRecord>() }
+    val roundHits = remember { mutableListOf<TelemetryHitRecord>() }
+    val roundFalseTriggers = remember { mutableListOf<TelemetryFalseTriggerRecord>() }
+    val sessionTrainingRounds = remember { mutableListOf<ForceTouchTrainingRound>() }
+    val roundStartMsRef = remember { longArrayOf(-1L) }
+
+    val latestVerifyMode by rememberUpdatedState(verifyMode)
+    val latestTargets by rememberUpdatedState(targets)
+    val latestCanvasW by rememberUpdatedState(canvasWidthPx)
+    val latestCanvasH by rememberUpdatedState(canvasHeightPx)
+
+    val targetRadiusDp = 18f
+    val hitAimRadiusDp = 24f
+
+    fun resetRoundBuffers(generateFreshTargets: Boolean) {
+        roundFrames.clear()
+        roundHits.clear()
+        roundFalseTriggers.clear()
+        roundStartMsRef[0] = -1L
+        activeTargetIdx = 0
+        roundFalseTriggersCount = 0
+        cursorInTarget = false
+        if (generateFreshTargets) {
+            targets = TargetCourseGenerator.generateTargets(count = 5)
+        }
+    }
+
+    fun finalizeAndPersistRound() {
+        if (roundHits.isEmpty() && roundFrames.isEmpty()) return
+        val wDp = (latestCanvasW / density.density).coerceAtLeast(1f)
+        val hDp = (latestCanvasH / density.density).coerceAtLeast(1f)
+        val log = ForceTouchRoundLog(
+            sessionId = sessionId,
+            roundNumber = sessionRoundNum,
+            mode = if (latestVerifyMode) "verify" else "collect",
+            timestampEpochMs = System.currentTimeMillis(),
+            deviceModel = ForceTouchTelemetryStorage.currentDeviceLabel(),
+            density = density.density,
+            canvasWidthDp = wDp,
+            canvasHeightDp = hDp,
+            targetRadiusDp = targetRadiusDp,
+            targets = latestTargets.toList(),
+            hits = roundHits.toList(),
+            falseTriggers = roundFalseTriggers.toList(),
+            frames = roundFrames.toList(),
+        )
+        try {
+            ForceTouchTelemetryStorage.appendRound(telemetryFile, log)
+            savedSummary = ForceTouchTelemetryStorage.readSummary(telemetryFile)
+        } catch (_: Throwable) {
+            // Keep UI responsive even if storage write fails
+        }
+
+        if (!latestVerifyMode && roundHits.isNotEmpty()) {
+            val maxNoise = roundHits.maxOf { it.glideNoiseExpand }.coerceIn(0.02f, 0.14f)
+            val peaks = roundHits.map { it.pressExpandPeak }.sorted()
+            val medPeak = peaks[peaks.size / 2].coerceAtLeast(0.12f)
+            sessionTrainingRounds.add(
+                ForceTouchTrainingRound(
+                    glideNoiseExpand = maxNoise,
+                    pressExpandPeak = medPeak,
+                    releaseContractPeak = 0.14f,
+                ),
+            )
+            if (sessionTrainingRounds.size >= 3) {
+                val newCal = ForceTouchCalibrator.computeCalibration(
+                    rounds = sessionTrainingRounds,
+                    currentSensitivityScale = latestCalibration.sensitivityScale,
+                )
+                latestOnCalibrationChanged(newCal)
+                statusMessage = "✅ 第 $sessionRoundNum 轮已记录并更新个人校准（阈值 +${(newCal.effectivePressExpandRatio() * 100).toInt()}%），可继续多打几轮丰富数据！"
+            } else {
+                statusMessage = "✅ 第 $sessionRoundNum 轮已保存（${roundFrames.size} 帧），继续按顺序点按新圆圈（建议 3~5 轮）"
+            }
+        } else {
+            statusMessage = "✅ 验收第 $sessionRoundNum 轮完成：5/5 命中，滑动误触 ${roundFalseTriggers.size} 次"
+        }
+
+        android.util.Log.i(
+            "VoidInputForceData",
+            "Saved round=$sessionRoundNum mode=${log.mode} hits=${log.hits.size} fp=${log.falseTriggers.size} frames=${log.frames.size}",
+        )
+        sessionRoundNum += 1
+        resetRoundBuffers(generateFreshTargets = true)
+    }
+
+    // Auto-flush completed round after the 280ms post-hit tail even if user holds finger completely motionless
+    LaunchedEffect(activeTargetIdx, targets) {
+        if (activeTargetIdx >= targets.size && roundHits.isNotEmpty()) {
+            kotlinx.coroutines.delay(320L)
+            if (activeTargetIdx >= targets.size && roundHits.isNotEmpty()) {
+                finalizeAndPersistRound()
+            }
+        }
+    }
 
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "触控板压感选区（短时形变趋势）",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
             Text(
-                "基于短时间内（~240ms）接触面积与压感的相对扩张率 + 低位移门控触发选区：滑动中因姿势导致的面积波动会被忽略；停住或微移时短促加力即震动进入并锁定选区，之后任意力度拖动都不会断开，直接抬手即结束选区。",
+                "触控板压感打点采集 & 校准",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                "在下方触控板区单指滑动，控制上方光标按 1 → 5 顺序移动并自然按压圆圈。所有 240Hz 原始压感/椭圆/朝向/位移数据会自动落盘，既用于自动校准也可导出分析优化手感。",
                 style = MaterialTheme.typography.bodySmall,
                 color = onSurfaceVariant,
             )
@@ -1356,248 +1459,543 @@ private fun ForceTouchCalibrationCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 FilterChip(
-                    selected = !trainingActive,
+                    selected = !verifyMode,
                     onClick = {
-                        trainingActive = false
-                        statusMessage = ""
+                        verifyMode = false
+                        resetRoundBuffers(generateFreshTargets = true)
+                        statusMessage = "采集模式：按 1 → 5 自然力度点按，重复 3~5 轮即可采集完整样本并自动校准"
                     },
-                    label = { Text("自由试手感") },
+                    label = { Text("打点采集 & 校准") },
                 )
                 FilterChip(
-                    selected = trainingActive,
+                    selected = verifyMode,
                     onClick = {
-                        trainingActive = true
-                        trainingRoundIdx = 0
-                        trainingStep = 0
-                        recordedRounds = emptyList()
-                        statusMessage = "请按提示完成 3 轮「轻滑 → 停住短促加力按下」训练"
+                        verifyMode = true
+                        resetRoundBuffers(generateFreshTargets = true)
+                        statusMessage = "实测验收：使用当前正式算法，检验 1 → 5 命中率与滑动误触"
                     },
-                    label = { Text("3 轮压感训练校准") },
+                    label = { Text("实测验收") },
                 )
             }
 
-            // Interactive touchpad surface (both Free Test AND Guided 3-Round Calibration)
-            val padBorderColor = if (livePressed) primaryColor else outlineColor
-            val padBgColor = if (livePressed) {
-                primaryColor.copy(alpha = 0.14f)
-            } else {
-                surfaceVariant.copy(alpha = 0.55f)
-            }
+            // TOP CANVAS: Virtual screen with 5 randomly positioned numbered circles & live cursor
+            val nowUiMs = SystemClock.uptimeMillis()
+            val showFalseFlash = nowUiMs < falseTriggerFlashUntilMs
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(168.dp)
+                    .height(216.dp)
                     .clip(RoundedCornerShape(14.dp))
-                    .background(padBgColor)
-                    .border(if (livePressed) 2.dp else 1.dp, padBorderColor, RoundedCornerShape(14.dp))
+                    .background(surfaceVariant.copy(alpha = 0.45f))
+                    .border(
+                        width = if (showFalseFlash) 2.dp else 1.dp,
+                        color = when {
+                            showFalseFlash -> Color(0xFFD97706)
+                            cursorInTarget -> Color(0xFF16A34A)
+                            else -> outlineColor
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                    )
+                    .onSizeChanged { sz ->
+                        canvasWidthPx = sz.width.toFloat().coerceAtLeast(1f)
+                        canvasHeightPx = sz.height.toFloat().coerceAtLeast(1f)
+                    },
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val w = size.width
+                    val h = size.height
+                    val rPx = targetRadiusDp.dp.toPx()
+
+                    // Subtle optical dot grid
+                    val gridStep = 28.dp.toPx()
+                    var gx = gridStep
+                    while (gx < w) {
+                        var gy = gridStep
+                        while (gy < h) {
+                            drawCircle(
+                                color = outlineColor.copy(alpha = 0.28f),
+                                radius = 1.2.dp.toPx(),
+                                center = Offset(gx, gy),
+                            )
+                            gy += gridStep
+                        }
+                        gx += gridStep
+                    }
+
+                    // Faint guide segment connecting consecutive targets
+                    for (i in 0 until targets.size - 1) {
+                        val a = targets[i]
+                        val b = targets[i + 1]
+                        drawLine(
+                            color = outlineColor.copy(alpha = if (i < activeTargetIdx) 0.18f else 0.35f),
+                            start = Offset(a.normX * w, a.normY * h),
+                            end = Offset(b.normX * w, b.normY * h),
+                            strokeWidth = 1.2.dp.toPx(),
+                        )
+                    }
+
+                    val textPaint = android.graphics.Paint().apply {
+                        isAntiAlias = true
+                        textAlign = android.graphics.Paint.Align.CENTER
+                        textSize = 15.sp.toPx()
+                        typeface = android.graphics.Typeface.DEFAULT_BOLD
+                    }
+                    val fm = textPaint.fontMetrics
+                    val textOffsetY = -(fm.ascent + fm.descent) * 0.5f
+
+                    for ((idx, target) in targets.withIndex()) {
+                        val cx = target.normX * w
+                        val cy = target.normY * h
+                        val isDone = idx < activeTargetIdx
+                        val isCurrent = idx == activeTargetIdx
+
+                        when {
+                            isDone -> {
+                                drawCircle(
+                                    color = Color(0xFF16A34A).copy(alpha = 0.22f),
+                                    radius = rPx,
+                                    center = Offset(cx, cy),
+                                )
+                                drawCircle(
+                                    color = Color(0xFF16A34A),
+                                    radius = rPx,
+                                    center = Offset(cx, cy),
+                                    style = Stroke(width = 2.dp.toPx()),
+                                )
+                                textPaint.color = android.graphics.Color.rgb(22, 163, 74)
+                                drawContext.canvas.nativeCanvas.drawText("✓", cx, cy + textOffsetY, textPaint)
+                            }
+                            isCurrent -> {
+                                val ringColor = if (cursorInTarget) Color(0xFF16A34A) else primaryColor
+                                drawCircle(
+                                    color = ringColor.copy(alpha = if (cursorInTarget) 0.26f else 0.16f),
+                                    radius = rPx * if (cursorInTarget) 1.38f else 1.25f,
+                                    center = Offset(cx, cy),
+                                )
+                                drawCircle(
+                                    color = ringColor,
+                                    radius = rPx,
+                                    center = Offset(cx, cy),
+                                )
+                                textPaint.color = android.graphics.Color.WHITE
+                                drawContext.canvas.nativeCanvas.drawText("${target.number}", cx, cy + textOffsetY, textPaint)
+                            }
+                            else -> {
+                                drawCircle(
+                                    color = surfaceVariant.copy(alpha = 0.85f),
+                                    radius = rPx * 0.92f,
+                                    center = Offset(cx, cy),
+                                )
+                                drawCircle(
+                                    color = outlineColor,
+                                    radius = rPx * 0.92f,
+                                    center = Offset(cx, cy),
+                                    style = Stroke(width = 1.5.dp.toPx()),
+                                )
+                                textPaint.color = android.graphics.Color.argb(170, 120, 126, 138)
+                                drawContext.canvas.nativeCanvas.drawText("${target.number}", cx, cy + textOffsetY, textPaint)
+                            }
+                        }
+                    }
+
+                    // Live virtual trackpad cursor reticle
+                    val ptrX = cursorNormX * w
+                    val ptrY = cursorNormY * h
+                    val cursorColor = when {
+                        showFalseFlash -> Color(0xFFD97706)
+                        cursorInTarget -> Color(0xFF16A34A)
+                        else -> primaryColor
+                    }
+                    drawCircle(
+                        color = cursorColor.copy(alpha = if (fingerActive) 0.24f else 0.12f),
+                        radius = if (fingerActive) 13.dp.toPx() else 9.dp.toPx(),
+                        center = Offset(ptrX, ptrY),
+                    )
+                    drawCircle(
+                        color = Color.White,
+                        radius = 5.5.dp.toPx(),
+                        center = Offset(ptrX, ptrY),
+                    )
+                    drawCircle(
+                        color = cursorColor,
+                        radius = 4.dp.toPx(),
+                        center = Offset(ptrX, ptrY),
+                    )
+                }
+
+                // Top-left live HUD badge
+                val activeNum = (activeTargetIdx + 1).coerceAtMost(targets.size)
+                Text(
+                    text = when {
+                        showFalseFlash -> "⚠ 滑动中误触（$roundFalseTriggersCount 次）"
+                        activeTargetIdx >= targets.size -> "✓ 本轮完成，正在收尾..."
+                        cursorInTarget -> "● 已瞄准 #$activeNum · 自然按压"
+                        else -> "第 $sessionRoundNum 轮 · 请移至 #$activeNum"
+                    },
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = when {
+                        showFalseFlash -> Color(0xFFD97706)
+                        cursorInTarget -> Color(0xFF16A34A)
+                        else -> onSurface
+                    },
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+            }
+
+            // BOTTOM TRACKPAD SURFACE: Relative mouse control (mirrors real Spacebar trackpad)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(138.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(if (fingerActive) primaryColor.copy(alpha = 0.11f) else surfaceVariant.copy(alpha = 0.65f))
+                    .border(
+                        width = if (fingerActive) 2.dp else 1.dp,
+                        color = if (fingerActive) primaryColor else outlineColor,
+                        shape = RoundedCornerShape(14.dp),
+                    )
                     .pointerInput(Unit) {
+                        val accelRefPx = with(density) { 10.dp.toPx() }.coerceAtLeast(1f)
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             down.consume()
-                            val tracker = ForceTouchTracker(latestCalibration)
-                            var curStep = 0
-                            var glideStartMs = SystemClock.uptimeMillis()
-                            var maxGlideNoise = 0.03f
-                            var pressExpandPeak = 0f
-                            var pressPhaseStartMs = 0L
-                            var roundFinishedThisTouch = false
-                            val trainWindow = java.util.ArrayDeque<Triple<Long, Float, Float>>(32)
-                            var trainEma = 0f
-                            var hasTrainEma = false
-                            var trainPathDp = 0f
-                            var lastTrainPos = down.position
+                            val pointerId = down.id.value.toInt()
+                            var lastPos = down.position
+                            var prevTimeMs = SystemClock.uptimeMillis()
+                            fingerActive = true
+                            TouchForceSnapshotBus.clearHighRateSamples()
+                            TouchForceSnapshotBus.highRateCaptureEnabled = true
 
-                            if (latestTrainingActive) {
-                                trainingStep = 0
+                            val tracker = ForceTouchTracker(latestCalibration)
+                            var localEmaS = 0f
+                            var hasLocalEma = false
+                            var enteredTargetAtMs = -1L
+                            var entryMinS = Float.MAX_VALUE
+                            var entryMinPressure = Float.MAX_VALUE
+                            var gentleExpandSinceMs = -1L
+                            var gentlePressSinceMs = -1L
+                            var dwellStillSinceMs = -1L
+                            var maxGlideNoiseThisHop = 0.03f
+                            var onTargetPeakExpand = 0f
+                            var postHitTailUntilMs = -1L
+                            var postHitBaseS = 0f
+                            var pendingRoundFlush = false
+                            var lastHitIdx = -1
+
+                            if (roundStartMsRef[0] < 0L) {
+                                roundStartMsRef[0] = prevTimeMs
                             }
-                            livePointerPos = down.position
-                            livePressed = false
 
                             try {
                                 while (true) {
                                     val event = awaitPointerEvent()
                                     val change = event.changes.firstOrNull { it.id == down.id } ?: break
                                     val nowMs = SystemClock.uptimeMillis()
-                                    livePointerPos = change.position
+                                    val isUp = change.changedToUpIgnoreConsumed() || !change.pressed
 
-                                    val snap = TouchForceSnapshotBus.getForPointer(down.id.value.toInt())
-                                    val rawP = snap?.pressure ?: change.pressure
-                                    val rawMaj = snap?.touchMajorPx ?: 0f
-                                    val rawMin = snap?.touchMinorPx ?: 0f
-                                    val fused = ForceTouchSignalFusion.computeFusedForce(
-                                        pressure = rawP,
-                                        touchMajorPx = rawMaj,
-                                        touchMinorPx = rawMin,
-                                        density = density.density,
-                                    )
-                                    livePressureRaw = rawP
-                                    liveMajorDp = rawMaj / density.density
+                                    val dxPx = change.position.x - lastPos.x
+                                    val dyPx = change.position.y - lastPos.y
+                                    lastPos = change.position
+                                    val dtMs = (nowMs - prevTimeMs).coerceAtLeast(1L)
+                                    prevTimeMs = nowMs
 
-                                    if (latestTrainingActive && !roundFinishedThisTouch) {
-                                        trainPathDp += (change.position - lastTrainPos).getDistance() / density.density
-                                        lastTrainPos = change.position
-                                        trainEma = if (!hasTrainEma) {
-                                            hasTrainEma = true
+                                    val stepDistPx = kotlin.math.hypot(dxPx.toDouble(), dyPx.toDouble()).toFloat()
+                                    val speedDpPerSec = ((stepDistPx / density.density) * 1000f) / dtMs.toFloat()
+                                    val accel = 1f + (stepDistPx / (accelRefPx * 1.15f)).coerceIn(0f, 1.25f)
+                                    val cW = latestCanvasW.coerceAtLeast(1f)
+                                    val cH = latestCanvasH.coerceAtLeast(1f)
+                                    if (!isUp && stepDistPx > 0.01f) {
+                                        cursorNormX = (cursorNormX + (dxPx * accel) / cW).coerceIn(0.03f, 0.97f)
+                                        cursorNormY = (cursorNormY + (dyPx * accel) / cH).coerceIn(0.05f, 0.95f)
+                                    }
+
+                                    // Compute distance to current active target
+                                    val curTargets = latestTargets
+                                    val tgtIdx = activeTargetIdx
+                                    val activeTgt = curTargets.getOrNull(tgtIdx)
+                                    val distToTargetDp = if (activeTgt != null) {
+                                        val dxT = (cursorNormX - activeTgt.normX) * cW
+                                        val dyT = (cursorNormY - activeTgt.normY) * cH
+                                        kotlin.math.hypot(dxT.toDouble(), dyT.toDouble()).toFloat() / density.density
+                                    } else {
+                                        999f
+                                    }
+                                    val inTargetNow = activeTgt != null && distToTargetDp <= hitAimRadiusDp
+                                    cursorInTarget = inTargetNow
+
+                                    // Drain full native-rate MotionEvent samples (up to 240Hz)
+                                    val rawBatch = TouchForceSnapshotBus.drainHighRateSamples(pointerId)
+                                    val fallbackSnap = TouchForceSnapshotBus.getForPointer(pointerId)
+                                    val samples = if (rawBatch.isNotEmpty()) {
+                                        rawBatch
+                                    } else {
+                                        listOf(
+                                            fallbackSnap ?: TouchForceSnapshot(
+                                                pointerId = pointerId,
+                                                pressure = change.pressure,
+                                                touchMajorPx = 0f,
+                                                touchMinorPx = 0f,
+                                                size = 0f,
+                                                eventTimeMs = nowMs,
+                                                xPx = change.position.x,
+                                                yPx = change.position.y,
+                                                actionMasked = if (isUp) MotionEvent.ACTION_UP else MotionEvent.ACTION_MOVE,
+                                            ),
+                                        )
+                                    }
+
+                                    var trackerFiredThisTick = false
+                                    var lastStep: ForceTouchStepResult? = null
+                                    var latestSample = samples.last()
+
+                                    for (s in samples) {
+                                        latestSample = s
+                                        val fused = ForceTouchSignalFusion.computeFusedForce(
+                                            pressure = s.pressure,
+                                            touchMajorPx = s.touchMajorPx,
+                                            touchMinorPx = s.touchMinorPx,
+                                            density = density.density,
+                                        )
+                                        localEmaS = if (!hasLocalEma) {
+                                            hasLocalEma = true
                                             fused
                                         } else {
-                                            trainEma * 0.55f + fused * 0.45f
+                                            localEmaS * 0.55f + fused * 0.45f
                                         }
-                                        trainWindow.addLast(Triple(nowMs, trainEma, trainPathDp))
-                                        while (trainWindow.size > 2 && (nowMs - trainWindow.first.first) > 240L) {
-                                            trainWindow.removeFirst()
-                                        }
-                                        var winMin = Float.MAX_VALUE
-                                        var hasLookback = false
-                                        for ((ts, v, pDp) in trainWindow) {
-                                            if (nowMs - ts >= 45L && (trainPathDp - pDp) <= 18f) {
-                                                if (v < winMin) winMin = v
-                                                hasLookback = true
-                                            }
-                                        }
-                                        val expRatio = if (hasLookback) ((trainEma - winMin) / winMin.coerceAtLeast(0.18f)).coerceAtLeast(0f) else 0f
-                                        liveTrendRatio = expRatio
-
-                                        when (curStep) {
-                                            0 -> {
-                                                // Step 0: Measure low-travel light-glide noise floor (~500ms)
-                                                if (nowMs - glideStartMs >= 120L && expRatio > maxGlideNoise) {
-                                                    maxGlideNoise = expRatio.coerceAtMost(0.14f)
-                                                }
-                                                if ((nowMs - glideStartMs) >= 520L) {
-                                                    curStep = 1
-                                                    trainingStep = 1
-                                                    pressExpandPeak = 0f
-                                                    pressPhaseStartMs = 0L
-                                                    VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.SUBTLE_TICK)
-                                                }
-                                            }
-                                            1 -> {
-                                                // Step 1: Capture user's natural rapid press expansion pulse, then finish round!
-                                                if (expRatio > pressExpandPeak) pressExpandPeak = expRatio
-                                                if (expRatio >= maxOf(0.09f, maxGlideNoise * 1.3f)) {
-                                                    if (pressPhaseStartMs == 0L) {
-                                                        pressPhaseStartMs = nowMs
-                                                        livePressed = true
-                                                        VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.FORCE_CLICK_DOWN)
-                                                    }
-                                                }
-                                                if (pressPhaseStartMs > 0L && (nowMs - pressPhaseStartMs) >= 240L) {
-                                                    val round = ForceTouchTrainingRound(
-                                                        glideNoiseExpand = maxGlideNoise,
-                                                        pressExpandPeak = pressExpandPeak.coerceAtLeast(0.12f),
-                                                        releaseContractPeak = 0.14f,
-                                                    )
-                                                    val nextRounds = latestRecordedRounds + round
-                                                    recordedRounds = nextRounds
-                                                    roundFinishedThisTouch = true
-                                                    if (nextRounds.size >= 3) {
-                                                        val newCal = ForceTouchCalibrator.computeCalibration(
-                                                            rounds = nextRounds,
-                                                            currentSensitivityScale = latestCalibration.sensitivityScale,
-                                                        )
-                                                        latestOnCalibrationChanged(newCal)
-                                                        trainingActive = false
-                                                        trainingRoundIdx = 0
-                                                        trainingStep = 0
-                                                        statusMessage = "✅ 3 轮校准完成！按下扩张阈值 +${(newCal.effectivePressExpandRatio() * 100).toInt()}%，可直接下方试手感。"
-                                                    } else {
-                                                        trainingRoundIdx = nextRounds.size
-                                                        trainingStep = 0
-                                                        statusMessage = "已完成 ${nextRounds.size}/3 轮，请直接抬手开始第 ${nextRounds.size + 1} 轮（可换指尖或指腹）。"
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    } else if (!latestTrainingActive) {
-                                        // Free test mode using live short-window ForceTouchTracker
                                         tracker.updateCalibration(latestCalibration)
+                                        val sampleXPx = if (s.xPx != 0f || s.yPx != 0f) s.xPx else change.position.x
+                                        val sampleYPx = if (s.xPx != 0f || s.yPx != 0f) s.yPx else change.position.y
                                         val step = tracker.onFusedForceSample(
-                                            timeMs = nowMs,
-                                            xPx = change.position.x,
-                                            yPx = change.position.y,
+                                            timeMs = s.eventTimeMs,
+                                            xPx = sampleXPx,
+                                            yPx = sampleYPx,
                                             fusedForce = fused,
                                             density = density.density,
                                         )
-                                        liveTrendRatio = step.shortWindowDeltaRatio
-                                        livePressed = step.state == ForceTouchState.PRESSED
-                                        when (step.event) {
-                                            ForceTouchEvent.PRESS_DOWN -> {
-                                                VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.FORCE_CLICK_DOWN)
+                                        lastStep = step
+                                        if (step.event == ForceTouchEvent.PRESS_DOWN) {
+                                            trackerFiredThisTick = true
+                                        }
+
+                                        val relMs = (nowMs - roundStartMsRef[0]).coerceAtLeast(0L)
+                                        val inTail = nowMs <= postHitTailUntilMs
+                                        val phaseStr = when {
+                                            inTail -> "POST_HIT_TAIL"
+                                            inTargetNow -> "ON_TARGET"
+                                            else -> "GLIDE"
+                                        }
+                                        // Update peak expansion during the post-hit tail so early triggers still record full press peak
+                                        if (inTail && lastHitIdx in roundHits.indices && postHitBaseS > 0.05f) {
+                                            val tailExp = ((localEmaS - postHitBaseS) / postHitBaseS.coerceAtLeast(0.18f)).coerceAtLeast(0f)
+                                            val prevHit = roundHits[lastHitIdx]
+                                            if (tailExp > prevHit.pressExpandPeak) {
+                                                roundHits[lastHitIdx] = prevHit.copy(pressExpandPeak = tailExp)
                                             }
-                                            ForceTouchEvent.RELEASE_UP -> {
-                                                VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.FORCE_CLICK_UP)
-                                            }
-                                            ForceTouchEvent.NONE -> Unit
+                                        }
+
+                                        if (roundFrames.size < 18_000) {
+                                            roundFrames.add(
+                                                TelemetryFrameRecord(
+                                                    relTimeMs = relMs,
+                                                    eventTimeMs = s.eventTimeMs,
+                                                    actionMasked = s.actionMasked,
+                                                    fingerXDp = (if (s.xPx > 0f) s.xPx else change.position.x) / density.density,
+                                                    fingerYDp = (if (s.yPx > 0f) s.yPx else change.position.y) / density.density,
+                                                    cursorNormX = cursorNormX,
+                                                    cursorNormY = cursorNormY,
+                                                    activeTargetNumber = activeTgt?.number ?: (curTargets.size + 1),
+                                                    inTarget = inTargetNow,
+                                                    distToTargetDp = distToTargetDp,
+                                                    phase = phaseStr,
+                                                    pressure = s.pressure,
+                                                    touchMajorPx = s.touchMajorPx,
+                                                    touchMinorPx = s.touchMinorPx,
+                                                    toolMajorPx = s.toolMajorPx,
+                                                    toolMinorPx = s.toolMinorPx,
+                                                    orientation = s.orientation,
+                                                    size = s.size,
+                                                    fusedForce = fused,
+                                                    shortWindowDeltaRatio = step.shortWindowDeltaRatio,
+                                                    recentTravelDp = step.recentTravelDp,
+                                                    trackerEvent = if (step.event == ForceTouchEvent.PRESS_DOWN) 1 else 0,
+                                                    trackerState = if (step.state == ForceTouchState.PRESSED) 1 else 0,
+                                                ),
+                                            )
                                         }
                                     }
 
-                                    if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                                    livePressureRaw = latestSample.pressure
+                                    liveMajorDp = latestSample.touchMajorPx / density.density
+                                    liveMinorDp = latestSample.touchMinorPx / density.density
+                                    liveTrendRatio = lastStep?.shortWindowDeltaRatio ?: 0f
+
+                                    val inTailCooldown = nowMs <= postHitTailUntilMs
+                                    if (pendingRoundFlush && (nowMs > postHitTailUntilMs || isUp)) {
+                                        pendingRoundFlush = false
+                                        finalizeAndPersistRound()
+                                    } else if (activeTgt != null && !inTailCooldown) {
+                                        if (!inTargetNow) {
+                                            // Pure GLIDE phase outside active target
+                                            enteredTargetAtMs = -1L
+                                            entryMinS = Float.MAX_VALUE
+                                            entryMinPressure = Float.MAX_VALUE
+                                            gentleExpandSinceMs = -1L
+                                            gentlePressSinceMs = -1L
+                                            dwellStillSinceMs = -1L
+                                            onTargetPeakExpand = 0f
+
+                                            val trend = lastStep?.shortWindowDeltaRatio ?: 0f
+                                            if (trend > maxGlideNoiseThisHop) {
+                                                maxGlideNoiseThisHop = trend.coerceAtMost(0.18f)
+                                            }
+                                            if (trackerFiredThisTick) {
+                                                val relMs = (nowMs - roundStartMsRef[0]).coerceAtLeast(0L)
+                                                roundFalseTriggers.add(
+                                                    TelemetryFalseTriggerRecord(
+                                                        relTimeMs = relMs,
+                                                        activeTargetNumber = activeTgt.number,
+                                                        distToTargetDp = distToTargetDp,
+                                                        shortWindowDeltaRatio = trend,
+                                                        recentTravelDp = lastStep?.recentTravelDp ?: 0f,
+                                                    ),
+                                                )
+                                                roundFalseTriggersCount = roundFalseTriggers.size
+                                                if (latestVerifyMode) {
+                                                    falseTriggerFlashUntilMs = nowMs + 650L
+                                                    VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.SUBTLE_TICK)
+                                                }
+                                                // Reset tracker so subsequent hops still test cleanly
+                                                tracker.reset()
+                                            }
+                                        } else {
+                                            // ON_TARGET phase: cursor is aimed inside active circle #k
+                                            if (enteredTargetAtMs < 0L) {
+                                                enteredTargetAtMs = nowMs
+                                                entryMinS = localEmaS
+                                                entryMinPressure = latestSample.pressure
+                                                gentleExpandSinceMs = -1L
+                                                gentlePressSinceMs = -1L
+                                                dwellStillSinceMs = -1L
+                                                onTargetPeakExpand = 0f
+                                            } else {
+                                                if (localEmaS < entryMinS) entryMinS = localEmaS
+                                                if (latestSample.pressure < entryMinPressure) entryMinPressure = latestSample.pressure
+                                            }
+
+                                            val timeOnTargetMs = nowMs - enteredTargetAtMs
+                                            val localExpand = ((localEmaS - entryMinS) / entryMinS.coerceAtLeast(0.18f)).coerceAtLeast(0f)
+                                            val localPressRise = (latestSample.pressure - entryMinPressure).coerceAtLeast(0f)
+                                            val curTrend = lastStep?.shortWindowDeltaRatio ?: 0f
+                                            onTargetPeakExpand = maxOf(onTargetPeakExpand, localExpand, curTrend)
+
+                                            var confirmSrc: String? = null
+                                            if (trackerFiredThisTick) {
+                                                confirmSrc = "tracker"
+                                            } else if (!latestVerifyMode && timeOnTargetMs >= 35L) {
+                                                // Gentle unbiased confirmation in Data Collection mode
+                                                val gentleExpOk = localExpand >= 0.08f &&
+                                                    (localEmaS - entryMinS) >= 0.024f &&
+                                                    speedDpPerSec < 180f
+                                                if (gentleExpOk) {
+                                                    if (gentleExpandSinceMs < 0L) gentleExpandSinceMs = nowMs
+                                                    else if (nowMs - gentleExpandSinceMs >= 20L) confirmSrc = "gentle_expand"
+                                                } else {
+                                                    gentleExpandSinceMs = -1L
+                                                }
+
+                                                val gentlePOk = localPressRise >= 0.22f && speedDpPerSec < 180f
+                                                if (confirmSrc == null && gentlePOk) {
+                                                    if (gentlePressSinceMs < 0L) gentlePressSinceMs = nowMs
+                                                    else if (nowMs - gentlePressSinceMs >= 20L) confirmSrc = "gentle_pressure"
+                                                } else if (!gentlePOk) {
+                                                    gentlePressSinceMs = -1L
+                                                }
+
+                                                if (confirmSrc == null && speedDpPerSec < 40f) {
+                                                    if (dwellStillSinceMs < 0L) dwellStillSinceMs = nowMs
+                                                    else if (nowMs - dwellStillSinceMs >= 750L) confirmSrc = "dwell"
+                                                } else if (speedDpPerSec >= 40f) {
+                                                    dwellStillSinceMs = -1L
+                                                }
+
+                                                if (confirmSrc == null && isUp && timeOnTargetMs >= 80L) {
+                                                    confirmSrc = "lift"
+                                                }
+                                            }
+
+                                            if (confirmSrc != null) {
+                                                VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.FORCE_CLICK_DOWN)
+                                                val relMs = (nowMs - roundStartMsRef[0]).coerceAtLeast(0L)
+                                                roundHits.add(
+                                                    TelemetryHitRecord(
+                                                        targetNumber = activeTgt.number,
+                                                        relTimeMs = relMs,
+                                                        confirmSource = confirmSrc,
+                                                        glideNoiseExpand = maxGlideNoiseThisHop,
+                                                        pressExpandPeak = onTargetPeakExpand.coerceAtLeast(0.08f),
+                                                    ),
+                                                )
+                                                lastHitIdx = roundHits.lastIndex
+                                                postHitBaseS = entryMinS.coerceAtMost(localEmaS)
+                                                postHitTailUntilMs = nowMs + 280L
+                                                maxGlideNoiseThisHop = 0.03f
+                                                enteredTargetAtMs = -1L
+                                                tracker.reset()
+
+                                                val nextIdx = tgtIdx + 1
+                                                activeTargetIdx = nextIdx
+                                                if (nextIdx >= curTargets.size) {
+                                                    pendingRoundFlush = true
+                                                    if (isUp) {
+                                                        pendingRoundFlush = false
+                                                        finalizeAndPersistRound()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (isUp) {
+                                        if (pendingRoundFlush) {
+                                            pendingRoundFlush = false
+                                            finalizeAndPersistRound()
+                                        }
                                         change.consume()
                                         break
                                     }
                                     change.consume()
                                 }
                             } finally {
-                                livePressed = false
-                                livePointerPos = null
+                                TouchForceSnapshotBus.highRateCaptureEnabled = false
+                                TouchForceSnapshotBus.clearHighRateSamples()
+                                fingerActive = false
                                 liveTrendRatio = 0f
-                                if (latestTrainingActive && !roundFinishedThisTouch) {
-                                    trainingStep = 0
-                                    statusMessage = "第 ${latestRoundIdx + 1}/3 轮未完成（请勿中途抬手），请重试一次。"
-                                }
                             }
                         }
                     },
                 contentAlignment = Alignment.Center,
             ) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val ptr = livePointerPos
-                    if (ptr != null) {
-                        val radius = if (livePressed) 34.dp.toPx() else 20.dp.toPx()
-                        drawCircle(
-                            color = primaryColor.copy(alpha = if (livePressed) 0.28f else 0.16f),
-                            radius = radius,
-                            center = ptr,
-                        )
-                        drawCircle(
-                            color = primaryColor,
-                            radius = if (livePressed) 10.dp.toPx() else 6.dp.toPx(),
-                            center = ptr,
-                        )
-                    }
-                }
-
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier.padding(horizontal = 16.dp),
                 ) {
-                    val mainPrompt = if (trainingActive) {
-                        val r = (trainingRoundIdx + 1).coerceAtMost(3)
-                        when (trainingStep) {
-                            0 -> "第 $r/3 轮 · ① 轻轻在区域内滑动"
-                            else -> "第 $r/3 轮 · ② 停住或微移，短促加力按下（震动后直接抬手）"
-                        }
-                    } else {
-                        when {
-                            livePressed -> "✦ 已锁定选区模式 · 任意力度拖选，抬手即结束"
-                            livePointerPos != null -> "⊹ 轻滑移光标 · 停住短促加力即进入选区"
-                            else -> "在此试手感：指尖或指腹轻滑 → 停住加力按下 → 任意力度拖动 → 抬手结束"
-                        }
-                    }
                     Text(
-                        text = mainPrompt,
-                        color = if (livePressed) primaryColor else onSurface,
-                        fontSize = 14.sp,
+                        text = if (fingerActive) {
+                            "⊹ 触控板滑动中 · 移到高亮圆圈后自然按压"
+                        } else {
+                            "触控板操作区：在此单指滑动，按 1 → 5 依次点按上方圆圈"
+                        },
+                        color = if (fingerActive) primaryColor else onSurface,
+                        fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         textAlign = TextAlign.Center,
                     )
                     Text(
-                        text = if (livePressed) {
-                            "选区锁定中 · 接触直径 ${"%.0f".format(liveMajorDp)}dp · 压感 ${"%.2f".format(livePressureRaw)}"
-                        } else {
-                            "短时扩张 ${"+%.0f%%".format(liveTrendRatio.coerceAtLeast(0f) * 100f)} · 接触直径 ${"%.0f".format(liveMajorDp)}dp · 压感 ${"%.2f".format(livePressureRaw)}"
-                        },
+                        text = "短时扩张 ${"+%.0f%%".format(liveTrendRatio.coerceAtLeast(0f) * 100f)} · 椭圆 ${"%.0f".format(liveMajorDp)}×${"%.0f".format(liveMinorDp)}dp · 压感 ${"%.2f".format(livePressureRaw)}",
                         color = onSurfaceVariant,
                         fontSize = 11.5.sp,
                     )
@@ -1609,19 +2007,18 @@ private fun ForceTouchCalibrationCard(
             Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(14.dp)
-                    .clip(RoundedCornerShape(7.dp))
+                    .height(12.dp)
+                    .clip(RoundedCornerShape(6.dp))
                     .background(surfaceVariant),
             ) {
                 val maxPct = 0.35f
-                val normFill = if (livePressed) 1f else (liveTrendRatio / maxPct).coerceIn(0f, 1f)
+                val normFill = (liveTrendRatio / maxPct).coerceIn(0f, 1f)
                 if (normFill > 0f) {
                     drawRect(
-                        color = if (livePressed) primaryColor else primaryColor.copy(alpha = 0.72f),
+                        color = primaryColor.copy(alpha = 0.78f),
                         size = Size(size.width * normFill, size.height),
                     )
                 }
-                // Red line: +pressExpandRatio
                 val pressX = ((effPress / maxPct).coerceIn(0f, 1f)) * size.width
                 drawLine(
                     color = Color(0xFFDC2626),
@@ -1633,12 +2030,8 @@ private fun ForceTouchCalibrationCard(
 
             Text(
                 text = buildString {
-                    if (calibration.calibratedSamples > 0) {
-                        append("已个人校准（${calibration.calibratedSamples} 轮）· ")
-                    } else {
-                        append("默认参数 · ")
-                    }
-                    append("按下扩张阈值 +${(effPress * 100).toInt()}%(红线) · 进入选区后抬手即结束")
+                    append("已采集 ${savedSummary.rounds} 轮（${savedSummary.hits} 次打点 · ${savedSummary.frames} 帧）")
+                    append(" · 阈值 +${(effPress * 100).toInt()}%(红线)")
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = onSurfaceVariant,
@@ -1664,29 +2057,45 @@ private fun ForceTouchCalibrationCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 OutlinedButton(
                     onClick = {
-                        trainingActive = false
-                        recordedRounds = emptyList()
+                        resetRoundBuffers(generateFreshTargets = true)
+                        statusMessage = "已重新随机生成 1 → 5 圆圈"
+                    },
+                ) {
+                    Text("重出圆圈")
+                }
+                OutlinedButton(
+                    onClick = {
+                        ForceTouchTelemetryStorage.clear(telemetryFile)
+                        savedSummary = TelemetrySummary()
+                        sessionTrainingRounds.clear()
+                        resetRoundBuffers(generateFreshTargets = true)
+                        statusMessage = "已清空历史采集样本"
+                    },
+                ) {
+                    Text("清空样本")
+                }
+                OutlinedButton(
+                    onClick = {
+                        sessionTrainingRounds.clear()
                         statusMessage = "已恢复默认压感参数"
                         onCalibrationChanged(ForceTouchCalibration.DEFAULT)
                     },
                 ) {
                     Text("恢复默认")
                 }
-                if (statusMessage.isNotBlank()) {
-                    Text(
-                        text = statusMessage,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = primaryColor,
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(start = 10.dp),
-                    )
-                }
+            }
+
+            if (statusMessage.isNotBlank()) {
+                Text(
+                    text = statusMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = primaryColor,
+                )
             }
         }
     }

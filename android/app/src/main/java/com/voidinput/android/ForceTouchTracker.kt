@@ -7,8 +7,9 @@ import kotlin.math.hypot
 import kotlin.math.sqrt
 
 /**
- * Latest raw Android [MotionEvent] touch ellipse and physical pressure snapshot for a pointer,
- * populated cleanly from `View.dispatchTouchEvent` with zero Compose pointer interception.
+ * Latest raw Android [MotionEvent] touch ellipse, physical pressure, orientation, and tool-size
+ * snapshot for a pointer, populated cleanly from `View.dispatchTouchEvent` with zero Compose
+ * pointer interception.
  */
 data class TouchForceSnapshot(
     val pointerId: Int,
@@ -17,18 +18,82 @@ data class TouchForceSnapshot(
     val touchMinorPx: Float,
     val size: Float,
     val eventTimeMs: Long,
+    val toolMajorPx: Float = 0f,
+    val toolMinorPx: Float = 0f,
+    val orientation: Float = 0f,
+    val xPx: Float = 0f,
+    val yPx: Float = 0f,
+    val actionMasked: Int = MotionEvent.ACTION_MOVE,
 )
 
 object TouchForceSnapshotBus {
     private val byPointer = ConcurrentHashMap<Int, TouchForceSnapshot>()
+    private val highRateLock = Any()
+    private val highRateQueue = ArrayDeque<TouchForceSnapshot>(128)
+
+    /**
+     * Opt-in high-rate (full MotionEvent history / 240Hz) capture toggle used ONLY while the
+     * Settings numbered-target Force Touch telemetry pad is actively recording. Zero overhead
+     * during normal typing.
+     */
+    @Volatile
+    var highRateCaptureEnabled: Boolean = false
 
     @Volatile
     var latestPrimary: TouchForceSnapshot? = null
         private set
 
+    fun drainHighRateSamples(pointerId: Int? = null): List<TouchForceSnapshot> {
+        synchronized(highRateLock) {
+            if (highRateQueue.isEmpty()) return emptyList()
+            val out = ArrayList<TouchForceSnapshot>(highRateQueue.size)
+            while (highRateQueue.isNotEmpty()) {
+                val item = highRateQueue.removeFirst()
+                if (pointerId == null || item.pointerId == pointerId) {
+                    out.add(item)
+                }
+            }
+            return out
+        }
+    }
+
+    fun clearHighRateSamples() {
+        synchronized(highRateLock) {
+            highRateQueue.clear()
+        }
+    }
+
     fun onMotionEvent(ev: MotionEvent) {
         val action = ev.actionMasked
         val count = ev.pointerCount
+        val captureHighRate = highRateCaptureEnabled
+        if (captureHighRate && ev.historySize > 0) {
+            synchronized(highRateLock) {
+                for (h in 0 until ev.historySize) {
+                    val hTime = ev.getHistoricalEventTime(h)
+                    for (i in 0 until count) {
+                        val pid = ev.getPointerId(i)
+                        if (highRateQueue.size >= 256) highRateQueue.removeFirst()
+                        highRateQueue.addLast(
+                            TouchForceSnapshot(
+                                pointerId = pid,
+                                pressure = ev.getHistoricalPressure(i, h),
+                                touchMajorPx = ev.getHistoricalTouchMajor(i, h),
+                                touchMinorPx = ev.getHistoricalTouchMinor(i, h),
+                                size = ev.getHistoricalSize(i, h),
+                                eventTimeMs = hTime,
+                                toolMajorPx = ev.getHistoricalToolMajor(i, h),
+                                toolMinorPx = ev.getHistoricalToolMinor(i, h),
+                                orientation = ev.getHistoricalOrientation(i, h),
+                                xPx = ev.getHistoricalX(i, h),
+                                yPx = ev.getHistoricalY(i, h),
+                                actionMasked = action,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
         for (i in 0 until count) {
             val pid = ev.getPointerId(i)
             val snap = TouchForceSnapshot(
@@ -38,10 +103,22 @@ object TouchForceSnapshotBus {
                 touchMinorPx = ev.getTouchMinor(i),
                 size = ev.getSize(i),
                 eventTimeMs = ev.eventTime,
+                toolMajorPx = ev.getToolMajor(i),
+                toolMinorPx = ev.getToolMinor(i),
+                orientation = ev.getOrientation(i),
+                xPx = ev.getX(i),
+                yPx = ev.getY(i),
+                actionMasked = action,
             )
             byPointer[pid] = snap
             if (i == 0) {
                 latestPrimary = snap
+            }
+            if (captureHighRate) {
+                synchronized(highRateLock) {
+                    if (highRateQueue.size >= 256) highRateQueue.removeFirst()
+                    highRateQueue.addLast(snap)
+                }
             }
         }
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {

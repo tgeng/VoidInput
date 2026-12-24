@@ -238,6 +238,7 @@ class VoidInputImeService :
         )
         val initialScheme = ShuangpinSchemeOption.fromId(settings.inputScheme)
         val initialEffectiveHaptic = settings.hapticEnabled && !VoidKeyHaptics.isSystemDndOrSleepActive(this)
+        val initialTrackpadHaptic = HapticPolicy.shouldEmitTrackpadHaptic(settings.hapticEnabled)
         uiState = uiState.copy(
             showXiaoheHints = settings.showXiaoheHints,
             schemeShortName = initialScheme.shortName,
@@ -250,6 +251,7 @@ class VoidInputImeService :
             floatingSplitLayout = prefs.loadFloatingLayout(isSplit = true),
             dockedSplitLayout = prefs.loadDockedSplitLayout(),
             effectiveHapticEnabled = initialEffectiveHaptic,
+            trackpadHapticEnabled = initialTrackpadHaptic,
             forceTouchCalibration = settings.forceTouchCalibration,
         )
         registerDndHapticReceiver()
@@ -1615,6 +1617,7 @@ class VoidInputImeService :
             floatingKeyboard = settings.floatingKeyboard,
             splitFloatingKeyboard = settings.splitFloatingKeyboard,
             effectiveHapticEnabled = settings.hapticEnabled && !VoidKeyHaptics.isSystemDndOrSleepActive(this),
+            trackpadHapticEnabled = HapticPolicy.shouldEmitTrackpadHaptic(settings.hapticEnabled),
             forceTouchCalibration = settings.forceTouchCalibration,
         )
         if (layoutChanged) {
@@ -5074,8 +5077,12 @@ class VoidInputImeService :
 
     private fun refreshEffectiveHapticEnabled() {
         val next = settings.hapticEnabled && !VoidKeyHaptics.isSystemDndOrSleepActive(this)
-        if (uiState.effectiveHapticEnabled != next) {
-            uiState = uiState.copy(effectiveHapticEnabled = next)
+        val nextTrackpad = HapticPolicy.shouldEmitTrackpadHaptic(settings.hapticEnabled)
+        if (uiState.effectiveHapticEnabled != next || uiState.trackpadHapticEnabled != nextTrackpad) {
+            uiState = uiState.copy(
+                effectiveHapticEnabled = next,
+                trackpadHapticEnabled = nextTrackpad,
+            )
         }
     }
 

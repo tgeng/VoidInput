@@ -13,10 +13,12 @@ import android.view.HapticFeedbackConstants
 import android.view.View
 
 /**
- * Pure policy deciding whether key vibration should fire:
- * - Honors the user's VoidInput haptic toggle.
- * - Automatically mutes all key vibrations whenever Android is in Do Not Disturb (DND) or
- *   Bedtime / Sleep Mode (`interruptionFilter != INTERRUPTION_FILTER_ALL` or `zen_mode > 0`).
+ * Pure policy deciding whether key/trackpad vibrations should fire:
+ * - Regular typing key clicks honor the user's haptic toggle AND automatically mute whenever
+ *   Android is in Do Not Disturb (DND) or Bedtime / Sleep Mode (`interruptionFilter != ALL`
+ *   or `zen_mode > 0`) so late-night typing stays quiet.
+ * - Trackpad & Force Touch tactile confirmations bypass DND / Sleep Mode because they provide
+ *   essential non-visual mode-switch feedback (cursor hover tick, Force Click into selection).
  */
 object HapticPolicy {
     fun isDndOrSleepModeActive(
@@ -36,6 +38,8 @@ object HapticPolicy {
         if (!userEnabled) return false
         return !isDndOrSleepModeActive(interruptionFilter, zenMode)
     }
+
+    fun shouldEmitTrackpadHaptic(userEnabled: Boolean): Boolean = userEnabled
 }
 
 /**

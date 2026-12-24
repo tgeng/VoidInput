@@ -411,7 +411,8 @@ fun VoidInputImeRootView(
     }
 
     fun hoverTickHaptic() {
-        if (hapticEnabled) {
+        // Trackpad & Honeycomb hover ticks stay active even in Sleep/DND Mode
+        if (state.trackpadHapticEnabled) {
             VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
         }
     }
@@ -2237,7 +2238,7 @@ fun VoidInputKeyboardView(
                         onTrackpadPointerChanged = onTrackpadPointerChanged,
                         onDirectSlideFinished = onDirectSlideFinished,
                         forceCalibration = state.forceTouchCalibration,
-                        hapticEnabled = hapticEnabled,
+                        hapticEnabled = state.trackpadHapticEnabled,
                         onForceSelectionToggle = { pressed ->
                             callbacks.onTrackpadForceSelectionChanged(pressed)
                         },
@@ -2249,7 +2250,7 @@ fun VoidInputKeyboardView(
                             }
                         },
                         onDirectForceSelectStep = { dx, dy ->
-                            if (hapticEnabled) {
+                            if (state.trackpadHapticEnabled) {
                                 VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                             }
                             callbacks.onTrackpadRelativeSelectStep(dx, dy, TrackpadInteractionMode.SELECT)
@@ -2270,17 +2271,17 @@ fun VoidInputKeyboardView(
                             callbacks.onSpace()
                         },
                         onTrackpadActivateHaptic = {
-                            if (hapticEnabled) {
+                            if (state.trackpadHapticEnabled) {
                                 VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.LONG_PRESS)
                             }
                         },
                         onHoverTickHaptic = {
-                            if (hapticEnabled) {
+                            if (state.trackpadHapticEnabled) {
                                 VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                             }
                         },
                         onCursorMove2D = { dx, dy ->
-                            if (hapticEnabled) {
+                            if (state.trackpadHapticEnabled) {
                                 VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                             }
                             callbacks.onMoveCursor2D(dx, dy)
@@ -6893,7 +6894,7 @@ private fun SplitHalfKeyboardContent(
                     onTrackpadPointerChanged = onTrackpadPointerChanged,
                     onDirectSlideFinished = onDirectSlideFinished,
                     forceCalibration = state.forceTouchCalibration,
-                    hapticEnabled = hapticEnabled,
+                    hapticEnabled = state.trackpadHapticEnabled,
                     onForceSelectionToggle = { pressed ->
                         callbacks.onTrackpadForceSelectionChanged(pressed)
                     },
@@ -6905,7 +6906,7 @@ private fun SplitHalfKeyboardContent(
                         }
                     },
                     onDirectForceSelectStep = { dx, dy ->
-                        if (hapticEnabled) {
+                        if (state.trackpadHapticEnabled) {
                             VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                         }
                         callbacks.onTrackpadRelativeSelectStep(dx, dy, TrackpadInteractionMode.SELECT)
@@ -6926,17 +6927,17 @@ private fun SplitHalfKeyboardContent(
                         callbacks.onSpace()
                     },
                     onTrackpadActivateHaptic = {
-                        if (hapticEnabled) {
+                        if (state.trackpadHapticEnabled) {
                             VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.LONG_PRESS)
                         }
                     },
                     onHoverTickHaptic = {
-                        if (hapticEnabled) {
+                        if (state.trackpadHapticEnabled) {
                             VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                         }
                     },
                     onCursorMove2D = { dx, dy ->
-                        if (hapticEnabled) {
+                        if (state.trackpadHapticEnabled) {
                             VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                         }
                         callbacks.onMoveCursor2D(dx, dy)
@@ -6970,7 +6971,7 @@ private fun SplitHalfKeyboardContent(
                     onTrackpadPointerChanged = onTrackpadPointerChanged,
                     onDirectSlideFinished = onDirectSlideFinished,
                     forceCalibration = state.forceTouchCalibration,
-                    hapticEnabled = hapticEnabled,
+                    hapticEnabled = state.trackpadHapticEnabled,
                     onForceSelectionToggle = { pressed ->
                         callbacks.onTrackpadForceSelectionChanged(pressed)
                     },
@@ -6982,7 +6983,7 @@ private fun SplitHalfKeyboardContent(
                         }
                     },
                     onDirectForceSelectStep = { dx, dy ->
-                        if (hapticEnabled) {
+                        if (state.trackpadHapticEnabled) {
                             VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                         }
                         callbacks.onTrackpadRelativeSelectStep(dx, dy, TrackpadInteractionMode.SELECT)
@@ -7003,17 +7004,17 @@ private fun SplitHalfKeyboardContent(
                         callbacks.onSpace()
                     },
                     onTrackpadActivateHaptic = {
-                        if (hapticEnabled) {
+                        if (state.trackpadHapticEnabled) {
                             VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.LONG_PRESS)
                         }
                     },
                     onHoverTickHaptic = {
-                        if (hapticEnabled) {
+                        if (state.trackpadHapticEnabled) {
                             VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                         }
                     },
                     onCursorMove2D = { dx, dy ->
-                        if (hapticEnabled) {
+                        if (state.trackpadHapticEnabled) {
                             VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
                         }
                         callbacks.onMoveCursor2D(dx, dy)

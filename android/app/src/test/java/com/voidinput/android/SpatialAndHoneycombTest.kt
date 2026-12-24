@@ -3300,6 +3300,93 @@ class SpatialAndHoneycombTest {
             x += 18f
         }
     }
+
+    @Test
+    fun trackpadHapticsBypassSleepModeAndTargetCourseTelemetrySerializesCleanly() {
+        // 1. Sleep / DND mutes regular typing key clicks, while trackpad haptics STAY ACTIVE!
+        assertFalse(
+            HapticPolicy.shouldEmitKeyHaptic(
+                userEnabled = true,
+                interruptionFilter = android.app.NotificationManager.INTERRUPTION_FILTER_PRIORITY,
+                zenMode = 1,
+            ),
+        )
+        assertTrue(HapticPolicy.shouldEmitTrackpadHaptic(userEnabled = true))
+        assertFalse(HapticPolicy.shouldEmitTrackpadHaptic(userEnabled = false))
+
+        // 2. TargetCourseGenerator yields 5 well-spaced numbered targets inside safe bounds
+        val targets = TargetCourseGenerator.generateTargets(count = 5, seed = 42L)
+        assertEquals(listOf(1, 2, 3, 4, 5), targets.map { it.number })
+        for (t in targets) {
+            assertTrue(t.normX in 0.12f..0.88f)
+            assertTrue(t.normY in 0.16f..0.84f)
+        }
+        for (i in targets.indices) {
+            for (j in i + 1 until targets.size) {
+                val dx = (targets[i].normX - targets[j].normX) * 1.65f
+                val dy = targets[i].normY - targets[j].normY
+                val dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble())
+                assertTrue("Targets ${i + 1} and ${j + 1} too close: $dist", dist >= 0.22)
+            }
+        }
+
+        // 3. Telemetry round serializes valid JSONL containing raw MotionEvent fields and ground-truth hits
+        val round = ForceTouchRoundLog(
+            sessionId = "s_test",
+            roundNumber = 1,
+            mode = "collect",
+            timestampEpochMs = 1700000000000L,
+            deviceModel = "Google Pixel 11 Pro Fold",
+            density = 2.44f,
+            canvasWidthDp = 360f,
+            canvasHeightDp = 216f,
+            targetRadiusDp = 18f,
+            targets = targets,
+            hits = listOf(TelemetryHitRecord(1, 520L, "tracker", 0.04f, 0.23f)),
+            falseTriggers = emptyList(),
+            frames = listOf(
+                TelemetryFrameRecord(
+                    relTimeMs = 520L,
+                    eventTimeMs = 9000520L,
+                    actionMasked = android.view.MotionEvent.ACTION_MOVE,
+                    fingerXDp = 120f,
+                    fingerYDp = 64f,
+                    cursorNormX = targets[0].normX,
+                    cursorNormY = targets[0].normY,
+                    activeTargetNumber = 1,
+                    inTarget = true,
+                    distToTargetDp = 4.2f,
+                    phase = "ON_TARGET",
+                    pressure = 3.85f,
+                    touchMajorPx = 240f,
+                    touchMinorPx = 198f,
+                    toolMajorPx = 240f,
+                    toolMinorPx = 198f,
+                    orientation = 0.21f,
+                    size = 0.18f,
+                    fusedForce = 0.89f,
+                    shortWindowDeltaRatio = 0.23f,
+                    recentTravelDp = 3.4f,
+                    trackerEvent = 1,
+                    trackerState = 1,
+                ),
+            ),
+        )
+        val tmpFile = java.io.File.createTempFile("voidinput-force-telemetry-", ".jsonl")
+        try {
+            ForceTouchTelemetryStorage.appendRound(tmpFile, round)
+            val summary = ForceTouchTelemetryStorage.readSummary(tmpFile)
+            assertEquals(1, summary.rounds)
+            assertEquals(1, summary.hits)
+            assertEquals(1, summary.frames)
+            assertEquals(0, summary.falseTriggers)
+            val content = tmpFile.readText()
+            assertTrue(content.contains("\"frameSchema\""))
+            assertTrue(content.contains("\"mode\":\"collect\""))
+        } finally {
+            tmpFile.delete()
+        }
+    }
 }
 
 
