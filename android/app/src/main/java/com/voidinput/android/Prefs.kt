@@ -117,6 +117,11 @@ data class VoidInputAndroidSettings(
     val openjevUrl: String = "",
     val openjevModel: String = "qwen2.5-0.5b",
     val inputScheme: String = "xiaohe",
+    val voiceMode: String = VoidInputPrefs.VOICE_MODE_LOCAL,
+    val voiceGeminiApiKey: String = "",
+    val voiceGeminiModel: String = VoidInputPrefs.DEFAULT_VOICE_GEMINI_MODEL,
+    val voiceGeminiBaseUrl: String = "",
+    val voiceCachedModels: List<String> = emptyList(),
 )
 
 class VoidInputPrefs(context: Context) {
@@ -146,6 +151,23 @@ class VoidInputPrefs(context: Context) {
             ?: LocalModelManager.DEFAULT_NPU_MODEL_ID
         val npuModelPath = prefs.getString(KEY_NPU_MODEL_PATH, "")?.trim().orEmpty()
 
+        val voiceSavedMode = prefs.getString(KEY_VOICE_MODE, null)?.trim()
+        val voiceMode = when (voiceSavedMode) {
+            VOICE_MODE_LOCAL, VOICE_MODE_GEMINI_AUDIO, VOICE_MODE_GEMINI_TEXT, VOICE_MODE_RAW_ONLY -> voiceSavedMode
+            else -> VOICE_MODE_LOCAL
+        }
+        val voiceGeminiApiKey = prefs.getString(KEY_VOICE_GEMINI_API_KEY, "")?.trim().orEmpty()
+        val voiceGeminiModel = prefs.getString(KEY_VOICE_GEMINI_MODEL, DEFAULT_VOICE_GEMINI_MODEL)
+            ?.trim()
+            ?.ifEmpty { DEFAULT_VOICE_GEMINI_MODEL }
+            ?: DEFAULT_VOICE_GEMINI_MODEL
+        val voiceGeminiBaseUrl = prefs.getString(KEY_VOICE_GEMINI_BASE_URL, "")?.trim().orEmpty()
+        val voiceCachedModels = prefs.getString(KEY_VOICE_CACHED_MODELS, "")
+            ?.split(',')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?: emptyList()
+
         return VoidInputAndroidSettings(
             showXiaoheHints = prefs.getBoolean(KEY_XIAOHE_HINTS, true),
             splitMode = SplitKeyboardMode.fromKey(prefs.getString(KEY_SPLIT_MODE, "auto")),
@@ -163,6 +185,11 @@ class VoidInputPrefs(context: Context) {
             openjevModel = prefs.getString(KEY_OPENJEV_MODEL, "qwen2.5-0.5b")?.trim()
                 ?.ifEmpty { "qwen2.5-0.5b" } ?: "qwen2.5-0.5b",
             inputScheme = prefs.getString(KEY_INPUT_SCHEME, "xiaohe") ?: "xiaohe",
+            voiceMode = voiceMode,
+            voiceGeminiApiKey = voiceGeminiApiKey,
+            voiceGeminiModel = voiceGeminiModel,
+            voiceGeminiBaseUrl = voiceGeminiBaseUrl,
+            voiceCachedModels = voiceCachedModels,
         )
     }
 
@@ -170,6 +197,10 @@ class VoidInputPrefs(context: Context) {
         val normalizedMode = when (settings.openjevMode) {
             OPENJEV_MODE_LOCAL, OPENJEV_MODE_NPU, OPENJEV_MODE_REMOTE, OPENJEV_MODE_OFF -> settings.openjevMode
             else -> OPENJEV_MODE_OFF
+        }
+        val normalizedVoiceMode = when (settings.voiceMode) {
+            VOICE_MODE_LOCAL, VOICE_MODE_GEMINI_AUDIO, VOICE_MODE_GEMINI_TEXT, VOICE_MODE_RAW_ONLY -> settings.voiceMode
+            else -> VOICE_MODE_LOCAL
         }
         prefs.edit()
             .putBoolean(KEY_XIAOHE_HINTS, settings.showXiaoheHints)
@@ -193,6 +224,17 @@ class VoidInputPrefs(context: Context) {
             .putString(KEY_OPENJEV_URL, settings.openjevUrl.trim())
             .putString(KEY_OPENJEV_MODEL, settings.openjevModel.trim().ifEmpty { "qwen2.5-0.5b" })
             .putString(KEY_INPUT_SCHEME, settings.inputScheme)
+            .putString(KEY_VOICE_MODE, normalizedVoiceMode)
+            .putString(KEY_VOICE_GEMINI_API_KEY, settings.voiceGeminiApiKey.trim())
+            .putString(
+                KEY_VOICE_GEMINI_MODEL,
+                settings.voiceGeminiModel.trim().ifEmpty { DEFAULT_VOICE_GEMINI_MODEL }
+            )
+            .putString(KEY_VOICE_GEMINI_BASE_URL, settings.voiceGeminiBaseUrl.trim())
+            .putString(
+                KEY_VOICE_CACHED_MODELS,
+                settings.voiceCachedModels.map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString(",")
+            )
             .apply()
     }
 
@@ -282,6 +324,12 @@ class VoidInputPrefs(context: Context) {
         const val OPENJEV_MODE_REMOTE = "remote"
         const val OPENJEV_MODE_OFF = "off"
 
+        const val VOICE_MODE_LOCAL = "local"
+        const val VOICE_MODE_GEMINI_AUDIO = "gemini_audio"
+        const val VOICE_MODE_GEMINI_TEXT = "gemini_text"
+        const val VOICE_MODE_RAW_ONLY = "raw_only"
+        const val DEFAULT_VOICE_GEMINI_MODEL = "gemini-2.5-flash-lite"
+
         private const val PREFS_NAME = "voidinput_android_prefs"
         private const val KEY_XIAOHE_HINTS = "show_xiaohe_hints"
         private const val KEY_SPLIT_MODE = "split_mode"
@@ -301,6 +349,11 @@ class VoidInputPrefs(context: Context) {
         private const val KEY_OPENJEV_URL = "openjev_url"
         private const val KEY_OPENJEV_MODEL = "openjev_model"
         private const val KEY_INPUT_SCHEME = "input_scheme"
+        private const val KEY_VOICE_MODE = "voice_mode"
+        private const val KEY_VOICE_GEMINI_API_KEY = "voice_gemini_api_key"
+        private const val KEY_VOICE_GEMINI_MODEL = "voice_gemini_model"
+        private const val KEY_VOICE_GEMINI_BASE_URL = "voice_gemini_base_url"
+        private const val KEY_VOICE_CACHED_MODELS = "voice_cached_models"
         private const val KEY_USER_LEXICON = "user_lexicon_json"
         private const val KEY_SPATIAL_COMPACT = "spatial_offsets_compact_json"
         private const val KEY_SPATIAL_SPLIT = "spatial_offsets_split_json"

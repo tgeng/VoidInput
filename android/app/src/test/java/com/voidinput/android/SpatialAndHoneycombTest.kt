@@ -3062,6 +3062,92 @@ class SpatialAndHoneycombTest {
             ),
         )
     }
+
+    @Test
+    fun voiceRoutingPolicyFallsBackToLocalWhenOfflineOrMissingKey() {
+        val audioSettings = VoidInputAndroidSettings(
+            voiceMode = VoidInputPrefs.VOICE_MODE_GEMINI_AUDIO,
+            voiceGeminiApiKey = "AIza-test-key",
+        )
+        assertEquals(
+            VoiceExecutionRoute.GEMINI_AUDIO_DIRECT,
+            VoiceRoutingPolicy.resolveStartRoute(audioSettings, isOnline = true),
+        )
+        // Offline MUST automatically fall back to local model!
+        assertEquals(
+            VoiceExecutionRoute.ASR_THEN_LOCAL_LLM,
+            VoiceRoutingPolicy.resolveStartRoute(audioSettings, isOnline = false),
+        )
+        assertEquals(
+            "离线 · 本地",
+            VoiceRoutingPolicy.badgeLabel(VoiceExecutionRoute.ASR_THEN_LOCAL_LLM, audioSettings, localModelReady = true),
+        )
+
+        // Missing API key MUST also fall back cleanly to local model even when online
+        val noKeySettings = audioSettings.copy(voiceGeminiApiKey = "")
+        assertEquals(
+            VoiceExecutionRoute.ASR_THEN_LOCAL_LLM,
+            VoiceRoutingPolicy.resolveStartRoute(noKeySettings, isOnline = true),
+        )
+
+        val textSettings = VoidInputAndroidSettings(
+            voiceMode = VoidInputPrefs.VOICE_MODE_GEMINI_TEXT,
+            voiceGeminiApiKey = "AIza-test-key",
+        )
+        assertEquals(
+            VoiceExecutionRoute.ASR_THEN_GEMINI_TEXT,
+            VoiceRoutingPolicy.resolveStartRoute(textSettings, isOnline = true),
+        )
+        assertEquals(
+            VoiceExecutionRoute.ASR_THEN_LOCAL_LLM,
+            VoiceRoutingPolicy.resolveStartRoute(textSettings, isOnline = false),
+        )
+    }
+
+    @Test
+    fun geminiModelCatalogParsesRanksVoiceModelsAndWavEncoderBuildsValidHeader() {
+        val sampleJson = """
+            {
+              "models": [
+                {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                {"name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-flash-tts", "displayName": "TTS", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-flash", "displayName": "Gemini 2.5 Flash", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-2.5-flash-lite", "displayName": "Gemini 2.5 Flash-Lite", "supportedGenerationMethods": ["generateContent"]},
+                {"name": "models/gemini-3.5-flash-lite", "displayName": "Gemini 3.5 Flash-Lite", "supportedGenerationMethods": ["generateContent"]}
+              ]
+            }
+        """.trimIndent()
+        val ranked = GeminiModelCatalog.parseAndRankModels(sampleJson).map { it.id }
+        // Excludes embedding & tts-only models; ranks newest flash-lite > older flash-lite > flash > pro
+        assertEquals(
+            listOf("gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-pro"),
+            ranked,
+        )
+
+        // Candidate text parser skips `thought: true` parts and concatenates visible answer parts
+        val respJson = """
+            {
+              "candidates": [{
+                "content": {
+                  "parts": [
+                    {"text": "internal thought", "thought": true},
+                    {"text": "明天下午四点半开会。"}
+                  ]
+                }
+              }]
+            }
+        """.trimIndent()
+        assertEquals("明天下午四点半开会。", GeminiVoiceClient.parseCandidateText(respJson))
+
+        // WAV encoder wraps 16-bit mono PCM with valid 44-byte RIFF/WAVE header
+        val pcm = ByteArray(320)
+        val wav = WavEncoder.wrapPcm16MonoToWav(pcm, sampleRate = 16_000)
+        assertEquals(44 + 320, wav.size)
+        assertEquals("RIFF", String(wav, 0, 4))
+        assertEquals("WAVE", String(wav, 8, 4))
+        assertEquals("data", String(wav, 36, 4))
+    }
 }
 
 

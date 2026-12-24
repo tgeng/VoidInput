@@ -194,8 +194,10 @@ class VoidInputImeService :
     /** 450ms settle timer for complete extendable Quanpin ghost tails (e.g. `ni` -> `你`). */
     private var quanpinGhostSettleJob: Job? = null
 
-    /** Built-in rambling voice dictation (on-device zh+en ASR + local Qwen3 GGUF cleanup) */
+    /** Built-in rambling voice dictation (Gemini audio/text API with automatic offline local fallback) */
     private var voiceRecognizer: ContinuousVoiceRecognizer? = null
+    private var pcmWavRecorder: PcmWavRecorder? = null
+    private var activeVoiceRoute: VoiceExecutionRoute = VoiceExecutionRoute.ASR_THEN_LOCAL_LLM
     private val voicePolisher = LocalQwenVoicePolisher()
     private var voiceFinishJob: Job? = null
     private var voiceRevertExpireJob: Job? = null
@@ -1495,6 +1497,7 @@ class VoidInputImeService :
         if (uiState.voiceStage != VoiceDictationStage.IDLE) {
             voiceFinishJob?.cancel()
             voiceRecognizer?.cancel()
+            pcmWavRecorder?.cancel()
         }
         if (needsUiReset) {
             uiState = uiState.copy(
@@ -1745,6 +1748,8 @@ class VoidInputImeService :
         voiceRevertExpireJob?.cancel()
         voiceRecognizer?.cancel()
         voiceRecognizer = null
+        pcmWavRecorder?.cancel()
+        pcmWavRecorder = null
         rescoreJob?.cancel()
         quanpinGhostSettleJob?.cancel()
         midSentenceReconcileJob?.cancel()
@@ -5042,6 +5047,105 @@ class VoidInputImeService :
             return
         }
 
+        val activeVoiceModelPath = LocalModelManager.resolveActiveModelFile(this, settings)?.absolutePath
+        val isOnline = VoiceNetworkMonitor.isOnline(this)
+        var chosenRoute = VoiceRoutingPolicy.resolveStartRoute(settings, isOnline)
+        val localReady = !activeVoiceModelPath.isNullOrBlank() && OpenJevNative.isAvailable
+
+        val initialStage = if (lockedImmediately) {
+            VoiceDictationStage.LISTENING_LOCKED
+        } else {
+            VoiceDictationStage.LISTENING_PTT
+        }
+
+        if (chosenRoute == VoiceExecutionRoute.GEMINI_AUDIO_DIRECT) {
+            val wavRec = pcmWavRecorder ?: PcmWavRecorder(
+                onAudioLevel = { level ->
+                    if (uiState.voiceStage == VoiceDictationStage.LISTENING_PTT ||
+                        uiState.voiceStage == VoiceDictationStage.LISTENING_LOCKED
+                    ) {
+                        uiState = uiState.copy(voiceAudioLevel = level)
+                    }
+                },
+            ).also { pcmWavRecorder = it }
+
+            activeVoiceRoute = chosenRoute
+            val badge = VoiceRoutingPolicy.badgeLabel(chosenRoute, settings, localReady)
+            uiState = uiState.copy(
+                voiceStage = initialStage,
+                voiceCancelHovered = false,
+                voiceTranscript = "",
+                voiceAudioLevel = 0.12f,
+                voiceNanoReady = true,
+                voiceStatusHint = badge,
+            )
+
+            serviceScope.launch {
+                flushPendingLettersBeforeControl()
+                if (uiState.hasActiveClause && engine.isInitialized) {
+                    val committed = engine.commit(preserveSpace = false)
+                    if (committed.handled) {
+                        applySnapshotToInputConnection(committed, allowRescore = false)
+                    } else {
+                        engine.clearComposingKeepHistory()
+                    }
+                    uiState = uiState.copy(
+                        ghostKey = "",
+                        composingText = "",
+                        hasActiveClause = false,
+                    )
+                }
+                if (uiState.voiceStage == VoiceDictationStage.LISTENING_PTT ||
+                    uiState.voiceStage == VoiceDictationStage.LISTENING_LOCKED
+                ) {
+                    if (!wavRec.start()) {
+                        // Fallback gracefully to SpeechRecognizer + local LLM if AudioRecord failed
+                        activeVoiceRoute = VoiceExecutionRoute.ASR_THEN_LOCAL_LLM
+                        startSpeechRecognizerVoiceSession(activeVoiceModelPath, localReady)
+                    }
+                }
+            }
+            return
+        }
+
+        activeVoiceRoute = chosenRoute
+        val badge = VoiceRoutingPolicy.badgeLabel(chosenRoute, settings, localReady)
+        uiState = uiState.copy(
+            voiceStage = initialStage,
+            voiceCancelHovered = false,
+            voiceTranscript = "",
+            voiceAudioLevel = 0.1f,
+            voiceNanoReady = localReady || chosenRoute == VoiceExecutionRoute.ASR_THEN_GEMINI_TEXT,
+            voiceStatusHint = badge,
+        )
+
+        serviceScope.launch {
+            flushPendingLettersBeforeControl()
+            if (uiState.hasActiveClause && engine.isInitialized) {
+                val committed = engine.commit(preserveSpace = false)
+                if (committed.handled) {
+                    applySnapshotToInputConnection(committed, allowRescore = false)
+                } else {
+                    engine.clearComposingKeepHistory()
+                }
+                uiState = uiState.copy(
+                    ghostKey = "",
+                    composingText = "",
+                    hasActiveClause = false,
+                )
+            }
+            if (uiState.voiceStage == VoiceDictationStage.LISTENING_PTT ||
+                uiState.voiceStage == VoiceDictationStage.LISTENING_LOCKED
+            ) {
+                startSpeechRecognizerVoiceSession(activeVoiceModelPath, localReady)
+            }
+        }
+    }
+
+    private fun startSpeechRecognizerVoiceSession(
+        activeVoiceModelPath: String?,
+        localReady: Boolean,
+    ) {
         val recognizer = voiceRecognizer ?: ContinuousVoiceRecognizer(
             context = this,
             onTranscriptUpdated = { liveText ->
@@ -5065,83 +5169,30 @@ class VoidInputImeService :
         ).also { voiceRecognizer = it }
 
         if (!recognizer.isAvailable()) {
-            // Device lacks SpeechRecognizer service -> fall back cleanly to system Google Voice IME
+            cancelBuiltInVoiceDictation()
             launchSystemGoogleVoiceIme()
             return
         }
 
-        // Warm up local Qwen GGUF while user speaks so post-speech cleanup & punctuation is instant
-        val activeVoiceModelPath = LocalModelManager.resolveActiveModelFile(this, settings)?.absolutePath
-        voicePolisher.warmupAsync(serviceScope, activeVoiceModelPath) { ready, label ->
-            uiState = uiState.copy(voiceNanoReady = ready, voiceStatusHint = label)
+        if (activeVoiceRoute != VoiceExecutionRoute.ASR_RAW_ONLY && localReady) {
+            voicePolisher.warmupAsync(serviceScope, activeVoiceModelPath)
         }
 
-        val initialStage = if (lockedImmediately) {
-            VoiceDictationStage.LISTENING_LOCKED
-        } else {
-            VoiceDictationStage.LISTENING_PTT
-        }
         val primaryLang = if (uiState.mode == ActivationMode.INACTIVE) "en-US" else "zh-CN"
-
-        uiState = uiState.copy(
-            voiceStage = initialStage,
-            voiceCancelHovered = false,
-            voiceTranscript = "",
-            voiceAudioLevel = 0.1f,
-            voiceNanoReady = voicePolisher.isAvailable,
-            voiceStatusHint = voicePolisher.statusLabel,
-        )
-
-        serviceScope.launch {
-            flushPendingLettersBeforeControl()
-            if (uiState.hasActiveClause && engine.isInitialized) {
-                val committed = engine.commit(preserveSpace = false)
-                if (committed.handled) {
-                    applySnapshotToInputConnection(committed, allowRescore = false)
-                } else {
-                    engine.clearComposingKeepHistory()
-                }
-                uiState = uiState.copy(
-                    ghostKey = "",
-                    composingText = "",
-                    hasActiveClause = false,
-                )
-            }
-            if (uiState.voiceStage == VoiceDictationStage.LISTENING_PTT ||
-                uiState.voiceStage == VoiceDictationStage.LISTENING_LOCKED
-            ) {
-                if (!recognizer.start(primaryLang)) {
-                    cancelBuiltInVoiceDictation()
-                }
-            }
+        if (!recognizer.start(primaryLang)) {
+            cancelBuiltInVoiceDictation()
         }
     }
 
     private fun finishBuiltInVoiceDictation() {
         voiceFinishJob?.cancel()
-        val recognizer = voiceRecognizer
-        if (recognizer == null) {
-            cancelBuiltInVoiceDictation()
-            return
-        }
+        val routeAtFinish = activeVoiceRoute
         uiState = uiState.copy(
             voiceStage = VoiceDictationStage.PROCESSING,
             voiceCancelHovered = false,
             voiceAudioLevel = 0f,
         )
         voiceFinishJob = serviceScope.launch {
-            val rawTranscript = recognizer.finishAndCollectFinalTranscript(waitMs = 700L)
-                .ifBlank { uiState.voiceTranscript.trim() }
-            if (rawTranscript.isBlank()) {
-                uiState = uiState.copy(
-                    voiceStage = VoiceDictationStage.IDLE,
-                    voiceCancelHovered = false,
-                    voiceTranscript = "",
-                    voiceAudioLevel = 0f,
-                )
-                return@launch
-            }
-            uiState = uiState.copy(voiceTranscript = rawTranscript)
             val ic = currentInputConnection
             val leftContext = try {
                 ic?.getTextBeforeCursor(48, 0)?.toString().orEmpty()
@@ -5149,18 +5200,81 @@ class VoidInputImeService :
                 ""
             }
             val modelPath = LocalModelManager.resolveActiveModelFile(this@VoidInputImeService, settings)?.absolutePath
-            val polish = voicePolisher.polishRamblingTranscript(modelPath, rawTranscript, leftContext)
-            val finalText = polish.text.ifBlank { rawTranscript }
 
-            if (ic != null) {
-                isApplyingEngineEdit = true
-                lastInternalEditAtMs = SystemClock.uptimeMillis()
-                try {
-                    ic.commitText(finalText, 1)
-                } finally {
-                    lastInternalEditAtMs = SystemClock.uptimeMillis()
-                    isApplyingEngineEdit = false
+            if (routeAtFinish == VoiceExecutionRoute.GEMINI_AUDIO_DIRECT) {
+                val wavBytes = pcmWavRecorder?.stopAndBuildWav()
+                if (wavBytes == null || wavBytes.size <= 44) {
+                    resetVoiceIdleState()
+                    return@launch
                 }
+                val result = GeminiVoiceClient.transcribeAndCleanAudio(
+                    wavBytes = wavBytes,
+                    apiKey = settings.voiceGeminiApiKey,
+                    model = settings.voiceGeminiModel,
+                    baseUrl = settings.voiceGeminiBaseUrl,
+                    leftContext = leftContext,
+                )
+                if (result == null) {
+                    Toast.makeText(
+                        this@VoidInputImeService,
+                        "Gemini 语音请求失败，请检查网络或 API Key（离线时会自动回退本地）",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    resetVoiceIdleState()
+                    return@launch
+                }
+                val finalText = result.text.trim()
+                if (finalText.isNotEmpty() && ic != null) {
+                    commitVoiceResultText(ic, finalText)
+                }
+                clearVoiceRevertChip()
+                resetVoiceIdleState()
+                return@launch
+            }
+
+            val recognizer = voiceRecognizer
+            if (recognizer == null) {
+                resetVoiceIdleState()
+                return@launch
+            }
+            val rawTranscript = recognizer.finishAndCollectFinalTranscript(waitMs = 750L)
+                .ifBlank { uiState.voiceTranscript.trim() }
+            if (rawTranscript.isBlank()) {
+                resetVoiceIdleState()
+                return@launch
+            }
+
+            val polish: VoicePolishResult = when (routeAtFinish) {
+                VoiceExecutionRoute.ASR_RAW_ONLY -> {
+                    VoicePolishResult(
+                        text = RamblingCleanupPrompt.ensureMinimalPunctuationFallback(rawTranscript),
+                        usedLlm = false,
+                        latencyMs = 0L,
+                    )
+                }
+                VoiceExecutionRoute.ASR_THEN_GEMINI_TEXT -> {
+                    val cloud = if (VoiceNetworkMonitor.isOnline(this@VoidInputImeService)) {
+                        GeminiVoiceClient.polishTranscriptText(
+                            rawTranscript = rawTranscript,
+                            apiKey = settings.voiceGeminiApiKey,
+                            model = settings.voiceGeminiModel,
+                            baseUrl = settings.voiceGeminiBaseUrl,
+                            leftContext = leftContext,
+                        )
+                    } else {
+                        null
+                    }
+                    // Automatic offline/error fallback to local GGUF model!
+                    cloud ?: voicePolisher.polishRamblingTranscript(modelPath, rawTranscript, leftContext)
+                }
+                else -> {
+                    voicePolisher.polishRamblingTranscript(modelPath, rawTranscript, leftContext)
+                }
+            }
+
+            val finalText = polish.text.ifBlank { rawTranscript }
+            if (ic != null) {
+                commitVoiceResultText(ic, finalText)
             }
 
             val modifiedByLlm = polish.usedLlm && finalText != rawTranscript
@@ -5177,7 +5291,6 @@ class VoidInputImeService :
                 voiceCancelHovered = false,
                 voiceTranscript = "",
                 voiceAudioLevel = 0f,
-                voiceNanoReady = voicePolisher.isAvailable,
                 voiceCanRevertRaw = modifiedByLlm,
                 hasTextSelection = false,
                 selectedCharCount = 0,
@@ -5187,10 +5300,35 @@ class VoidInputImeService :
         }
     }
 
+    private fun commitVoiceResultText(ic: InputConnection, text: String) {
+        isApplyingEngineEdit = true
+        lastInternalEditAtMs = SystemClock.uptimeMillis()
+        try {
+            ic.commitText(text, 1)
+        } finally {
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
+            isApplyingEngineEdit = false
+        }
+    }
+
+    private fun resetVoiceIdleState() {
+        uiState = uiState.copy(
+            voiceStage = VoiceDictationStage.IDLE,
+            voiceCancelHovered = false,
+            voiceTranscript = "",
+            voiceAudioLevel = 0f,
+            hasTextSelection = false,
+            selectedCharCount = 0,
+        )
+        cachedClauseLeftContext = null
+        requestRichCursorUpdates()
+    }
+
     private fun cancelBuiltInVoiceDictation() {
         voiceFinishJob?.cancel()
         voiceFinishJob = null
         voiceRecognizer?.cancel()
+        pcmWavRecorder?.cancel()
         uiState = uiState.copy(
             voiceStage = VoiceDictationStage.IDLE,
             voiceCancelHovered = false,

@@ -52,6 +52,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -350,6 +352,177 @@ private fun VoidInputSetupScreen(
                         checked = settings.autoSpaceCjkLatin,
                         onCheckedChange = { updateSettings(settings.copy(autoSpaceCjkLatin = it)) },
                     )
+                }
+            }
+
+            // Built-in Smart Rambling Voice Dictation Card (Gemini Audio / Gemini Text / Local Offline Fallback)
+            var showVoiceApiKey by remember { mutableStateOf(false) }
+            var voiceTesting by remember { mutableStateOf(false) }
+            var voiceTestStatus by remember { mutableStateOf("") }
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        "语音听写与智能整理（句号上划）",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        "支持按住说话（左划取消）与快划锁定自由说；联网时可用 Gemini 多模态直传实现类 Gboard 级中英混说与 Rambling 自我纠正，离线时自动无感回退至本地模型。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        val voiceModes = listOf(
+                            VoidInputPrefs.VOICE_MODE_GEMINI_AUDIO to "Gemini 音频直传 (推荐)",
+                            VoidInputPrefs.VOICE_MODE_GEMINI_TEXT to "Gemini 文本整理",
+                            VoidInputPrefs.VOICE_MODE_LOCAL to "本地离线模型",
+                            VoidInputPrefs.VOICE_MODE_RAW_ONLY to "仅语音原文",
+                        )
+                        voiceModes.forEach { (modeKey, modeLabel) ->
+                            FilterChip(
+                                selected = settings.voiceMode == modeKey,
+                                onClick = { updateSettings(settings.copy(voiceMode = modeKey)) },
+                                label = { Text(modeLabel) },
+                            )
+                        }
+                    }
+
+                    val activeFallbackModelFile = remember(modelRevision, downloadState, settings.localModelId, settings.localModelPath) {
+                        LocalModelManager.resolveActiveModelFile(context, settings)
+                    }
+                    Text(
+                        text = if (activeFallbackModelFile != null) {
+                            "离线回退模型：${activeFallbackModelFile.name}（无网络或未填 Key 时自动切换）"
+                        } else {
+                            "离线回退：未下载本地 GGUF 模型，离线时将使用系统语音 + 基础标点"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    val isGeminiVoiceMode = settings.voiceMode == VoidInputPrefs.VOICE_MODE_GEMINI_AUDIO ||
+                        settings.voiceMode == VoidInputPrefs.VOICE_MODE_GEMINI_TEXT
+                    if (isGeminiVoiceMode) {
+                        OutlinedTextField(
+                            value = settings.voiceGeminiApiKey,
+                            onValueChange = { updateSettings(settings.copy(voiceGeminiApiKey = it)) },
+                            label = { Text("Gemini API Key（Google AI Studio）") },
+                            placeholder = { Text("AIza...") },
+                            singleLine = true,
+                            visualTransformation = if (showVoiceApiKey) {
+                                VisualTransformation.None
+                            } else {
+                                PasswordVisualTransformation()
+                            },
+                            trailingIcon = {
+                                TextButton(onClick = { showVoiceApiKey = !showVoiceApiKey }) {
+                                    Text(if (showVoiceApiKey) "隐藏" else "显示")
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        val selectableModels = remember(settings.voiceCachedModels) {
+                            (settings.voiceCachedModels + GeminiModelCatalog.CURATED_FALLBACK_MODELS)
+                                .distinct()
+                                .take(10)
+                        }
+                        Text(
+                            text = if (settings.voiceCachedModels.isNotEmpty()) {
+                                "可用模型（已按语音低延迟排序，点击选择）："
+                            } else {
+                                "推荐模型（填完 Key 点击下方按钮可实时拉取账号全部可用模型）："
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            selectableModels.forEach { modelId ->
+                                FilterChip(
+                                    selected = settings.voiceGeminiModel == modelId,
+                                    onClick = { updateSettings(settings.copy(voiceGeminiModel = modelId)) },
+                                    label = { Text(modelId) },
+                                )
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = settings.voiceGeminiModel,
+                            onValueChange = { updateSettings(settings.copy(voiceGeminiModel = it)) },
+                            label = { Text("当前模型 ID（支持手动输入）") },
+                            placeholder = { Text(VoidInputPrefs.DEFAULT_VOICE_GEMINI_MODEL) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        OutlinedTextField(
+                            value = settings.voiceGeminiBaseUrl,
+                            onValueChange = { updateSettings(settings.copy(voiceGeminiBaseUrl = it)) },
+                            label = { Text("自定义 API 地址（可选，留空直连 Google）") },
+                            placeholder = { Text(GeminiModelCatalog.DEFAULT_BASE_URL) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Button(
+                                enabled = !voiceTesting && settings.voiceGeminiApiKey.isNotBlank(),
+                                onClick = {
+                                    voiceTesting = true
+                                    voiceTestStatus = "正在拉取可用模型并测试连接..."
+                                    scope.launch {
+                                        val res = GeminiVoiceClient.fetchAvailableModelsAndTest(
+                                            apiKey = settings.voiceGeminiApiKey,
+                                            selectedModel = settings.voiceGeminiModel,
+                                            baseUrl = settings.voiceGeminiBaseUrl,
+                                        )
+                                        voiceTesting = false
+                                        if (res.availableModels.isNotEmpty()) {
+                                            val nextModel = if (settings.voiceGeminiModel in res.availableModels) {
+                                                settings.voiceGeminiModel
+                                            } else {
+                                                res.availableModels.first()
+                                            }
+                                            updateSettings(
+                                                settings.copy(
+                                                    voiceCachedModels = res.availableModels.take(12),
+                                                    voiceGeminiModel = nextModel,
+                                                )
+                                            )
+                                        }
+                                        voiceTestStatus = if (res.ok) "✅ ${res.summary}" else "⚠ ${res.summary}"
+                                    }
+                                },
+                            ) {
+                                Text(if (voiceTesting) "检测中..." else "拉取可用模型并测试")
+                            }
+                        }
+
+                        if (voiceTestStatus.isNotBlank()) {
+                            Text(
+                                text = voiceTestStatus,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (voiceTestStatus.startsWith("⚠")) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
+                            )
+                        }
+                    }
                 }
             }
 

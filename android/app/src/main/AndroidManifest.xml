@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Only used when user explicitly configures a local/LAN/Tailscale OpenJev server URL -->
+    <!-- Only used when user explicitly configures a local/LAN/Tailscale OpenJev server URL or Gemini Voice API -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Used to detect offline state instantaneously so Gemini Voice falls back to local model -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Used for built-in smart rambling voice dictation (on-device Google ASR + AICore Gemini Nano) -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- Crisp low-latency key haptics (auto-muted in DND / Sleep Mode) -->
