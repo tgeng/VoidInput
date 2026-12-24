@@ -109,6 +109,8 @@ data class VoidInputAndroidSettings(
     val hapticEnabled: Boolean = true,
     val autoPunctuation: Boolean = true,
     val autoSpaceCjkLatin: Boolean = true,
+    /** Auto-capitalize sentence-initial English words and standalone `I` / `I'm` / `I've`. */
+    val autoCapitalize: Boolean = true,
     val openjevMode: String = VoidInputPrefs.OPENJEV_MODE_OFF,
     val localModelId: String = LocalModelManager.DEFAULT_MODEL_ID,
     val localModelPath: String = "",
@@ -200,6 +202,7 @@ class VoidInputPrefs(context: Context) {
             hapticEnabled = prefs.getBoolean(KEY_HAPTIC, true),
             autoPunctuation = prefs.getBoolean(KEY_AUTO_PUNCT, true),
             autoSpaceCjkLatin = prefs.getBoolean(KEY_AUTO_SPACE, true),
+            autoCapitalize = prefs.getBoolean(KEY_AUTO_CAP, true),
             openjevMode = openjevMode,
             localModelId = localModelId,
             localModelPath = localModelPath,
@@ -236,6 +239,7 @@ class VoidInputPrefs(context: Context) {
             .putBoolean(KEY_HAPTIC, settings.hapticEnabled)
             .putBoolean(KEY_AUTO_PUNCT, settings.autoPunctuation)
             .putBoolean(KEY_AUTO_SPACE, settings.autoSpaceCjkLatin)
+            .putBoolean(KEY_AUTO_CAP, settings.autoCapitalize)
             .putString(KEY_OPENJEV_MODE, normalizedMode)
             .putString(
                 KEY_LOCAL_MODEL_ID,
@@ -373,6 +377,7 @@ class VoidInputPrefs(context: Context) {
         private const val KEY_HAPTIC = "haptic_enabled"
         private const val KEY_AUTO_PUNCT = "auto_punctuation"
         private const val KEY_AUTO_SPACE = "auto_space_cjk_latin"
+        private const val KEY_AUTO_CAP = "auto_capitalize_english"
         private const val KEY_OPENJEV_MODE = "openjev_mode"
         private const val KEY_LOCAL_MODEL_ID = "local_model_id"
         private const val KEY_LOCAL_MODEL_PATH = "local_model_path"

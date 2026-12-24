@@ -383,6 +383,11 @@ private fun VoidInputSetupScreen(
                         checked = settings.autoSpaceCjkLatin,
                         onCheckedChange = { updateSettings(settings.copy(autoSpaceCjkLatin = it)) },
                     )
+                    SettingSwitchRow(
+                        title = "英文首句与 I 自动大写",
+                        checked = settings.autoCapitalize,
+                        onCheckedChange = { updateSettings(settings.copy(autoCapitalize = it)) },
+                    )
                 }
             }
 

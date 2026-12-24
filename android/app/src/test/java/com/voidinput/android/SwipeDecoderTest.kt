@@ -258,5 +258,53 @@ class SwipeDecoderTest {
         assertTrue(SwipeSpacingHelper.shouldSwallowTrailingSpaceBeforePunct(".", "hello "))
         assertFalse(SwipeSpacingHelper.shouldSwallowTrailingSpaceBeforePunct("a", "hello "))
         assertFalse(SwipeSpacingHelper.shouldSwallowTrailingSpaceBeforePunct(".", "hello"))
+
+        // Zero-width spaces injected by WebView/Compose editors MUST NOT block auto-spacing
+        assertTrue(SwipeSpacingHelper.shouldPrependSpace("hello\u200B", autoSpaceCjkLatin = true))
+        assertTrue(SwipeSpacingHelper.shouldPrependSpace("你好\uFEFF", autoSpaceCjkLatin = true))
+        assertTrue(SwipeSpacingHelper.shouldPrependSpace("\"ok\"", autoSpaceCjkLatin = true))
+    }
+
+    @Test
+    fun englishAutoCapHandlesSentenceStartStandaloneIAndAbbreviations() {
+        // 1. Sentence-start detection
+        assertTrue(EnglishAutoCap.isAtSentenceStart(""))
+        assertTrue(EnglishAutoCap.isAtSentenceStart("   "))
+        assertTrue(EnglishAutoCap.isAtSentenceStart("Hello\n"))
+        assertTrue(EnglishAutoCap.isAtSentenceStart("Hello. "))
+        assertTrue(EnglishAutoCap.isAtSentenceStart("Really? "))
+        assertTrue(EnglishAutoCap.isAtSentenceStart("Done! "))
+        assertTrue(EnglishAutoCap.isAtSentenceStart("She said \"hi.\" "))
+        assertTrue(EnglishAutoCap.isAtSentenceStart("你好。"))
+        assertTrue(EnglishAutoCap.isAtSentenceStart("你好！ "))
+
+        // Mid-sentence, abbreviations, and ellipses -> NOT sentence start
+        assertFalse(EnglishAutoCap.isAtSentenceStart("Hello "))
+        assertFalse(EnglishAutoCap.isAtSentenceStart("Hello, "))
+        assertFalse(EnglishAutoCap.isAtSentenceStart("See e.g. "))
+        assertFalse(EnglishAutoCap.isAtSentenceStart("Call Dr. "))
+        assertFalse(EnglishAutoCap.isAtSentenceStart("Mr. "))
+        assertFalse(EnglishAutoCap.isAtSentenceStart("Wait.. "))
+
+        // 2. Word formatting (sentence start, standalone I / I'm / days, preserving camelCase)
+        assertEquals("Hello", EnglishAutoCap.formatEnglishWord("hello", atSentenceStart = true))
+        assertEquals("hello", EnglishAutoCap.formatEnglishWord("hello", atSentenceStart = false))
+        assertEquals("I", EnglishAutoCap.formatEnglishWord("i", atSentenceStart = false))
+        assertEquals("I'm", EnglishAutoCap.formatEnglishWord("im", atSentenceStart = false))
+        assertEquals("I'm", EnglishAutoCap.formatEnglishWord("i'm", atSentenceStart = false))
+        assertEquals("I've", EnglishAutoCap.formatEnglishWord("i've", atSentenceStart = false))
+        assertEquals("Monday", EnglishAutoCap.formatEnglishWord("monday", atSentenceStart = false))
+        assertEquals("iPhone", EnglishAutoCap.formatEnglishWord("iPhone", atSentenceStart = true))
+
+        // 3. Standalone tapped 'i' -> 'I' on space/punct/newline, NOT in code tokens
+        assertTrue(EnglishAutoCap.shouldAutoCapStandaloneI("i", " "))
+        assertTrue(EnglishAutoCap.shouldAutoCapStandaloneI("hello i", " "))
+        assertTrue(EnglishAutoCap.shouldAutoCapStandaloneI("hello, i", "'"))
+        assertTrue(EnglishAutoCap.shouldAutoCapStandaloneI("(i", " "))
+        assertFalse(EnglishAutoCap.shouldAutoCapStandaloneI("hi", " "))
+        assertFalse(EnglishAutoCap.shouldAutoCapStandaloneI("foo.i", " "))
+        assertFalse(EnglishAutoCap.shouldAutoCapStandaloneI("item_i", " "))
+        assertFalse(EnglishAutoCap.shouldAutoCapStandaloneI("arr[i", "]"))
+        assertFalse(EnglishAutoCap.shouldAutoCapStandaloneI("for(i", "="))
     }
 }

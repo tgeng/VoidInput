@@ -117,8 +117,23 @@ class VoidInputImeService :
     private var trackpadLayoutJob: Job? = null
     private var trackpadLandJob: Job? = null
     private var letterDrainJob: Job? = null
+    private var swipeCommitJob: Job? = null
     private var fallbackStripJob: Job? = null
     private var cursorCoordsMissingProbeJob: Job? = null
+
+    /**
+     * Deferred smart auto-space after committing a swiped English word:
+     * - Next swipe or letter tap automatically prepends `" "` (even if host `getTextBeforeCursor`
+     *   lags behind `commitText` in Chrome/WebView/Compose or in mixed Zh+En mode!).
+     * - Punctuation, Enter, Space, Backspace, or cursor moves clear it cleanly so no stray
+     *   trailing space is ever left before punctuation or when hitting Send!
+     */
+    @Volatile
+    private var pendingAutoSpaceAfterSwipe: Boolean = false
+    @Volatile
+    private var lastCommittedTextTail: String = ""
+    @Volatile
+    private var lastCommittedTailAtMs: Long = 0L
 
     /** Coalesced UI-thread letter queue so rapid bursts decode in 1 batch instead of trickling 1-by-1 */
     private val pendingLetters = ArrayDeque<PendingSpatialLetter>()
@@ -1111,6 +1126,14 @@ class VoidInputImeService :
             }
         }
 
+        // Non-internal cursor move / selection change clears deferred swipe auto-space
+        if (!isApplyingEngineEdit && (now - lastInternalEditAtMs) > 120L) {
+            clearSwipeSpacingState()
+            if (uiState.mode == ActivationMode.INACTIVE && !nextHasSel) {
+                refreshAutoCapShiftIfNeeded()
+            }
+        }
+
         // If user moved cursor or selected text away from the end of active composing (e.g. tapped
         // earlier in text while an uncertain word still had an underline), finish composing in place
         // immediately so typing inserts right at the new cursor instead of jumping back to the end!
@@ -1299,7 +1322,9 @@ class VoidInputImeService :
         committedRescoreJob?.cancel()
         pendingCommittedRescoreIds.clear()
         letterDrainJob?.cancel()
+        swipeCommitJob?.cancel()
         pendingLetters.clear()
+        clearSwipeSpacingState()
         fallbackStripJob?.cancel()
         cursorCoordsMissingProbeJob?.cancel()
         cachedClauseLeftContext = null
@@ -1396,9 +1421,14 @@ class VoidInputImeService :
             isManipulatingFloatingKeyboard = false,
         )
 
+        val editorAutoCapAllowed = EnglishAutoCap.isAutoCapAllowedForEditor(attribute?.inputType ?: 0)
         serviceScope.launch {
             if (engine.isInitialized) {
-                engine.updateSettings(settings, currentPackageName ?: "Android")
+                engine.updateSettings(
+                    settings = settings,
+                    pageSummary = currentPackageName ?: "Android",
+                    autoCapAllowed = editorAutoCapAllowed,
+                )
                 if (sameAppAsLast) {
                     // Preserve committedHistory within the same app so exact typed raw syllables
                     // (e.g. `xk` = xing, never falling back to `hang`), userLocked pins, and
@@ -1433,6 +1463,7 @@ class VoidInputImeService :
         clearTransientOverlaysForWindowChange()
         reloadSettingsIfChanged()
         refreshEffectiveHapticEnabled()
+        refreshAutoCapShiftIfNeeded()
         warmUpLocalModelIfReady()
         requestRichCursorUpdates()
         scheduleCursorCoordsMissingProbe(delayMs = 260L)
@@ -1472,7 +1503,9 @@ class VoidInputImeService :
         trackpadLayoutJob?.cancel()
         trackpadLandJob?.cancel()
         letterDrainJob?.cancel()
+        swipeCommitJob?.cancel()
         pendingLetters.clear()
+        clearSwipeSpacingState()
         fallbackStripJob?.cancel()
         cursorCoordsMissingProbeJob?.cancel()
         cachedClauseLeftContext = null
@@ -1625,9 +1658,14 @@ class VoidInputImeService :
             window?.window?.decorView?.requestLayout()
         }
 
+        val editorAutoCapAllowed = EnglishAutoCap.isAutoCapAllowedForEditor(currentEditorInfo?.inputType ?: 0)
         serviceScope.launch {
             if (engine.isInitialized) {
-                engine.updateSettings(settings, currentPackageName ?: "Android")
+                engine.updateSettings(
+                    settings = settings,
+                    pageSummary = currentPackageName ?: "Android",
+                    autoCapAllowed = editorAutoCapAllowed,
+                )
                 val meta = engine.getSchemeMeta(settings.inputScheme)
                 if (meta != null) {
                     uiState = uiState.copy(
@@ -1756,7 +1794,9 @@ class VoidInputImeService :
         trackpadLayoutJob?.cancel()
         trackpadLandJob?.cancel()
         letterDrainJob?.cancel()
+        swipeCommitJob?.cancel()
         pendingLetters.clear()
+        clearSwipeSpacingState()
         OpenJevLocalEngine.unload()
         OpenJevNpuEngine.unload()
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
@@ -1874,10 +1914,69 @@ class VoidInputImeService :
     }
 
     /** Commit the active composing clause in place and queue any pending OpenJev re-score. */
+    private fun clearSwipeSpacingState() {
+        pendingAutoSpaceAfterSwipe = false
+        lastCommittedTextTail = ""
+        lastCommittedTailAtMs = 0L
+    }
+
+    private fun isEffectiveAutoCapEnabled(): Boolean =
+        settings.autoCapitalize && EnglishAutoCap.isAutoCapAllowedForEditor(currentEditorInfo?.inputType ?: 0)
+
+    /**
+     * Automatically arm Shift-once at sentence starts in pure English (`EN`) mode (never in
+     * `ACTIVE` Chinese/mixed mode, where explicit Shift forces English and would hijack Xiaohe).
+     */
+    private fun refreshAutoCapShiftIfNeeded(explicitBefore: String? = null) {
+        if (uiState.mode != ActivationMode.INACTIVE) return
+        if (uiState.hasTextSelection || uiState.layer != KeyboardLayer.ALPHA) return
+        if (!isEffectiveAutoCapEnabled()) return
+        val before = explicitBefore ?: try {
+            currentInputConnection?.getTextBeforeCursor(24, 0)?.toString().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        val shouldShift = EnglishAutoCap.isAtSentenceStart(before)
+        if (shouldShift && !uiState.shiftOnce) {
+            uiState = uiState.copy(shiftOnce = true)
+        }
+    }
+
+    /**
+     * In pure English (`EN`) mode, atomically capitalize standalone lowercase `'i'` to `'I'`
+     * when the user finishes it with space, newline, or English punctuation.
+     */
+    private fun commitStandaloneIWithBoundaryIfNeeded(ic: InputConnection, boundary: String): Boolean {
+        if (!isEffectiveAutoCapEnabled()) return false
+        val before = try {
+            ic.getTextBeforeCursor(6, 0)?.toString().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        if (!EnglishAutoCap.shouldAutoCapStandaloneI(before, boundary)) return false
+        isApplyingEngineEdit = true
+        lastInternalEditAtMs = SystemClock.uptimeMillis()
+        try {
+            ic.beginBatchEdit()
+            ic.deleteSurroundingText(1, 0)
+            ic.commitText("I$boundary", 1)
+            ic.endBatchEdit()
+        } finally {
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
+            isApplyingEngineEdit = false
+        }
+        return true
+    }
+
     private suspend fun commitActiveClauseAndEnqueueRescore(): Boolean {
         if (!uiState.hasActiveClause || !engine.isInitialized) return false
         val trailingCtx = getSameLineAfterContext(currentInputConnection)
         val committed = engine.commit(preserveSpace = false, trailingContext = trailingCtx)
+        val committedText = committed.commitText.orEmpty()
+        if (committedText.isNotEmpty()) {
+            lastCommittedTextTail = committedText.takeLast(16)
+            lastCommittedTailAtMs = SystemClock.uptimeMillis()
+        }
         applySnapshotToInputConnection(committed, allowRescore = false)
         enqueueCommittedRescore(
             committed.committedRescoreId,
@@ -2520,6 +2619,30 @@ class VoidInputImeService :
         if (letterDrainJob?.isActive == true) return
         letterDrainJob = serviceScope.launch {
             try {
+                swipeCommitJob?.join()
+                if (pendingAutoSpaceAfterSwipe && !uiState.hasActiveClause && pendingLetters.isNotEmpty()) {
+                    val shouldSpace = settings.autoSpaceCjkLatin
+                    clearSwipeSpacingState()
+                    if (shouldSpace) {
+                        val ic = currentInputConnection
+                        val before = try {
+                            EnglishAutoCap.stripZeroWidth(ic?.getTextBeforeCursor(6, 0)?.toString().orEmpty())
+                        } catch (_: Throwable) {
+                            ""
+                        }
+                        if (before.isEmpty() || !before.last().isWhitespace()) {
+                            isApplyingEngineEdit = true
+                            lastInternalEditAtMs = SystemClock.uptimeMillis()
+                            try {
+                                ic?.commitText(" ", 1)
+                            } finally {
+                                lastInternalEditAtMs = SystemClock.uptimeMillis()
+                                isApplyingEngineEdit = false
+                            }
+                            cachedClauseLeftContext = null
+                        }
+                    }
+                }
                 while (pendingLetters.isNotEmpty() && isActive) {
                     val batch = ArrayList<PendingSpatialLetter>(pendingLetters.size)
                     while (pendingLetters.isNotEmpty()) {
@@ -2610,7 +2733,33 @@ class VoidInputImeService :
             }
 
             if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) {
-                currentInputConnection?.commitText(primaryKey, 1)
+                val activeSwipe = swipeCommitJob
+                if (activeSwipe?.isActive == true) {
+                    serviceScope.launch {
+                        activeSwipe.join()
+                        val ic = currentInputConnection ?: return@launch
+                        val needSpace = pendingAutoSpaceAfterSwipe
+                        clearSwipeSpacingState()
+                        val before = try {
+                            EnglishAutoCap.stripZeroWidth(ic.getTextBeforeCursor(6, 0)?.toString().orEmpty())
+                        } catch (_: Throwable) {
+                            ""
+                        }
+                        val prefix = if (needSpace && (before.isEmpty() || !before.last().isWhitespace())) " " else ""
+                        ic.commitText(prefix + primaryKey, 1)
+                    }
+                } else {
+                    val ic = currentInputConnection
+                    val needSpace = pendingAutoSpaceAfterSwipe
+                    clearSwipeSpacingState()
+                    val before = try {
+                        EnglishAutoCap.stripZeroWidth(ic?.getTextBeforeCursor(6, 0)?.toString().orEmpty())
+                    } catch (_: Throwable) {
+                        ""
+                    }
+                    val prefix = if (needSpace && (before.isEmpty() || !before.last().isWhitespace())) " " else ""
+                    ic?.commitText(prefix + primaryKey, 1)
+                }
                 return
             }
 
@@ -2651,23 +2800,59 @@ class VoidInputImeService :
                 maxCandidates = 12,
             )
             if (candidates.isEmpty()) return
-            val topWord = candidates[0].word
-            val altWords = candidates.map { it.word }
+            val rawTopWord = candidates[0].word
+            val rawAltWords = candidates.map { it.word }
 
-            serviceScope.launch {
+            // Serialize consecutive swipes so rapid word-by-word gliding NEVER races on
+            // `getTextBeforeCursor` or loses automatic inter-word spaces!
+            val prevSwipe = swipeCommitJob
+            swipeCommitJob = serviceScope.launch {
+                prevSwipe?.join()
                 flushPendingLettersBeforeControl()
-                commitActiveClauseAndEnqueueRescore()
+                val hadClauseCommitted = commitActiveClauseAndEnqueueRescore()
                 val ic = currentInputConnection ?: return@launch
 
-                val textBeforeShort = try {
-                    ic.getTextBeforeCursor(8, 0)?.toString().orEmpty()
+                val rawTextBefore = try {
+                    ic.getTextBeforeCursor(28, 0)?.toString().orEmpty()
                 } catch (_: Throwable) {
                     ""
                 }
-                val prependSpace = SwipeSpacingHelper.shouldPrependSpace(
-                    textBefore = textBeforeShort,
-                    autoSpaceCjkLatin = settings.autoSpaceCjkLatin,
+                val cleanBefore = EnglishAutoCap.stripZeroWidth(rawTextBefore)
+                val recentTailValid = lastCommittedTextTail.isNotEmpty() &&
+                    (SystemClock.uptimeMillis() - lastCommittedTailAtMs) <= 2_500L
+                val effectiveBefore = when {
+                    cleanBefore.isNotEmpty() -> cleanBefore
+                    hadClauseCommitted && recentTailValid -> lastCommittedTextTail
+                    pendingAutoSpaceAfterSwipe && recentTailValid -> lastCommittedTextTail
+                    else -> ""
+                }
+                val alreadyEndsWithSpace = cleanBefore.isNotEmpty() &&
+                    (cleanBefore.last().isWhitespace() || cleanBefore.last() == '\u00A0')
+                val prependSpace = !alreadyEndsWithSpace && (
+                    pendingAutoSpaceAfterSwipe || SwipeSpacingHelper.shouldPrependSpace(
+                        textBefore = effectiveBefore,
+                        autoSpaceCjkLatin = settings.autoSpaceCjkLatin,
+                    )
                 )
+                val virtualBeforeForCap = if (prependSpace) "$effectiveBefore " else effectiveBefore
+                val autoCapOn = isEffectiveAutoCapEnabled()
+                val atSentenceStart = autoCapOn && EnglishAutoCap.isAtSentenceStart(virtualBeforeForCap)
+
+                val topWord = EnglishAutoCap.formatEnglishWord(
+                    word = rawTopWord,
+                    atSentenceStart = atSentenceStart,
+                    explicitShift = uppercase,
+                    autoCapEnabled = autoCapOn,
+                )
+                val altWords = rawAltWords.map { w ->
+                    EnglishAutoCap.formatEnglishWord(
+                        word = w,
+                        atSentenceStart = atSentenceStart,
+                        explicitShift = uppercase,
+                        autoCapEnabled = autoCapOn,
+                    )
+                }.distinct()
+
                 val commitStr = if (prependSpace) " $topWord" else topWord
 
                 isApplyingEngineEdit = true
@@ -2679,6 +2864,9 @@ class VoidInputImeService :
                     isApplyingEngineEdit = false
                 }
                 cachedClauseLeftContext = null
+                pendingAutoSpaceAfterSwipe = true
+                lastCommittedTextTail = topWord
+                lastCommittedTailAtMs = SystemClock.uptimeMillis()
 
                 if (engine.isInitialized) {
                     val rawBeforeFull = try {
@@ -2726,12 +2914,20 @@ class VoidInputImeService :
             cancelActiveLocalOpenJev(liveOnly = true)
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             flushSpatialCalibration()
+            clearSwipeSpacingState()
             if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) {
-                currentInputConnection?.commitText(ch, 1)
+                val ic = currentInputConnection
+                if (ic != null && !commitStandaloneIWithBoundaryIfNeeded(ic, ch)) {
+                    ic.commitText(ch, 1)
+                }
+                if (ch == "。" || ch == "！" || ch == "？") {
+                    refreshAutoCapShiftIfNeeded(explicitBefore = ch)
+                }
                 return
             }
 
             serviceScope.launch {
+                swipeCommitJob?.join()
                 flushPendingLettersBeforeControl()
                 cachedClauseLeftContext = null
                 val trailingCtx = getSameLineAfterContext(currentInputConnection)
@@ -2759,11 +2955,24 @@ class VoidInputImeService :
             cancelActiveLocalOpenJev(liveOnly = true)
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             flushSpatialCalibration()
+            clearSwipeSpacingState()
             if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) {
-                currentInputConnection?.commitText(" ", 1)
+                val ic = currentInputConnection
+                if (ic != null) {
+                    val beforeSpace = try {
+                        ic.getTextBeforeCursor(24, 0)?.toString().orEmpty()
+                    } catch (_: Throwable) {
+                        ""
+                    }
+                    if (!commitStandaloneIWithBoundaryIfNeeded(ic, " ")) {
+                        ic.commitText(" ", 1)
+                    }
+                    refreshAutoCapShiftIfNeeded(explicitBefore = "$beforeSpace ")
+                }
                 return
             }
             serviceScope.launch {
+                swipeCommitJob?.join()
                 flushPendingLettersBeforeControl()
                 cachedClauseLeftContext = null
                 val trailingCtx = getSameLineAfterContext(currentInputConnection)
@@ -2784,6 +2993,7 @@ class VoidInputImeService :
             quanpinGhostSettleJob?.cancel()
             cancelActiveLocalOpenJev(liveOnly = true)
             lastInternalEditAtMs = SystemClock.uptimeMillis()
+            clearSwipeSpacingState()
             if (recentWordTaps.isNotEmpty()) {
                 recentWordTaps.removeAt(recentWordTaps.lastIndex)
             }
@@ -2794,9 +3004,16 @@ class VoidInputImeService :
             }
             if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) {
                 sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+                if (uiState.mode == ActivationMode.INACTIVE) {
+                    serviceScope.launch {
+                        delay(25L)
+                        refreshAutoCapShiftIfNeeded()
+                    }
+                }
                 return
             }
             serviceScope.launch {
+                swipeCommitJob?.join()
                 flushPendingLettersBeforeControl()
                 val trailingCtx = getSameLineAfterContext(currentInputConnection)
                 val snap = engine.onBackspace(isRepeat = isRepeat, trailingContext = trailingCtx)
@@ -2861,8 +3078,10 @@ class VoidInputImeService :
             cancelActiveLocalOpenJev(liveOnly = true)
             lastInternalEditAtMs = SystemClock.uptimeMillis()
             flushSpatialCalibration()
+            clearSwipeSpacingState()
             val ic = currentInputConnection ?: return
             serviceScope.launch {
+                swipeCommitJob?.join()
                 flushPendingLettersBeforeControl()
                 cachedClauseLeftContext = null
                 if (hadReselect && !uiState.hasActiveClause && engine.isInitialized) {
@@ -2893,7 +3112,14 @@ class VoidInputImeService :
                 }
 
                 if (!handledByEditorAction) {
-                    ic.commitText("\n", 1)
+                    if (uiState.mode == ActivationMode.INACTIVE) {
+                        if (!commitStandaloneIWithBoundaryIfNeeded(ic, "\n")) {
+                            ic.commitText("\n", 1)
+                        }
+                        refreshAutoCapShiftIfNeeded(explicitBefore = "\n")
+                    } else {
+                        ic.commitText("\n", 1)
+                    }
                 }
             }
         }
@@ -2960,6 +3186,9 @@ class VoidInputImeService :
                     mode = if (nextActive) ActivationMode.ACTIVE else ActivationMode.INACTIVE,
                     shiftOnce = false,
                 )
+                if (!nextActive) {
+                    refreshAutoCapShiftIfNeeded()
+                }
             }
         }
 

@@ -65,11 +65,74 @@ import type {
 export interface AndroidEngineSettings {
   autoPunctuation: boolean;
   autoSpaceCjkLatin: boolean;
+  /** Auto-capitalize sentence-start English words & standalone `I` / `I'm` / `I've` (default false in headless tests; true on Android IME). */
+  autoCapitalizeEnglish?: boolean;
   inputScheme: ShuangpinSchemeId | 'quanpin' | 'ziranma' | 'ms_shuangpin';
   openjevMinConfidence: number;
   openjevEnabled?: boolean;
   openjevModel?: string;
   pageSummary?: string;
+}
+
+const EN_ABBREVIATIONS_BEFORE_DOT = new Set([
+  'e.g', 'i.e', 'mr', 'mrs', 'ms', 'dr', 'prof', 'sr', 'jr',
+  'vs', 'etc', 'st', 'inc', 'ltd', 'no', 'fig', 'vol', 'al',
+]);
+
+const EN_ALWAYS_CAP_WORDS: Record<string, string> = {
+  "i'm": "I'm",
+  "i've": "I've",
+  "i'll": "I'll",
+  "i'd": "I'd",
+  monday: 'Monday',
+  tuesday: 'Tuesday',
+  wednesday: 'Wednesday',
+  thursday: 'Thursday',
+  friday: 'Friday',
+  saturday: 'Saturday',
+  sunday: 'Sunday',
+  january: 'January',
+  february: 'February',
+  april: 'April',
+  june: 'June',
+  july: 'July',
+  september: 'September',
+  october: 'October',
+  november: 'November',
+  december: 'December',
+};
+
+function isAtEnglishSentenceStart(textBefore: string): boolean {
+  const clean = (textBefore ?? '').replace(/[\u200B\u200C\u200D\uFEFF]+/g, '');
+  if (!clean) return true;
+  let idx = clean.length - 1;
+  let sawSpace = false;
+  while (idx >= 0 && (clean[idx] === ' ' || clean[idx] === '\t' || clean[idx] === '\u00A0')) {
+    sawSpace = true;
+    idx -= 1;
+  }
+  if (idx < 0) return true;
+  const ch = clean[idx];
+  if (ch === '\n' || ch === '\r') return true;
+  if (ch === '。' || ch === '！' || ch === '？') return true;
+
+  let punctIdx = idx;
+  if (sawSpace && (ch === '"' || ch === "'" || ch === ')' || ch === ']' || ch === '”' || ch === '’')) {
+    punctIdx -= 1;
+  }
+  if (!sawSpace || punctIdx < 0) return false;
+  const pCh = clean[punctIdx];
+  if (pCh === '!' || pCh === '?') return true;
+  if (pCh === '.') {
+    if (punctIdx > 0 && clean[punctIdx - 1] === '.') return false;
+    let wStart = punctIdx - 1;
+    while (wStart >= 0 && /[A-Za-z.]/.test(clean[wStart])) {
+      wStart -= 1;
+    }
+    const tokenBeforeDot = clean.slice(wStart + 1, punctIdx).toLowerCase();
+    return !EN_ABBREVIATIONS_BEFORE_DOT.has(tokenBeforeDot);
+  }
+  return false;
 }
 
 function resolveAndroidScheme(inputScheme: AndroidEngineSettings['inputScheme'] | undefined): InputSchemeId {
@@ -807,11 +870,14 @@ export class AndroidVoidInputEngine {
       }
     }
 
+    const trailingSpaceToken =
+      c.tokens.length > 0 && c.tokens[c.tokens.length - 1].kind === 'space';
+    if (this.settings.autoCapitalizeEnglish) {
+      this.applyEnglishAutoCapitalization(decoded, leftContext, trailingSpaceToken);
+    }
+
     const rendered = renderSegmentsWithSpans(decoded, this.settings.autoSpaceCjkLatin);
-    const trailingSpace =
-      c.tokens.length > 0 &&
-      c.tokens[c.tokens.length - 1].kind === 'space' &&
-      rendered.text.length > 0;
+    const trailingSpace = trailingSpaceToken && rendered.text.length > 0;
 
     c.segments = decoded;
     c.spans = rendered.spans;
@@ -826,6 +892,83 @@ export class AndroidVoidInputEngine {
         trailingContext
       );
     }
+  }
+
+  private applyEnglishAutoCapitalization(
+    segments: DecodedSegment[],
+    leftContext: string,
+    tailSettled: boolean
+  ): boolean {
+    if (segments.length === 0) return false;
+    let atSentenceStart = isAtEnglishSentenceStart(leftContext);
+    let anyChanged = false;
+
+    const promoteCased = (seg: DecodedSegment, target: string): void => {
+      if (seg.text === target) return;
+      const orig = seg.text;
+      seg.text = target;
+      const nextAlts = [target, ...seg.alternatives.filter((a) => a !== target)];
+      if (!nextAlts.includes(orig)) {
+        nextAlts.splice(1, 0, orig);
+      }
+      seg.alternatives = nextAlts;
+      seg.selectedIndex = 0;
+      anyChanged = true;
+    };
+
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      const isSettled = tailSettled || i < segments.length - 1;
+      const prevSeg = i > 0 ? segments[i - 1] : null;
+      const prevIsCodeDotOrIdent = Boolean(
+        prevSeg &&
+          !seg.spaceBefore &&
+          (prevSeg.text === '.' ||
+            prevSeg.text === '_' ||
+            prevSeg.text === '/' ||
+            prevSeg.text === '@' ||
+            /[A-Za-z0-9_]$/.test(prevSeg.text))
+      );
+
+      if (!seg.userLocked && (seg.lang === 'en' || seg.lang === 'raw')) {
+        const txt = seg.text;
+        const isPureLower = txt === txt.toLowerCase();
+        // 1. Standalone pronoun `i` -> `I` (only once boundary-settled & not attached to code token)
+        if (txt === 'i' && isSettled && !prevIsCodeDotOrIdent) {
+          seg.lang = 'en';
+          promoteCased(seg, 'I');
+        } else if (isPureLower && EN_ALWAYS_CAP_WORDS[txt]) {
+          // 2. Always-capitalized contractions (`I'm`, `I've`, `I'll`, `I'd`) & unambiguous days/months
+          if (seg.lang === 'en' || /^i'(m|ve|ll|d)$/.test(txt)) {
+            seg.lang = 'en';
+            promoteCased(seg, EN_ALWAYS_CAP_WORDS[txt]);
+          }
+        } else if (
+          atSentenceStart &&
+          seg.lang === 'en' &&
+          isPureLower &&
+          !prevIsCodeDotOrIdent &&
+          /^[a-z][a-z']*$/.test(txt) &&
+          (txt.length >= 2 || (isSettled && (txt === 'a' || txt === 'i')))
+        ) {
+          // 3. Sentence-start English word capitalization (keep original lowercase in alternatives)
+          promoteCased(seg, txt[0].toUpperCase() + txt.slice(1));
+        }
+      }
+
+      // Advance sentence-start tracker across segments inside this clause
+      if (seg.lang === 'punct') {
+        if (/[.!?。！？]$/.test(seg.text)) {
+          const prevWord = prevSeg?.text?.toLowerCase() ?? '';
+          atSentenceStart = !(seg.text === '.' && EN_ABBREVIATIONS_BEFORE_DOT.has(prevWord));
+        } else if (!/["')\]”’\s]+$/.test(seg.text)) {
+          atSentenceStart = false;
+        }
+      } else if (seg.text.trim().length > 0) {
+        atSentenceStart = false;
+      }
+    }
+    return anyChanged;
   }
 
   private flushGhostKey(
@@ -2031,6 +2174,23 @@ export class AndroidVoidInputEngine {
     }
     if (this.clause.ghostKey) {
       this.flushGhostKey();
+    }
+    if (this.settings.autoCapitalizeEnglish && this.clause.segments.length > 0) {
+      const changed = this.applyEnglishAutoCapitalization(
+        this.clause.segments,
+        this.lastLeftContext,
+        true
+      );
+      if (changed) {
+        const reRendered = renderSegmentsWithSpans(
+          this.clause.segments,
+          this.settings.autoSpaceCjkLatin
+        );
+        this.clause.spans = reRendered.spans;
+        this.clause.renderedText = this.clause.trailingSpace
+          ? `${reRendered.text} `
+          : reRendered.text;
+      }
     }
     const text = preserveSpace
       ? this.clause.renderedText

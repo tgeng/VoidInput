@@ -67,13 +67,18 @@ class SwipeDecoder {
         val enObj = root.optJSONObject("english") ?: return
         val entries = ArrayList<SwipeLexiconEntry>(min(enObj.length(), maxWords + 2048))
         val keys = enObj.keys()
+        var hasIm = false
         while (keys.hasNext()) {
             val rawKey = keys.next()
             if (rawKey.length !in 2..20 || !isPureLowerAscii(rawKey)) continue
             val arr = enObj.optJSONArray(rawKey) ?: continue
             val display = arr.optString(0, rawKey).ifBlank { rawKey }
             val logFreq = arr.optDouble(1, 0.5).toFloat()
+            if (rawKey == "im") hasIm = true
             entries.add(SwipeLexiconEntry(rawKey, display, logFreq))
+        }
+        if (!hasIm) {
+            entries.add(SwipeLexiconEntry("im", "I'm", 9.8f))
         }
         loadFromEntries(entries, maxWords)
     }
@@ -736,12 +741,14 @@ internal object SwipeSpacingHelper {
      * English word given [textBefore] immediately left of the caret.
      */
     fun shouldPrependSpace(textBefore: String, autoSpaceCjkLatin: Boolean): Boolean {
-        if (textBefore.isEmpty()) return false
-        val last = textBefore.last()
+        val clean = EnglishAutoCap.stripZeroWidth(textBefore)
+        if (clean.isEmpty()) return false
+        val last = clean.last()
         if (last.isWhitespace() || last == '\u00A0') return false
         if (last in 'a'..'z' || last in 'A'..'Z' || last in '0'..'9') return true
         if (last == ',' || last == '.' || last == ';' || last == ':' ||
-            last == '!' || last == '?' || last == ')' || last == ']' || last == '}'
+            last == '!' || last == '?' || last == ')' || last == ']' || last == '}' ||
+            last == '"' || last == '”' || last == '’'
         ) {
             return true
         }

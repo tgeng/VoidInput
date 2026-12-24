@@ -205,15 +205,21 @@ class VoidInputEngineBridge(private val context: Context) {
     suspend fun updateSettings(
         settings: VoidInputAndroidSettings,
         pageSummary: String = "Android",
+        autoCapAllowed: Boolean = true,
     ) = withContext(jsDispatcher) {
         val qjs = quickJs ?: return@withContext
-        val json = buildEngineSettingsJson(settings, pageSummary = pageSummary)
+        val json = buildEngineSettingsJson(
+            settings = settings,
+            pageSummary = pageSummary,
+            autoCapAllowed = autoCapAllowed,
+        )
         qjs.evaluate<String>("VoidInputEngine.updateSettings(${JSONObject.quote(json)})")
     }
 
     private fun buildEngineSettingsJson(
         settings: VoidInputAndroidSettings,
         pageSummary: String?,
+        autoCapAllowed: Boolean = true,
     ): String {
         val openjevEnabled = when (settings.openjevMode) {
             VoidInputPrefs.OPENJEV_MODE_LOCAL ->
@@ -245,6 +251,7 @@ class VoidInputEngineBridge(private val context: Context) {
         return JSONObject().apply {
             put("autoPunctuation", settings.autoPunctuation)
             put("autoSpaceCjkLatin", settings.autoSpaceCjkLatin)
+            put("autoCapitalizeEnglish", settings.autoCapitalize && autoCapAllowed)
             put("inputScheme", settings.inputScheme)
             put("openjevEnabled", openjevEnabled)
             put("openjevModel", openjevModel)

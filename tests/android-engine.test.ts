@@ -2477,6 +2477,41 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(qpZh.changed).toBe(true);
     expect(qpZh.text).toBe('我们今天');
   });
+
+  it('auto-capitalizes sentence-start English words, standalone I, and days when autoCapitalizeEnglish is enabled', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, null, { autoCapitalizeEnglish: true });
+
+    // 1. Sentence-start English word at start of empty box -> "Hello "
+    for (const ch of 'hello') engine.onLetter(ch, '');
+    const sp1 = engine.onSpace('');
+    expect(sp1.composingText).toBe('Hello ');
+
+    // 2. Mid-sentence standalone 'i' + Space -> "Hello I "
+    engine.onLetter('i', '');
+    const sp2 = engine.onSpace('');
+    expect(sp2.composingText).toBe('Hello I ');
+
+    // 3. Continuing mid-sentence lowercase word -> "Hello I think"
+    for (const ch of 'think') engine.onLetter(ch, '');
+    const committed1 = engine.commit(false);
+    expect(committed1.commitText).toBe('Hello I think');
+
+    // 4. Sentence-start after ". " -> "World" (keeping lowercase "world" in Honeycomb alternatives)
+    for (const ch of 'world') engine.onLetter(ch, 'Hello I think. ');
+    const committed2 = engine.commit(false);
+    expect(committed2.commitText).toBe('World');
+
+    // 5. After abbreviation "e.g. " -> stays lowercase!
+    for (const ch of 'banana') engine.onLetter(ch, 'See e.g. ');
+    const committed3 = engine.commit(false);
+    expect(committed3.commitText).toBe('banana');
+
+    // 6. Chinese typing at sentence start is 100% unaffected!
+    for (const ch of 'jbtm') engine.onLetter(ch, '');
+    const zhCommit = engine.commit(false);
+    expect(zhCommit.commitText).toBe('今天');
+  });
 });
 
 
