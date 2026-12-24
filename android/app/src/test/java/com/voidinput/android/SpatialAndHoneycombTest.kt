@@ -3177,6 +3177,71 @@ class SpatialAndHoneycombTest {
         }
         assertTrue(sliced)
     }
+
+    @Test
+    fun forceTouchTrackerImplementsSchmittHysteresisDynamicBaselineAndCalibration() {
+        val cal = ForceTouchCalibration(pressDelta = 0.13f, releaseRatio = 0.36f, sensitivityScale = 1.0f)
+        val tracker = ForceTouchTracker(calibration = cal)
+        val density = 3f
+
+        // 1. Settle & light gliding around fusedForce=0.22 -> stays HOVER
+        var t = 0L
+        var x = 100f
+        repeat(10) {
+            val res = tracker.onFusedForceSample(t, x, 100f, fusedForce = 0.22f, density = density)
+            assertEquals(ForceTouchEvent.NONE, res.event)
+            assertEquals(ForceTouchState.HOVER, res.state)
+            t += 16L
+            x += 4f
+        }
+
+        // 2. Deliberate press surge to 0.44 -> triggers PRESS_DOWN after ~32ms hold
+        var pressedDown = false
+        repeat(6) {
+            val res = tracker.onFusedForceSample(t, x, 100f, fusedForce = 0.44f, density = density)
+            if (res.event == ForceTouchEvent.PRESS_DOWN) pressedDown = true
+            t += 16L
+        }
+        assertTrue(pressedDown)
+        assertEquals(ForceTouchState.PRESSED, tracker.currentState)
+
+        // 3. Hysteresis check: user relaxes thumb slightly while dragging (0.33, well below 0.44 trigger
+        //    but above releaseThreshold ~0.29) -> MUST remain PRESSED without dropping selection!
+        repeat(10) {
+            val res = tracker.onFusedForceSample(t, x, 100f, fusedForce = 0.33f, density = density)
+            assertEquals(ForceTouchEvent.NONE, res.event)
+            assertEquals(ForceTouchState.PRESSED, res.state)
+            t += 16L
+            x += 12f
+        }
+
+        // 4. User deliberately lightens thumb back down to 0.23 -> triggers RELEASE_UP after ~48ms hold
+        var releasedUp = false
+        repeat(8) {
+            val res = tracker.onFusedForceSample(t, x, 100f, fusedForce = 0.23f, density = density)
+            if (res.event == ForceTouchEvent.RELEASE_UP) releasedUp = true
+            t += 16L
+        }
+        assertTrue(releasedUp)
+        assertEquals(ForceTouchState.HOVER, tracker.currentState)
+
+        // 5. Calibrator produces reasonable personalized delta & release ratio from 3 rounds
+        val rounds = listOf(
+            ForceTouchTrainingRound(glideMedian = 0.20f, pressPeak = 0.48f, dragHoldMedian = 0.36f, releaseLow = 0.22f),
+            ForceTouchTrainingRound(glideMedian = 0.22f, pressPeak = 0.50f, dragHoldMedian = 0.38f, releaseLow = 0.23f),
+            ForceTouchTrainingRound(glideMedian = 0.21f, pressPeak = 0.46f, dragHoldMedian = 0.35f, releaseLow = 0.21f),
+        )
+        val calibrated = ForceTouchCalibrator.computeCalibration(rounds)
+        assertEquals(3, calibrated.calibratedSamples)
+        assertTrue(calibrated.pressDelta in 0.10f..0.22f)
+        assertTrue(calibrated.releaseRatio in 0.24f..0.46f)
+
+        // 6. Signal fusion handles both physical pressure + ellipse area AND area-only fallback
+        val fusedBoth = ForceTouchSignalFusion.computeFusedForce(0.40f, 150f, 120f, density = 3f)
+        assertTrue(fusedBoth in 0.35f..0.55f)
+        val fusedAreaOnly = ForceTouchSignalFusion.computeFusedForce(1.0f, 150f, 120f, density = 3f)
+        assertTrue(fusedAreaOnly in 0.45f..0.60f)
+    }
 }
 
 

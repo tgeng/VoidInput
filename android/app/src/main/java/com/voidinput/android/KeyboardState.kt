@@ -99,9 +99,6 @@ data class KeyboardUiState(
     val trackpadCursorX: Float? = null,
     val trackpadCursorY: Float? = null,
     val trackpadTextLayout: TrackpadTextLayout? = null,
-    val postTrackpadArmed: Boolean = false,
-    val trackpadCatcherX: Float? = null,
-    val trackpadCatcherY: Float? = null,
     val cursorCatcherX: Float? = null,
     val cursorCatcherY: Float? = null,
     val cursorCatcherLabel: String = "",
@@ -132,6 +129,8 @@ data class KeyboardUiState(
     val openjevConnected: Boolean = false,
     /** Effective haptic state after factoring in system Do Not Disturb / Bedtime Sleep Mode */
     val effectiveHapticEnabled: Boolean = true,
+    /** Personalized Force Touch trackpad hysteresis calibration */
+    val forceTouchCalibration: ForceTouchCalibration = ForceTouchCalibration.DEFAULT,
     /** Built-in rambling voice dictation overlay state (unified across Push-to-Talk & Hands-Free) */
     val voiceStage: VoiceDictationStage = VoiceDictationStage.IDLE,
     val voiceCancelHovered: Boolean = false,

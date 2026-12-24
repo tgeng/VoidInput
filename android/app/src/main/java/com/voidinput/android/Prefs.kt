@@ -122,6 +122,7 @@ data class VoidInputAndroidSettings(
     val voiceGeminiModel: String = VoidInputPrefs.DEFAULT_VOICE_GEMINI_MODEL,
     val voiceGeminiBaseUrl: String = "",
     val voiceCachedModels: List<String> = emptyList(),
+    val forceTouchCalibration: ForceTouchCalibration = ForceTouchCalibration.DEFAULT,
 )
 
 class VoidInputPrefs(context: Context) {
@@ -169,6 +170,17 @@ class VoidInputPrefs(context: Context) {
             ?.filter { it.isNotEmpty() }
             ?: emptyList()
 
+        val forceTouchCalibration = ForceTouchCalibration(
+            pressDelta = prefs.getFloat(KEY_FORCE_PRESS_DELTA, ForceTouchCalibration.DEFAULT_PRESS_DELTA)
+                .coerceIn(0.055f, 0.36f),
+            releaseRatio = prefs.getFloat(KEY_FORCE_RELEASE_RATIO, ForceTouchCalibration.DEFAULT_RELEASE_RATIO)
+                .coerceIn(0.18f, 0.52f),
+            sensitivityScale = prefs.getFloat(KEY_FORCE_SENSITIVITY, 1.0f).coerceIn(0.6f, 1.5f),
+            calibratedSamples = prefs.getInt(KEY_FORCE_SAMPLES, 0).coerceAtLeast(0),
+            glideReference = prefs.getFloat(KEY_FORCE_GLIDE_REF, 0.24f),
+            pressReference = prefs.getFloat(KEY_FORCE_PRESS_REF, 0.48f),
+        )
+
         return VoidInputAndroidSettings(
             showXiaoheHints = prefs.getBoolean(KEY_XIAOHE_HINTS, true),
             splitMode = SplitKeyboardMode.fromKey(prefs.getString(KEY_SPLIT_MODE, "auto")),
@@ -191,6 +203,7 @@ class VoidInputPrefs(context: Context) {
             voiceGeminiModel = voiceGeminiModel,
             voiceGeminiBaseUrl = voiceGeminiBaseUrl,
             voiceCachedModels = voiceCachedModels,
+            forceTouchCalibration = forceTouchCalibration,
         )
     }
 
@@ -237,6 +250,12 @@ class VoidInputPrefs(context: Context) {
                 KEY_VOICE_CACHED_MODELS,
                 settings.voiceCachedModels.map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString(",")
             )
+            .putFloat(KEY_FORCE_PRESS_DELTA, settings.forceTouchCalibration.pressDelta)
+            .putFloat(KEY_FORCE_RELEASE_RATIO, settings.forceTouchCalibration.releaseRatio)
+            .putFloat(KEY_FORCE_SENSITIVITY, settings.forceTouchCalibration.sensitivityScale)
+            .putInt(KEY_FORCE_SAMPLES, settings.forceTouchCalibration.calibratedSamples)
+            .putFloat(KEY_FORCE_GLIDE_REF, settings.forceTouchCalibration.glideReference)
+            .putFloat(KEY_FORCE_PRESS_REF, settings.forceTouchCalibration.pressReference)
             .apply()
     }
 
@@ -355,6 +374,12 @@ class VoidInputPrefs(context: Context) {
         private const val KEY_VOICE_GEMINI_MODEL = "voice_gemini_model"
         private const val KEY_VOICE_GEMINI_BASE_URL = "voice_gemini_base_url"
         private const val KEY_VOICE_CACHED_MODELS = "voice_cached_models"
+        private const val KEY_FORCE_PRESS_DELTA = "force_touch_press_delta"
+        private const val KEY_FORCE_RELEASE_RATIO = "force_touch_release_ratio"
+        private const val KEY_FORCE_SENSITIVITY = "force_touch_sensitivity"
+        private const val KEY_FORCE_SAMPLES = "force_touch_samples"
+        private const val KEY_FORCE_GLIDE_REF = "force_touch_glide_ref"
+        private const val KEY_FORCE_PRESS_REF = "force_touch_press_ref"
         private const val KEY_USER_LEXICON = "user_lexicon_json"
         private const val KEY_SPATIAL_COMPACT = "spatial_offsets_compact_json"
         private const val KEY_SPATIAL_SPLIT = "spatial_offsets_split_json"

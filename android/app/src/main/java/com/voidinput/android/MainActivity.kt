@@ -2,15 +2,23 @@ package com.voidinput.android
 
 import android.content.Intent
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
+import android.view.MotionEvent
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -21,6 +29,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -31,6 +40,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -43,18 +53,31 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -62,6 +85,11 @@ import kotlinx.coroutines.launch
 import java.io.File
 
 class MainActivity : ComponentActivity() {
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        TouchForceSnapshotBus.onMotionEvent(ev)
+        return super.dispatchTouchEvent(ev)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val prefs = VoidInputPrefs(this)
@@ -523,6 +551,15 @@ private fun VoidInputSetupScreen(
                     }
                 }
             }
+
+            // Interactive Mac Force Touch Trackpad Training & Calibration Card
+            ForceTouchCalibrationCard(
+                calibration = settings.forceTouchCalibration,
+                hapticEnabled = settings.hapticEnabled && !VoidKeyHaptics.isSystemDndOrSleepActive(context),
+                onCalibrationChanged = { nextCal ->
+                    updateSettings(settings.copy(forceTouchCalibration = nextCal))
+                },
+            )
 
             // Layer 2 OpenJev AI Semantic Rescoring Card (Local GGUF / Remote HTTP / Off)
             Card(modifier = Modifier.fillMaxWidth()) {
@@ -1252,6 +1289,411 @@ private fun VoidInputSetupScreen(
             }
 
             Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+}
+
+@Composable
+private fun ForceTouchCalibrationCard(
+    calibration: ForceTouchCalibration,
+    hapticEnabled: Boolean,
+    onCalibrationChanged: (ForceTouchCalibration) -> Unit,
+) {
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val surfaceVariant = MaterialTheme.colorScheme.surfaceVariant
+    val outlineColor = MaterialTheme.colorScheme.outlineVariant
+    val onSurface = MaterialTheme.colorScheme.onSurface
+    val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
+
+    val latestCalibration by rememberUpdatedState(calibration)
+    val latestHaptic by rememberUpdatedState(hapticEnabled)
+    val latestOnCalibrationChanged by rememberUpdatedState(onCalibrationChanged)
+
+    // 0 = free test mode, 1 = 3-round guided calibration mode
+    var trainingActive by remember { mutableStateOf(false) }
+    var trainingRoundIdx by remember { mutableIntStateOf(0) }
+    // Sub-step within each round: 0 = light glide, 1 = press down & drag, 2 = lighten without lifting
+    var trainingStep by remember { mutableIntStateOf(0) }
+    var recordedRounds by remember { mutableStateOf<List<ForceTouchTrainingRound>>(emptyList()) }
+    var statusMessage by remember { mutableStateOf("") }
+
+    var liveFusedForce by remember { mutableFloatStateOf(0f) }
+    var liveBaseline by remember { mutableFloatStateOf(calibration.glideReference) }
+    var livePressThresh by remember { mutableFloatStateOf(calibration.glideReference + calibration.effectivePressDelta()) }
+    var liveReleaseThresh by remember { mutableFloatStateOf(calibration.glideReference) }
+    var livePressed by remember { mutableStateOf(false) }
+    var livePressureRaw by remember { mutableFloatStateOf(0f) }
+    var liveMajorDp by remember { mutableFloatStateOf(0f) }
+    var livePointerPos by remember { mutableStateOf<Offset?>(null) }
+
+    val latestTrainingActive by rememberUpdatedState(trainingActive)
+    val latestRoundIdx by rememberUpdatedState(trainingRoundIdx)
+    val latestRecordedRounds by rememberUpdatedState(recordedRounds)
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "触控板压感选区（模拟 Mac 触控板）",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            Text(
+                "空格滑动移光标时，加力按压即震动「按下」开始拖选文字，拖选时可适当放松，放轻至松开阈值即震动「松开」完成选区。",
+                style = MaterialTheme.typography.bodySmall,
+                color = onSurfaceVariant,
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = !trainingActive,
+                    onClick = {
+                        trainingActive = false
+                        statusMessage = ""
+                    },
+                    label = { Text("自由试手感") },
+                )
+                FilterChip(
+                    selected = trainingActive,
+                    onClick = {
+                        trainingActive = true
+                        trainingRoundIdx = 0
+                        trainingStep = 0
+                        recordedRounds = emptyList()
+                        statusMessage = "请按提示完成 3 轮「轻滑 → 重按拖动 → 放轻」训练"
+                    },
+                    label = { Text("3 轮压感训练校准") },
+                )
+            }
+
+            // Interactive touchpad surface (both Free Test AND Guided 3-Round Calibration)
+            val padBorderColor = if (livePressed) primaryColor else outlineColor
+            val padBgColor = if (livePressed) {
+                primaryColor.copy(alpha = 0.14f)
+            } else {
+                surfaceVariant.copy(alpha = 0.55f)
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(168.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(padBgColor)
+                    .border(if (livePressed) 2.dp else 1.dp, padBorderColor, RoundedCornerShape(14.dp))
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                            val tracker = ForceTouchTracker(latestCalibration)
+                            var curStep = 0
+                            val glideSamples = ArrayList<Float>(32)
+                            var glideStartMs = SystemClock.uptimeMillis()
+                            var roundGlideMed = 0f
+                            var pressPeak = 0f
+                            val holdSamples = ArrayList<Float>(32)
+                            var pressPhaseStartMs = 0L
+                            var releaseMin = 1f
+                            var roundFinishedThisTouch = false
+
+                            if (latestTrainingActive) {
+                                trainingStep = 0
+                            }
+                            livePointerPos = down.position
+                            livePressed = false
+
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    val nowMs = SystemClock.uptimeMillis()
+                                    livePointerPos = change.position
+
+                                    val snap = TouchForceSnapshotBus.getForPointer(down.id.value.toInt())
+                                    val rawP = snap?.pressure ?: change.pressure
+                                    val rawMaj = snap?.touchMajorPx ?: 0f
+                                    val rawMin = snap?.touchMinorPx ?: 0f
+                                    val fused = ForceTouchSignalFusion.computeFusedForce(
+                                        pressure = rawP,
+                                        touchMajorPx = rawMaj,
+                                        touchMinorPx = rawMin,
+                                        density = density.density,
+                                    )
+                                    livePressureRaw = rawP
+                                    liveMajorDp = rawMaj / density.density
+
+                                    if (latestTrainingActive && !roundFinishedThisTouch) {
+                                        liveFusedForce = fused
+                                        when (curStep) {
+                                            0 -> {
+                                                // Step 0: Collect ~420ms of light gliding baseline
+                                                if (nowMs - glideStartMs >= 60L) {
+                                                    glideSamples.add(fused)
+                                                }
+                                                if (glideSamples.size >= 14 && (nowMs - glideStartMs) >= 480L) {
+                                                    val sorted = glideSamples.sorted()
+                                                    roundGlideMed = sorted[sorted.size / 2]
+                                                    liveBaseline = roundGlideMed
+                                                    livePressThresh = roundGlideMed + 0.09f
+                                                    curStep = 1
+                                                    trainingStep = 1
+                                                    pressPeak = roundGlideMed
+                                                    holdSamples.clear()
+                                                    pressPhaseStartMs = 0L
+                                                    VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.SUBTLE_TICK)
+                                                }
+                                            }
+                                            1 -> {
+                                                // Step 1: Detect deliberate firm press + brief drag hold
+                                                if (fused > pressPeak) pressPeak = fused
+                                                if (fused >= roundGlideMed + 0.065f) {
+                                                    if (pressPhaseStartMs == 0L) {
+                                                        pressPhaseStartMs = nowMs
+                                                        livePressed = true
+                                                        VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.FORCE_CLICK_DOWN)
+                                                    }
+                                                    holdSamples.add(fused)
+                                                    if (holdSamples.size >= 12 && (nowMs - pressPhaseStartMs) >= 380L) {
+                                                        curStep = 2
+                                                        trainingStep = 2
+                                                        releaseMin = fused
+                                                    }
+                                                }
+                                            }
+                                            2 -> {
+                                                // Step 2: Detect intentional lightening without lifting
+                                                if (fused < releaseMin) releaseMin = fused
+                                                val dropTarget = roundGlideMed + (pressPeak - roundGlideMed) * 0.45f
+                                                liveReleaseThresh = dropTarget
+                                                if (fused <= dropTarget) {
+                                                    livePressed = false
+                                                    VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.FORCE_CLICK_UP)
+                                                    val sortedHold = holdSamples.sorted()
+                                                    val holdMed = sortedHold.getOrNull(sortedHold.size / 2) ?: pressPeak
+                                                    val round = ForceTouchTrainingRound(
+                                                        glideMedian = roundGlideMed,
+                                                        pressPeak = pressPeak,
+                                                        dragHoldMedian = holdMed,
+                                                        releaseLow = releaseMin,
+                                                    )
+                                                    val nextRounds = latestRecordedRounds + round
+                                                    recordedRounds = nextRounds
+                                                    roundFinishedThisTouch = true
+                                                    if (nextRounds.size >= 3) {
+                                                        val newCal = ForceTouchCalibrator.computeCalibration(
+                                                            rounds = nextRounds,
+                                                            currentSensitivityScale = latestCalibration.sensitivityScale,
+                                                        )
+                                                        latestOnCalibrationChanged(newCal)
+                                                        trainingActive = false
+                                                        trainingRoundIdx = 0
+                                                        trainingStep = 0
+                                                        statusMessage = "✅ 3 轮校准完成！按下增量 Δ=${"%.2f".format(newCal.pressDelta)}，松开回差 ${(newCal.releaseRatio * 100).toInt()}%，可直接下方试手感。"
+                                                    } else {
+                                                        trainingRoundIdx = nextRounds.size
+                                                        trainingStep = 0
+                                                        statusMessage = "已完成 ${nextRounds.size}/3 轮，请抬手后开始第 ${nextRounds.size + 1} 轮。"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if (!latestTrainingActive) {
+                                        // Free test mode using live ForceTouchTracker
+                                        tracker.updateCalibration(latestCalibration)
+                                        val step = tracker.onFusedForceSample(
+                                            timeMs = nowMs,
+                                            xPx = change.position.x,
+                                            yPx = change.position.y,
+                                            fusedForce = fused,
+                                            density = density.density,
+                                        )
+                                        liveFusedForce = step.filteredForce
+                                        liveBaseline = step.baseline
+                                        livePressThresh = step.pressThreshold
+                                        liveReleaseThresh = step.releaseThreshold
+                                        livePressed = step.state == ForceTouchState.PRESSED
+                                        when (step.event) {
+                                            ForceTouchEvent.PRESS_DOWN -> {
+                                                VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.FORCE_CLICK_DOWN)
+                                            }
+                                            ForceTouchEvent.RELEASE_UP -> {
+                                                VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.FORCE_CLICK_UP)
+                                            }
+                                            ForceTouchEvent.NONE -> Unit
+                                        }
+                                    }
+
+                                    if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                                        change.consume()
+                                        break
+                                    }
+                                    change.consume()
+                                }
+                            } finally {
+                                livePressed = false
+                                livePointerPos = null
+                                liveFusedForce = 0f
+                                if (latestTrainingActive && !roundFinishedThisTouch) {
+                                    trainingStep = 0
+                                    statusMessage = "第 ${latestRoundIdx + 1}/3 轮未完成（请勿中途抬手），请重试一次。"
+                                }
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                // Live glowing touch indicator inside the pad
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val ptr = livePointerPos
+                    if (ptr != null) {
+                        val radius = if (livePressed) 34.dp.toPx() else 20.dp.toPx()
+                        drawCircle(
+                            color = primaryColor.copy(alpha = if (livePressed) 0.28f else 0.16f),
+                            radius = radius,
+                            center = ptr,
+                        )
+                        drawCircle(
+                            color = primaryColor,
+                            radius = if (livePressed) 10.dp.toPx() else 6.dp.toPx(),
+                            center = ptr,
+                        )
+                    }
+                }
+
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp),
+                ) {
+                    val mainPrompt = if (trainingActive) {
+                        val r = (trainingRoundIdx + 1).coerceAtMost(3)
+                        when (trainingStep) {
+                            0 -> "第 $r/3 轮 · ① 轻轻在区域内滑动"
+                            1 -> "第 $r/3 轮 · ② 不抬手，用力按下去并略微拖动"
+                            else -> "第 $r/3 轮 · ③ 不抬手，放轻手指直至震动松开"
+                        }
+                    } else {
+                        when {
+                            livePressed -> "✦ 已按下（拖选文字中）· 放轻可松开"
+                            livePointerPos != null -> "⊹ 轻滑移光标 · 加力按压触发点击"
+                            else -> "在此区域模拟触控板：轻滑 → 重按 → 放轻"
+                        }
+                    }
+                    Text(
+                        text = mainPrompt,
+                        color = if (livePressed) primaryColor else onSurface,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center,
+                    )
+                    Text(
+                        text = "融合力度 ${"%.2f".format(liveFusedForce)} · 电容压感 ${"%.2f".format(livePressureRaw)} · 接触直径 ${"%.0f".format(liveMajorDp)}dp",
+                        color = onSurfaceVariant,
+                        fontSize = 11.5.sp,
+                    )
+                }
+            }
+
+            // Live Force Meter with T_up (release) and T_down (press) threshold markers
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(14.dp)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(surfaceVariant),
+            ) {
+                val maxScale = 0.85f
+                val fillFrac = (liveFusedForce / maxScale).coerceIn(0f, 1f)
+                drawRoundRect(
+                    color = if (livePressed) primaryColor else primaryColor.copy(alpha = 0.55f),
+                    size = Size(size.width * fillFrac, size.height),
+                    cornerRadius = CornerRadius(7.dp.toPx(), 7.dp.toPx()),
+                )
+                val upX = ((liveReleaseThresh / maxScale).coerceIn(0f, 1f)) * size.width
+                val downX = ((livePressThresh / maxScale).coerceIn(0f, 1f)) * size.width
+                drawLine(
+                    color = Color(0xFF16A34A),
+                    start = Offset(upX, 0f),
+                    end = Offset(upX, size.height),
+                    strokeWidth = 2.5.dp.toPx(),
+                )
+                drawLine(
+                    color = Color(0xFFDC2626),
+                    start = Offset(downX, 0f),
+                    end = Offset(downX, size.height),
+                    strokeWidth = 2.5.dp.toPx(),
+                )
+            }
+
+            Text(
+                text = buildString {
+                    if (calibration.calibratedSamples > 0) {
+                        append("已个人校准（${calibration.calibratedSamples} 轮）· ")
+                    } else {
+                        append("默认参数 · ")
+                    }
+                    append("按下增量 Δ=${"%.2f".format(calibration.effectivePressDelta())} · 绿线=松开阈值 · 红线=按下阈值")
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = onSurfaceVariant,
+            )
+
+            // Sensitivity fine-tune slider (lighter <-> firmer press)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("灵敏(轻按)", style = MaterialTheme.typography.labelSmall, color = onSurfaceVariant)
+                Slider(
+                    value = calibration.sensitivityScale,
+                    onValueChange = { nextScale ->
+                        onCalibrationChanged(calibration.copy(sensitivityScale = nextScale))
+                    },
+                    valueRange = 0.65f..1.45f,
+                    modifier = Modifier.weight(1f),
+                )
+                Text("稳重(重按)", style = MaterialTheme.typography.labelSmall, color = onSurfaceVariant)
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        trainingActive = false
+                        recordedRounds = emptyList()
+                        statusMessage = "已恢复默认压感参数"
+                        onCalibrationChanged(ForceTouchCalibration.DEFAULT)
+                    },
+                ) {
+                    Text("恢复默认")
+                }
+                if (statusMessage.isNotBlank()) {
+                    Text(
+                        text = statusMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = primaryColor,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(start = 10.dp),
+                    )
+                }
+            }
         }
     }
 }

@@ -181,7 +181,12 @@ interface KeyboardCallbacks {
         releaseRootY: Float? = null,
         mode: TrackpadInteractionMode = TrackpadInteractionMode.CURSOR,
     )
-    fun onDisarmPostTrackpadSelect() {}
+    fun onTrackpadForceSelectionChanged(
+        pressed: Boolean,
+        hoverTarget: TrackpadHoverTarget? = null,
+        edgeScrollOwnedOffset: Boolean = false,
+    ) {}
+    fun onTrackpadClearLockedForceSelection() {}
     fun onTrackpadHoverTargetChanged(
         targetOffset: Int,
         hasAbsoluteOffsets: Boolean,
@@ -441,87 +446,7 @@ fun VoidInputImeRootView(
         }
     }
 
-    val screenScope = rememberCoroutineScope()
-    var postTrackpadSelectArmedLocal by remember { mutableStateOf(false) }
-    var postTrackpadReleasePos by remember { mutableStateOf<Offset?>(null) }
-    var postTrackpadReleaseTimeMs by remember { mutableStateOf(0L) }
-    var postTrackpadAnchorCursorPos by remember { mutableStateOf<Offset?>(null) }
-    var postTrackpadDisarmJobLocal by remember { mutableStateOf<Job?>(null) }
-
-    fun disarmPostTrackpadSelectLocal(notifyService: Boolean = false) {
-        postTrackpadDisarmJobLocal?.cancel()
-        postTrackpadDisarmJobLocal = null
-        postTrackpadSelectArmedLocal = false
-        postTrackpadReleasePos = null
-        postTrackpadReleaseTimeMs = 0L
-        postTrackpadAnchorCursorPos = null
-        if (notifyService) {
-            callbacks.onDisarmPostTrackpadSelect()
-        }
-    }
-
-    fun armPostTrackpadSelectLocal(releasePos: Offset, landedCursorPos: Offset?) {
-        postTrackpadDisarmJobLocal?.cancel()
-        postTrackpadReleasePos = releasePos
-        postTrackpadReleaseTimeMs = SystemClock.uptimeMillis()
-        postTrackpadAnchorCursorPos = landedCursorPos
-        postTrackpadSelectArmedLocal = true
-        postTrackpadDisarmJobLocal = screenScope.launch {
-            delay(PostTrackpadSelectReengageDetector.REENGAGE_WINDOW_MS + 40L)
-            postTrackpadSelectArmedLocal = false
-            postTrackpadReleasePos = null
-            postTrackpadReleaseTimeMs = 0L
-            postTrackpadAnchorCursorPos = null
-        }
-    }
-
-    val routedCallbacks = remember(callbacks) {
-        object : KeyboardCallbacks by callbacks {
-            override fun onSpatialLetter(
-                primaryKey: String,
-                distribution: List<TouchKeyProb>,
-                padX: Float,
-                padY: Float,
-                isSplit: Boolean,
-            ) {
-                disarmPostTrackpadSelectLocal(notifyService = false)
-                callbacks.onSpatialLetter(primaryKey, distribution, padX, padY, isSplit)
-            }
-
-            override fun onSwipeWord(points: List<SwipePoint>, isSplit: Boolean, uppercase: Boolean) {
-                disarmPostTrackpadSelectLocal(notifyService = false)
-                callbacks.onSwipeWord(points, isSplit, uppercase)
-            }
-
-            override fun onSymbol(ch: String) {
-                disarmPostTrackpadSelectLocal(notifyService = false)
-                callbacks.onSymbol(ch)
-            }
-
-            override fun onSpace() {
-                disarmPostTrackpadSelectLocal(notifyService = false)
-                callbacks.onSpace()
-            }
-
-            override fun onBackspace(isRepeat: Boolean) {
-                disarmPostTrackpadSelectLocal(notifyService = false)
-                callbacks.onBackspace(isRepeat)
-            }
-
-            override fun onEnter() {
-                disarmPostTrackpadSelectLocal(notifyService = false)
-                callbacks.onEnter()
-            }
-
-            override fun onSelectCandidate(index: Int) {
-                handleHoneycombCandidateSelect(index)
-            }
-
-            override fun onPreviewCandidate(index: Int?) {
-                handleHoneycombCandidateHover(index)
-            }
-        }
-    }
+    var forceReleaseAnchorThumbPos by remember { mutableStateOf<Offset?>(null) }
 
     var steerPointerPos by remember { mutableStateOf<Offset?>(null) }
     var trackpadActiveLocal by remember { mutableStateOf(false) }
@@ -689,14 +614,13 @@ fun VoidInputImeRootView(
         val b = resolveTrackpadBounds()
         val nowMs = SystemClock.uptimeMillis()
         if (active && !wasActive) {
-            val prevAnchorCursorPos = if (mode == TrackpadInteractionMode.SELECT) postTrackpadAnchorCursorPos else null
-            disarmPostTrackpadSelectLocal(notifyService = false)
+            forceReleaseAnchorThumbPos = null
             trackpadModeLocal = mode
             trackpadScreenOvershoot = Offset.Zero
             trackpadEdgeScrollActive = false
             edgeAutoScroller.reset()
-            val realX = if (mode.isSelectionEdgeAdjust) null else (prevAnchorCursorPos?.x ?: state.trackpadCursorX ?: state.liveCursorX)
-            val realY = if (mode.isSelectionEdgeAdjust) null else (prevAnchorCursorPos?.y ?: state.trackpadCursorY ?: state.liveCursorY)
+            val realX = if (mode.isSelectionEdgeAdjust) null else (state.trackpadCursorX ?: state.liveCursorX)
+            val realY = if (mode.isSelectionEdgeAdjust) null else (state.trackpadCursorY ?: state.liveCursorY)
             val hasRealAnchor = realX != null && realY != null
             val initX = (realX ?: (rootWidthPx * 0.5f)).coerceIn(b.left, b.right)
             val initY = (realY ?: (b.bottom - with(density) { 24.dp.toPx() })).coerceIn(b.top, b.bottom)
@@ -717,6 +641,15 @@ fun VoidInputImeRootView(
             )
         } else if (active && deltaPx != Offset.Zero) {
             trackpadHasMoved = true
+            if (trackpadModeLocal == TrackpadInteractionMode.CURSOR &&
+                forceReleaseAnchorThumbPos != null &&
+                thumbPos != null &&
+                (thumbPos - forceReleaseAnchorThumbPos!!).getDistance() >= with(density) { 18.dp.toPx() }
+            ) {
+                // User deliberately glided away after clicking out -> clear locked selection & resume hovering
+                forceReleaseAnchorThumbPos = null
+                callbacks.onTrackpadClearLockedForceSelection()
+            }
             if (!trackpadAnchoredToRealCursor) {
                 trackpadPreAnchorDelta += deltaPx
             }
@@ -751,6 +684,7 @@ fun VoidInputImeRootView(
             val startPtr = trackpadStartPos ?: finalPtr
             val prevHover = trackpadHoverTarget
             val wasEdgeScrollOwned = trackpadEdgeScrollActive
+            forceReleaseAnchorThumbPos = null
             trackpadPointerPos = null
             trackpadStartPos = null
             trackpadHasMoved = false
@@ -779,15 +713,6 @@ fun VoidInputImeRootView(
                     boundaryOnly = finalMode != TrackpadInteractionMode.CURSOR,
                 )
                 liftStabilizer.reset()
-                // Arm immediate post-trackpad selection re-engage window when CURSOR move lands without Honeycomb!
-                if (finalMode == TrackpadInteractionMode.CURSOR &&
-                    (wasEdgeScrollOwned || stableTarget.mode != TrackpadHoverMode.ON_CHAR)
-                ) {
-                    armPostTrackpadSelectLocal(
-                        releasePos = thumbPos,
-                        landedCursorPos = Offset(stableX, stableY),
-                    )
-                }
                 callbacks.onTrackpadCommitPointer(
                     targetWindowX = stableX,
                     targetWindowY = stableY,
@@ -858,10 +783,40 @@ fun VoidInputImeRootView(
     } else {
         null
     }
+
+    val routedCallbacks = remember(callbacks) {
+        object : KeyboardCallbacks by callbacks {
+            override fun onSelectCandidate(index: Int) {
+                handleHoneycombCandidateSelect(index)
+            }
+
+            override fun onPreviewCandidate(index: Int?) {
+                handleHoneycombCandidateHover(index)
+            }
+
+            override fun onTrackpadForceSelectionChanged(
+                pressed: Boolean,
+                hoverTarget: TrackpadHoverTarget?,
+                edgeScrollOwnedOffset: Boolean,
+            ) {
+                if (!trackpadActiveLocal) return
+                trackpadModeLocal = if (pressed) TrackpadInteractionMode.SELECT else TrackpadInteractionMode.CURSOR
+                forceReleaseAnchorThumbPos = if (pressed) null else trackpadThumbPos
+                val resolvedHover = hoverTarget ?: trackpadHoverTarget
+                callbacks.onTrackpadForceSelectionChanged(
+                    pressed = pressed,
+                    hoverTarget = resolvedHover,
+                    edgeScrollOwnedOffset = trackpadEdgeScrollActive || edgeScrollOwnedOffset,
+                )
+                trackpadPointerPos?.let { pos ->
+                    updateTrackpadHover(pos, emitHaptic = false, mode = trackpadModeLocal)
+                }
+            }
+        }
+    }
     val trackpadSelectedCharCount = liveTrackpadSelectionVisual?.selectedCharCount ?: 0
 
     val onDirectSlideFinished: (Offset) -> Unit = { releaseRoot ->
-        armPostTrackpadSelectLocal(releasePos = releaseRoot, landedCursorPos = null)
         callbacks.onTrackpadStateChanged(
             active = false,
             releaseRootX = releaseRoot.x,
@@ -1463,264 +1418,7 @@ fun VoidInputImeRootView(
                 }
             }
 
-            // Localized Post-Trackpad Re-Press Selection Catcher (松手即重按激活文字选取):
-            // Mounted ONLY as a localized 104dp×104dp hit target centered at the exact lift spot
-            // for 480ms after a Spacebar trackpad cursor move (never blocks keys elsewhere!).
-            // Pressing down immediately near the release point activates SELECT mode and selects
-            // text between the second-press starting position and the moving virtual cursor!
-            var selectCatcherGestureActive by remember { mutableStateOf(false) }
-            var selectCatcherLockedOrigin by remember { mutableStateOf(Offset.Zero) }
-            val selectCatcherRadiusPx = with(density) { PostTrackpadSelectReengageDetector.REENGAGE_RADIUS_DP.dp.toPx() }
-            val selectCatcherHalfPx = selectCatcherRadiusPx * 0.72f
-            val selectCatcherSizePx = selectCatcherHalfPx * 2f
-            val armedCatcherCenter: Offset? = when {
-                postTrackpadSelectArmedLocal && postTrackpadReleasePos != null -> postTrackpadReleasePos
-                state.postTrackpadArmed && state.trackpadCatcherX != null && state.trackpadCatcherY != null ->
-                    Offset(state.trackpadCatcherX, state.trackpadCatcherY)
-                else -> null
-            }
-            val latestArmedCenter by rememberUpdatedState(armedCatcherCenter)
-            val latestReleaseTimeMs by rememberUpdatedState(postTrackpadReleaseTimeMs)
-            val latestDirectSlideMode by rememberUpdatedState(state.fallbackCandidateMode)
-            val latestOnTrackpadPointer by rememberUpdatedState(onTrackpadPointerChanged)
-            val latestRootWSelect by rememberUpdatedState(rootWidthPx)
-            val latestRootHSelect by rememberUpdatedState(rootHeightPx)
-
-            if ((selectCatcherGestureActive || (armedCatcherCenter != null && !isTrackpadActive && !state.reselectActive)) &&
-                rootWidthPx > 0f && rootHeightPx > 0f
-            ) {
-                val originX = if (selectCatcherGestureActive) {
-                    selectCatcherLockedOrigin.x
-                } else {
-                    ((armedCatcherCenter?.x ?: 0f) - selectCatcherHalfPx)
-                        .coerceIn(0f, (rootWidthPx - selectCatcherSizePx).coerceAtLeast(0f))
-                }
-                val originY = if (selectCatcherGestureActive) {
-                    selectCatcherLockedOrigin.y
-                } else {
-                    ((armedCatcherCenter?.y ?: 0f) - selectCatcherHalfPx)
-                        .coerceIn(0f, (rootHeightPx - selectCatcherSizePx).coerceAtLeast(0f))
-                }
-                val selectAccelRefPx = with(density) { 10.dp.toPx() }
-                val selectHorizEdgePx = with(density) { 44.dp.toPx() }
-                val selectTopEdgeMinPx = with(density) { 48.dp.toPx() }
-                val selectBottomEdgeMinPx = with(density) { 42.dp.toPx() }
-                val selectEdgeGlidePx = with(density) { 5.8.dp.toPx() }
-                val selectDirectStepXPx = with(density) { 11.dp.toPx() }
-                val selectDirectStepYPx = with(density) { 26.dp.toPx() }
-                val selectScope = rememberCoroutineScope()
-
-                Box(
-                    modifier = Modifier
-                        .offset { IntOffset(originX.roundToInt(), originY.roundToInt()) }
-                        .size(with(density) { selectCatcherSizePx.toDp() })
-                        .pointerInput(Unit) {
-                            awaitEachGesture {
-                                val down = awaitFirstDown(requireUnconsumed = false)
-                                val center = latestArmedCenter ?: return@awaitEachGesture
-                                val nowMs = SystemClock.uptimeMillis()
-                                val lockedOrig = Offset(
-                                    (center.x - selectCatcherHalfPx)
-                                        .coerceIn(0f, (latestRootWSelect - selectCatcherSizePx).coerceAtLeast(0f)),
-                                    (center.y - selectCatcherHalfPx)
-                                        .coerceIn(0f, (latestRootHSelect - selectCatcherSizePx).coerceAtLeast(0f)),
-                                )
-                                val downRoot = Offset(lockedOrig.x + down.position.x, lockedOrig.y + down.position.y)
-                                val relTime = latestReleaseTimeMs
-                                val within = if (relTime > 0L) {
-                                    PostTrackpadSelectReengageDetector.shouldReengage(
-                                        releaseX = center.x,
-                                        releaseY = center.y,
-                                        releaseTimeMs = relTime,
-                                        pressX = downRoot.x,
-                                        pressY = downRoot.y,
-                                        pressTimeMs = nowMs,
-                                        density = density.density,
-                                    )
-                                } else {
-                                    (downRoot - center).getDistance() <= selectCatcherRadiusPx
-                                }
-                                if (!within) {
-                                    disarmPostTrackpadSelectLocal(notifyService = true)
-                                    return@awaitEachGesture
-                                }
-
-                                down.consume()
-                                selectCatcherLockedOrigin = lockedOrig
-                                selectCatcherGestureActive = true
-                                var curFingerRoot = downRoot
-                                var lastPos = down.position
-                                var releasedCleanly = false
-
-                                if (hapticEnabled) {
-                                    VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.LONG_PRESS)
-                                }
-
-                                if (latestDirectSlideMode) {
-                                    disarmPostTrackpadSelectLocal(notifyService = true)
-                                    callbacks.onTrackpadStateChanged(
-                                        active = true,
-                                        releaseRootX = null,
-                                        releaseRootY = null,
-                                        mode = TrackpadInteractionMode.SELECT,
-                                    )
-                                    val accum = DirectCursorSlideAccumulator(
-                                        stepXPx = selectDirectStepXPx,
-                                        stepYPx = selectDirectStepYPx,
-                                    )
-                                    val directEdgeJob = selectScope.launch {
-                                        while (true) {
-                                            delay(95)
-                                            val rw = latestRootWSelect
-                                            val rh = latestRootHSelect
-                                            if (rw <= 0f || rh <= 0f) continue
-                                            val edx = when {
-                                                curFingerRoot.x < selectHorizEdgePx -> -1
-                                                curFingerRoot.x > rw - selectHorizEdgePx -> 1
-                                                else -> 0
-                                            }
-                                            val edy = when {
-                                                curFingerRoot.y < selectTopEdgeMinPx -> -1
-                                                curFingerRoot.y > rh - selectBottomEdgeMinPx -> 1
-                                                else -> 0
-                                            }
-                                            if (edx != 0 || edy != 0) {
-                                                hoverTickHaptic()
-                                                callbacks.onTrackpadRelativeSelectStep(edx, edy, TrackpadInteractionMode.SELECT)
-                                            }
-                                        }
-                                    }
-                                    try {
-                                        while (true) {
-                                            val event = awaitPointerEvent()
-                                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                            if (change.changedToUpIgnoreConsumed() || !change.pressed) {
-                                                change.consume()
-                                                releasedCleanly = true
-                                                callbacks.onTrackpadCommitPointer(
-                                                    targetWindowX = 0f,
-                                                    targetWindowY = 0f,
-                                                    startWindowX = 0f,
-                                                    startWindowY = 0f,
-                                                    hoverTarget = null,
-                                                    mode = TrackpadInteractionMode.SELECT,
-                                                    edgeScrollOwnedOffset = true,
-                                                )
-                                                break
-                                            }
-                                            val pos = change.position
-                                            curFingerRoot = Offset(lockedOrig.x + pos.x, lockedOrig.y + pos.y)
-                                            val (sx, sy) = accum.accumulate(pos.x - lastPos.x, pos.y - lastPos.y)
-                                            lastPos = pos
-                                            if (sx != 0 || sy != 0) {
-                                                hoverTickHaptic()
-                                                callbacks.onTrackpadRelativeSelectStep(sx, sy, TrackpadInteractionMode.SELECT)
-                                            }
-                                            change.consume()
-                                        }
-                                    } finally {
-                                        directEdgeJob.cancel()
-                                        if (!releasedCleanly) {
-                                            callbacks.onTrackpadStateChanged(
-                                                active = false,
-                                                mode = TrackpadInteractionMode.SELECT,
-                                            )
-                                        }
-                                        selectCatcherGestureActive = false
-                                    }
-                                    return@awaitEachGesture
-                                }
-
-                                // Full 2D Visual Cursor Text Selection Mode
-                                latestOnTrackpadPointer(true, curFingerRoot, Offset.Zero, TrackpadInteractionMode.SELECT)
-                                val edgeGlideJob = selectScope.launch {
-                                    while (true) {
-                                        delay(16)
-                                        val rw = latestRootWSelect
-                                        val rh = latestRootHSelect
-                                        if (rw <= 0f || rh <= 0f) continue
-                                        val (edgeDx, edgeDy) = HoneycombJoystickMapper.computeEdgeGlideDelta(
-                                            fingerRootX = curFingerRoot.x,
-                                            fingerRootY = curFingerRoot.y,
-                                            screenWidthPx = rw,
-                                            screenHeightPx = rh,
-                                            edgeZonePx = selectHorizEdgePx,
-                                            maxStepPerTickPx = selectEdgeGlidePx,
-                                            topEdgeY = selectTopEdgeMinPx,
-                                            bottomEdgeY = rh - selectBottomEdgeMinPx,
-                                        )
-                                        if (edgeDx != 0f || edgeDy != 0f) {
-                                            latestOnTrackpadPointer(
-                                                true,
-                                                curFingerRoot,
-                                                Offset(edgeDx, edgeDy),
-                                                TrackpadInteractionMode.SELECT,
-                                            )
-                                        }
-                                    }
-                                }
-                                try {
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                        if (change.changedToUpIgnoreConsumed()) {
-                                            change.consume()
-                                            curFingerRoot = Offset(
-                                                lockedOrig.x + change.position.x,
-                                                lockedOrig.y + change.position.y,
-                                            )
-                                            releasedCleanly = true
-                                            latestOnTrackpadPointer(
-                                                false,
-                                                curFingerRoot,
-                                                Offset.Zero,
-                                                TrackpadInteractionMode.SELECT,
-                                            )
-                                            break
-                                        }
-                                        if (!change.pressed) {
-                                            releasedCleanly = true
-                                            latestOnTrackpadPointer(
-                                                false,
-                                                curFingerRoot,
-                                                Offset.Zero,
-                                                TrackpadInteractionMode.SELECT,
-                                            )
-                                            break
-                                        }
-                                        val pos = change.position
-                                        curFingerRoot = Offset(lockedOrig.x + pos.x, lockedOrig.y + pos.y)
-                                        val dxPx = pos.x - lastPos.x
-                                        val dyPx = pos.y - lastPos.y
-                                        lastPos = pos
-                                        val stepSpeed = kotlin.math.hypot(dxPx.toDouble(), dyPx.toDouble()).toFloat()
-                                        val accel = (1f + (stepSpeed / (selectAccelRefPx * 1.15f)).coerceIn(0f, 1.25f))
-                                        latestOnTrackpadPointer(
-                                            true,
-                                            curFingerRoot,
-                                            Offset(dxPx * accel, dyPx * accel),
-                                            TrackpadInteractionMode.SELECT,
-                                        )
-                                        change.consume()
-                                    }
-                                } finally {
-                                    edgeGlideJob.cancel()
-                                    if (!releasedCleanly) {
-                                        latestOnTrackpadPointer(
-                                            false,
-                                            null,
-                                            Offset.Zero,
-                                            TrackpadInteractionMode.SELECT,
-                                        )
-                                    }
-                                    selectCatcherGestureActive = false
-                                }
-                            }
-                        }
-                )
-            }
-
-            // Free-Gliding Mouse Cursor / Selection / Non-Destructive Delete Preview Overlay:
+            // Free-Gliding Mouse Cursor / Force-Touch Selection / Non-Destructive Delete Preview Overlay:
             if (isTrackpadActive && rootWidthPx > 0f && rootHeightPx > 0f) {
                 val b = resolveTrackpadBounds()
                 val ptr = trackpadPointerPos ?: Offset(
@@ -2538,6 +2236,35 @@ fun VoidInputKeyboardView(
                         },
                         onTrackpadPointerChanged = onTrackpadPointerChanged,
                         onDirectSlideFinished = onDirectSlideFinished,
+                        forceCalibration = state.forceTouchCalibration,
+                        hapticEnabled = hapticEnabled,
+                        onForceSelectionToggle = { pressed ->
+                            callbacks.onTrackpadForceSelectionChanged(pressed)
+                        },
+                        onDirectForceSelectToggle = { pressed ->
+                            if (pressed) {
+                                callbacks.onTrackpadStateChanged(active = true, mode = TrackpadInteractionMode.SELECT)
+                            } else {
+                                callbacks.onTrackpadForceSelectionChanged(pressed = false, edgeScrollOwnedOffset = true)
+                            }
+                        },
+                        onDirectForceSelectStep = { dx, dy ->
+                            if (hapticEnabled) {
+                                VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
+                            }
+                            callbacks.onTrackpadRelativeSelectStep(dx, dy, TrackpadInteractionMode.SELECT)
+                        },
+                        onDirectForceSelectCommit = {
+                            callbacks.onTrackpadCommitPointer(
+                                targetWindowX = 0f,
+                                targetWindowY = 0f,
+                                startWindowX = 0f,
+                                startWindowY = 0f,
+                                hoverTarget = null,
+                                mode = TrackpadInteractionMode.SELECT,
+                                edgeScrollOwnedOffset = true,
+                            )
+                        },
                         onTap = {
                             tapHaptic()
                             callbacks.onSpace()
@@ -5071,9 +4798,9 @@ private fun KeyboardTrackpadVeilOverlay(
         palette.accentBg
     }
     val pillText = when (trackpadMode) {
-        TrackpadInteractionMode.CURSOR -> "⊹ 框住字松手改字 · 竖线松手移光标"
+        TrackpadInteractionMode.CURSOR -> "⊹ 轻滑移光标 · 重按拖选文字 · 框字松手改字"
         TrackpadInteractionMode.SELECT ->
-            if (selectedCharCount > 0) "⊹ 已选 $selectedCharCount 字 · 松手完成选取" else "⊹ 滑动选取文字 · 松手完成"
+            if (selectedCharCount > 0) "✦ 已按下 · 已选 $selectedCharCount 字 · 放轻或松手完成" else "✦ 已按下 · 拖动选区 · 放轻松开"
         TrackpadInteractionMode.SELECT_LEFT_EDGE ->
             if (selectedCharCount > 0) "◀ 鼠标调左端 · 已选 $selectedCharCount 字" else "◀ 滑动调整选区左端"
         TrackpadInteractionMode.SELECT_RIGHT_EDGE ->
@@ -5371,11 +5098,18 @@ private fun SpaceCursorSliderKey(
     onHoneycombCancel: () -> Unit = {},
     onTrackpadPointerChanged: (Boolean, Offset?, Offset, TrackpadInteractionMode) -> Unit = { _, _, _, _ -> },
     onDirectSlideFinished: (Offset) -> Unit = {},
+    forceCalibration: ForceTouchCalibration = ForceTouchCalibration.DEFAULT,
+    hapticEnabled: Boolean = true,
+    onForceSelectionToggle: (Boolean) -> Unit = {},
+    onDirectForceSelectToggle: (Boolean) -> Unit = {},
+    onDirectForceSelectStep: (dx: Int, dy: Int) -> Unit = { _, _ -> },
+    onDirectForceSelectCommit: () -> Unit = {},
     onTap: () -> Unit,
     onTrackpadActivateHaptic: () -> Unit,
     onHoverTickHaptic: () -> Unit = {},
     onCursorMove2D: (dx: Int, dy: Int) -> Unit = { _, _ -> },
 ) {
+    val view = LocalView.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val accelRefPx = with(density) { 14.dp.toPx() }
@@ -5407,6 +5141,12 @@ private fun SpaceCursorSliderKey(
     val latestOnHoneycombCancel by rememberUpdatedState(onHoneycombCancel)
     val latestOnTrackpadPointer by rememberUpdatedState(onTrackpadPointerChanged)
     val latestOnDirectSlideFinished by rememberUpdatedState(onDirectSlideFinished)
+    val latestForceCalibration by rememberUpdatedState(forceCalibration)
+    val latestHaptic by rememberUpdatedState(hapticEnabled)
+    val latestOnForceSelectionToggle by rememberUpdatedState(onForceSelectionToggle)
+    val latestOnDirectForceSelectToggle by rememberUpdatedState(onDirectForceSelectToggle)
+    val latestOnDirectForceSelectStep by rememberUpdatedState(onDirectForceSelectStep)
+    val latestOnDirectForceSelectCommit by rememberUpdatedState(onDirectForceSelectCommit)
 
     var spaceBoundsRoot by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
     var trackpadActive by remember { mutableStateOf(false) }
@@ -5588,9 +5328,11 @@ private fun SpaceCursorSliderKey(
                         return@awaitEachGesture
                     }
 
-                    // MODE 1.5: Coordinate-less Gboard-Style Direct 2D Cursor Sliding (Horizontal + Vertical Cross-Line)
+                    // MODE 1.5: Coordinate-less Gboard-Style Direct 2D Cursor Sliding (with Mac Force Touch Select)
                     if (latestDirectCursorSlideMode) {
                         var inDirectSlide = false
+                        var inDirectForceSelect = false
+                        val directForceTracker = ForceTouchTracker(latestForceCalibration)
                         val directAccum = DirectCursorSlideAccumulator(
                             stepXPx = directStepXPx,
                             stepYPx = directStepYPx,
@@ -5600,6 +5342,7 @@ private fun SpaceCursorSliderKey(
                             if (!inDirectSlide) {
                                 inDirectSlide = true
                                 trackpadActive = true
+                                directForceTracker.reset()
                                 latestOnActivateHaptic()
                             }
                         }
@@ -5632,7 +5375,11 @@ private fun SpaceCursorSliderKey(
                                     else -> 0
                                 }
                                 if (edgeDx != 0 || edgeDy != 0) {
-                                    latestOnCursorMove2D(edgeDx, edgeDy)
+                                    if (inDirectForceSelect) {
+                                        latestOnDirectForceSelectStep(edgeDx, edgeDy)
+                                    } else {
+                                        latestOnCursorMove2D(edgeDx, edgeDy)
+                                    }
                                 }
                             }
                         }
@@ -5649,6 +5396,8 @@ private fun SpaceCursorSliderKey(
                                     )
                                     if (!inDirectSlide) {
                                         latestOnTap()
+                                    } else if (inDirectForceSelect) {
+                                        latestOnDirectForceSelectCommit()
                                     } else {
                                         latestOnDirectSlideFinished(curFingerRoot)
                                     }
@@ -5656,6 +5405,9 @@ private fun SpaceCursorSliderKey(
                                 }
                                 if (!change.pressed) {
                                     directHoldJob.cancel()
+                                    if (inDirectForceSelect) {
+                                        latestOnDirectForceSelectCommit()
+                                    }
                                     break
                                 }
                                 val pos = change.position
@@ -5671,15 +5423,44 @@ private fun SpaceCursorSliderKey(
                                         trackpadActive = true
                                         lastPos = pos
                                         directAccum.reset()
+                                        directForceTracker.reset()
                                         latestOnActivateHaptic()
                                     }
                                 } else {
+                                    val snap = TouchForceSnapshotBus.getForPointer(down.id.value.toInt())
+                                    val step = directForceTracker.onSample(
+                                        timeMs = SystemClock.uptimeMillis(),
+                                        xPx = curFingerRoot.x,
+                                        yPx = curFingerRoot.y,
+                                        pressure = snap?.pressure ?: change.pressure,
+                                        touchMajorPx = snap?.touchMajorPx ?: 0f,
+                                        touchMinorPx = snap?.touchMinorPx ?: 0f,
+                                        density = density.density,
+                                    )
+                                    when (step.event) {
+                                        ForceTouchEvent.PRESS_DOWN -> {
+                                            inDirectForceSelect = true
+                                            VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.FORCE_CLICK_DOWN)
+                                            latestOnDirectForceSelectToggle(true)
+                                        }
+                                        ForceTouchEvent.RELEASE_UP -> {
+                                            inDirectForceSelect = false
+                                            VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.FORCE_CLICK_UP)
+                                            latestOnDirectForceSelectToggle(false)
+                                        }
+                                        ForceTouchEvent.NONE -> Unit
+                                    }
+
                                     val dxPx = pos.x - lastPos.x
                                     val dyPx = pos.y - lastPos.y
                                     lastPos = pos
                                     val (stepX, stepY) = directAccum.accumulate(dxPx, dyPx)
                                     if (stepX != 0 || stepY != 0) {
-                                        latestOnCursorMove2D(stepX, stepY)
+                                        if (inDirectForceSelect) {
+                                            latestOnDirectForceSelectStep(stepX, stepY)
+                                        } else {
+                                            latestOnCursorMove2D(stepX, stepY)
+                                        }
                                     }
                                 }
                                 change.consume()
@@ -5692,15 +5473,17 @@ private fun SpaceCursorSliderKey(
                         return@awaitEachGesture
                     }
 
-                    // MODE 2: Normal Spacebar / Free-Gliding 2D Editor Mouse Trackpad
+                    // MODE 2: Normal Spacebar / Mac Force Touch Free-Gliding 2D Editor Mouse Trackpad
                     var inTrackpad = false
                     var releasedCleanly = false
+                    val forceTracker = ForceTouchTracker(latestForceCalibration)
 
                     val holdJob = scope.launch {
                         delay(200)
                         if (!inTrackpad) {
                             inTrackpad = true
                             trackpadActive = true
+                            forceTracker.reset()
                             latestOnTrackpadPointer(true, curFingerRoot, Offset.Zero, TrackpadInteractionMode.CURSOR)
                             latestOnActivateHaptic()
                         }
@@ -5789,10 +5572,45 @@ private fun SpaceCursorSliderKey(
                                     inTrackpad = true
                                     trackpadActive = true
                                     lastPos = pos
+                                    forceTracker.reset()
                                     latestOnTrackpadPointer(true, curFingerRoot, Offset.Zero, TrackpadInteractionMode.CURSOR)
                                     latestOnActivateHaptic()
                                 }
                             } else {
+                                // Evaluate Mac Force Touch hysteresis on every frame (fused pressure + contact ellipse)
+                                val snap = TouchForceSnapshotBus.getForPointer(down.id.value.toInt())
+                                val rawPressure = snap?.pressure ?: change.pressure
+                                val rawMajor = snap?.touchMajorPx ?: 0f
+                                val rawMinor = snap?.touchMinorPx ?: 0f
+                                val forceStep = forceTracker.onSample(
+                                    timeMs = SystemClock.uptimeMillis(),
+                                    xPx = curFingerRoot.x,
+                                    yPx = curFingerRoot.y,
+                                    pressure = rawPressure,
+                                    touchMajorPx = rawMajor,
+                                    touchMinorPx = rawMinor,
+                                    density = density.density,
+                                )
+                                when (forceStep.event) {
+                                    ForceTouchEvent.PRESS_DOWN -> {
+                                        VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.FORCE_CLICK_DOWN)
+                                        latestOnForceSelectionToggle(true)
+                                        android.util.Log.d(
+                                            "VoidInputForce",
+                                            "PRESS_DOWN fused=${"%.3f".format(forceStep.filteredForce)} base=${"%.3f".format(forceStep.baseline)} thresh=${"%.3f".format(forceStep.pressThreshold)} rel=${"%.3f".format(forceStep.releaseThreshold)} p=${"%.3f".format(rawPressure)} maj=${"%.1f".format(rawMajor)}",
+                                        )
+                                    }
+                                    ForceTouchEvent.RELEASE_UP -> {
+                                        VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.FORCE_CLICK_UP)
+                                        latestOnForceSelectionToggle(false)
+                                        android.util.Log.d(
+                                            "VoidInputForce",
+                                            "RELEASE_UP fused=${"%.3f".format(forceStep.filteredForce)} base=${"%.3f".format(forceStep.baseline)} rel=${"%.3f".format(forceStep.releaseThreshold)} p=${"%.3f".format(rawPressure)} maj=${"%.1f".format(rawMajor)}",
+                                        )
+                                    }
+                                    ForceTouchEvent.NONE -> Unit
+                                }
+
                                 val dxPx = pos.x - lastPos.x
                                 val dyPx = pos.y - lastPos.y
                                 lastPos = pos
@@ -7074,6 +6892,35 @@ private fun SplitHalfKeyboardContent(
                     },
                     onTrackpadPointerChanged = onTrackpadPointerChanged,
                     onDirectSlideFinished = onDirectSlideFinished,
+                    forceCalibration = state.forceTouchCalibration,
+                    hapticEnabled = hapticEnabled,
+                    onForceSelectionToggle = { pressed ->
+                        callbacks.onTrackpadForceSelectionChanged(pressed)
+                    },
+                    onDirectForceSelectToggle = { pressed ->
+                        if (pressed) {
+                            callbacks.onTrackpadStateChanged(active = true, mode = TrackpadInteractionMode.SELECT)
+                        } else {
+                            callbacks.onTrackpadForceSelectionChanged(pressed = false, edgeScrollOwnedOffset = true)
+                        }
+                    },
+                    onDirectForceSelectStep = { dx, dy ->
+                        if (hapticEnabled) {
+                            VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
+                        }
+                        callbacks.onTrackpadRelativeSelectStep(dx, dy, TrackpadInteractionMode.SELECT)
+                    },
+                    onDirectForceSelectCommit = {
+                        callbacks.onTrackpadCommitPointer(
+                            targetWindowX = 0f,
+                            targetWindowY = 0f,
+                            startWindowX = 0f,
+                            startWindowY = 0f,
+                            hoverTarget = null,
+                            mode = TrackpadInteractionMode.SELECT,
+                            edgeScrollOwnedOffset = true,
+                        )
+                    },
                     onTap = {
                         tapHaptic()
                         callbacks.onSpace()
@@ -7122,6 +6969,35 @@ private fun SplitHalfKeyboardContent(
                     },
                     onTrackpadPointerChanged = onTrackpadPointerChanged,
                     onDirectSlideFinished = onDirectSlideFinished,
+                    forceCalibration = state.forceTouchCalibration,
+                    hapticEnabled = hapticEnabled,
+                    onForceSelectionToggle = { pressed ->
+                        callbacks.onTrackpadForceSelectionChanged(pressed)
+                    },
+                    onDirectForceSelectToggle = { pressed ->
+                        if (pressed) {
+                            callbacks.onTrackpadStateChanged(active = true, mode = TrackpadInteractionMode.SELECT)
+                        } else {
+                            callbacks.onTrackpadForceSelectionChanged(pressed = false, edgeScrollOwnedOffset = true)
+                        }
+                    },
+                    onDirectForceSelectStep = { dx, dy ->
+                        if (hapticEnabled) {
+                            VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
+                        }
+                        callbacks.onTrackpadRelativeSelectStep(dx, dy, TrackpadInteractionMode.SELECT)
+                    },
+                    onDirectForceSelectCommit = {
+                        callbacks.onTrackpadCommitPointer(
+                            targetWindowX = 0f,
+                            targetWindowY = 0f,
+                            startWindowX = 0f,
+                            startWindowY = 0f,
+                            hoverTarget = null,
+                            mode = TrackpadInteractionMode.SELECT,
+                            edgeScrollOwnedOffset = true,
+                        )
+                    },
                     onTap = {
                         tapHaptic()
                         callbacks.onSpace()

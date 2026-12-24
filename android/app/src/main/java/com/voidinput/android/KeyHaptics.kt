@@ -51,6 +51,10 @@ object VoidKeyHaptics {
         KEY_TAP,
         SUBTLE_TICK,
         LONG_PRESS,
+        /** Crisp Mac Force Touch "click IN" (mouse down / start selecting) */
+        FORCE_CLICK_DOWN,
+        /** Lighter Mac Force Touch "click OUT" (mouse up / release selection) */
+        FORCE_CLICK_UP,
     }
 
     fun isSystemDndOrSleepActive(context: Context): Boolean {
@@ -102,6 +106,8 @@ object VoidKeyHaptics {
             Kind.KEY_TAP -> HapticFeedbackConstants.KEYBOARD_TAP
             Kind.SUBTLE_TICK -> HapticFeedbackConstants.CLOCK_TICK
             Kind.LONG_PRESS -> HapticFeedbackConstants.LONG_PRESS
+            Kind.FORCE_CLICK_DOWN -> HapticFeedbackConstants.LONG_PRESS
+            Kind.FORCE_CLICK_UP -> HapticFeedbackConstants.CLOCK_TICK
         }
         @Suppress("DEPRECATION")
         view.performHapticFeedback(
@@ -130,11 +136,15 @@ object VoidKeyHaptics {
                 Kind.KEY_TAP -> VibrationEffect.Composition.PRIMITIVE_CLICK
                 Kind.SUBTLE_TICK -> VibrationEffect.Composition.PRIMITIVE_TICK
                 Kind.LONG_PRESS -> VibrationEffect.Composition.PRIMITIVE_THUD
+                Kind.FORCE_CLICK_DOWN -> VibrationEffect.Composition.PRIMITIVE_CLICK
+                Kind.FORCE_CLICK_UP -> VibrationEffect.Composition.PRIMITIVE_TICK
             }
             val scale = when (kind) {
                 Kind.KEY_TAP -> 0.42f
                 Kind.SUBTLE_TICK -> 0.28f
                 Kind.LONG_PRESS -> 0.58f
+                Kind.FORCE_CLICK_DOWN -> 0.85f
+                Kind.FORCE_CLICK_UP -> 0.40f
             }
             val supported = try {
                 vibrator.areAllPrimitivesSupported(primitive)
@@ -152,6 +162,8 @@ object VoidKeyHaptics {
                 Kind.KEY_TAP -> VibrationEffect.EFFECT_CLICK
                 Kind.SUBTLE_TICK -> VibrationEffect.EFFECT_TICK
                 Kind.LONG_PRESS -> VibrationEffect.EFFECT_HEAVY_CLICK
+                Kind.FORCE_CLICK_DOWN -> VibrationEffect.EFFECT_HEAVY_CLICK
+                Kind.FORCE_CLICK_UP -> VibrationEffect.EFFECT_TICK
             }
             return VibrationEffect.createPredefined(predefined)
         }
@@ -160,6 +172,8 @@ object VoidKeyHaptics {
                 Kind.KEY_TAP -> 8L to 90
                 Kind.SUBTLE_TICK -> 5L to 65
                 Kind.LONG_PRESS -> 16L to 135
+                Kind.FORCE_CLICK_DOWN -> 14L to 180
+                Kind.FORCE_CLICK_UP -> 6L to 80
             }
             return VibrationEffect.createOneShot(ms, amp)
         }
