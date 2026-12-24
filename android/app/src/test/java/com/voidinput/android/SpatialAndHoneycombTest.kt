@@ -2210,6 +2210,10 @@ class SpatialAndHoneycombTest {
         )
         assertNotNull(topCaret)
         assertFalse("Top-bar caret pill should flip cleanly below the line", topCaret!!.placedAbove)
+        assertTrue(
+            "Below-line pill must clear Android's ~30dp native teardrop cursor handle",
+            topCaret.touchTop >= (96f + lineH * 0.5f + 34f * density).toInt(),
+        )
         assertTrue("Left edge must stay inside horizontal safe margin", topCaret.left >= 8f * density - 0.5f)
 
         // 4. Collapsing an existing Android system selection -> SINGLE_TAP immediately arms pill

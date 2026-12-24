@@ -2578,7 +2578,9 @@ internal object CursorReselectPillLayout {
         val safeTop = 44f * density
         val halfLineH = (if (lineHeightPx > 0f) lineHeightPx else 22f * density).coerceIn(14f * density, 48f * density) * 0.5f
         val gapAbove = 8f * density
-        val gapBelow = 14f * density
+        // Clear Android's native ~28-32dp bottom teardrop cursor handle (which renders in a
+        // higher-Z PopupWindow and steals touches if overlapped) when flipping below a top bar!
+        val gapBelow = 38f * density
 
         val aboveTop = caretY - halfLineH - gapAbove - pillH
         val belowTop = caretY + halfLineH + gapBelow
