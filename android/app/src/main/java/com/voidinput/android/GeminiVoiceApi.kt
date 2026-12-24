@@ -779,22 +779,22 @@ object GeminiVoiceClient {
         val cleanModelId = cleanModel.removePrefix("models/").trim()
         val endpoint = "$rootUrl/v1beta/models/$cleanModelId:streamGenerateContent?alt=sse"
 
-        val thinkingMode = resolveThinkingConfigMode(cleanModelId)
-        val firstAttempt = executeStreamRequest(
-            endpoint = endpoint,
-            apiKey = cleanKey,
-            payloadJson = buildGeneratePayload(parts, 1024, thinkingMode).toString(),
-            onDelta = onDelta,
-        )
-        val streamedText = if (firstAttempt.httpCode == 400 && thinkingMode != ThinkingConfigMode.NONE) {
-            executeStreamRequest(
+        val modes = resolveThinkingConfigFallbackChain(cleanModelId)
+        var streamedText: String? = null
+        for (mode in modes) {
+            val attempt = executeStreamRequest(
                 endpoint = endpoint,
                 apiKey = cleanKey,
-                payloadJson = buildGeneratePayload(parts, 1024, ThinkingConfigMode.NONE).toString(),
+                payloadJson = buildGeneratePayload(parts, 1024, mode).toString(),
                 onDelta = onDelta,
-            ).fullText
-        } else {
-            firstAttempt.fullText
+            )
+            if (attempt.httpCode in 200..299 && attempt.fullText != null) {
+                cachedWorkingThinkingMode[cleanModelId.lowercase()] = mode
+                streamedText = attempt.fullText
+                break
+            }
+            // Only fall back to the next thinking level on HTTP 400 (unsupported thinkingLevel)
+            if (attempt.httpCode != 400) break
         }
 
         if (streamedText == null) return@withContext null
@@ -867,18 +867,30 @@ object GeminiVoiceClient {
         }
     }
 
-    private enum class ThinkingConfigMode {
+    internal enum class ThinkingConfigMode {
         NONE,
         BUDGET_ZERO,
         LEVEL_MINIMAL,
+        LEVEL_LOW,
     }
 
-    private fun resolveThinkingConfigMode(cleanModelId: String): ThinkingConfigMode {
+    private val cachedWorkingThinkingMode = java.util.concurrent.ConcurrentHashMap<String, ThinkingConfigMode>()
+
+    internal fun resolveThinkingConfigFallbackChain(cleanModelId: String): List<ThinkingConfigMode> {
         val lower = cleanModelId.lowercase()
-        return when {
-            lower.startsWith("gemini-2.5") -> ThinkingConfigMode.BUDGET_ZERO
-            lower.startsWith("gemini-3") || lower.startsWith("gemini-4") -> ThinkingConfigMode.LEVEL_MINIMAL
-            else -> ThinkingConfigMode.NONE
+        val baseChain = when {
+            lower.startsWith("gemini-2.5") -> listOf(ThinkingConfigMode.BUDGET_ZERO, ThinkingConfigMode.NONE)
+            (lower.startsWith("gemini-3") || lower.startsWith("gemini-4")) && lower.contains("pro") ->
+                listOf(ThinkingConfigMode.LEVEL_LOW, ThinkingConfigMode.NONE)
+            lower.startsWith("gemini-3") || lower.startsWith("gemini-4") ->
+                listOf(ThinkingConfigMode.LEVEL_MINIMAL, ThinkingConfigMode.LEVEL_LOW, ThinkingConfigMode.NONE)
+            else -> listOf(ThinkingConfigMode.NONE)
+        }
+        val cached = cachedWorkingThinkingMode[lower]
+        return if (cached != null && cached in baseChain) {
+            listOf(cached) + baseChain.filter { it != cached }
+        } else {
+            baseChain
         }
     }
 
@@ -990,14 +1002,19 @@ object GeminiVoiceClient {
         val cleanModel = model.removePrefix("models/").trim()
         val endpoint = "$rootUrl/v1beta/models/$cleanModel:generateContent"
 
-        val thinkingMode = resolveThinkingConfigMode(cleanModel)
-        val payload = buildGeneratePayload(parts, maxOutputTokens, thinkingMode)
-        val first = httpRequest("POST", endpoint, apiKey, payload.toString(), READ_TIMEOUT_MS)
-        if (first.first == 400 && thinkingMode != ThinkingConfigMode.NONE) {
-            val retryPayload = buildGeneratePayload(parts, maxOutputTokens, ThinkingConfigMode.NONE)
-            return httpRequest("POST", endpoint, apiKey, retryPayload.toString(), READ_TIMEOUT_MS)
+        val modes = resolveThinkingConfigFallbackChain(cleanModel)
+        var lastResult: Pair<Int, String> = -1 to "no attempt"
+        for (mode in modes) {
+            val payload = buildGeneratePayload(parts, maxOutputTokens, mode)
+            val res = httpRequest("POST", endpoint, apiKey, payload.toString(), READ_TIMEOUT_MS)
+            lastResult = res
+            if (res.first in 200..299) {
+                cachedWorkingThinkingMode[cleanModel.lowercase()] = mode
+                return res
+            }
+            if (res.first != 400) return res
         }
-        return first
+        return lastResult
     }
 
     private fun buildGeneratePayload(
@@ -1013,6 +1030,8 @@ object GeminiVoiceClient {
                 genCfg.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
             ThinkingConfigMode.LEVEL_MINIMAL ->
                 genCfg.put("thinkingConfig", JSONObject().put("thinkingLevel", "minimal"))
+            ThinkingConfigMode.LEVEL_LOW ->
+                genCfg.put("thinkingConfig", JSONObject().put("thinkingLevel", "low"))
             ThinkingConfigMode.NONE -> Unit
         }
         val contents = JSONArray().put(

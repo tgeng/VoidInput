@@ -3165,6 +3165,30 @@ class SpatialAndHoneycombTest {
             ),
         )
 
+        // ThinkingConfig fallback chain: Gemini 3.x Flash falls back MINIMAL -> LOW -> NONE (never jumping straight to HIGH default!)
+        assertEquals(
+            listOf(
+                GeminiVoiceClient.ThinkingConfigMode.LEVEL_MINIMAL,
+                GeminiVoiceClient.ThinkingConfigMode.LEVEL_LOW,
+                GeminiVoiceClient.ThinkingConfigMode.NONE,
+            ),
+            GeminiVoiceClient.resolveThinkingConfigFallbackChain("gemini-3.8-flash"),
+        )
+        assertEquals(
+            listOf(
+                GeminiVoiceClient.ThinkingConfigMode.LEVEL_LOW,
+                GeminiVoiceClient.ThinkingConfigMode.NONE,
+            ),
+            GeminiVoiceClient.resolveThinkingConfigFallbackChain("gemini-3.1-pro"),
+        )
+        assertEquals(
+            listOf(
+                GeminiVoiceClient.ThinkingConfigMode.BUDGET_ZERO,
+                GeminiVoiceClient.ThinkingConfigMode.NONE,
+            ),
+            GeminiVoiceClient.resolveThinkingConfigFallbackChain("gemini-2.5-flash-lite"),
+        )
+
         // VAD SpeechPauseTracker never slices pure silence, and slices cleanly after speech + 850ms pause
         val tracker = SpeechPauseTracker(minChunkMs = 3500L, pauseSilenceMs = 850L)
         repeat(120) {
