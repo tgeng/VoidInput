@@ -11098,12 +11098,93 @@ export class JointDecoder {
    * (bypassing English word competition and OOV English protection). Used as a one-tap recovery
    * fallback when a long typed Chinese span was mis-decoded as English/raw letters.
    */
-  forceDecodeChineseText(input: string, leftContext = ''): string {
-    if (!input) return input;
-    const decodeLatinChunk = (rawChunk: string, ctx: string): string | null => {
+  /**
+   * Force-decode a selected text span strictly as Chinese under the active Pinyin/Shuangpin
+   * scheme, returning BOTH the decoded text AND properly split `DecodedSegment[]` so every
+   * individual character inside the converted span remains single-character editable afterward.
+   */
+  forceDecodeChineseSegments(
+    input: string,
+    leftContext = ''
+  ): { text: string; segments: DecodedSegment[] } {
+    if (!input) return { text: input, segments: [] };
+
+    const makeNonZhSeg = (rawText: string, kind: 'punct' | 'en' | 'raw'): DecodedSegment => ({
+      id: `fzh_raw_${rawText.length}`,
+      raw: rawText,
+      text: rawText,
+      lang: kind,
+      alternatives: [rawText],
+      selectedIndex: 0,
+      confidence: 1,
+      uncertain: false,
+      userLocked: false,
+      spaceBefore: false,
+    });
+
+    const pushNonLatinChunk = (chunk: string, outSegs: DecodedSegment[]): void => {
+      if (!chunk) return;
+      const cjkOrOtherRe = /([\u4e00-\u9fff]+|[^\u4e00-\u9fff]+)/g;
+      let m: RegExpExecArray | null;
+      while ((m = cjkOrOtherRe.exec(chunk)) !== null) {
+        const piece = m[0];
+        if (!piece) continue;
+        if (/^[\u4e00-\u9fff]+$/.test(piece)) {
+          const synth = this.synthesizeClauseFromDom(piece, 0);
+          if (synth && synth.renderedText === piece && synth.segments.length > 0) {
+            for (const s of synth.segments) {
+              outSegs.push({ ...s, userLocked: false, spaceBefore: false });
+            }
+          } else {
+            for (const ch of [...piece]) {
+              const r = this.recoverEnglishFromChineseText(ch).toLowerCase();
+              outSegs.push({
+                id: `fzh_ch_${ch}`,
+                raw: r || ch,
+                text: ch,
+                lang: 'zh',
+                alternatives: [ch],
+                selectedIndex: 0,
+                confidence: 0.9,
+                uncertain: false,
+                userLocked: false,
+                spaceBefore: false,
+              });
+            }
+          }
+        } else {
+          outSegs.push(makeNonZhSeg(piece, 'punct'));
+        }
+      }
+    };
+
+    const decodeLatinChunk = (
+      rawChunk: string,
+      ctx: string
+    ): { text: string; segments: DecodedSegment[] } | null => {
       const lower = rawChunk.toLowerCase();
       if (!lower) return null;
-      const trySolve = (s: string): string | null => {
+      const toDecodedSegments = (
+        rawSegs: NonNullable<ReturnType<JointDecoder['solveChineseHypothesis']>>['segments']
+      ): DecodedSegment[] =>
+        rawSegs.map((seg, idx) => ({
+          id: `fzh_seg_${idx}`,
+          raw: seg.raw,
+          text: seg.text,
+          lang: seg.lang,
+          alternatives: seg.alternatives.length > 0 ? seg.alternatives : [seg.text],
+          selectedIndex: 0,
+          confidence: 0.92,
+          uncertain: false,
+          userLocked: false,
+          spaceBefore: false,
+          ...(seg.canonicalRaw ? { canonicalRaw: seg.canonicalRaw } : {}),
+          ...(seg.syllables ? { syllables: seg.syllables } : {}),
+          ...(seg.isOneDrop ? { isOneDrop: seg.isOneDrop } : {}),
+          ...(seg.oneDropWindow ? { oneDropWindow: seg.oneDropWindow } : {}),
+        }));
+
+      const trySolve = (s: string): DecodedSegment[] | null => {
         if (!s || s.length < 2) return null;
         if (!this.isQuanpin && !this.adapter.isCodeString(s)) return null;
         if (this.isQuanpin && !/^[a-z']+$/.test(s)) return null;
@@ -11118,14 +11199,14 @@ export class JointDecoder {
         };
         const direct = this.solveChineseHypothesis(wordItem);
         if (direct?.segments?.length) {
-          return direct.segments.map((seg) => seg.text).join('');
+          return toDecodedSegments(direct.segments);
         }
         // Retry with synthetic zh prior for short tokens that had 1 illegal pair
         const withPrior = this.solveChineseHypothesis(wordItem, [
           { start: 0, end: s.length, raw: s, text: '', lang: 'zh' },
         ]);
         if (withPrior?.segments?.length) {
-          return withPrior.segments.map((seg) => seg.text).join('');
+          return toDecodedSegments(withPrior.segments);
         }
         return null;
       };
@@ -11134,55 +11215,82 @@ export class JointDecoder {
       // try decoding them joined first for fluent cross-word Bigram/Trigram segmentation.
       const joined = lower.replace(/\s+/g, '');
       if (joined !== lower && joined.length >= 2) {
-        const joinedRes = trySolve(joined);
-        if (joinedRes) return joinedRes;
+        const joinedSegs = trySolve(joined);
+        if (joinedSegs) {
+          return { text: joinedSegs.map((s) => s.text).join(''), segments: joinedSegs };
+        }
       }
 
       // Decode token-by-token preserving spaces between non-decodable tokens
       const parts = rawChunk.split(/(\s+)/);
       let anyChanged = false;
-      const out: string[] = [];
+      const outTextParts: string[] = [];
+      const outSegs: DecodedSegment[] = [];
       let runningCtx = ctx;
       for (const part of parts) {
         if (!part || /^\s+$/.test(part)) {
-          out.push(part);
+          if (part) {
+            outTextParts.push(part);
+            outSegs.push(makeNonZhSeg(part, 'punct'));
+          }
           continue;
         }
-        const decoded = trySolve(part.toLowerCase());
-        if (decoded) {
+        const decodedSegs = trySolve(part.toLowerCase());
+        if (decodedSegs) {
           // Collapse ASCII separator spaces between consecutive newly-decoded CJK words
-          if (out.length > 0 && /^\s+$/.test(out[out.length - 1])) {
-            out.pop();
+          if (outTextParts.length > 0 && /^\s+$/.test(outTextParts[outTextParts.length - 1])) {
+            outTextParts.pop();
+            if (outSegs.length > 0 && /^\s+$/.test(outSegs[outSegs.length - 1].text)) {
+              outSegs.pop();
+            }
           }
-          out.push(decoded);
-          runningCtx = (runningCtx + decoded).slice(-16);
+          const decodedStr = decodedSegs.map((s) => s.text).join('');
+          outTextParts.push(decodedStr);
+          outSegs.push(...decodedSegs);
+          runningCtx = (runningCtx + decodedStr).slice(-16);
           anyChanged = true;
         } else {
-          out.push(part);
+          outTextParts.push(part);
+          outSegs.push(makeNonZhSeg(part, /^[A-Za-z]+$/.test(part) ? 'en' : 'raw'));
         }
       }
       void runningCtx;
-      return anyChanged ? out.join('') : null;
+      return anyChanged ? { text: outTextParts.join(''), segments: outSegs } : null;
     };
 
     // Split into contiguous Latin+space runs vs CJK/punctuation/digit runs
     const tokenRe = /([A-Za-z;']+(?:\s+[A-Za-z;']+)*)/g;
     let result = '';
+    const allSegments: DecodedSegment[] = [];
     let lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = tokenRe.exec(input)) !== null) {
       const prefix = input.slice(lastIndex, match.index);
-      result += prefix;
+      if (prefix) {
+        result += prefix;
+        pushNonLatinChunk(prefix, allSegments);
+      }
       const latinRun = match[0];
       const decoded = decodeLatinChunk(latinRun, (leftContext + result).slice(-16));
       if (decoded) {
         // Strip single auto-inserted space directly between preceding CJK and newly decoded CJK
         if (result.endsWith(' ') && /[\u4e00-\u9fff]\s$/.test(result)) {
           result = result.slice(0, -1);
+          const lastSeg = allSegments[allSegments.length - 1];
+          if (lastSeg) {
+            if (lastSeg.text === ' ') {
+              allSegments.pop();
+            } else if (lastSeg.text.endsWith(' ')) {
+              lastSeg.text = lastSeg.text.slice(0, -1);
+              lastSeg.raw = lastSeg.raw.slice(0, -1);
+            }
+          }
         }
-        result += decoded;
+        result += decoded.text;
+        allSegments.push(...decoded.segments);
       } else {
         result += latinRun;
+        allSegments.push(makeNonZhSeg(latinRun, /^[A-Za-z]+$/.test(latinRun) ? 'en' : 'raw'));
       }
       lastIndex = match.index + latinRun.length;
     }
@@ -11192,8 +11300,13 @@ export class JointDecoder {
         tail = tail.slice(1);
       }
       result += tail;
+      pushNonLatinChunk(tail, allSegments);
     }
-    return result;
+    return { text: result, segments: allSegments };
+  }
+
+  forceDecodeChineseText(input: string, leftContext = ''): string {
+    return this.forceDecodeChineseSegments(input, leftContext).text;
   }
 
   /**

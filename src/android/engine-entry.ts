@@ -6277,40 +6277,51 @@ export class AndroidVoidInputEngine {
     } else {
       // mode === 'zh'
       const sourceForZh = recoveredRaw ?? selectedText;
-      const decoded = decoder.forceDecodeChineseText(sourceForZh, leftContext);
-      outText = decoded || selectedText;
-      // Record newly force-decoded Chinese result into committedHistory so user can still tweak any char
-      if (outText && outText !== selectedText) {
-        const cleanedRaw = sourceForZh.replace(/\s+/g, '').toLowerCase();
-        const seg: DecodedSegment = {
-          id: `force_zh_${Date.now()}`,
-          raw: cleanedRaw || outText,
-          text: outText,
-          lang: 'zh',
-          alternatives: [outText, sourceForZh].filter(Boolean),
-          selectedIndex: 0,
-          confidence: 0.92,
-          uncertain: false,
-          userLocked: true,
+      const decoded = decoder.forceDecodeChineseSegments(sourceForZh, leftContext);
+      outText = decoded.text || selectedText;
+      // Record newly force-decoded Chinese result using its real per-word/per-char segments
+      // (NEVER as one monolithic locked segment!) so every single char remains individually editable.
+      if (outText && outText !== selectedText && decoded.segments.length > 0) {
+        const ts = Date.now();
+        const normalizedSegs: DecodedSegment[] = decoded.segments.map((s, idx) => ({
+          ...s,
+          id: `force_zh_${ts}_${idx}`,
+          userLocked: false,
           spaceBefore: false,
-        };
-        const tokens = rebuildTokensFromSegments([seg]);
-        this.committedHistory.push({
-          id: ++this.committedIdCounter,
-          renderedText: outText,
-          trailingSuffix: '',
-          leftContext: snapPrefixForKvCache(leftContext, 240, 120),
-          isPropagationTarget: false,
-          segments: [seg],
-          spans: [{ segmentId: seg.id, index: 0, start: 0, end: outText.length, prefixSpaceLen: 0 }],
-          tokens,
-          tokenTouchStreams: tokens.map(() => null),
+        }));
+        let cursor = 0;
+        const spans: RenderedSpan[] = normalizedSegs.map((s, idx) => {
+          const start = cursor;
+          const end = start + s.text.length;
+          cursor = end;
+          return {
+            segmentId: s.id,
+            index: idx,
+            start,
+            end,
+            prefixSpaceLen: 0,
+          };
         });
-        if (this.committedHistory.length > AndroidVoidInputEngine.MAX_COMMITTED_HISTORY) {
-          this.committedHistory.splice(
-            0,
-            this.committedHistory.length - AndroidVoidInputEngine.MAX_COMMITTED_HISTORY
-          );
+        const joinedText = normalizedSegs.map((s) => s.text).join('');
+        if (joinedText === outText) {
+          const tokens = rebuildTokensFromSegments(normalizedSegs);
+          this.committedHistory.push({
+            id: ++this.committedIdCounter,
+            renderedText: outText,
+            trailingSuffix: '',
+            leftContext: snapPrefixForKvCache(leftContext, 240, 120),
+            isPropagationTarget: false,
+            segments: normalizedSegs,
+            spans,
+            tokens,
+            tokenTouchStreams: tokens.map(() => null),
+          });
+          if (this.committedHistory.length > AndroidVoidInputEngine.MAX_COMMITTED_HISTORY) {
+            this.committedHistory.splice(
+              0,
+              this.committedHistory.length - AndroidVoidInputEngine.MAX_COMMITTED_HISTORY
+            );
+          }
         }
       }
     }

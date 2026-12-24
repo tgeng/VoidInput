@@ -2408,7 +2408,70 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(enFallback.changed).toBe(true);
     expect(enFallback.text).toBe('name');
 
-    // 4. Quanpin mode: force-decode ASCII as Chinese
+    // 4. Round-trip Zh -> En -> Zh MUST preserve per-character single-char editing in Honeycomb
+    //    (including spans with punctuation or multi-word phrases) instead of replacing the whole span!
+    const roundTripEngine = new AndroidVoidInputEngine();
+    roundTripEngine.init(lexicon);
+    for (const ch of 'womfjbtm') roundTripEngine.onLetter(ch);
+    const rtCommit = roundTripEngine.commit(false);
+    const rtZh = rtCommit.commitText ?? '我们今天';
+    expect(rtZh).toBe('我们今天');
+
+    // Zh -> En
+    const rtEn = roundTripEngine.forceReinterpretSelection(rtZh, 'en', '');
+    expect(rtEn.changed).toBe(true);
+    expect(rtEn.text).toBe('womfjbtm');
+
+    // En -> Zh (pure multi-word)
+    const rtBackZh = roundTripEngine.forceReinterpretSelection(rtEn.text, 'zh', '');
+    expect(rtBackZh.changed).toBe(true);
+    expect(rtBackZh.text).toBe('我们今天');
+
+    // Single-char edit on '天' (offset 3) must target ONLY the single char '天' inside seg("今天"),
+    // leaving sibling seg("我们") completely untouched (NOT replacing the whole '我们今天' span)!
+    const openChar = roundTripEngine.openReselectForCommittedText('我们今', '天');
+    expect(openChar.reselectActive).toBe(true);
+    expect(openChar.reselectCenterText).toBe('天');
+    const altCharOpt = openChar.reselectOptions.find(
+      (o) => !o.isCurrent && o.text.length === 1 && /[\u4e00-\u9fff]/.test(o.text)
+    );
+    expect(altCharOpt).toBeDefined();
+    const pickedChar = roundTripEngine.selectCandidate(altCharOpt!.index);
+    const ce1 = pickedChar.committedEdit!;
+    expect(ce1).toBeDefined();
+    const afterSingleEdit =
+      '我们今'.slice(0, '我们今'.length - ce1.deleteBefore) +
+      ce1.insertText +
+      (ce1.insertAfterText ?? '') +
+      '天'.slice(ce1.deleteAfter);
+    expect(afterSingleEdit.length).toBe(4);
+    expect(afterSingleEdit.startsWith('我们')).toBe(true);
+    expect(afterSingleEdit.endsWith(altCharOpt!.text)).toBe(true);
+
+    // En -> Zh on a mixed span containing punctuation ("womf，jbtm") must ALSO stay single-char editable!
+    const mixedBackZh = roundTripEngine.forceReinterpretSelection('womf，jbtm', 'zh', '');
+    expect(mixedBackZh.changed).toBe(true);
+    expect(mixedBackZh.text).toBe('我们，今天');
+    const openMixedChar = roundTripEngine.openReselectForCommittedText('我', '们，今天');
+    expect(openMixedChar.reselectActive).toBe(true);
+    expect(openMixedChar.reselectCenterText).toBe('们');
+    const altMixedOpt = openMixedChar.reselectOptions.find(
+      (o) => !o.isCurrent && o.text.length === 1 && /[\u4e00-\u9fff]/.test(o.text)
+    );
+    expect(altMixedOpt).toBeDefined();
+    const pickedMixed = roundTripEngine.selectCandidate(altMixedOpt!.index);
+    const ce2 = pickedMixed.committedEdit!;
+    expect(ce2).toBeDefined();
+    const afterMixedEdit =
+      '我'.slice(0, '我'.length - ce2.deleteBefore) +
+      ce2.insertText +
+      (ce2.insertAfterText ?? '') +
+      '们，今天'.slice(ce2.deleteAfter);
+    expect(afterMixedEdit.length).toBe(5);
+    expect(afterMixedEdit.endsWith('，今天')).toBe(true);
+    expect(afterMixedEdit[1]).toBe(altMixedOpt!.text);
+
+    // 5. Quanpin mode: force-decode ASCII as Chinese
     engine.updateSettings({ inputScheme: 'quanpin' });
     const qpZh = engine.forceReinterpretSelection('womenjintian', 'zh', '');
     expect(qpZh.changed).toBe(true);
