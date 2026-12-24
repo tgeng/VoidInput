@@ -388,6 +388,47 @@ private fun VoidInputSetupScreen(
                         checked = settings.autoCapitalize,
                         onCheckedChange = { updateSettings(settings.copy(autoCapitalize = it)) },
                     )
+                    val correctionLogFile = remember(context) { CorrectionLogStorage.resolveFile(context) }
+                    var correctionSummary by remember(modelRevision) {
+                        mutableStateOf(CorrectionLogStorage.readSummary(correctionLogFile))
+                    }
+                    SettingSwitchRow(
+                        title = "本地改字日志（记录错字用于提升准确率）",
+                        checked = settings.logCorrections,
+                        onCheckedChange = { updateSettings(settings.copy(logCorrections = it)) },
+                    )
+                    if (settings.logCorrections || correctionSummary.totalEntries > 0) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "已记录 ${correctionSummary.totalEntries} 次改字（蜂巢 ${correctionSummary.honeycombCount} · 候选条 ${correctionSummary.fallbackCount} · 中英强转 ${correctionSummary.reconvertCount}）",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                if (correctionSummary.recentEdits.isNotEmpty()) {
+                                    Text(
+                                        text = "最近：${correctionSummary.recentEdits.joinToString("、")}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            if (correctionSummary.totalEntries > 0) {
+                                TextButton(
+                                    onClick = {
+                                        CorrectionLogStorage.clear(correctionLogFile)
+                                        correctionSummary = CorrectionLogSummary()
+                                    },
+                                ) {
+                                    Text("清空日志")
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

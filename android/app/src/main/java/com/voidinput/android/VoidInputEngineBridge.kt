@@ -46,6 +46,7 @@ data class EngineSnapshot(
     val hasMorePasses: Boolean = false,
     val userLexiconDirty: Boolean = false,
     val resolvedLastRaw: String? = null,
+    val correctionLogEntry: String? = null,
 )
 
 data class FallbackCandidatesResult(
@@ -80,6 +81,7 @@ data class ForceReinterpretResult(
     val text: String,
     val changed: Boolean,
     val userLexiconDirty: Boolean,
+    val correctionLogEntry: String? = null,
 )
 
 /**
@@ -673,10 +675,16 @@ class VoidInputEngineBridge(private val context: Context) {
         } catch (_: Exception) {
             return@withContext ForceReinterpretResult(selectedText, false, false)
         }
+        val corrEntry = if (obj.has("correctionLogEntry") && !obj.isNull("correctionLogEntry")) {
+            obj.optString("correctionLogEntry").ifBlank { null }
+        } else {
+            null
+        }
         ForceReinterpretResult(
             text = obj.optString("text", selectedText),
             changed = obj.optBoolean("changed", false),
             userLexiconDirty = obj.optBoolean("userLexiconDirty", false),
+            correctionLogEntry = corrEntry,
         )
     }
 
@@ -800,6 +808,12 @@ class VoidInputEngineBridge(private val context: Context) {
             null
         }
 
+        val correctionLogEntry = if (obj.has("correctionLogEntry") && !obj.isNull("correctionLogEntry")) {
+            obj.optString("correctionLogEntry").ifBlank { null }
+        } else {
+            null
+        }
+
         return EngineSnapshot(
             composingText = obj.optString("composingText", ""),
             commitText = commitVal,
@@ -823,6 +837,7 @@ class VoidInputEngineBridge(private val context: Context) {
             hasMorePasses = obj.optBoolean("hasMorePasses", false),
             userLexiconDirty = obj.optBoolean("userLexiconDirty", false),
             resolvedLastRaw = resolvedRaw,
+            correctionLogEntry = correctionLogEntry,
         )
         }
 

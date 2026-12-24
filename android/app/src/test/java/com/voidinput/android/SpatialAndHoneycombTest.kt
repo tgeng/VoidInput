@@ -3419,6 +3419,25 @@ class SpatialAndHoneycombTest {
         } finally {
             tmpFile.delete()
         }
+
+        // 4. Local correction log JSONL storage appends, enriches openjevMode/device, summarizes, and clears
+        val corrFile = java.io.File.createTempFile("voidinput-corrections-", ".jsonl")
+        try {
+            val raw1 = """{"correctionId":"and_1","ts":1700000001,"scheme":"xiaohe","source":"reselect","channel":"honeycomb","edits":[{"raw":"de","from":"的","to":"得"}]}"""
+            val raw2 = """{"correctionId":"and_2","ts":1700000002,"scheme":"xiaohe","source":"reselect","channel":"force_reconvert_en","edits":[{"raw":"name","from":"那么","to":"name"}]}"""
+            CorrectionLogStorage.appendEntry(corrFile, raw1, openjevMode = "local", deviceModel = "Pixel 11")
+            CorrectionLogStorage.appendEntry(corrFile, raw2, openjevMode = "local", deviceModel = "Pixel 11")
+            val sum = CorrectionLogStorage.readSummary(corrFile)
+            assertEquals(2, sum.totalEntries)
+            assertEquals(1, sum.honeycombCount)
+            assertEquals(1, sum.reconvertCount)
+            assertEquals(listOf("那么→name", "的→得"), sum.recentEdits)
+            assertTrue(corrFile.readText().contains("\"openjevMode\":\"local\""))
+            CorrectionLogStorage.clear(corrFile)
+            assertEquals(0, CorrectionLogStorage.readSummary(corrFile).totalEntries)
+        } finally {
+            corrFile.delete()
+        }
     }
 }
 

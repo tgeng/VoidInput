@@ -2162,6 +2162,30 @@ class VoidInputImeService :
         }
     }
 
+    private fun maybeRecordCorrectionLog(rawJson: String?) {
+        if (rawJson.isNullOrBlank()) return
+        if (!settings.logCorrections) return
+        if (uiState.mode == ActivationMode.BYPASSED) return
+        val editorType = currentEditorInfo?.inputType ?: 0
+        val variation = editorType and InputType.TYPE_MASK_VARIATION
+        if (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+            variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+            variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+            (editorType and InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_NUMBER
+        ) {
+            return
+        }
+        val mode = settings.openjevMode
+        val logFile = CorrectionLogStorage.resolveFile(applicationContext)
+        serviceScope.launch(Dispatchers.IO) {
+            CorrectionLogStorage.appendEntry(
+                file = logFile,
+                rawJson = rawJson,
+                openjevMode = mode,
+            )
+        }
+    }
+
     private fun applySnapshotToInputConnection(
         snap: EngineSnapshot,
         overrideAnchorX: Float? = null,
@@ -2170,6 +2194,7 @@ class VoidInputImeService :
         allowRescore: Boolean = true,
         immediateRescore: Boolean = false,
     ) {
+        maybeRecordCorrectionLog(snap.correctionLogEntry)
         val ic = currentInputConnection
         val prevDisplayed = uiState.composingText + uiState.ghostKey
         val nextDisplayed = snap.composingText + snap.ghostKey
@@ -3603,6 +3628,7 @@ class VoidInputImeService :
                         isApplyingEngineEdit = false
                     }
                     cachedClauseLeftContext = null
+                    maybeRecordCorrectionLog(res.correctionLogEntry)
                     if (res.userLexiconDirty) {
                         val exported = engine.exportUserLexiconJson()
                         if (!exported.isNullOrBlank()) {

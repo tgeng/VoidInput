@@ -2512,6 +2512,44 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     const zhCommit = engine.commit(false);
     expect(zhCommit.commitText).toBe('今天');
   });
+
+  it('emits analyzer-compatible CorrectionLogEntry JSON on Honeycomb selectCandidate and Zh<->En reconvert', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon);
+    for (const ch of 'womfjbtm') engine.onLetter(ch, '早上好，');
+    const c = engine.commit(false);
+    expect(c.commitText).toBe('我们今天');
+
+    // Open Honeycomb on '天' and pick a different char -> emits full CorrectionLogEntry JSON!
+    const open = engine.openReselectForCommittedText('早上好，我们今', '天');
+    expect(open.reselectActive).toBe(true);
+    const alt = open.reselectOptions.find(
+      (o) => !o.isCurrent && o.text.length === 1 && /[\u4e00-\u9fff]/.test(o.text)
+    );
+    expect(alt).toBeDefined();
+    const picked = engine.selectCandidate(alt!.index);
+    expect(picked.correctionLogEntry).toBeDefined();
+    const parsed = JSON.parse(picked.correctionLogEntry!);
+    expect(parsed.source).toBe('reselect');
+    expect(parsed.platform).toBe('android');
+    expect(parsed.channel).toBe('honeycomb');
+    expect(parsed.scheme).toBe('xiaohe');
+    expect(parsed.initialText).toBe('我们今天');
+    expect(parsed.finalText).not.toBe('我们今天');
+    expect(parsed.edits.length).toBe(1);
+    expect(parsed.edits[0].to).toBeTruthy();
+    expect(Array.isArray(parsed.initialSegments)).toBe(true);
+    expect(Array.isArray(parsed.finalSegments)).toBe(true);
+
+    // Selection Zh -> En reconvert ALSO emits a CorrectionLogEntry JSON!
+    const reconv = engine.forceReinterpretSelection('那么', 'en', '');
+    expect(reconv.changed).toBe(true);
+    expect(reconv.correctionLogEntry).toBeDefined();
+    const parsedReconv = JSON.parse(reconv.correctionLogEntry!);
+    expect(parsedReconv.channel).toBe('force_reconvert_en');
+    expect(parsedReconv.edits[0].from).toBe('那么');
+    expect(parsedReconv.edits[0].to).toBe('name');
+  });
 });
 
 

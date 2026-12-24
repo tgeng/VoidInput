@@ -53,6 +53,10 @@ import {
 import type {
   AiSpanOverride,
   AiSpanPrior,
+  CorrectionLogEdit,
+  CorrectionLogEntry,
+  CorrectionLogOverride,
+  CorrectionLogSegment,
   DecodedSegment,
   HotwordBundle,
   LexiconData,
@@ -224,6 +228,8 @@ export interface AndroidEngineSnapshot {
   userLexiconDirty?: boolean;
   /** Resolved intended key sequence for online personal touch-offset EMA calibration */
   resolvedLastRaw?: string;
+  /** Serialized `CorrectionLogEntry` JSON emitted when user confirms a text correction (for local accuracy diagnostics) */
+  correctionLogEntry?: string;
 }
 
 interface OpenJevFixpointSession {
@@ -277,6 +283,7 @@ interface CommittedClauseRecord {
   spans: RenderedSpan[];
   tokens: ClauseToken[];
   tokenTouchStreams: (TouchKeyDistribution[] | null)[];
+  aiOverrides?: CorrectionLogOverride[];
   lastOpenJevReq?: RescoreRequest | null;
   fixpointSession?: OpenJevFixpointSession | null;
 }
@@ -615,6 +622,19 @@ export class AndroidVoidInputEngine {
       tokenTouchStreams: clause.tokenTouchStreams.map((stream) =>
         stream ? stream.map((d) => d.map((c) => ({ ...c }))) : null
       ),
+      ...(clause.aiOverrides.length > 0
+        ? {
+            aiOverrides: clause.aiOverrides.map((ov) => ({
+              rawStart: ov.rawStart,
+              rawEnd: ov.rawEnd,
+              raw: ov.raw,
+              text: ov.text,
+              lang: ov.lang,
+              ...(typeof ov.confidence === 'number' ? { confidence: ov.confidence } : {}),
+              ...(ov.pass2Verified ? { pass2Verified: true } : {}),
+            })),
+          }
+        : {}),
     };
     this.committedHistory.push(rec);
     if (this.committedHistory.length > AndroidVoidInputEngine.MAX_COMMITTED_HISTORY) {
@@ -1278,7 +1298,8 @@ export class AndroidVoidInputEngine {
     committedRescoreId?: number,
     hasMorePasses?: boolean,
     extraCommittedRescoreIds?: number[],
-    supersededCommittedRescoreIds?: number[]
+    supersededCommittedRescoreIds?: number[],
+    correctionLogEntry?: string
   ): AndroidEngineSnapshot {
     const c = this.clause;
     const uncertainRanges: [number, number][] = [];
@@ -1335,6 +1356,7 @@ export class AndroidVoidInputEngine {
       ...(hasMorePasses ? { hasMorePasses: true } : {}),
       userLexiconDirty: this.userLexiconDirty || undefined,
       resolvedLastRaw: c?.resolvedLastRaw,
+      ...(correctionLogEntry ? { correctionLogEntry } : {}),
     };
   }
 
@@ -4405,7 +4427,7 @@ export class AndroidVoidInputEngine {
     }
     this.fallbackStrip = null;
     this.reselect = target;
-    return this.selectCandidate(optionIndex);
+    return this.selectCandidate(optionIndex, 'fallback_strip');
   }
 
   /** Clear cached non-modal fallback candidate strip state without touching active composing. */
@@ -4650,7 +4672,117 @@ export class AndroidVoidInputEngine {
     }
   }
 
-  selectCandidate(optionIndex: number): AndroidEngineSnapshot {
+  private serializeCorrectionSegment(seg: DecodedSegment): CorrectionLogSegment & Record<string, unknown> {
+    return {
+      raw: seg.raw,
+      text: seg.text,
+      lang: seg.lang,
+      ...(seg.spaceBefore ? { spaceBefore: true } : {}),
+      ...(seg.aiResolved ? { aiResolved: true } : {}),
+      ...(seg.aiPass2Verified ? { aiPass2Verified: true } : {}),
+      ...(seg.synthesizedFromDom ? { synthesizedFromDom: true } : {}),
+      ...(seg.isSwiped ? { isSwiped: true } : {}),
+      ...(typeof seg.confidence === 'number' ? { confidence: Number(seg.confidence.toFixed(3)) } : {}),
+    };
+  }
+
+  private summarizeTouchStreamForSegments(
+    segments: DecodedSegment[],
+    startSegIdx: number,
+    endSegIdx: number,
+    tokenTouchStreams?: (TouchKeyDistribution[] | null)[]
+  ): string[] {
+    if (!tokenTouchStreams || tokenTouchStreams.length === 0) return [];
+    const flat: TouchKeyDistribution[] = [];
+    for (const stream of tokenTouchStreams) {
+      if (stream) {
+        for (const dist of stream) flat.push(dist);
+      }
+    }
+    if (flat.length === 0) return [];
+    let rawOffset = 0;
+    for (let i = 0; i < startSegIdx && i < segments.length; i++) {
+      rawOffset += segments[i].raw.length;
+    }
+    let rawLen = 0;
+    for (let i = startSegIdx; i <= endSegIdx && i < segments.length; i++) {
+      rawLen += segments[i].raw.length;
+    }
+    const slice = flat.slice(rawOffset, rawOffset + Math.min(rawLen, 16));
+    return slice.map((dist) =>
+      dist
+        .slice(0, 2)
+        .map((c) => `${c.key}:${Number(Math.exp(c.logProb).toFixed(2))}`)
+        .join('/')
+    );
+  }
+
+  private buildCorrectionLogEntryJson(params: {
+    channel: 'honeycomb' | 'fallback_strip' | 'swipe_honeycomb' | 'force_reconvert_zh' | 'force_reconvert_en';
+    leftContext: string;
+    trailingContext: string;
+    initialText: string;
+    finalText: string;
+    initialSegments: DecodedSegment[];
+    finalSegments: DecodedSegment[];
+    aiOverrides: CorrectionLogOverride[];
+    edits: CorrectionLogEdit[];
+    origSeg?: DecodedSegment;
+    startSegIdx?: number;
+    endSegIdx?: number;
+    tokenTouchStreams?: (TouchKeyDistribution[] | null)[];
+  }): string {
+    const ts = Date.now();
+    const scheme = resolveAndroidScheme(this.settings.inputScheme);
+    const origSeg = params.origSeg;
+    const primaryEdit = params.edits[0];
+    const touchStreamSummary =
+      params.startSegIdx !== undefined && params.endSegIdx !== undefined
+        ? this.summarizeTouchStreamForSegments(
+            params.initialSegments,
+            params.startSegIdx,
+            params.endSegIdx,
+            params.tokenTouchStreams
+          )
+        : [];
+    const entry: CorrectionLogEntry & Record<string, unknown> = {
+      correctionId: `and_${ts}_${++this.requestCounter}`,
+      ts,
+      scheme,
+      source: 'reselect',
+      platform: 'android',
+      channel: params.channel,
+      leftContext: params.leftContext,
+      trailingContext: params.trailingContext,
+      initialText: params.initialText,
+      finalText: params.finalText,
+      initialSegments: params.initialSegments.map((s) => this.serializeCorrectionSegment(s)),
+      finalSegments: params.finalSegments.map((s) => this.serializeCorrectionSegment(s)),
+      aiOverrides: params.aiOverrides,
+      edits: params.edits,
+      openjevEnabled: Boolean(this.settings.openjevEnabled),
+      openjevModel: this.settings.openjevModel || '',
+      openjevRanOnSpan: Boolean(
+        origSeg?.aiResolved || origSeg?.aiPass2Verified || origSeg?.aiCandidateProbs
+      ),
+      wasSynthesizedFromDom: Boolean(origSeg?.synthesizedFromDom),
+      wasSwiped: Boolean(origSeg?.isSwiped),
+      ...(origSeg && primaryEdit
+        ? {
+            candidateRank: origSeg.alternatives.indexOf(primaryEdit.to),
+            layer1AlternativesTop8: origSeg.alternatives.slice(0, 8),
+          }
+        : {}),
+      ...(origSeg?.aiCandidateProbs ? { aiCandidateProbs: origSeg.aiCandidateProbs } : {}),
+      ...(touchStreamSummary.length > 0 ? { touchStreamSummary } : {}),
+    };
+    return JSON.stringify(entry);
+  }
+
+  selectCandidate(
+    optionIndex: number,
+    channel: 'honeycomb' | 'fallback_strip' = 'honeycomb'
+  ): AndroidEngineSnapshot {
     this.lastZhSyllableLandedAt = 0;
     if (!this.reselect) {
       return this.buildSnapshot(false);
@@ -4664,12 +4796,67 @@ export class AndroidVoidInputEngine {
       return this.buildSnapshot(false);
     }
 
+    const preBaseSegments = cloneSegments(this.reselect.baseSegments);
+    const preBaseRenderedText = this.reselect.baseRenderedText;
+    const preAiOverrides: CorrectionLogOverride[] = target
+      ? (target.historyRef?.aiOverrides ?? []).map((ov) => ({ ...ov }))
+      : (this.clause?.aiOverrides ?? []).map((ov) => ({
+          rawStart: ov.rawStart,
+          rawEnd: ov.rawEnd,
+          raw: ov.raw,
+          text: ov.text,
+          lang: ov.lang,
+          ...(typeof ov.confidence === 'number' ? { confidence: ov.confidence } : {}),
+          ...(ov.pass2Verified ? { pass2Verified: true } : {}),
+        }));
+    const preTouchStreams = target
+      ? target.historyRef?.tokenTouchStreams
+      : this.clause?.tokenTouchStreams;
+
     const built = this.buildReplacementResult(this.reselect.baseSegments, opt, false);
     if (!built) {
       return this.buildSnapshot(false);
     }
     const { nextSegments, replacementSeg, rendered } = built;
-    const textChanged = rendered.text !== this.reselect.baseRenderedText;
+    const textChanged = rendered.text !== preBaseRenderedText;
+
+    let correctionLogJson: string | undefined;
+    if (textChanged && replacementSeg.lang !== 'punct') {
+      const spanOrigSegs = preBaseSegments.slice(opt.startSegIndex, opt.endSegIndex + 1);
+      const origSpanText = spanOrigSegs.map((s) => s.text).join('');
+      const origSpanRaw = spanOrigSegs.map((s) => s.raw).join('');
+      const editFrom = origSpanText || this.reselect.centerText;
+      const editTo = opt.replacementText || replacementSeg.text;
+      const editRaw = (opt.raw || origSpanRaw || replacementSeg.raw).toLowerCase();
+      const origPrimarySeg = preBaseSegments[opt.startSegIndex];
+      const effChannel =
+        channel === 'fallback_strip'
+          ? 'fallback_strip'
+          : origPrimarySeg?.isSwiped
+            ? 'swipe_honeycomb'
+            : 'honeycomb';
+      const logLeftCtx = target
+        ? (target.leftContextForClause ?? target.historyRef?.leftContext ?? '')
+        : this.lastLeftContext;
+      const logTrailingCtx = target
+        ? (target.trailingContextForClause ?? target.historyRef?.trailingContext ?? '')
+        : this.lastTrailingContext;
+      correctionLogJson = this.buildCorrectionLogEntryJson({
+        channel: effChannel,
+        leftContext: logLeftCtx,
+        trailingContext: logTrailingCtx,
+        initialText: preBaseRenderedText,
+        finalText: rendered.text,
+        initialSegments: preBaseSegments,
+        finalSegments: nextSegments,
+        aiOverrides: preAiOverrides,
+        edits: [{ raw: editRaw, from: editFrom, to: editTo }],
+        origSeg: origPrimarySeg,
+        startSegIdx: opt.startSegIndex,
+        endSegIdx: opt.endSegIndex,
+        tokenTouchStreams: preTouchStreams,
+      });
+    }
 
     const learnRaw = (opt.learnRaw || replacementSeg.raw).toLowerCase();
     const learnText = opt.learnText || replacementSeg.text;
@@ -4813,7 +5000,16 @@ export class AndroidVoidInputEngine {
           )
         : undefined;
       this.reselect = null;
-      return this.buildSnapshot(true, undefined, edit, rescoreId, undefined, extraIds);
+      return this.buildSnapshot(
+        true,
+        undefined,
+        edit,
+        rescoreId,
+        undefined,
+        extraIds,
+        undefined,
+        correctionLogJson
+      );
     }
 
     this.clause!.segments = nextSegments;
@@ -4837,7 +5033,16 @@ export class AndroidVoidInputEngine {
     this.clause!.revision += 1;
 
     this.reselect = null;
-    return this.buildSnapshot(true);
+    return this.buildSnapshot(
+      true,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      correctionLogJson
+    );
   }
 
   closeReselect(): AndroidEngineSnapshot {
@@ -6351,7 +6556,7 @@ export class AndroidVoidInputEngine {
     selectedText: string,
     mode: 'zh' | 'en',
     leftContext = ''
-  ): { text: string; changed: boolean; userLexiconDirty: boolean } {
+  ): { text: string; changed: boolean; userLexiconDirty: boolean; correctionLogEntry?: string } {
     const decoder = this.decoder;
     if (!selectedText || !decoder) {
       return { text: selectedText, changed: false, userLexiconDirty: false };
@@ -6486,10 +6691,52 @@ export class AndroidVoidInputEngine {
       }
     }
 
+    const changed = outText.length > 0 && outText !== selectedText;
+    let correctionLogEntry: string | undefined;
+    if (changed) {
+      const sourceRaw = (recoveredRaw ?? selectedText).trim().toLowerCase();
+      const initSeg: DecodedSegment = {
+        id: 'reconv_init_0',
+        raw: sourceRaw || selectedText,
+        text: selectedText,
+        lang: mode === 'en' ? 'zh' : 'en',
+        alternatives: [selectedText],
+        selectedIndex: 0,
+        confidence: 0.9,
+        uncertain: false,
+        userLocked: false,
+        spaceBefore: false,
+      };
+      const finalSeg: DecodedSegment = {
+        id: 'reconv_final_0',
+        raw: sourceRaw || outText,
+        text: outText,
+        lang: mode,
+        alternatives: [outText],
+        selectedIndex: 0,
+        confidence: 0.95,
+        uncertain: false,
+        userLocked: false,
+        spaceBefore: false,
+      };
+      correctionLogEntry = this.buildCorrectionLogEntryJson({
+        channel: mode === 'zh' ? 'force_reconvert_zh' : 'force_reconvert_en',
+        leftContext,
+        trailingContext: '',
+        initialText: selectedText,
+        finalText: outText,
+        initialSegments: [initSeg],
+        finalSegments: [finalSeg],
+        aiOverrides: [],
+        edits: [{ raw: sourceRaw || selectedText, from: selectedText, to: outText }],
+      });
+    }
+
     return {
       text: outText,
-      changed: outText.length > 0 && outText !== selectedText,
+      changed,
       userLexiconDirty,
+      ...(correctionLogEntry ? { correctionLogEntry } : {}),
     };
   }
 }
