@@ -50,6 +50,16 @@ enum class TrackpadInteractionMode {
     SELECT,
     /** Press-and-drag from Backspace: preview red delete range; actually delete ONLY on finger release. */
     DELETE_SELECT,
+    /** Press-and-drag from Selection Edit Panel Left handle: mouse pointer starts at selectionStart, anchors selectionEnd. */
+    SELECT_LEFT_EDGE,
+    /** Press-and-drag from Selection Edit Panel Right handle: mouse pointer starts at selectionEnd, anchors selectionStart. */
+    SELECT_RIGHT_EDGE;
+
+    val isSelectionEdgeAdjust: Boolean
+        get() = this == SELECT_LEFT_EDGE || this == SELECT_RIGHT_EDGE
+
+    val isRangeSelect: Boolean
+        get() = this == SELECT || this == SELECT_LEFT_EDGE || this == SELECT_RIGHT_EDGE
 }
 
 data class TrackpadTextLayout(
@@ -88,6 +98,25 @@ data class TrackpadTextLayout(
             val eb = editorBoundsWindow
             return eb != null && line.left < eb.left - 4f
         }
+
+    /** Resolve exact window-local `(x, y)` caret coordinate for an absolute text offset inside this layout. */
+    fun resolveCaretPointForAbsoluteOffset(absOffset: Int): Pair<Float, Float>? {
+        val local = absOffset - baseOffset
+        if (local < 0 || local > totalTextLength) return null
+        for (line in lines) {
+            if (local in line.startOffset..line.endOffset) {
+                val atChar = line.chars.firstOrNull { it.offset == local }
+                if (atChar != null) return Pair(atChar.left, line.centerY)
+                val prevChar = line.chars.firstOrNull { it.offset == local - 1 }
+                if (prevChar != null) return Pair(prevChar.right, line.centerY)
+                return Pair(if (local <= line.startOffset) line.left else line.right, line.centerY)
+            }
+        }
+        val last = lines.lastOrNull() ?: return null
+        if (local >= last.endOffset) return Pair(last.right, last.centerY)
+        val first = lines.first()
+        return Pair(first.left, first.centerY)
+    }
 
     /** True for single-line horizontally scrollable inputs with text off the right edge. */
     val hasTextRight: Boolean

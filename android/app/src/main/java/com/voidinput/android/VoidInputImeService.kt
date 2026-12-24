@@ -3694,8 +3694,33 @@ class VoidInputImeService :
                 ) {
                     trackpadServo.recordHostAnchor(initialLayout.caretOffset, cx, cy)
                 }
+                val extForSel = if (mode.isSelectionEdgeAdjust) {
+                    try {
+                        icNow?.getExtractedText(ExtractedTextRequest(), 0)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                } else {
+                    null
+                }
+                val selLo = when {
+                    extForSel != null && extForSel.selectionStart >= 0 && extForSel.selectionEnd >= 0 && extForSel.selectionStart != extForSel.selectionEnd ->
+                        minOf(extForSel.selectionStart, extForSel.selectionEnd)
+                    latestKnownSelStart >= 0 && latestKnownSelEnd >= 0 ->
+                        minOf(latestKnownSelStart, latestKnownSelEnd)
+                    else -> -1
+                }
+                val selHi = when {
+                    extForSel != null && extForSel.selectionStart >= 0 && extForSel.selectionEnd >= 0 && extForSel.selectionStart != extForSel.selectionEnd ->
+                        maxOf(extForSel.selectionStart, extForSel.selectionEnd)
+                    latestKnownSelStart >= 0 && latestKnownSelEnd >= 0 ->
+                        maxOf(latestKnownSelStart, latestKnownSelEnd)
+                    else -> -1
+                }
                 val resolvedAnchorAbs: Int? = if (mode != TrackpadInteractionMode.CURSOR) {
                     when {
+                        mode == TrackpadInteractionMode.SELECT_LEFT_EDGE && selHi >= 0 -> selHi
+                        mode == TrackpadInteractionMode.SELECT_RIGHT_EDGE && selLo >= 0 -> selLo
                         mode == TrackpadInteractionMode.SELECT && lastTrackpadCommittedAbsOffset >= 0 ->
                             lastTrackpadCommittedAbsOffset
                         liveWinNow != null && liveWinNow.hasAbsoluteOffsets ->
@@ -3709,24 +3734,38 @@ class VoidInputImeService :
                 } else {
                     null
                 }
+                val resolvedFocusAbs: Int? = when {
+                    mode == TrackpadInteractionMode.SELECT_LEFT_EDGE && selLo >= 0 -> selLo
+                    mode == TrackpadInteractionMode.SELECT_RIGHT_EDGE && selHi >= 0 -> selHi
+                    else -> resolvedAnchorAbs
+                }
+                val edgeStartPt = if (mode.isSelectionEdgeAdjust && resolvedFocusAbs != null) {
+                    initialLayout?.resolveCaretPointForAbsoluteOffset(resolvedFocusAbs)
+                } else {
+                    null
+                }
+                val initCx = edgeStartPt?.first ?: cx
+                val initCy = edgeStartPt?.second ?: cy
                 trackpadSelectionAnchorAbs = resolvedAnchorAbs
-                trackpadSelectionFocusAbs = resolvedAnchorAbs
+                trackpadSelectionFocusAbs = resolvedFocusAbs
                 uiState = uiState.copy(
                     trackpadActive = true,
                     trackpadMode = mode,
                     trackpadSelectionAnchorAbs = resolvedAnchorAbs,
-                    trackpadSelectionFocusAbs = resolvedAnchorAbs,
-                    trackpadCursorX = cx,
-                    trackpadCursorY = cy,
+                    trackpadSelectionFocusAbs = resolvedFocusAbs,
+                    trackpadCursorX = initCx,
+                    trackpadCursorY = initCy,
                     trackpadTextLayout = initialLayout,
                 )
 
                 // Commit any active composing clause immediately on entering trackpad mode so
                 // ExtractedText offsets & committedHistory stay 100% locked while aiming!
                 trackpadLayoutJob = serviceScope.launch {
-                    flushPendingLettersBeforeControl()
-                    cachedClauseLeftContext = null
-                    commitActiveClauseAndEnqueueRescore()
+                    if (!mode.isSelectionEdgeAdjust) {
+                        flushPendingLettersBeforeControl()
+                        cachedClauseLeftContext = null
+                        commitActiveClauseAndEnqueueRescore()
+                    }
                     if (mode == TrackpadInteractionMode.DELETE_SELECT) {
                         rescoreJob?.cancel()
                     }
@@ -3758,12 +3797,17 @@ class VoidInputImeService :
                             trackpadSelectionFocusAbs = lateAnchor
                         }
                     }
+                    val freshEdgePt = if (mode.isSelectionEdgeAdjust && trackpadSelectionFocusAbs != null) {
+                        freshLayout?.resolveCaretPointForAbsoluteOffset(trackpadSelectionFocusAbs!!)
+                    } else {
+                        null
+                    }
                     if (uiState.trackpadActive) {
                         uiState = uiState.copy(
                             liveCursorX = cx1 ?: uiState.liveCursorX,
                             liveCursorY = cy1 ?: uiState.liveCursorY,
-                            trackpadCursorX = uiState.trackpadCursorX ?: cx1,
-                            trackpadCursorY = uiState.trackpadCursorY ?: cy1,
+                            trackpadCursorX = freshEdgePt?.first ?: uiState.trackpadCursorX ?: cx1,
+                            trackpadCursorY = freshEdgePt?.second ?: uiState.trackpadCursorY ?: cy1,
                             trackpadTextLayout = freshLayout ?: uiState.trackpadTextLayout,
                             trackpadSelectionAnchorAbs = trackpadSelectionAnchorAbs,
                             trackpadSelectionFocusAbs = trackpadSelectionFocusAbs,
@@ -3855,7 +3899,7 @@ class VoidInputImeService :
             val layout = uiState.trackpadTextLayout ?: return
             if (layout.totalTextLength <= 0) return
 
-            if (mode == TrackpadInteractionMode.SELECT || mode == TrackpadInteractionMode.DELETE_SELECT) {
+            if (mode.isRangeSelect || mode == TrackpadInteractionMode.DELETE_SELECT) {
                 // Non-destructive live range preview: update visual selection & host selection ONLY;
                 // DELETE_SELECT NEVER deletes a single character until the user releases!
                 lastTrackpadEdgeScrollDirY = 0
@@ -4001,7 +4045,7 @@ class VoidInputImeService :
             // =========================================================================
             // MODE B & C: Text Selection Commit (SELECT) OR Atomic Range Delete (DELETE_SELECT)
             // =========================================================================
-            if (mode == TrackpadInteractionMode.SELECT || mode == TrackpadInteractionMode.DELETE_SELECT) {
+            if (mode.isRangeSelect || mode == TrackpadInteractionMode.DELETE_SELECT) {
                 val icImmediate = currentInputConnection
                 val liveWin = if (icImmediate != null) readLiveTextWindow(icImmediate) else null
                 val liveBase = when {
@@ -4045,7 +4089,7 @@ class VoidInputImeService :
                     flushSpatialCalibration()
 
                     val ic = currentInputConnection ?: return@launch
-                    if (mode == TrackpadInteractionMode.SELECT) {
+                    if (mode.isRangeSelect) {
                         applyFocusSafeRangeSelection(ic, selStart, selEnd)
                         latestKnownSelStart = selStart
                         latestKnownSelEnd = selEnd

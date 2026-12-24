@@ -687,8 +687,8 @@ fun VoidInputImeRootView(
             trackpadScreenOvershoot = Offset.Zero
             trackpadEdgeScrollActive = false
             edgeAutoScroller.reset()
-            val realX = prevAnchorCursorPos?.x ?: state.trackpadCursorX ?: state.liveCursorX
-            val realY = prevAnchorCursorPos?.y ?: state.trackpadCursorY ?: state.liveCursorY
+            val realX = if (mode.isSelectionEdgeAdjust) null else (prevAnchorCursorPos?.x ?: state.trackpadCursorX ?: state.liveCursorX)
+            val realY = if (mode.isSelectionEdgeAdjust) null else (prevAnchorCursorPos?.y ?: state.trackpadCursorY ?: state.liveCursorY)
             val hasRealAnchor = realX != null && realY != null
             val initX = (realX ?: (rootWidthPx * 0.5f)).coerceIn(b.left, b.right)
             val initY = (realY ?: (b.bottom - with(density) { 24.dp.toPx() })).coerceIn(b.top, b.bottom)
@@ -1886,7 +1886,9 @@ fun VoidInputKeyboardView(
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
-            val showSelectionEditMode = state.hasTextSelection && !state.trackpadActive && !state.reselectActive
+            val showSelectionEditMode = state.hasTextSelection &&
+                (!state.trackpadActive || state.trackpadMode.isSelectionEdgeAdjust) &&
+                !state.reselectActive
             if (showSelectionEditMode) {
                 SelectionEditKeyboardPanel(
                     selectedCharCount = state.selectedCharCount,
@@ -1898,6 +1900,10 @@ fun VoidInputKeyboardView(
                     } else {
                         5.dp
                     },
+                    rootWidthPx = rootWidthPx,
+                    rootHeightPx = rootHeightPx,
+                    directCursorSlideMode = state.fallbackCandidateMode,
+                    onTrackpadPointerChanged = onTrackpadPointerChanged,
                     palette = palette,
                     hapticEnabled = hapticEnabled,
                     callbacks = callbacks,
@@ -3654,25 +3660,48 @@ private fun CommaSwipePasteKey(
 }
 
 /**
- * Interactive press-and-drag scrub pad for fine-tuning either the LEFT (`selectionStart`)
- * or RIGHT (`selectionEnd`) boundary of the current text selection in real time.
+ * Interactive 2D mouse-pointer trackpad pad for adjusting either the LEFT (`selectionStart`)
+ * or RIGHT (`selectionEnd`) boundary of the current text selection with the exact same
+ * virtual cursor, speed acceleration, edge auto-glide, and live selection highlight as the
+ * Spacebar trackpad (falling back cleanly to relative stepping in coordinate-less editors).
  */
 @Composable
 private fun SelectionEdgeScrubPad(
     isLeftEdge: Boolean,
     selectedCharCount: Int,
     height: Dp,
+    rootWidthPx: Float,
+    rootHeightPx: Float,
+    directCursorSlideMode: Boolean,
+    onTrackpadPointerChanged: (Boolean, Offset?, Offset, TrackpadInteractionMode) -> Unit,
     palette: KeyboardPalette,
     hapticEnabled: Boolean,
-    onStep: (dxChars: Int, dyLines: Int) -> Unit,
+    onDirectStep: (dxChars: Int, dyLines: Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val view = LocalView.current
+    val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val stepXPx = with(density) { 12.dp.toPx() }
     val stepYPx = with(density) { 26.dp.toPx() }
-    val latestOnStep by rememberUpdatedState(onStep)
+    val accelRefPx = with(density) { 10.dp.toPx() }
+    val horizEdgeZonePx = with(density) { 44.dp.toPx() }
+    val topEdgeMinPx = with(density) { 48.dp.toPx() }
+    val bottomEdgeMinPx = with(density) { 42.dp.toPx() }
+    val edgeGlidePxPerTick = with(density) { 5.8.dp.toPx() }
+
+    val edgeMode = if (isLeftEdge) {
+        TrackpadInteractionMode.SELECT_LEFT_EDGE
+    } else {
+        TrackpadInteractionMode.SELECT_RIGHT_EDGE
+    }
+    val latestRootW by rememberUpdatedState(rootWidthPx)
+    val latestRootH by rememberUpdatedState(rootHeightPx)
+    val latestDirectMode by rememberUpdatedState(directCursorSlideMode)
+    val latestOnTrackpadPointer by rememberUpdatedState(onTrackpadPointerChanged)
+    val latestOnDirectStep by rememberUpdatedState(onDirectStep)
     val latestHaptic by rememberUpdatedState(hapticEnabled)
+    var padBoundsRoot by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
     var scrubbing by remember { mutableStateOf(false) }
 
     Box(
@@ -3691,37 +3720,106 @@ private fun SelectionEdgeScrubPad(
                 color = if (scrubbing) palette.accentBg else palette.hintText.copy(alpha = 0.25f),
                 shape = RoundedCornerShape(8.dp),
             )
+            .onGloballyPositioned { padBoundsRoot = it.boundsInRoot() }
             .pointerInput(isLeftEdge) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     down.consume()
                     val pointerId = down.id
+                    val lockedOrig = padBoundsRoot.topLeft
                     var lastPos = down.position
-                    val accum = DirectCursorSlideAccumulator(stepXPx = stepXPx, stepYPx = stepYPx)
+                    var curFingerRoot = Offset(lockedOrig.x + down.position.x, lockedOrig.y + down.position.y)
                     scrubbing = true
                     if (latestHaptic) {
                         view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    }
+
+                    if (latestDirectMode) {
+                        // Coordinate-less fallback (e.g. Antigravity): smooth relative char/line stepping
+                        val accum = DirectCursorSlideAccumulator(stepXPx = stepXPx, stepYPx = stepYPx)
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                val delta = change.position - lastPos
+                                lastPos = change.position
+                                val (dx, dy) = accum.accumulate(delta.x, delta.y)
+                                if (dx != 0 || dy != 0) {
+                                    if (latestHaptic) {
+                                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    }
+                                    latestOnDirectStep(dx, dy)
+                                }
+                                if (change.changedToUpIgnoreConsumed() || !change.pressed) {
+                                    change.consume()
+                                    break
+                                }
+                                change.consume()
+                            }
+                        } finally {
+                            scrubbing = false
+                        }
+                        return@awaitEachGesture
+                    }
+
+                    // Full 2D Mouse-Pointer Trackpad feel (same acceleration & edge-glide as Spacebar trackpad!)
+                    var releasedCleanly = false
+                    latestOnTrackpadPointer(true, curFingerRoot, Offset.Zero, edgeMode)
+                    val edgeGlideJob = scope.launch {
+                        while (true) {
+                            delay(16)
+                            val rw = latestRootW
+                            val rh = latestRootH
+                            if (rw <= 0f || rh <= 0f) continue
+                            val (edgeDx, edgeDy) = HoneycombJoystickMapper.computeEdgeGlideDelta(
+                                fingerRootX = curFingerRoot.x,
+                                fingerRootY = curFingerRoot.y,
+                                screenWidthPx = rw,
+                                screenHeightPx = rh,
+                                edgeZonePx = horizEdgeZonePx,
+                                maxStepPerTickPx = edgeGlidePxPerTick,
+                                topEdgeY = topEdgeMinPx,
+                                bottomEdgeY = rh - bottomEdgeMinPx,
+                            )
+                            if (edgeDx != 0f || edgeDy != 0f) {
+                                latestOnTrackpadPointer(true, curFingerRoot, Offset(edgeDx, edgeDy), edgeMode)
+                            }
+                        }
                     }
                     try {
                         while (true) {
                             val event = awaitPointerEvent()
                             val change = event.changes.firstOrNull { it.id == pointerId } ?: break
-                            val delta = change.position - lastPos
-                            lastPos = change.position
-                            val (dx, dy) = accum.accumulate(delta.x, delta.y)
-                            if (dx != 0 || dy != 0) {
-                                if (latestHaptic) {
-                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                }
-                                latestOnStep(dx, dy)
-                            }
                             if (change.changedToUpIgnoreConsumed() || !change.pressed) {
                                 change.consume()
+                                curFingerRoot = Offset(
+                                    lockedOrig.x + change.position.x,
+                                    lockedOrig.y + change.position.y,
+                                )
+                                releasedCleanly = true
+                                latestOnTrackpadPointer(false, curFingerRoot, Offset.Zero, edgeMode)
                                 break
                             }
+                            val pos = change.position
+                            curFingerRoot = Offset(lockedOrig.x + pos.x, lockedOrig.y + pos.y)
+                            val dxPx = pos.x - lastPos.x
+                            val dyPx = pos.y - lastPos.y
+                            lastPos = pos
+                            val stepSpeed = kotlin.math.hypot(dxPx.toDouble(), dyPx.toDouble()).toFloat()
+                            val accel = (1f + (stepSpeed / (accelRefPx * 1.15f)).coerceIn(0f, 1.25f))
+                            latestOnTrackpadPointer(
+                                true,
+                                curFingerRoot,
+                                Offset(dxPx * accel, dyPx * accel),
+                                edgeMode,
+                            )
                             change.consume()
                         }
                     } finally {
+                        edgeGlideJob.cancel()
+                        if (!releasedCleanly) {
+                            latestOnTrackpadPointer(false, null, Offset.Zero, edgeMode)
+                        }
                         scrubbing = false
                     }
                 }
@@ -3729,10 +3827,10 @@ private fun SelectionEdgeScrubPad(
         contentAlignment = Alignment.Center,
     ) {
         val label = when {
-            scrubbing && isLeftEdge -> "◀ 调左端 · ${selectedCharCount}字 ▶"
-            scrubbing -> "◀ 调右端 · ${selectedCharCount}字 ▶"
-            isLeftEdge -> "◀ 滑动调左端 ▶"
-            else -> "◀ 滑动调右端 ▶"
+            scrubbing && isLeftEdge -> "◀ 鼠标调左端 · ${selectedCharCount}字 ▶"
+            scrubbing -> "◀ 鼠标调右端 · ${selectedCharCount}字 ▶"
+            isLeftEdge -> "◀ 鼠标调左端 ▶"
+            else -> "◀ 鼠标调右端 ▶"
         }
         Text(
             text = label,
@@ -3749,7 +3847,7 @@ private fun SelectionEdgeScrubPad(
  * - Row 1: 复制 · 剪切 · 删除 · 取消选取
  * - Row 2: ASCII brackets & quotes wrap `()`, `[]`, `{}`, `<>`, `''`, `""`, `` `` ``
  * - Row 3: 强制中文 · 强制英文 + Chinese brackets & quotes wrap `（）`, `【】`, `《》`, `“”`, `「」`
- * - Row 4: Left-edge & Right-edge press-and-drag selection scrub handles
+ * - Row 4: Left-edge & Right-edge 2D mouse-pointer selection trackpad handles
  */
 @Composable
 private fun SelectionEditKeyboardPanel(
@@ -3758,6 +3856,10 @@ private fun SelectionEditKeyboardPanel(
     centerGap: Dp,
     keyHeight: Dp,
     rowGap: Dp,
+    rootWidthPx: Float,
+    rootHeightPx: Float,
+    directCursorSlideMode: Boolean,
+    onTrackpadPointerChanged: (Boolean, Offset?, Offset, TrackpadInteractionMode) -> Unit,
     palette: KeyboardPalette,
     hapticEnabled: Boolean,
     callbacks: KeyboardCallbacks,
@@ -3933,7 +4035,7 @@ private fun SelectionEditKeyboardPanel(
             }
         }
 
-        // Row 4: Left-edge & Right-edge scrub handles
+        // Row 4: Left-edge & Right-edge 2D mouse-pointer scrub handles
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -3943,9 +4045,13 @@ private fun SelectionEditKeyboardPanel(
                 isLeftEdge = true,
                 selectedCharCount = selectedCharCount,
                 height = keyHeight,
+                rootWidthPx = rootWidthPx,
+                rootHeightPx = rootHeightPx,
+                directCursorSlideMode = directCursorSlideMode,
+                onTrackpadPointerChanged = onTrackpadPointerChanged,
                 palette = palette,
                 hapticEnabled = hapticEnabled,
-                onStep = { dx, dy -> callbacks.onAdjustSelectionEdge(true, dx, dy) },
+                onDirectStep = { dx, dy -> callbacks.onAdjustSelectionEdge(true, dx, dy) },
                 modifier = Modifier.weight(1f),
             )
             if (isSplit) {
@@ -3955,9 +4061,13 @@ private fun SelectionEditKeyboardPanel(
                 isLeftEdge = false,
                 selectedCharCount = selectedCharCount,
                 height = keyHeight,
+                rootWidthPx = rootWidthPx,
+                rootHeightPx = rootHeightPx,
+                directCursorSlideMode = directCursorSlideMode,
+                onTrackpadPointerChanged = onTrackpadPointerChanged,
                 palette = palette,
                 hapticEnabled = hapticEnabled,
-                onStep = { dx, dy -> callbacks.onAdjustSelectionEdge(false, dx, dy) },
+                onDirectStep = { dx, dy -> callbacks.onAdjustSelectionEdge(false, dx, dy) },
                 modifier = Modifier.weight(1f),
             )
         }
@@ -3970,6 +4080,10 @@ private fun SplitHalfSelectionEditContent(
     selectedCharCount: Int,
     keyHeight: Dp,
     rowGap: Dp,
+    rootWidthPx: Float,
+    rootHeightPx: Float,
+    directCursorSlideMode: Boolean,
+    onTrackpadPointerChanged: (Boolean, Offset?, Offset, TrackpadInteractionMode) -> Unit,
     palette: KeyboardPalette,
     hapticEnabled: Boolean,
     callbacks: KeyboardCallbacks,
@@ -4022,9 +4136,13 @@ private fun SplitHalfSelectionEditContent(
                 isLeftEdge = true,
                 selectedCharCount = selectedCharCount,
                 height = keyHeight,
+                rootWidthPx = rootWidthPx,
+                rootHeightPx = rootHeightPx,
+                directCursorSlideMode = directCursorSlideMode,
+                onTrackpadPointerChanged = onTrackpadPointerChanged,
                 palette = palette,
                 hapticEnabled = hapticEnabled,
-                onStep = { dx, dy -> callbacks.onAdjustSelectionEdge(true, dx, dy) },
+                onDirectStep = { dx, dy -> callbacks.onAdjustSelectionEdge(true, dx, dy) },
                 modifier = Modifier.fillMaxWidth(),
             )
         } else {
@@ -4058,9 +4176,13 @@ private fun SplitHalfSelectionEditContent(
                 isLeftEdge = false,
                 selectedCharCount = selectedCharCount,
                 height = keyHeight,
+                rootWidthPx = rootWidthPx,
+                rootHeightPx = rootHeightPx,
+                directCursorSlideMode = directCursorSlideMode,
+                onTrackpadPointerChanged = onTrackpadPointerChanged,
                 palette = palette,
                 hapticEnabled = hapticEnabled,
-                onStep = { dx, dy -> callbacks.onAdjustSelectionEdge(false, dx, dy) },
+                onDirectStep = { dx, dy -> callbacks.onAdjustSelectionEdge(false, dx, dy) },
                 modifier = Modifier.fillMaxWidth(),
             )
         }
@@ -4527,6 +4649,10 @@ private fun KeyboardTrackpadVeilOverlay(
         TrackpadInteractionMode.CURSOR -> "⊹ 框住字松手改字 · 竖线松手移光标"
         TrackpadInteractionMode.SELECT ->
             if (selectedCharCount > 0) "⊹ 已选 $selectedCharCount 字 · 松手完成选取" else "⊹ 滑动选取文字 · 松手完成"
+        TrackpadInteractionMode.SELECT_LEFT_EDGE ->
+            if (selectedCharCount > 0) "◀ 鼠标调左端 · 已选 $selectedCharCount 字" else "◀ 滑动调整选区左端"
+        TrackpadInteractionMode.SELECT_RIGHT_EDGE ->
+            if (selectedCharCount > 0) "▶ 鼠标调右端 · 已选 $selectedCharCount 字" else "▶ 滑动调整选区右端"
         TrackpadInteractionMode.DELETE_SELECT ->
             if (selectedCharCount > 0) "⌫ 松手删除 $selectedCharCount 字 · 滑回起点取消" else "⌫ 滑动框选要删除的文字 · 松手前不删除"
     }
@@ -5897,13 +6023,19 @@ private fun SplitHalfKeyboardContent(
             .padding(horizontal = 4.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(rowGap),
     ) {
-        val showSplitSelectionEdit = state.hasTextSelection && !trackpadActive && !state.reselectActive
+        val showSplitSelectionEdit = state.hasTextSelection &&
+            (!trackpadActive || trackpadMode.isSelectionEdgeAdjust) &&
+            !state.reselectActive
         if (showSplitSelectionEdit) {
             SplitHalfSelectionEditContent(
                 isLeftHalf = isLeftHalf,
                 selectedCharCount = state.selectedCharCount,
                 keyHeight = keyHeight,
                 rowGap = rowGap,
+                rootWidthPx = rootWidthPx,
+                rootHeightPx = rootHeightPx,
+                directCursorSlideMode = state.fallbackCandidateMode,
+                onTrackpadPointerChanged = onTrackpadPointerChanged,
                 palette = palette,
                 hapticEnabled = hapticEnabled,
                 callbacks = callbacks,

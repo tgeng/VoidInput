@@ -2821,6 +2821,46 @@ class SpatialAndHoneycombTest {
             Pair(6, 15),
             SelectionEdgeAdjuster.stepEdge(6, 9, text, baseOffset = 0, isLeftEdge = false, dxChars = 0, dyLines = 1),
         )
+
+        // Mouse-pointer TrackpadInteractionMode helpers & exact left/right edge coordinate resolution
+        assertTrue(TrackpadInteractionMode.SELECT_LEFT_EDGE.isSelectionEdgeAdjust)
+        assertTrue(TrackpadInteractionMode.SELECT_RIGHT_EDGE.isSelectionEdgeAdjust)
+        assertTrue(TrackpadInteractionMode.SELECT_LEFT_EDGE.isRangeSelect)
+        assertTrue(TrackpadInteractionMode.SELECT_RIGHT_EDGE.isRangeSelect)
+        assertFalse(TrackpadInteractionMode.CURSOR.isRangeSelect)
+
+        val line = TrackedLine(
+            lineIndex = 0,
+            startOffset = 0,
+            endOffset = 3,
+            left = 40f,
+            top = 100f,
+            right = 160f,
+            bottom = 140f,
+            chars = listOf(
+                TrackedCharBox(0, '你', 40f, 100f, 80f, 140f, 0, true),
+                TrackedCharBox(1, '好', 80f, 100f, 120f, 140f, 0, true),
+                TrackedCharBox(2, '吗', 120f, 100f, 160f, 140f, 0, true),
+            ),
+        )
+        val layout = TrackpadTextLayout(
+            lines = listOf(line),
+            caretOffset = 3,
+            totalTextLength = 3,
+            hasAbsoluteOffsets = true,
+            lineHeightPx = 40f,
+            baseOffset = 50,
+        )
+        // Left edge at abs 51 ('好') -> x = 80f, y = 120f
+        val leftPt = layout.resolveCaretPointForAbsoluteOffset(51)
+        assertNotNull(leftPt)
+        assertEquals(80f, leftPt!!.first, 0.01f)
+        assertEquals(120f, leftPt.second, 0.01f)
+        // Right edge at abs 53 (end after '吗') -> x = 160f, y = 120f
+        val rightPt = layout.resolveCaretPointForAbsoluteOffset(53)
+        assertNotNull(rightPt)
+        assertEquals(160f, rightPt!!.first, 0.01f)
+        assertEquals(120f, rightPt.second, 0.01f)
     }
 }
 
