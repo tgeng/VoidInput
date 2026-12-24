@@ -3147,6 +3147,42 @@ class SpatialAndHoneycombTest {
         assertEquals("RIFF", String(wav, 0, 4))
         assertEquals("WAVE", String(wav, 8, 4))
         assertEquals("data", String(wav, 36, 4))
+
+        // ADTS 7-byte header builder encodes valid 0xFFF syncword + 16kHz mono AAC-LC frame length
+        val adts = AdtsHeaderBuilder.buildHeader(aacFrameBytes = 100, sampleRateHz = 16_000, channels = 1)
+        assertEquals(7, adts.size)
+        assertEquals(0xFF, adts[0].toInt() and 0xFF)
+        assertEquals(0xF9, adts[1].toInt() and 0xFF)
+        val decodedLen = ((adts[3].toInt() and 0x03) shl 11) or
+            ((adts[4].toInt() and 0xFF) shl 3) or
+            ((adts[5].toInt() and 0xE0) ushr 5)
+        assertEquals(107, decodedLen)
+
+        // SSE streaming parser extracts non-thought deltas and ignores [DONE] / thoughts
+        assertNull(GeminiSseParser.extractTextDelta("data: [DONE]"))
+        assertNull(GeminiSseParser.extractTextDelta(""))
+        assertEquals(
+            "你好，",
+            GeminiSseParser.extractTextDelta(
+                """data: {"candidates":[{"content":{"parts":[{"text":"思考","thought":true},{"text":"你好，"}]}}]}""",
+            ),
+        )
+
+        // VAD SpeechPauseTracker never slices pure silence, and slices cleanly after speech + 850ms pause
+        val tracker = SpeechPauseTracker(minChunkMs = 3500L, pauseSilenceMs = 850L)
+        repeat(120) {
+            assertFalse(tracker.onFrame(40L, 0.08f)) // 4.8s pure silence -> never slices
+        }
+        // 3.2s of active speech -> still speaking, do not slice
+        repeat(80) {
+            assertFalse(tracker.onFrame(40L, 0.45f))
+        }
+        // 880ms silence pause -> triggers background upload slice cleanly
+        var sliced = false
+        repeat(22) {
+            if (tracker.onFrame(40L, 0.09f)) sliced = true
+        }
+        assertTrue(sliced)
     }
 }
 

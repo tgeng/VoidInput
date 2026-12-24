@@ -55,15 +55,19 @@ import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 private data class RecordedSpatialTap(
     val padX: Float,
@@ -198,6 +202,8 @@ class VoidInputImeService :
     private var voiceRecognizer: ContinuousVoiceRecognizer? = null
     private var pcmWavRecorder: PcmWavRecorder? = null
     private var activeVoiceRoute: VoiceExecutionRoute = VoiceExecutionRoute.ASR_THEN_LOCAL_LLM
+    private val voiceChunkResults = ConcurrentHashMap<Int, Deferred<String?>>()
+    private var voiceInitialLeftContext: String = ""
     private val voicePolisher = LocalQwenVoicePolisher()
     private var voiceFinishJob: Job? = null
     private var voiceRevertExpireJob: Job? = null
@@ -1496,6 +1502,7 @@ class VoidInputImeService :
             uiState.voiceStage != VoiceDictationStage.IDLE
         if (uiState.voiceStage != VoiceDictationStage.IDLE) {
             voiceFinishJob?.cancel()
+            cancelInFlightVoiceChunks()
             voiceRecognizer?.cancel()
             pcmWavRecorder?.cancel()
         }
@@ -1748,6 +1755,7 @@ class VoidInputImeService :
         voiceRevertExpireJob?.cancel()
         voiceRecognizer?.cancel()
         voiceRecognizer = null
+        cancelInFlightVoiceChunks()
         pcmWavRecorder?.cancel()
         pcmWavRecorder = null
         rescoreJob?.cancel()
@@ -5059,7 +5067,24 @@ class VoidInputImeService :
         }
 
         if (chosenRoute == VoiceExecutionRoute.GEMINI_AUDIO_DIRECT) {
-            val wavRec = pcmWavRecorder ?: PcmWavRecorder(
+            cancelInFlightVoiceChunks()
+            voiceInitialLeftContext = try {
+                currentInputConnection?.getTextBeforeCursor(48, 0)?.toString().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            // Pre-warm DNS + TLS keep-alive while the user starts speaking (~150-300ms faster finish)
+            val prewarmBaseUrl = settings.voiceGeminiBaseUrl
+            serviceScope.launch {
+                GeminiVoiceClient.prewarmConnection(prewarmBaseUrl)
+            }
+
+            val capturedApiKey = settings.voiceGeminiApiKey
+            val capturedModel = settings.voiceGeminiModel
+            val capturedBaseUrl = settings.voiceGeminiBaseUrl
+            val capturedCtx = voiceInitialLeftContext
+
+            val wavRec = PcmWavRecorder(
                 onAudioLevel = { level ->
                     if (uiState.voiceStage == VoiceDictationStage.LISTENING_PTT ||
                         uiState.voiceStage == VoiceDictationStage.LISTENING_LOCKED
@@ -5067,7 +5092,37 @@ class VoidInputImeService :
                         uiState = uiState.copy(voiceAudioLevel = level)
                     }
                 },
-            ).also { pcmWavRecorder = it }
+                onBackgroundChunkReady = { chunkIndex, pcmBytes ->
+                    // Compress to 10x smaller ADTS AAC and upload immediately in background while
+                    // the user keeps speaking! Never commits until user finishes (Cancel stays 100% clean).
+                    val deferred = serviceScope.async(Dispatchers.IO) {
+                        val prevText = if (chunkIndex > 0) {
+                            voiceChunkResults[chunkIndex - 1]?.let { prev ->
+                                if (prev.isCompleted && !prev.isCancelled) {
+                                    runCatching { prev.await() }.getOrNull().orEmpty()
+                                } else {
+                                    ""
+                                }
+                            }.orEmpty()
+                        } else {
+                            ""
+                        }
+                        val chunkCtx = (capturedCtx + prevText).takeLast(48)
+                        val encoded = FastVoiceAudioEncoder.encodePcm16Mono(pcmBytes)
+                        GeminiVoiceClient.transcribeEncodedAudio(
+                            audio = encoded,
+                            apiKey = capturedApiKey,
+                            model = capturedModel,
+                            baseUrl = capturedBaseUrl,
+                            leftContext = chunkCtx,
+                        )?.text
+                    }
+                    voiceChunkResults[chunkIndex] = deferred
+                },
+            ).also {
+                pcmWavRecorder?.cancel()
+                pcmWavRecorder = it
+            }
 
             activeVoiceRoute = chosenRoute
             val badge = VoiceRoutingPolicy.badgeLabel(chosenRoute, settings, localReady)
@@ -5099,7 +5154,6 @@ class VoidInputImeService :
                     uiState.voiceStage == VoiceDictationStage.LISTENING_LOCKED
                 ) {
                     if (!wavRec.start()) {
-                        // Fallback gracefully to SpeechRecognizer + local LLM if AudioRecord failed
                         activeVoiceRoute = VoiceExecutionRoute.ASR_THEN_LOCAL_LLM
                         startSpeechRecognizerVoiceSession(activeVoiceModelPath, localReady)
                     }
@@ -5202,30 +5256,70 @@ class VoidInputImeService :
             val modelPath = LocalModelManager.resolveActiveModelFile(this@VoidInputImeService, settings)?.absolutePath
 
             if (routeAtFinish == VoiceExecutionRoute.GEMINI_AUDIO_DIRECT) {
-                val wavBytes = pcmWavRecorder?.stopAndBuildWav()
-                if (wavBytes == null || wavBytes.size <= 44) {
-                    resetVoiceIdleState()
-                    return@launch
+                val (finalIdx, finalPcm) = pcmWavRecorder?.stopAndDrainFinalPcm() ?: (0 to null)
+
+                // 1. Immediately commit any background VAD chunks that already finished uploading while speaking!
+                var lastCommittedChar: Char? = leftContext.lastOrNull()
+                var committedAny = false
+                val committedPrefix = StringBuilder()
+                for (i in 0 until finalIdx) {
+                    val deferred = voiceChunkResults.remove(i) ?: continue
+                    val chunkText = runCatching { deferred.await() }.getOrNull()?.trim().orEmpty()
+                    if (chunkText.isNotEmpty()) {
+                        val piece = joinChunkBoundary(lastCommittedChar, chunkText)
+                        if (ic != null) {
+                            commitVoiceResultText(ic, piece)
+                        }
+                        committedPrefix.append(piece)
+                        lastCommittedChar = piece.lastOrNull()
+                        committedAny = true
+                    }
                 }
-                val result = GeminiVoiceClient.transcribeAndCleanAudio(
-                    wavBytes = wavBytes,
-                    apiKey = settings.voiceGeminiApiKey,
-                    model = settings.voiceGeminiModel,
-                    baseUrl = settings.voiceGeminiBaseUrl,
-                    leftContext = leftContext,
-                )
-                if (result == null) {
+                cancelInFlightVoiceChunks()
+
+                // 2. Compress final trailing audio to ~10x smaller ADTS AAC and stream tokens live into editor!
+                var finalFailed = false
+                if (finalPcm != null) {
+                    val encoded = withContext(Dispatchers.IO) {
+                        FastVoiceAudioEncoder.encodePcm16Mono(finalPcm)
+                    }
+                    val streamContext = (leftContext + committedPrefix.toString()).takeLast(48)
+                    var firstStreamDelta = true
+                    val streamResult = GeminiVoiceClient.transcribeEncodedAudioStreaming(
+                        audio = encoded,
+                        apiKey = settings.voiceGeminiApiKey,
+                        model = settings.voiceGeminiModel,
+                        baseUrl = settings.voiceGeminiBaseUrl,
+                        leftContext = streamContext,
+                        onDelta = { delta ->
+                            withContext(Dispatchers.Main) {
+                                val piece = if (firstStreamDelta) {
+                                    firstStreamDelta = false
+                                    joinChunkBoundary(lastCommittedChar, delta)
+                                } else {
+                                    delta
+                                }
+                                if (piece.isNotEmpty()) {
+                                    if (ic != null) {
+                                        commitVoiceResultText(ic, piece)
+                                    }
+                                    lastCommittedChar = piece.lastOrNull()
+                                    committedAny = true
+                                }
+                            }
+                        },
+                    )
+                    if (streamResult == null) {
+                        finalFailed = true
+                    }
+                }
+
+                if (finalFailed && !committedAny) {
                     Toast.makeText(
                         this@VoidInputImeService,
                         "Gemini 语音请求失败，请检查网络或 API Key（离线时会自动回退本地）",
                         Toast.LENGTH_SHORT,
                     ).show()
-                    resetVoiceIdleState()
-                    return@launch
-                }
-                val finalText = result.text.trim()
-                if (finalText.isNotEmpty() && ic != null) {
-                    commitVoiceResultText(ic, finalText)
                 }
                 clearVoiceRevertChip()
                 resetVoiceIdleState()
@@ -5324,9 +5418,26 @@ class VoidInputImeService :
         requestRichCursorUpdates()
     }
 
+    private fun joinChunkBoundary(prevChar: Char?, nextPiece: String): String {
+        if (prevChar == null || nextPiece.isEmpty()) return nextPiece
+        val nextChar = nextPiece[0]
+        val prevLatin = prevChar in 'a'..'z' || prevChar in 'A'..'Z' || prevChar in '0'..'9'
+        val nextLatin = nextChar in 'a'..'z' || nextChar in 'A'..'Z' || nextChar in '0'..'9'
+        val prevAsciiPunct = prevChar == ',' || prevChar == '.' || prevChar == '?' || prevChar == '!' || prevChar == ':' || prevChar == ';'
+        return if ((prevLatin || prevAsciiPunct) && nextLatin) " $nextPiece" else nextPiece
+    }
+
+    private fun cancelInFlightVoiceChunks() {
+        for (deferred in voiceChunkResults.values) {
+            deferred.cancel()
+        }
+        voiceChunkResults.clear()
+    }
+
     private fun cancelBuiltInVoiceDictation() {
         voiceFinishJob?.cancel()
         voiceFinishJob = null
+        cancelInFlightVoiceChunks()
         voiceRecognizer?.cancel()
         pcmWavRecorder?.cancel()
         uiState = uiState.copy(

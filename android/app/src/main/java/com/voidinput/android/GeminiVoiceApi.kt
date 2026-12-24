@@ -4,6 +4,9 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -100,7 +103,7 @@ object VoiceNetworkMonitor {
 }
 
 /**
- * Pure PCM-16 mono to RIFF/WAVE encoder (16kHz mono -> ~32 KB/sec).
+ * Pure PCM-16 mono to RIFF/WAVE encoder (16kHz mono -> ~32 KB/sec fallback).
  */
 object WavEncoder {
     fun wrapPcm16MonoToWav(
@@ -128,8 +131,8 @@ object WavEncoder {
         header.put('m'.code.toByte())
         header.put('t'.code.toByte())
         header.put(' '.code.toByte())
-        header.putInt(16) // PCM subchunk size
-        header.putShort(1.toShort()) // AudioFormat = PCM
+        header.putInt(16)
+        header.putShort(1.toShort())
         header.putShort(channels.toShort())
         header.putInt(sampleRate)
         header.putInt(byteRate)
@@ -149,16 +152,234 @@ object WavEncoder {
 }
 
 /**
- * Low-overhead 16kHz mono PCM audio recorder for Gemini multimodal audio-direct dictation.
- * Emits normalized RMS audio levels on the main thread for reactive waveform rendering.
+ * Pure 7-byte ADTS header builder for raw AAC-LC frames (ISO/IEC 13818-7), allowing zero-file,
+ * in-memory `audio/aac` encoding that shrinks 16kHz PCM payloads by ~10x (3 KB/sec vs 32 KB/sec).
+ */
+object AdtsHeaderBuilder {
+    fun sampleRateIndex(sampleRateHz: Int): Int = when (sampleRateHz) {
+        96000 -> 0
+        88200 -> 1
+        64000 -> 2
+        48000 -> 3
+        44100 -> 4
+        32000 -> 5
+        24000 -> 6
+        22050 -> 7
+        16000 -> 8
+        12000 -> 9
+        11025 -> 10
+        8000 -> 11
+        7350 -> 12
+        else -> 8 // default 16kHz
+    }
+
+    fun buildHeader(
+        aacFrameBytes: Int,
+        sampleRateHz: Int = 16_000,
+        channels: Int = 1,
+    ): ByteArray {
+        val packetLen = aacFrameBytes + 7
+        val profile = 2 // AAC-LC
+        val freqIdx = sampleRateIndex(sampleRateHz)
+        val chanCfg = channels.coerceIn(1, 2)
+        val h = ByteArray(7)
+        h[0] = 0xFF.toByte()
+        h[1] = 0xF9.toByte() // MPEG-4, Layer 0, protection_absent=1 (no CRC)
+        h[2] = (((profile - 1) shl 6) or (freqIdx shl 2) or (chanCfg shr 2)).toByte()
+        h[3] = (((chanCfg and 3) shl 6) or (packetLen shr 11)).toByte()
+        h[4] = ((packetLen and 0x7FF) shr 3).toByte()
+        h[5] = (((packetLen and 7) shl 5) or 0x1F).toByte()
+        h[6] = 0xFC.toByte()
+        return h
+    }
+}
+
+data class EncodedAudioPayload(
+    val bytes: ByteArray,
+    val mimeType: String,
+)
+
+/**
+ * Compresses 16kHz mono 16-bit PCM to ADTS `audio/aac` (~24 kbps, ~10x smaller than WAV) in RAM
+ * using Android's hardware/software `MediaCodec`, falling back transparently to `audio/wav` if
+ * codec initialization fails.
+ */
+object FastVoiceAudioEncoder {
+    private const val TAG = "VoidInputAudioEnc"
+    private const val SAMPLE_RATE = 16_000
+    private const val AAC_BITRATE = 24_000
+
+    fun encodePcm16Mono(pcmBytes: ByteArray): EncodedAudioPayload {
+        val aac = encodeToAdtsAacOrNull(pcmBytes)
+        return if (aac != null && aac.size >= 16) {
+            EncodedAudioPayload(aac, "audio/aac")
+        } else {
+            EncodedAudioPayload(WavEncoder.wrapPcm16MonoToWav(pcmBytes, SAMPLE_RATE), "audio/wav")
+        }
+    }
+
+    private fun encodeToAdtsAacOrNull(pcmBytes: ByteArray): ByteArray? {
+        if (pcmBytes.size < 640) return null
+        var codec: MediaCodec? = null
+        return try {
+            val format = MediaFormat.createAudioFormat(
+                MediaFormat.MIMETYPE_AUDIO_AAC,
+                SAMPLE_RATE,
+                1,
+            ).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, AAC_BITRATE)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+            }
+            codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            codec.start()
+
+            val out = ByteArrayOutputStream((pcmBytes.size / 10).coerceAtLeast(1024))
+            val info = MediaCodec.BufferInfo()
+            var inputOffset = 0
+            var inputDone = false
+            var outputDone = false
+            var spinSafety = 0
+
+            while (!outputDone && spinSafety < 4000) {
+                spinSafety++
+                if (!inputDone) {
+                    val inIdx = codec.dequeueInputBuffer(5_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            inBuf.clear()
+                            val remaining = pcmBytes.size - inputOffset
+                            if (remaining <= 0) {
+                                codec.queueInputBuffer(
+                                    inIdx,
+                                    0,
+                                    0,
+                                    (inputOffset.toLong() * 1_000_000L) / (SAMPLE_RATE * 2L),
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                                )
+                                inputDone = true
+                            } else {
+                                val toCopy = minOf(remaining, inBuf.capacity())
+                                inBuf.put(pcmBytes, inputOffset, toCopy)
+                                val ptsUs = (inputOffset.toLong() * 1_000_000L) / (SAMPLE_RATE * 2L)
+                                inputOffset += toCopy
+                                val flags = if (inputOffset >= pcmBytes.size) {
+                                    inputDone = true
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                } else {
+                                    0
+                                }
+                                codec.queueInputBuffer(inIdx, 0, toCopy, ptsUs, flags)
+                            }
+                        }
+                    }
+                }
+
+                val outIdx = codec.dequeueOutputBuffer(info, 5_000L)
+                if (outIdx >= 0) {
+                    val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                    if (!isConfig && info.size > 0) {
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        if (outBuf != null) {
+                            outBuf.position(info.offset)
+                            outBuf.limit(info.offset + info.size)
+                            val frame = ByteArray(info.size)
+                            outBuf.get(frame)
+                            out.write(AdtsHeaderBuilder.buildHeader(frame.size, SAMPLE_RATE, 1))
+                            out.write(frame)
+                        }
+                    }
+                    codec.releaseOutputBuffer(outIdx, false)
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        outputDone = true
+                    }
+                }
+            }
+            out.toByteArray()
+        } catch (e: Throwable) {
+            Log.w(TAG, "AAC MediaCodec encoding failed, falling back to WAV: ${e.message}")
+            null
+        } finally {
+            try {
+                codec?.stop()
+            } catch (_: Throwable) {
+            }
+            try {
+                codec?.release()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+}
+
+/**
+ * Pure VAD pause-chunk state machine for concurrent background upload while speaking.
+ *
+ * Emits a completed chunk boundary ONLY when:
+ * 1. The current chunk contains real speech (`peakLevel >= SPEECH_THRESHOLD`) AND
+ * 2. Either the chunk is `>= MIN_CHUNK_MS` and followed by `>= PAUSE_SILENCE_MS` of silence,
+ *    OR the chunk reaches `MAX_CHUNK_MS` during a non-stop long monologue.
+ */
+class SpeechPauseTracker(
+    private val minChunkMs: Long = 3500L,
+    private val pauseSilenceMs: Long = 850L,
+    private val maxChunkMs: Long = 18_000L,
+    private val speechThreshold: Float = 0.16f,
+    private val silenceThreshold: Float = 0.12f,
+) {
+    private var chunkDurationMs: Long = 0L
+    private var trailingSilenceMs: Long = 0L
+    private var hasSpeechInChunk: Boolean = false
+
+    fun reset() {
+        chunkDurationMs = 0L
+        trailingSilenceMs = 0L
+        hasSpeechInChunk = false
+    }
+
+    /**
+     * Feed one audio frame (`frameMs` milliseconds, normalized `level` in `0f..1f`).
+     * Returns `true` when the accumulated chunk should be sliced & uploaded in background now.
+     */
+    fun onFrame(frameMs: Long, level: Float): Boolean {
+        chunkDurationMs += frameMs
+        if (level >= speechThreshold) {
+            hasSpeechInChunk = true
+            trailingSilenceMs = 0L
+        } else if (level <= silenceThreshold) {
+            trailingSilenceMs += frameMs
+        } else {
+            // Mid-band ambiguous frame does not accumulate silence
+            trailingSilenceMs = 0L
+        }
+
+        if (!hasSpeechInChunk) return false
+
+        val shouldSlice = (chunkDurationMs >= minChunkMs && trailingSilenceMs >= pauseSilenceMs) ||
+            (chunkDurationMs >= maxChunkMs)
+        if (shouldSlice) {
+            reset()
+        }
+        return shouldSlice
+    }
+}
+
+/**
+ * Low-overhead 16kHz mono PCM audio recorder with VAD pause-chunk callbacks for concurrent
+ * background AAC compression & upload while the user is still speaking.
  */
 class PcmWavRecorder(
     private val onAudioLevel: (Float) -> Unit,
+    private val onBackgroundChunkReady: ((chunkIndex: Int, pcmBytes: ByteArray) -> Unit)? = null,
 ) {
     companion object {
         private const val TAG = "VoidInputPcmRecorder"
         private const val SAMPLE_RATE = 16_000
-        private const val MAX_PCM_BYTES = SAMPLE_RATE * 2 * 120 // 120 seconds cap (~3.84 MB)
+        private const val FRAME_BYTES = 1280 // 40ms @ 16kHz 16-bit mono
+        private const val FRAME_MS = 40L
+        private const val MAX_CHUNK_PCM_BYTES = SAMPLE_RATE * 2 * 60 // 60s safety cap per chunk
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -170,6 +391,8 @@ class PcmWavRecorder(
     private var recording = false
 
     private var pcmBuffer = ByteArrayOutputStream(65536)
+    private var nextChunkIndex = 0
+    private val pauseTracker = SpeechPauseTracker()
 
     @SuppressLint("MissingPermission")
     fun start(): Boolean {
@@ -181,7 +404,7 @@ class PcmWavRecorder(
                 AudioFormat.ENCODING_PCM_16BIT,
             )
             if (minBuf <= 0) return false
-            val bufSize = maxOf(minBuf * 2, SAMPLE_RATE / 5 * 2) // >= 200ms buffer
+            val bufSize = maxOf(minBuf * 2, SAMPLE_RATE / 5 * 2)
             val rec = try {
                 AudioRecord(
                     MediaRecorder.AudioSource.VOICE_RECOGNITION,
@@ -203,6 +426,8 @@ class PcmWavRecorder(
             }
 
             pcmBuffer = ByteArrayOutputStream(65536)
+            nextChunkIndex = 0
+            pauseTracker.reset()
             recorder = rec
             recording = true
             try {
@@ -214,7 +439,7 @@ class PcmWavRecorder(
             }
 
             val t = Thread({
-                val chunk = ByteArray(1280) // 40ms @ 16kHz 16-bit mono
+                val chunk = ByteArray(FRAME_BYTES)
                 while (recording) {
                     val n = try {
                         rec.read(chunk, 0, chunk.size)
@@ -222,12 +447,22 @@ class PcmWavRecorder(
                         -1
                     }
                     if (n > 0) {
+                        val level = computeRmsLevel(chunk, n)
+                        var readyChunk: Pair<Int, ByteArray>? = null
                         synchronized(lock) {
-                            if (pcmBuffer.size() + n <= MAX_PCM_BYTES) {
+                            if (pcmBuffer.size() + n <= MAX_CHUNK_PCM_BYTES) {
                                 pcmBuffer.write(chunk, 0, n)
                             }
+                            if (onBackgroundChunkReady != null && pauseTracker.onFrame(FRAME_MS, level)) {
+                                val pcmCopy = pcmBuffer.toByteArray()
+                                pcmBuffer = ByteArrayOutputStream(65536)
+                                val idx = nextChunkIndex++
+                                readyChunk = idx to pcmCopy
+                            }
                         }
-                        val level = computeRmsLevel(chunk, n)
+                        if (readyChunk != null) {
+                            onBackgroundChunkReady?.invoke(readyChunk!!.first, readyChunk!!.second)
+                        }
                         mainHandler.post {
                             if (recording) onAudioLevel(level)
                         }
@@ -244,8 +479,13 @@ class PcmWavRecorder(
         }
     }
 
-    suspend fun stopAndBuildWav(): ByteArray? = withContext(Dispatchers.IO) {
+    /**
+     * Stops recording and returns `(finalChunkIndex, finalPcmBytes)` (or `null` PCM if trailing
+     * audio is shorter than 180ms).
+     */
+    suspend fun stopAndDrainFinalPcm(): Pair<Int, ByteArray?> = withContext(Dispatchers.IO) {
         val pcm: ByteArray
+        val idx: Int
         val threadToJoin: Thread?
         synchronized(lock) {
             recording = false
@@ -271,13 +511,11 @@ class PcmWavRecorder(
         synchronized(lock) {
             pcm = pcmBuffer.toByteArray()
             pcmBuffer = ByteArrayOutputStream(0)
+            idx = nextChunkIndex++
         }
         mainHandler.post { onAudioLevel(0f) }
-        // Ignore ultra-short accidental taps (< 180ms of audio)
-        if (pcm.size < SAMPLE_RATE * 2 * 18 / 100) {
-            return@withContext null
-        }
-        WavEncoder.wrapPcm16MonoToWav(pcm, SAMPLE_RATE)
+        val validPcm = if (pcm.size >= SAMPLE_RATE * 2 * 18 / 100) pcm else null
+        idx to validPcm
     }
 
     fun cancel() {
@@ -304,6 +542,8 @@ class PcmWavRecorder(
         }
         if (discard) {
             pcmBuffer = ByteArrayOutputStream(0)
+            nextChunkIndex = 0
+            pauseTracker.reset()
         }
     }
 
@@ -321,7 +561,6 @@ class PcmWavRecorder(
         }
         if (count == 0) return 0f
         val rms = sqrt(sumSq / count)
-        // Map typical voice RMS (0.01 .. 0.25) smoothly to 0.08 .. 1.0
         return (rms * 5.2).toFloat().coerceIn(0.08f, 1f)
     }
 }
@@ -377,10 +616,6 @@ object GeminiModelCatalog {
             .ifEmpty { DEFAULT_BASE_URL }
     }
 
-    /**
-     * Parses the JSON from `GET /v1beta/models`, filters to generateContent-capable Gemini models
-     * suitable for voice/text dictation, and ranks fast Flash-Lite / Flash models first.
-     */
     fun parseAndRankModels(modelsJson: String): List<GeminiModelOption> {
         val root = try {
             JSONObject(modelsJson)
@@ -421,21 +656,18 @@ object GeminiModelCatalog {
     private fun scoreModelForVoice(id: String): Int {
         val lower = id.lowercase()
         var score = 0
-        // Prefer fast low-latency tiers for interactive voice dictation
         score += when {
             "flash-lite" in lower -> 500
             "flash" in lower -> 400
             "pro" in lower -> 200
             else -> 100
         }
-        // Prefer newer Gemini major/minor versions (4.x > 3.x > 2.5 > 2.0 > 1.5)
         val verMatch = Regex("gemini-(\\d+)(?:\\.(\\d+))?").find(lower)
         if (verMatch != null) {
             val major = verMatch.groupValues[1].toIntOrNull() ?: 0
             val minor = verMatch.groupValues.getOrNull(2)?.toIntOrNull() ?: 0
             score += major * 40 + minor * 4
         }
-        // Prefer stable aliases over dated snapshots / experimental tags
         if ("latest" in lower) score += 15
         if ("preview" in lower) score -= 8
         if ("exp" in lower || "experimental" in lower) score -= 20
@@ -445,8 +677,24 @@ object GeminiModelCatalog {
 }
 
 /**
- * Minimal-overhead HTTPS client for Google Gemini API (`generateContent` + `/v1beta/models`),
- * supporting both multimodal WAV audio-direct dictation and text-cleanup dictation.
+ * Pure SSE parser for Gemini `streamGenerateContent?alt=sse` responses.
+ */
+object GeminiSseParser {
+    fun extractTextDelta(sseLine: String): String? {
+        val trimmed = sseLine.trim()
+        if (!trimmed.startsWith("data:")) return null
+        val jsonPart = trimmed.removePrefix("data:").trim()
+        if (jsonPart.isEmpty() || jsonPart == "[DONE]") return null
+        return GeminiVoiceClient.parseCandidateText(jsonPart, trimOutput = false)
+    }
+}
+
+/**
+ * Ultra-low-latency HTTPS client for Google Gemini API supporting:
+ * - Pre-warmed TLS connections while the user is speaking
+ * - 10x smaller ADTS `audio/aac` uploads (with automatic WAV fallback)
+ * - Thinking disabled/minimal (`thinkingBudget=0` for 2.5, `thinkingLevel=minimal` for 3.x)
+ * - `streamGenerateContent?alt=sse` token-by-token live commit
  */
 object GeminiVoiceClient {
     private const val TAG = "VoidInputGeminiVoice"
@@ -461,8 +709,35 @@ object GeminiVoiceClient {
             "4. 补全准确的中文或英文标点（，。？！）与自然断句。\n" +
             "5. 严禁回答语音中的问题、严禁扩写或添加解释；如果音频里没有人声则输出空字符串。只输出最终文本本身。"
 
-    suspend fun transcribeAndCleanAudio(
-        wavBytes: ByteArray,
+    /**
+     * Pre-warms DNS + TLS keep-alive pool in the background right when the user starts speaking
+     * so finishing a sentence skips the ~150-300ms TLS handshake latency.
+     */
+    suspend fun prewarmConnection(baseUrl: String = "") = withContext(Dispatchers.IO) {
+        var conn: HttpURLConnection? = null
+        try {
+            val rootUrl = GeminiModelCatalog.normalizeBaseUrl(baseUrl)
+            conn = (URL("$rootUrl/v1beta/models").openConnection() as HttpURLConnection).apply {
+                requestMethod = "HEAD"
+                connectTimeout = 3000
+                readTimeout = 3000
+            }
+            conn.responseCode
+            conn.inputStream?.close()
+        } catch (_: Throwable) {
+            try {
+                conn?.errorStream?.close()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /**
+     * Encodes PCM to 10x-smaller AAC (with WAV fallback) and calls Gemini non-streaming
+     * `generateContent` — ideal for concurrent background VAD chunks while still speaking.
+     */
+    suspend fun transcribeEncodedAudio(
+        audio: EncodedAudioPayload,
         apiKey: String,
         model: String,
         baseUrl: String = "",
@@ -470,31 +745,10 @@ object GeminiVoiceClient {
     ): VoicePolishResult? = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         val cleanModel = model.trim().ifEmpty { VoidInputPrefs.DEFAULT_VOICE_GEMINI_MODEL }
-        if (cleanKey.isEmpty() || wavBytes.size <= 44) return@withContext null
+        if (cleanKey.isEmpty() || audio.bytes.size < 16) return@withContext null
 
         val t0 = SystemClock.uptimeMillis()
-        val audioB64 = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
-        val promptText = buildString {
-            append(AUDIO_DICTATION_PROMPT)
-            val ctx = leftContext.trim().takeLast(48)
-            if (ctx.isNotEmpty()) {
-                append("\n前文语境（仅用于衔接标点，切勿重复输出前文）：")
-                append(ctx)
-            }
-        }
-
-        val parts = JSONArray().apply {
-            put(JSONObject().put("text", promptText))
-            put(
-                JSONObject().put(
-                    "inline_data",
-                    JSONObject()
-                        .put("mime_type", "audio/wav")
-                        .put("data", audioB64),
-                )
-            )
-        }
-
+        val parts = buildAudioParts(audio, leftContext)
         val text = callGenerateContent(
             apiKey = cleanKey,
             model = cleanModel,
@@ -505,8 +759,61 @@ object GeminiVoiceClient {
 
         val cleaned = stripLightWrapper(text)
         val elapsed = SystemClock.uptimeMillis() - t0
-        Log.i(TAG, "Gemini audio dictation ($cleanModel, ${elapsed}ms, ${wavBytes.size / 1024}KB -> ${cleaned.length} chars)")
+        Log.i(
+            TAG,
+            "Gemini audio chunk ($cleanModel, ${audio.mimeType}, ${elapsed}ms, ${audio.bytes.size / 1024}KB -> ${cleaned.length} chars)",
+        )
         VoicePolishResult(text = cleaned, usedLlm = true, latencyMs = elapsed)
+    }
+
+    /**
+     * Encodes PCM to 10x-smaller AAC (with WAV fallback) and streams Gemini's response via
+     * `streamGenerateContent?alt=sse`, firing [onDelta] on the first token (~250-500ms TTFT) so
+     * words appear in the editor immediately instead of waiting for the entire response.
+     */
+    suspend fun transcribeEncodedAudioStreaming(
+        audio: EncodedAudioPayload,
+        apiKey: String,
+        model: String,
+        baseUrl: String = "",
+        leftContext: String = "",
+        onDelta: suspend (String) -> Unit,
+    ): VoicePolishResult? = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        val cleanModel = model.trim().ifEmpty { VoidInputPrefs.DEFAULT_VOICE_GEMINI_MODEL }
+        if (cleanKey.isEmpty() || audio.bytes.size < 16) return@withContext null
+
+        val t0 = SystemClock.uptimeMillis()
+        val parts = buildAudioParts(audio, leftContext)
+        val rootUrl = GeminiModelCatalog.normalizeBaseUrl(baseUrl)
+        val cleanModelId = cleanModel.removePrefix("models/").trim()
+        val endpoint = "$rootUrl/v1beta/models/$cleanModelId:streamGenerateContent?alt=sse"
+
+        val thinkingMode = resolveThinkingConfigMode(cleanModelId)
+        val firstAttempt = executeStreamRequest(
+            endpoint = endpoint,
+            apiKey = cleanKey,
+            payloadJson = buildGeneratePayload(parts, 1024, thinkingMode).toString(),
+            onDelta = onDelta,
+        )
+        val streamedText = if (firstAttempt.httpCode == 400 && thinkingMode != ThinkingConfigMode.NONE) {
+            executeStreamRequest(
+                endpoint = endpoint,
+                apiKey = cleanKey,
+                payloadJson = buildGeneratePayload(parts, 1024, ThinkingConfigMode.NONE).toString(),
+                onDelta = onDelta,
+            ).fullText
+        } else {
+            firstAttempt.fullText
+        }
+
+        if (streamedText == null) return@withContext null
+        val elapsed = SystemClock.uptimeMillis() - t0
+        Log.i(
+            TAG,
+            "Gemini SSE audio ($cleanModelId, ${audio.mimeType}, ${elapsed}ms, ${audio.bytes.size / 1024}KB -> ${streamedText.length} chars)",
+        )
+        VoicePolishResult(text = streamedText.trim(), usedLlm = true, latencyMs = elapsed)
     }
 
     suspend fun polishTranscriptText(
@@ -559,7 +866,6 @@ object GeminiVoiceClient {
         val rootUrl = GeminiModelCatalog.normalizeBaseUrl(baseUrl)
         val t0 = SystemClock.uptimeMillis()
 
-        // 1. Fetch live available model list for this API key
         val modelsEndpoint = "$rootUrl/v1beta/models?pageSize=100"
         val (modelsCode, modelsBody) = httpRequest(
             method = "GET",
@@ -582,7 +888,6 @@ object GeminiVoiceClient {
             rankedModels.firstOrNull() ?: VoidInputPrefs.DEFAULT_VOICE_GEMINI_MODEL
         }
 
-        // 2. Quick 1-token ping against selected model to confirm quota & accessibility
         val pingParts = JSONArray().put(JSONObject().put("text", "Reply with OK"))
         val pingResult = callGenerateContentWithStatus(
             apiKey = cleanKey,
@@ -607,6 +912,103 @@ object GeminiVoiceClient {
                 latencyMs = elapsed,
                 availableModels = rankedModels,
             )
+        }
+    }
+
+    private enum class ThinkingConfigMode {
+        NONE,
+        BUDGET_ZERO,
+        LEVEL_MINIMAL,
+    }
+
+    private fun resolveThinkingConfigMode(cleanModelId: String): ThinkingConfigMode {
+        val lower = cleanModelId.lowercase()
+        return when {
+            lower.startsWith("gemini-2.5") -> ThinkingConfigMode.BUDGET_ZERO
+            lower.startsWith("gemini-3") || lower.startsWith("gemini-4") -> ThinkingConfigMode.LEVEL_MINIMAL
+            else -> ThinkingConfigMode.NONE
+        }
+    }
+
+    private fun buildAudioParts(audio: EncodedAudioPayload, leftContext: String): JSONArray {
+        val audioB64 = Base64.encodeToString(audio.bytes, Base64.NO_WRAP)
+        val promptText = buildString {
+            append(AUDIO_DICTATION_PROMPT)
+            val ctx = leftContext.trim().takeLast(48)
+            if (ctx.isNotEmpty()) {
+                append("\n前文语境（仅用于衔接标点，切勿重复输出前文）：")
+                append(ctx)
+            }
+        }
+        return JSONArray().apply {
+            put(JSONObject().put("text", promptText))
+            put(
+                JSONObject().put(
+                    "inline_data",
+                    JSONObject()
+                        .put("mime_type", audio.mimeType)
+                        .put("data", audioB64),
+                )
+            )
+        }
+    }
+
+    private data class StreamAttemptResult(
+        val httpCode: Int,
+        val fullText: String?,
+    )
+
+    private suspend fun executeStreamRequest(
+        endpoint: String,
+        apiKey: String,
+        payloadJson: String,
+        onDelta: suspend (String) -> Unit,
+    ): StreamAttemptResult {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                doOutput = true
+                setRequestProperty("x-goog-api-key", apiKey)
+                setRequestProperty("Accept", "text/event-stream")
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+            conn.outputStream.use { os ->
+                os.write(payloadJson.toByteArray(Charsets.UTF_8))
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                val errBody = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                Log.w(TAG, "Gemini SSE HTTP $code: ${extractApiErrorMessage(errBody)}")
+                return StreamAttemptResult(code, null)
+            }
+
+            val accumulated = StringBuilder()
+            var emittedAny = false
+            conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    val rawDelta = GeminiSseParser.extractTextDelta(line) ?: continue
+                    val delta = if (!emittedAny) {
+                        rawDelta.trimStart()
+                    } else {
+                        rawDelta
+                    }
+                    if (delta.isNotEmpty()) {
+                        emittedAny = true
+                        accumulated.append(delta)
+                        onDelta(delta)
+                    }
+                }
+            }
+            StreamAttemptResult(code, accumulated.toString())
+        } catch (e: Throwable) {
+            Log.w(TAG, "Gemini SSE stream failed: ${e.message}")
+            StreamAttemptResult(-1, null)
+        } finally {
+            conn?.disconnect()
         }
     }
 
@@ -636,12 +1038,11 @@ object GeminiVoiceClient {
         val cleanModel = model.removePrefix("models/").trim()
         val endpoint = "$rootUrl/v1beta/models/$cleanModel:generateContent"
 
-        val includeZeroThinking = cleanModel.startsWith("gemini-2.5", ignoreCase = true)
-        val payload = buildGeneratePayload(parts, maxOutputTokens, includeZeroThinking)
+        val thinkingMode = resolveThinkingConfigMode(cleanModel)
+        val payload = buildGeneratePayload(parts, maxOutputTokens, thinkingMode)
         val first = httpRequest("POST", endpoint, apiKey, payload.toString(), READ_TIMEOUT_MS)
-        if (first.first == 400 && includeZeroThinking) {
-            // Retry cleanly without thinkingConfig if model variant rejects thinkingBudget=0
-            val retryPayload = buildGeneratePayload(parts, maxOutputTokens, includeZeroThinking = false)
+        if (first.first == 400 && thinkingMode != ThinkingConfigMode.NONE) {
+            val retryPayload = buildGeneratePayload(parts, maxOutputTokens, ThinkingConfigMode.NONE)
             return httpRequest("POST", endpoint, apiKey, retryPayload.toString(), READ_TIMEOUT_MS)
         }
         return first
@@ -650,13 +1051,17 @@ object GeminiVoiceClient {
     private fun buildGeneratePayload(
         parts: JSONArray,
         maxOutputTokens: Int,
-        includeZeroThinking: Boolean,
+        thinkingMode: ThinkingConfigMode,
     ): JSONObject {
         val genCfg = JSONObject()
             .put("temperature", 0.1)
             .put("maxOutputTokens", maxOutputTokens)
-        if (includeZeroThinking) {
-            genCfg.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+        when (thinkingMode) {
+            ThinkingConfigMode.BUDGET_ZERO ->
+                genCfg.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+            ThinkingConfigMode.LEVEL_MINIMAL ->
+                genCfg.put("thinkingConfig", JSONObject().put("thinkingLevel", "minimal"))
+            ThinkingConfigMode.NONE -> Unit
         }
         val contents = JSONArray().put(
             JSONObject()
@@ -705,7 +1110,7 @@ object GeminiVoiceClient {
         }
     }
 
-    internal fun parseCandidateText(responseJson: String): String? {
+    internal fun parseCandidateText(responseJson: String, trimOutput: Boolean = true): String? {
         return try {
             val root = JSONObject(responseJson)
             val candidates = root.optJSONArray("candidates") ?: return null
@@ -719,7 +1124,8 @@ object GeminiVoiceClient {
                 val txt = p.optString("text", "")
                 if (txt.isNotEmpty()) sb.append(txt)
             }
-            sb.toString().trim()
+            val out = sb.toString()
+            if (trimOutput) out.trim() else out
         } catch (_: Throwable) {
             null
         }
