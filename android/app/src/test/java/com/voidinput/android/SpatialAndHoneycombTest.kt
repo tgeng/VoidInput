@@ -2977,12 +2977,12 @@ class SpatialAndHoneycombTest {
         assertFalse(RamblingCleanupPrompt.shouldSkipCleanup("嗯好的"))
         assertFalse(RamblingCleanupPrompt.shouldSkipCleanup("明天下午三点不对四点半开会"))
 
-        // Sanitizer strips accidental quotes/labels and rejects assistant meta-chatter
+        // Sanitizer strips accidental <think> blocks, quotes/labels and rejects assistant meta-chatter
         assertEquals(
             "明天下午四点半开会。",
             RamblingCleanupPrompt.sanitizeOutput(
                 raw = "嗯明天下午三点不对四点半开会",
-                candidate = "整理结果：“明天下午四点半开会。”",
+                candidate = "<think>ok</think>\n整理结果：“明天下午四点半开会。”",
             ),
         )
         assertEquals(
@@ -2991,6 +2991,17 @@ class SpatialAndHoneycombTest {
                 raw = "嗯明天下午三点不对四点半开会",
                 candidate = "好的，我已经为您整理好了：明天下午四点半开会。",
             ),
+        )
+        assertTrue(
+            RamblingCleanupPrompt.buildQwenChatMlPrompt("今天天气不错").contains("<think>\n\n</think>\n"),
+        )
+        assertEquals(
+            "今天天气真的非常不错。",
+            RamblingCleanupPrompt.ensureMinimalPunctuationFallback("今天天气真的非常不错"),
+        )
+        assertEquals(
+            "我们也能支持多种语言混合对吧？",
+            RamblingCleanupPrompt.ensureMinimalPunctuationFallback("我们也能支持多种语言混合对吧"),
         )
     }
 

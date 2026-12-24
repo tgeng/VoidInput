@@ -3882,11 +3882,6 @@ private fun VoiceDictationOverlay(
     val isLocked = state.voiceStage == VoiceDictationStage.LISTENING_LOCKED
     val isProcessing = state.voiceStage == VoiceDictationStage.PROCESSING
     val cancelHovered = isPtt && state.voiceCancelHovered
-    val transcriptScroll = rememberScrollState()
-
-    LaunchedEffect(state.voiceTranscript) {
-        transcriptScroll.scrollTo(transcriptScroll.maxValue)
-    }
 
     val cancelActiveRed = Color(0xFFD93025)
     val cancelBg = when {
@@ -3922,13 +3917,13 @@ private fun VoiceDictationOverlay(
                     Modifier
                 }
             )
-            .padding(horizontal = if (compact) 10.dp else 14.dp, vertical = if (compact) 8.dp else 10.dp),
+            .padding(horizontal = if (compact) 10.dp else 14.dp, vertical = if (compact) 8.dp else 12.dp),
     ) {
         Column(
             modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 10.dp),
         ) {
-            // Top bar: pulsing live mic dot + reactive audio waveform + status + Gemini Nano badge
+            // Compact top bar: pulsing mic dot + reactive 5-bar waveform + concise status + model badge
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -3949,7 +3944,6 @@ private fun VoiceDictationOverlay(
                             .clip(CircleShape)
                             .background(dotColor),
                     )
-                    // 5-bar reactive audio level meter
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(2.5.dp),
@@ -3971,14 +3965,14 @@ private fun VoiceDictationOverlay(
                     }
                     val statusText = when {
                         cancelHovered -> "松手取消语音输入"
-                        isProcessing -> "✦ Gemini Nano 智能整理中..."
-                        isPtt -> "按住说话 · 移至左侧取消"
+                        isProcessing -> "✦ 智能整理标点中..."
+                        isPtt -> "正在聆听 · 中英混说"
                         else -> "自由听写中 · 中英混说"
                     }
                     Text(
                         text = statusText,
                         color = if (cancelHovered) cancelActiveRed else palette.keyText,
-                        fontSize = if (compact) 11.5.sp else 12.5.sp,
+                        fontSize = if (compact) 12.sp else 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -3986,7 +3980,7 @@ private fun VoiceDictationOverlay(
                 }
 
                 if (state.voiceNanoReady || state.voiceStatusHint.isNotEmpty()) {
-                    val badge = if (state.voiceNanoReady) "✦ Nano" else state.voiceStatusHint
+                    val badge = state.voiceStatusHint.ifBlank { "✦ Qwen 整理" }
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
@@ -4004,56 +3998,26 @@ private fun VoiceDictationOverlay(
                 }
             }
 
-            // Center live transcript box (auto-scrolls to newest words while rambling)
-            Box(
+            // Two GIANT full-height action cards filling the entire keyboard area (no middle preview box!)
+            // IDENTICAL layout across Push-to-Talk AND Hands-Free Locked modes!
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
-                    .padding(vertical = 8.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(palette.keyBg.copy(alpha = 0.85f))
-                    .border(
-                        width = 1.dp,
-                        color = if (cancelHovered) cancelActiveRed.copy(alpha = 0.55f) else palette.funcKeyBg,
-                        shape = RoundedCornerShape(12.dp),
-                    )
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-            ) {
-                val displayText = state.voiceTranscript.ifBlank {
-                    when {
-                        cancelHovered -> "松手将放弃本次录音"
-                        isProcessing -> "正在整理口语内容..."
-                        else -> "请直接说话，支持中英混说与随口停顿纠正..."
-                    }
-                }
-                Text(
-                    text = displayText,
-                    color = if (state.voiceTranscript.isBlank()) palette.hintText else palette.keyText,
-                    fontSize = if (compact) 13.5.sp else 15.sp,
-                    lineHeight = if (compact) 19.sp else 22.sp,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(transcriptScroll),
-                )
-            }
-
-            // Bottom unified dual action row (IDENTICAL layout in Push-to-Talk AND Hands-Free modes!)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                // Left zone: Cancel drop-target (PTT) / Cancel button (Locked)
+                // Left giant zone: Cancel drop-target (PTT) / Cancel button (Locked)
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(if (compact) 46.dp else 52.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(16.dp))
                         .background(cancelBg)
                         .border(
-                            width = if (cancelHovered) 1.5.dp else 1.dp,
+                            width = if (cancelHovered) 2.dp else 1.2.dp,
                             color = cancelActiveRed.copy(alpha = if (cancelHovered) 0.95f else 0.45f),
-                            shape = RoundedCornerShape(12.dp),
+                            shape = RoundedCornerShape(16.dp),
                         )
                         .onGloballyPositioned { coords ->
                             onCancelZoneBoundsChanged(coords.boundsInRoot())
@@ -4064,25 +4028,38 @@ private fun VoiceDictationOverlay(
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = when {
-                            cancelHovered -> "✕ 松手取消"
-                            isPtt -> "✕ 滑到此处取消"
-                            else -> "✕ 结束并取消"
-                        },
-                        color = cancelFg,
-                        fontSize = if (compact) 12.5.sp else 13.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                    )
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp),
+                    ) {
+                        Text(
+                            text = "✕",
+                            color = cancelFg,
+                            fontSize = if (compact) 24.sp else 30.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = when {
+                                cancelHovered -> "松手取消"
+                                isPtt -> "滑到此处取消"
+                                else -> "结束并取消"
+                            },
+                            color = cancelFg,
+                            fontSize = if (compact) 13.5.sp else 15.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                        )
+                    }
                 }
 
-                // Right zone: Finish & Save indicator (PTT) / Finish & Save button (Locked)
+                // Right giant zone: Finish & Save indicator (PTT) / Finish & Save button (Locked)
                 Box(
                     modifier = Modifier
-                        .weight(1.25f)
-                        .height(if (compact) 46.dp else 52.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .weight(1.2f)
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(16.dp))
                         .background(saveBg)
                         .clickable(enabled = isLocked) {
                             VoidKeyHaptics.emit(view, hapticEnabled, VoidKeyHaptics.Kind.KEY_TAP)
@@ -4090,17 +4067,30 @@ private fun VoiceDictationOverlay(
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = when {
-                            isProcessing -> "✦ 智能整理中..."
-                            isPtt -> "✓ 松手结束并保存"
-                            else -> "✓ 结束并保存"
-                        },
-                        color = saveFg,
-                        fontSize = if (compact) 12.5.sp else 13.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                    )
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp),
+                    ) {
+                        Text(
+                            text = if (isProcessing) "✦" else "✓",
+                            color = saveFg,
+                            fontSize = if (compact) 24.sp else 30.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = when {
+                                isProcessing -> "智能整理中..."
+                                isPtt -> "松手结束并保存"
+                                else -> "结束并保存"
+                            },
+                            color = saveFg,
+                            fontSize = if (compact) 13.5.sp else 15.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                        )
+                    }
                 }
             }
         }
@@ -4329,7 +4319,7 @@ private fun SelectionEditKeyboardPanel(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(rowGap),
     ) {
-        // Row 1: Core actions
+        // Row 1: Core clipboard & cancel actions (Delete lives at bottom-right corner for muscle memory)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -4361,22 +4351,11 @@ private fun SelectionEditKeyboardPanel(
                 Spacer(modifier = Modifier.width(centerGap))
             }
             FuncKey(
-                label = "删除",
-                bg = destructiveBg,
-                fg = destructiveFg,
-                height = keyHeight,
-                modifier = Modifier.weight(1f),
-                onClick = {
-                    tapHaptic()
-                    callbacks.onDeleteSelection()
-                },
-            )
-            FuncKey(
                 label = "取消选取",
                 bg = palette.funcKeyBg,
                 fg = palette.keyText,
                 height = keyHeight,
-                modifier = Modifier.weight(1.1f),
+                modifier = Modifier.weight(if (isSplit) 2f else 1.25f),
                 onClick = {
                     tapHaptic()
                     callbacks.onCancelSelection()
@@ -4483,7 +4462,7 @@ private fun SelectionEditKeyboardPanel(
             }
         }
 
-        // Row 4: Left-edge & Right-edge 2D mouse-pointer scrub handles
+        // Row 4: Left-edge & Right-edge 2D mouse-pointer scrub handles + Delete at bottom-right corner
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -4500,7 +4479,7 @@ private fun SelectionEditKeyboardPanel(
                 palette = palette,
                 hapticEnabled = hapticEnabled,
                 onDirectStep = { dx, dy -> callbacks.onAdjustSelectionEdge(true, dx, dy) },
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(if (isSplit) 2f else 1.15f),
             )
             if (isSplit) {
                 Spacer(modifier = Modifier.width(centerGap))
@@ -4516,7 +4495,18 @@ private fun SelectionEditKeyboardPanel(
                 palette = palette,
                 hapticEnabled = hapticEnabled,
                 onDirectStep = { dx, dy -> callbacks.onAdjustSelectionEdge(false, dx, dy) },
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1.15f),
+            )
+            FuncKey(
+                label = "⌫ 删除",
+                bg = destructiveBg,
+                fg = destructiveFg,
+                height = keyHeight,
+                modifier = Modifier.weight(0.85f),
+                onClick = {
+                    tapHaptic()
+                    callbacks.onDeleteSelection()
+                },
             )
         }
     }
@@ -4595,10 +4585,7 @@ private fun SplitHalfSelectionEditContent(
             )
         } else {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                FuncKey("删除", destructiveBg, destructiveFg, keyHeight, Modifier.weight(1f)) {
-                    tapHaptic(); callbacks.onDeleteSelection()
-                }
-                FuncKey("取消选取", palette.funcKeyBg, palette.keyText, keyHeight, Modifier.weight(1.15f)) {
+                FuncKey("取消选取", palette.funcKeyBg, palette.keyText, keyHeight, Modifier.weight(1f)) {
                     tapHaptic(); callbacks.onCancelSelection()
                 }
             }
@@ -4620,19 +4607,24 @@ private fun SplitHalfSelectionEditContent(
                     tapHaptic(); callbacks.onWrapSelection("“", "”")
                 }
             }
-            SelectionEdgeScrubPad(
-                isLeftEdge = false,
-                selectedCharCount = selectedCharCount,
-                height = keyHeight,
-                rootWidthPx = rootWidthPx,
-                rootHeightPx = rootHeightPx,
-                directCursorSlideMode = directCursorSlideMode,
-                onTrackpadPointerChanged = onTrackpadPointerChanged,
-                palette = palette,
-                hapticEnabled = hapticEnabled,
-                onDirectStep = { dx, dy -> callbacks.onAdjustSelectionEdge(false, dx, dy) },
-                modifier = Modifier.fillMaxWidth(),
-            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                SelectionEdgeScrubPad(
+                    isLeftEdge = false,
+                    selectedCharCount = selectedCharCount,
+                    height = keyHeight,
+                    rootWidthPx = rootWidthPx,
+                    rootHeightPx = rootHeightPx,
+                    directCursorSlideMode = directCursorSlideMode,
+                    onTrackpadPointerChanged = onTrackpadPointerChanged,
+                    palette = palette,
+                    hapticEnabled = hapticEnabled,
+                    onDirectStep = { dx, dy -> callbacks.onAdjustSelectionEdge(false, dx, dy) },
+                    modifier = Modifier.weight(1.35f),
+                )
+                FuncKey("⌫ 删除", destructiveBg, destructiveFg, keyHeight, Modifier.weight(0.85f)) {
+                    tapHaptic(); callbacks.onDeleteSelection()
+                }
+            }
         }
     }
 }

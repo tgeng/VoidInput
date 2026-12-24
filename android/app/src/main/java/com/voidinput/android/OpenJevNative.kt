@@ -58,5 +58,13 @@ object OpenJevNative {
     ): DoubleArray?
 
     @JvmStatic
+    external fun nativeGenerateText(
+        handle: Long,
+        prompt: String,
+        maxNewTokens: Int,
+        expectedGen: Long,
+    ): String?
+
+    @JvmStatic
     external fun nativeGetCurrentGen(handle: Long): Long
 }

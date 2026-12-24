@@ -96,6 +96,37 @@ object OpenJevLocalEngine {
 
     fun isModelLoaded(): Boolean = nativeHandle != 0L
 
+    /**
+     * Generates a short greedy completion on the already-loaded local GGUF model (used by
+     * built-in voice dictation for offline rambling cleanup & punctuation restoration).
+     */
+    suspend fun generateText(
+        modelPath: String,
+        prompt: String,
+        maxNewTokens: Int = 192,
+    ): String? {
+        committedInFlightCount.incrementAndGet()
+        cancelIdleUnload()
+        try {
+            return withContext(engineDispatcher) {
+                try {
+                    if (!OpenJevNative.isAvailable) return@withContext null
+                    val handle = ensureLoadedOnWorker(modelPath)
+                    if (handle == 0L) return@withContext null
+                    val expectedGen = OpenJevNative.nativeGetCurrentGen(handle)
+                    OpenJevNative.nativeGenerateText(handle, prompt, maxNewTokens, expectedGen)
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+        } finally {
+            committedInFlightCount.decrementAndGet()
+            if (isModelLoaded()) {
+                scheduleIdleUnload()
+            }
+        }
+    }
+
     fun scheduleIdleUnload() {
         val delayMs = idleUnloadDelayMs.coerceAtLeast(1L)
         synchronized(idleLock) {

@@ -194,9 +194,9 @@ class VoidInputImeService :
     /** 450ms settle timer for complete extendable Quanpin ghost tails (e.g. `ni` -> `你`). */
     private var quanpinGhostSettleJob: Job? = null
 
-    /** Built-in rambling voice dictation (continuous zh+en ASR + on-device Gemini Nano cleanup) */
+    /** Built-in rambling voice dictation (on-device zh+en ASR + local Qwen3 GGUF cleanup) */
     private var voiceRecognizer: ContinuousVoiceRecognizer? = null
-    private val voicePolisher = GeminiNanoVoicePolisher()
+    private val voicePolisher = LocalQwenVoicePolisher()
     private var voiceFinishJob: Job? = null
     private var voiceRevertExpireJob: Job? = null
     private var lastVoiceRawTranscript: String? = null
@@ -246,7 +246,8 @@ class VoidInputImeService :
             effectiveHapticEnabled = initialEffectiveHaptic,
         )
         registerDndHapticReceiver()
-        voicePolisher.warmupAsync(serviceScope) { ready, label ->
+        val voiceModelPath = LocalModelManager.resolveActiveModelFile(this, settings)?.absolutePath
+        voicePolisher.warmupAsync(serviceScope, voiceModelPath) { ready, label ->
             uiState = uiState.copy(voiceNanoReady = ready, voiceStatusHint = label)
         }
 
@@ -1744,7 +1745,6 @@ class VoidInputImeService :
         voiceRevertExpireJob?.cancel()
         voiceRecognizer?.cancel()
         voiceRecognizer = null
-        voicePolisher.close()
         rescoreJob?.cancel()
         quanpinGhostSettleJob?.cancel()
         midSentenceReconcileJob?.cancel()
@@ -5070,8 +5070,9 @@ class VoidInputImeService :
             return
         }
 
-        // Warm up AICore Gemini Nano immediately while user speaks so post-speech cleanup is instant
-        voicePolisher.warmupAsync(serviceScope) { ready, label ->
+        // Warm up local Qwen GGUF while user speaks so post-speech cleanup & punctuation is instant
+        val activeVoiceModelPath = LocalModelManager.resolveActiveModelFile(this, settings)?.absolutePath
+        voicePolisher.warmupAsync(serviceScope, activeVoiceModelPath) { ready, label ->
             uiState = uiState.copy(voiceNanoReady = ready, voiceStatusHint = label)
         }
 
@@ -5147,7 +5148,8 @@ class VoidInputImeService :
             } catch (_: Throwable) {
                 ""
             }
-            val polish = voicePolisher.polishRamblingTranscript(rawTranscript, leftContext)
+            val modelPath = LocalModelManager.resolveActiveModelFile(this@VoidInputImeService, settings)?.absolutePath
+            val polish = voicePolisher.polishRamblingTranscript(modelPath, rawTranscript, leftContext)
             val finalText = polish.text.ifBlank { rawTranscript }
 
             if (ic != null) {
@@ -5161,8 +5163,8 @@ class VoidInputImeService :
                 }
             }
 
-            val modifiedByNano = polish.usedNano && finalText != rawTranscript
-            if (modifiedByNano) {
+            val modifiedByLlm = polish.usedLlm && finalText != rawTranscript
+            if (modifiedByLlm) {
                 lastVoiceRawTranscript = rawTranscript
                 lastVoicePolishedText = finalText
                 scheduleVoiceRevertChipExpire()
@@ -5176,7 +5178,7 @@ class VoidInputImeService :
                 voiceTranscript = "",
                 voiceAudioLevel = 0f,
                 voiceNanoReady = voicePolisher.isAvailable,
-                voiceCanRevertRaw = modifiedByNano,
+                voiceCanRevertRaw = modifiedByLlm,
                 hasTextSelection = false,
                 selectedCharCount = 0,
             )

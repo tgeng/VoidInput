@@ -111,9 +111,6 @@ dependencies {
     implementation("com.google.ai.edge.litertlm:litertlm-android:0.20.1")
     implementation("com.google.ai.edge.litert:litert-npu-runtime-google-tensor:2.4.1")
 
-    // On-device Gemini Nano via Android AICore (Pixel NPU) for smart rambling voice dictation cleanup.
-    implementation("com.google.mlkit:genai-prompt:1.0.0")
-
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
     testImplementation("org.json:json:20240303")

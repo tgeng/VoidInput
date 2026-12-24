@@ -11,17 +11,9 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Log
-import com.google.mlkit.genai.common.DownloadStatus
-import com.google.mlkit.genai.common.FeatureStatus
-import com.google.mlkit.genai.prompt.GenerateContentRequest
-import com.google.mlkit.genai.prompt.Generation
-import com.google.mlkit.genai.prompt.GenerativeModel
-import com.google.mlkit.genai.prompt.SystemInstruction
-import com.google.mlkit.genai.prompt.TextPart
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -100,21 +92,24 @@ object VoiceTranscriptJoiner {
 }
 
 /**
- * Prompt builder and strict anti-hallucination output sanitizer for Gemini Nano (AICore)
- * rambling voice dictation cleanup.
+ * Prompt builder and strict anti-hallucination output sanitizer for local Qwen3 GGUF
+ * rambling voice dictation cleanup and punctuation restoration.
  */
 object RamblingCleanupPrompt {
     const val SYSTEM_INSTRUCTION =
-        "你是语音听写整理助手。将用户的口语转写整理为自然、简洁、可直接发送的文字：\n" +
-            "1. 去掉口头禅、犹豫词和无意义重复（如“嗯、啊、呃、那个、就是说、um、uh、like”）。\n" +
-            "2. 识别自我纠正并只保留最终意图（如“明天三点不对四点半”→“明天四点半”；“Monday no Tuesday”→“Tuesday”）。\n" +
-            "3. 补全合理的标点与断句，精准保留中英文混说、技术术语和专有名词，不要翻译英文单词。\n" +
-            "4. 严禁回答问题、严禁扩写或编造未说过的内容；只输出整理后的文本本身，不要引号、前缀或任何解释。"
+        "你是语音听写整理助手。将用户的口语转写整理为自然、简洁、带完整标点符号的书面文字：\n" +
+            "1. 必须补全正确的中文或英文标点符号（，。？！），合理断句。\n" +
+            "2. 去掉口头禅、犹豫词和无意义重复（如“嗯、啊、呃、那个、就是说、um、uh”）。\n" +
+            "3. 识别自我纠正并只保留最终意图（如“明天三点不对四点半”→“明天四点半。”）。\n" +
+            "4. 精准保留中英文混说和技术名词，不要翻译英文单词，严禁回答问题或扩写。\n" +
+            "5. 只输出整理后的最终文本本身，不要任何解释、前缀或引号。"
 
     private val FILLER_HINT_REGEX = Regex(
         "(嗯|呃|啊|哦|那个|就是|然后|不对|不是|改成|我是说|\\bum\\b|\\buh\\b|\\blike\\b|\\bactually\\b|\\bno wait\\b)",
         RegexOption.IGNORE_CASE,
     )
+
+    private val TERMINAL_PUNCT_REGEX = Regex("[。？！.?!]$")
 
     private val ASSISTANT_CHATTER_PREFIXES = listOf(
         "好的",
@@ -132,7 +127,7 @@ object RamblingCleanupPrompt {
     )
 
     /**
-     * Skip LLM round-trip for very short utterances that contain no fillers or self-correction cues.
+     * Skip LLM round-trip only for trivial 1-3 char utterances that already have no filler cues.
      */
     fun shouldSkipCleanup(raw: String): Boolean {
         val trimmed = raw.trim()
@@ -147,24 +142,37 @@ object RamblingCleanupPrompt {
         val trimmedRaw = rawTranscript.trim()
         val ctx = leftContext.trim().takeLast(48)
         return if (ctx.isNotEmpty()) {
-            "前文参考（仅用于衔接标点，不要重复输出前文）：$ctx\n口语转写：$trimmedRaw"
+            "前文参考（仅作语境，不要重复输出）：$ctx\n口语转写：$trimmedRaw"
         } else {
             "口语转写：$trimmedRaw"
         }
     }
 
-    fun buildCombinedSinglePrompt(rawTranscript: String, leftContext: String = ""): String {
-        return "$SYSTEM_INSTRUCTION\n\n${buildUserPayload(rawTranscript, leftContext)}\n整理结果："
+    /**
+     * Qwen3 ChatML prompt with an empty `<think>\n\n</think>\n` block so Qwen3-0.6B outputs
+     * the cleaned, punctuated utterance directly in ~250-500ms without wasting thinking tokens.
+     */
+    fun buildQwenChatMlPrompt(rawTranscript: String, leftContext: String = ""): String {
+        val user = buildUserPayload(rawTranscript, leftContext)
+        return "<|im_start|>system\n$SYSTEM_INSTRUCTION<|im_end|>\n" +
+            "<|im_start|>user\n$user<|im_end|>\n" +
+            "<|im_start|>assistant\n<think>\n\n</think>\n"
     }
 
     /**
-     * Strips accidental wrapper quotes/markdown and rejects hallucinated expansions or meta-chatter,
-     * falling back safely to [raw].
+     * Strips accidental think tags, wrapper quotes/markdown, and rejects hallucinated expansions
+     * or meta-chatter, falling back safely to [raw].
      */
     fun sanitizeOutput(raw: String, candidate: String?): String {
         val trimmedRaw = raw.trim()
         if (candidate.isNullOrBlank()) return trimmedRaw
         var text = candidate.trim()
+
+        // Strip any residual <think>...</think> block if present
+        val thinkEnd = text.indexOf("</think>")
+        if (thinkEnd >= 0) {
+            text = text.substring(thinkEnd + "</think>".length).trim()
+        }
 
         // Strip markdown fenced blocks if model wrapped output
         if (text.startsWith("```")) {
@@ -209,26 +217,41 @@ object RamblingCleanupPrompt {
 
         return text
     }
+
+    /**
+     * Lightweight fallback punctuation helper if no local GGUF model is loaded and ASR omitted
+     * terminal punctuation on a multi-word Chinese sentence.
+     */
+    fun ensureMinimalPunctuationFallback(text: String): String {
+        val t = text.trim()
+        if (t.length < 6 || TERMINAL_PUNCT_REGEX.containsMatchIn(t)) return t
+        val hasCjk = t.any { ch -> ch.code in 0x4E00..0x9FFF }
+        if (!hasCjk) return t
+        val looksQuestion = t.endsWith("吗") || t.endsWith("呢") || t.endsWith("吧") && t.contains("是不是") ||
+            t.contains("什么") || t.contains("怎么") || t.contains("为什么") || t.contains("能不能") || t.contains("对吧")
+        return if (looksQuestion) "$t？" else "$t。"
+    }
 }
 
 data class VoicePolishResult(
     val text: String,
-    val usedNano: Boolean,
+    val usedLlm: Boolean,
     val latencyMs: Long,
 )
 
 /**
- * On-device Gemini Nano voice dictation polisher powered by Android AICore via
- * `com.google.mlkit:genai-prompt:1.0.0`.
+ * In-process offline voice rambling polisher & punctuation restorer powered by VoidInput's
+ * already-loaded local `llama.cpp` GGUF model (`OpenJevLocalEngine`, e.g. Qwen3-0.6B-Q4_K_M).
+ *
+ * Unlike Android AICore (`ML Kit GenAI`), which strictly blocks background/IME services with
+ * `ErrorCode 30 BACKGROUND_USE_BLOCKED`, running in-process via `OpenJevLocalEngine` works
+ * 100% reliably inside `InputMethodService` with zero extra model RAM or downloads.
  */
-class GeminiNanoVoicePolisher {
+class LocalQwenVoicePolisher {
     companion object {
-        private const val TAG = "VoidInputVoiceNano"
+        private const val TAG = "VoidInputVoiceLlm"
         private const val INFERENCE_TIMEOUT_MS = 4500L
     }
-
-    @Volatile
-    private var model: GenerativeModel? = null
 
     @Volatile
     var isAvailable: Boolean = false
@@ -238,155 +261,85 @@ class GeminiNanoVoicePolisher {
     var statusLabel: String = ""
         private set
 
-    private var downloadJob: Job? = null
-
-    private fun getOrCreateModel(): GenerativeModel? {
-        model?.let { return it }
-        return try {
-            Generation.getClient().also { model = it }
-        } catch (e: Throwable) {
-            Log.w(TAG, "Failed to create ML Kit GenAI Prompt client", e)
-            null
+    fun warmupAsync(
+        scope: CoroutineScope,
+        modelPath: String?,
+        onStatusChanged: (Boolean, String) -> Unit = { _, _ -> },
+    ) {
+        if (modelPath.isNullOrBlank() || !OpenJevNative.isAvailable) {
+            isAvailable = false
+            statusLabel = ""
+            onStatusChanged(false, "")
+            return
         }
-    }
-
-    /**
-     * Checks AICore Gemini Nano status and warms up the model (or initiates background download
-     * if `FeatureStatus.DOWNLOADABLE`) so inference is fast when the user finishes speaking.
-     */
-    fun warmupAsync(scope: CoroutineScope, onStatusChanged: (Boolean, String) -> Unit = { _, _ -> }) {
+        isAvailable = true
+        statusLabel = "✦ Qwen 整理"
+        onStatusChanged(true, statusLabel)
         scope.launch(Dispatchers.Default) {
-            val client = getOrCreateModel()
-            if (client == null) {
-                isAvailable = false
-                statusLabel = ""
-                onStatusChanged(false, "")
-                return@launch
-            }
-            try {
-                when (client.checkStatus()) {
-                    FeatureStatus.AVAILABLE -> {
-                        isAvailable = true
-                        statusLabel = "Gemini Nano"
-                        onStatusChanged(true, statusLabel)
-                        try {
-                            client.warmup()
-                        } catch (e: Throwable) {
-                            Log.d(TAG, "Gemini Nano warmup skipped: ${e.message}")
-                        }
-                    }
-                    FeatureStatus.DOWNLOADABLE -> {
-                        isAvailable = false
-                        statusLabel = "Nano 下载中"
-                        onStatusChanged(false, statusLabel)
-                        if (downloadJob?.isActive != true) {
-                            downloadJob = scope.launch(Dispatchers.IO) {
-                                try {
-                                    client.download().collect { dl ->
-                                        if (dl is DownloadStatus.DownloadCompleted) {
-                                            isAvailable = true
-                                            statusLabel = "Gemini Nano"
-                                            onStatusChanged(true, statusLabel)
-                                        }
-                                    }
-                                } catch (e: Throwable) {
-                                    Log.w(TAG, "Gemini Nano background download failed", e)
-                                }
-                            }
-                        }
-                    }
-                    FeatureStatus.DOWNLOADING -> {
-                        isAvailable = false
-                        statusLabel = "Nano 下载中"
-                        onStatusChanged(false, statusLabel)
-                    }
-                    else -> {
-                        isAvailable = false
-                        statusLabel = ""
-                        onStatusChanged(false, "")
-                    }
-                }
-            } catch (e: Throwable) {
-                Log.w(TAG, "Gemini Nano checkStatus failed", e)
-                isAvailable = false
-                statusLabel = ""
-                onStatusChanged(false, "")
-            }
+            OpenJevLocalEngine.warmUp(modelPath)
         }
     }
 
     suspend fun polishRamblingTranscript(
+        modelPath: String?,
         rawTranscript: String,
         leftContext: String = "",
     ): VoicePolishResult = withContext(Dispatchers.Default) {
         val trimmedRaw = rawTranscript.trim()
         if (RamblingCleanupPrompt.shouldSkipCleanup(trimmedRaw)) {
-            return@withContext VoicePolishResult(trimmedRaw, usedNano = false, latencyMs = 0L)
+            return@withContext VoicePolishResult(trimmedRaw, usedLlm = false, latencyMs = 0L)
         }
-        val client = getOrCreateModel()
-            ?: return@withContext VoicePolishResult(trimmedRaw, usedNano = false, latencyMs = 0L)
+        if (modelPath.isNullOrBlank() || !OpenJevNative.isAvailable) {
+            isAvailable = false
+            val punctuated = RamblingCleanupPrompt.ensureMinimalPunctuationFallback(trimmedRaw)
+            return@withContext VoicePolishResult(punctuated, usedLlm = false, latencyMs = 0L)
+        }
 
         val t0 = SystemClock.uptimeMillis()
         try {
-            val status = client.checkStatus()
-            if (status != FeatureStatus.AVAILABLE) {
-                isAvailable = false
-                return@withContext VoicePolishResult(trimmedRaw, usedNano = false, latencyMs = 0L)
-            }
-            isAvailable = true
-            val supportsSystemPrompt = try {
-                client.isSystemPromptAvailable()
-            } catch (_: Throwable) {
-                false
-            }
-            val requestBuilder = if (supportsSystemPrompt) {
-                GenerateContentRequest.Builder(
-                    SystemInstruction(RamblingCleanupPrompt.SYSTEM_INSTRUCTION),
-                    TextPart(RamblingCleanupPrompt.buildUserPayload(trimmedRaw, leftContext)),
+            val prompt = RamblingCleanupPrompt.buildQwenChatMlPrompt(trimmedRaw, leftContext)
+            val maxTokens = (trimmedRaw.length + 48).coerceIn(48, 256)
+            val rawCandidate = withTimeoutOrNull(INFERENCE_TIMEOUT_MS) {
+                OpenJevLocalEngine.generateText(
+                    modelPath = modelPath,
+                    prompt = prompt,
+                    maxNewTokens = maxTokens,
                 )
+            }
+            val cleaned = if (!rawCandidate.isNullOrBlank()) {
+                RamblingCleanupPrompt.sanitizeOutput(trimmedRaw, rawCandidate)
             } else {
-                GenerateContentRequest.Builder(
-                    TextPart(RamblingCleanupPrompt.buildCombinedSinglePrompt(trimmedRaw, leftContext)),
-                )
+                RamblingCleanupPrompt.ensureMinimalPunctuationFallback(trimmedRaw)
             }
-            requestBuilder.temperature = 0.2f
-            requestBuilder.candidateCount = 1
-            requestBuilder.maxOutputTokens = ((trimmedRaw.length * 2) + 96).coerceIn(128, 512)
-            requestBuilder.enableThinking = false
-            val request = requestBuilder.build()
-
-            val response = withTimeoutOrNull(INFERENCE_TIMEOUT_MS) {
-                client.generateContent(request)
-            }
-            val rawCandidate = response?.candidates?.firstOrNull()?.text
-            val cleaned = RamblingCleanupPrompt.sanitizeOutput(trimmedRaw, rawCandidate)
             val elapsed = SystemClock.uptimeMillis() - t0
-            Log.i(TAG, "Gemini Nano cleanup (${elapsed}ms): rawLen=${trimmedRaw.length} -> outLen=${cleaned.length}")
-            VoicePolishResult(text = cleaned, usedNano = response != null, latencyMs = elapsed)
+            isAvailable = true
+            Log.i(
+                TAG,
+                "Local Qwen cleanup (${elapsed}ms): rawLen=${trimmedRaw.length} -> outLen=${cleaned.length} used=${!rawCandidate.isNullOrBlank()}",
+            )
+            VoicePolishResult(
+                text = cleaned,
+                usedLlm = !rawCandidate.isNullOrBlank(),
+                latencyMs = elapsed,
+            )
         } catch (e: Throwable) {
-            Log.w(TAG, "Gemini Nano cleanup failed, falling back to raw transcript", e)
-            VoicePolishResult(trimmedRaw, usedNano = false, latencyMs = SystemClock.uptimeMillis() - t0)
+            Log.w(TAG, "Local Qwen cleanup failed, using fallback", e)
+            val punctuated = RamblingCleanupPrompt.ensureMinimalPunctuationFallback(trimmedRaw)
+            VoicePolishResult(punctuated, usedLlm = false, latencyMs = SystemClock.uptimeMillis() - t0)
         }
-    }
-
-    fun close() {
-        downloadJob?.cancel()
-        downloadJob = null
-        try {
-            model?.close()
-        } catch (_: Throwable) {
-        }
-        model = null
-        isAvailable = false
     }
 }
 
 /**
  * Continuous multi-language (`zh-CN` + `en-US` code-switching) rambling speech recognizer built on
- * Android's official [SpeechRecognizer] (routed on Pixel to Google's on-device Tensor ASR).
+ * Android's official [SpeechRecognizer].
  *
- * Automatically survives pauses/hesitations while the user is still holding or locked in hands-free
- * mode by accumulating finalized segments and seamlessly restarting recognition until finished.
+ * On Android 12+ (API 31+), prefers [SpeechRecognizer.createOnDeviceSpeechRecognizer] which routes
+ * directly to Pixel's Tensor on-device Google Speech Services (`com.google.android.tts`) where
+ * `EXTRA_ENABLE_FORMATTING` (native punctuation), `EXTRA_ENABLE_LANGUAGE_SWITCH`, and
+ * `EXTRA_SEGMENTED_SESSION` work natively without cloud `ERROR_SERVER_DISCONNECTED (11)` drops.
+ * Falls back cleanly to default [SpeechRecognizer.createSpeechRecognizer] without segmented-session
+ * flags if on-device recognition is unavailable or reports a language/server error.
  */
 class ContinuousVoiceRecognizer(
     private val context: Context,
@@ -404,6 +357,8 @@ class ContinuousVoiceRecognizer(
     private var sessionActive: Boolean = false
     private var stoppingForFinal: Boolean = false
     private var primaryLanguage: String = "zh-CN"
+    private var preferOnDevice: Boolean = true
+    private var useSegmentedSession: Boolean = true
 
     private val committedSegments = ArrayList<String>(8)
     private var currentPartial: String = ""
@@ -411,7 +366,9 @@ class ContinuousVoiceRecognizer(
     private var restartRunnable: Runnable? = null
 
     fun isAvailable(): Boolean = try {
-        SpeechRecognizer.isRecognitionAvailable(context)
+        val onDevice = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+        onDevice || SpeechRecognizer.isRecognitionAvailable(context)
     } catch (_: Throwable) {
         false
     }
@@ -422,6 +379,13 @@ class ContinuousVoiceRecognizer(
             return false
         }
         primaryLanguage = primaryLanguageTag
+        preferOnDevice = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            try {
+                SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+            } catch (_: Throwable) {
+                false
+            }
+        useSegmentedSession = preferOnDevice
         mainHandler.post {
             cancelInternal(clearCallbacks = false)
             committedSegments.clear()
@@ -438,7 +402,7 @@ class ContinuousVoiceRecognizer(
      * Stops active microphone capture and waits briefly for the recognizer to flush its final
      * hypothesis so trailing syllables are never clipped.
      */
-    suspend fun finishAndCollectFinalTranscript(waitMs: Long = 700L): String {
+    suspend fun finishAndCollectFinalTranscript(waitMs: Long = 750L): String {
         val deferred = CompletableDeferred<String>()
         mainHandler.post {
             cancelScheduledRestart()
@@ -524,14 +488,33 @@ class ContinuousVoiceRecognizer(
     private fun startRecognizerAttempt() {
         if (!sessionActive) return
         destroyRecognizerLocked()
+        val usingOnDevice = preferOnDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
         val rec = try {
-            SpeechRecognizer.createSpeechRecognizer(context)
+            if (usingOnDevice) {
+                SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+            } else {
+                SpeechRecognizer.createSpeechRecognizer(context)
+            }
         } catch (e: Throwable) {
-            Log.w(TAG, "createSpeechRecognizer failed", e)
+            Log.w(TAG, "createSpeechRecognizer(onDevice=$usingOnDevice) failed", e)
+            if (usingOnDevice) {
+                preferOnDevice = false
+                useSegmentedSession = false
+                try {
+                    SpeechRecognizer.createSpeechRecognizer(context)
+                } catch (_: Throwable) {
+                    null
+                }
+            } else {
+                null
+            }
+        }
+        if (rec == null) {
             onErrorHint("无法启动语音识别")
             sessionActive = false
             return
         }
+        Log.i(TAG, "Starting SpeechRecognizer onDevice=$usingOnDevice segmented=$useSegmentedSession lang=$primaryLanguage")
         recognizer = rec
         rec.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {}
@@ -539,7 +522,6 @@ class ContinuousVoiceRecognizer(
 
             override fun onRmsChanged(rmsdB: Float) {
                 if (!sessionActive) return
-                // Android SpeechRecognizer typically reports -2..10 dB; normalize smoothly to 0..1
                 val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
                 onAudioLevel(normalized)
             }
@@ -602,7 +584,6 @@ class ContinuousVoiceRecognizer(
                 if (stoppingForFinal) {
                     completePendingFinalAndDestroy()
                 } else if (sessionActive) {
-                    // User is still holding or locked in hands-free rambling mode -> seamlessly continue!
                     scheduleRestart()
                 }
             }
@@ -624,13 +605,24 @@ class ContinuousVoiceRecognizer(
                     SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
                     SpeechRecognizer.ERROR_CLIENT,
                     -> {
-                        // Benign pause while thinking/rambling -> seamlessly resume listening!
                         scheduleRestart()
                     }
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
                         sessionActive = false
                         destroyRecognizerLocked()
                         onErrorHint("缺少麦克风权限")
+                    }
+                    SpeechRecognizer.ERROR_SERVER_DISCONNECTED,
+                    SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+                    SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
+                    -> {
+                        Log.w(TAG, "SpeechRecognizer error=$error (onDevice=$preferOnDevice, segmented=$useSegmentedSession); downgrading cleanly")
+                        if (useSegmentedSession) {
+                            useSegmentedSession = false
+                        } else if (preferOnDevice) {
+                            preferOnDevice = false
+                        }
+                        scheduleRestart(delayMs = 120L)
                     }
                     SpeechRecognizer.ERROR_AUDIO,
                     SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
@@ -647,7 +639,7 @@ class ContinuousVoiceRecognizer(
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
 
-        val intent = buildRecognitionIntent(primaryLanguage)
+        val intent = buildRecognitionIntent(primaryLanguage, useSegmentedSession)
         try {
             rec.startListening(intent)
         } catch (e: Throwable) {
@@ -671,18 +663,16 @@ class ContinuousVoiceRecognizer(
         mainHandler.postDelayed(r, delayMs)
     }
 
-    private fun buildRecognitionIntent(primaryLang: String): Intent {
+    private fun buildRecognitionIntent(primaryLang: String, segmented: Boolean): Intent {
         return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, primaryLang)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
-            // Generous silence windows so rambling pauses do not prematurely cut off speech
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 4000L)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 2800L)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                // Multi-language code-switching (Chinese + English mixed speech) + auto-punctuation
                 putExtra(
                     RecognizerIntent.EXTRA_ENABLE_FORMATTING,
                     RecognizerIntent.FORMATTING_OPTIMIZE_QUALITY,
@@ -691,10 +681,12 @@ class ContinuousVoiceRecognizer(
                     RecognizerIntent.EXTRA_ENABLE_LANGUAGE_SWITCH,
                     RecognizerIntent.LANGUAGE_SWITCH_BALANCED,
                 )
-                putExtra(
-                    RecognizerIntent.EXTRA_SEGMENTED_SESSION,
-                    RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
-                )
+                if (segmented) {
+                    putExtra(
+                        RecognizerIntent.EXTRA_SEGMENTED_SESSION,
+                        RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                    )
+                }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 putStringArrayListExtra(

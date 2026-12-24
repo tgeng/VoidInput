@@ -2059,4 +2059,179 @@ Java_com_voidinput_android_OpenJevNative_nativePhoneticBeamSearch(
     return out;
 }
 
+/**
+ * Greedy text generation on the already-loaded local GGUF model (used for offline voice
+ * rambling cleanup & punctuation restoration). Runs inside an isolated branch seq_id so
+ * typing KV prefix slots are preserved when KV headroom allows (or cleanly evicted otherwise).
+ */
+JNIEXPORT jstring JNICALL
+Java_com_voidinput_android_OpenJevNative_nativeGenerateText(
+        JNIEnv* env,
+        jobject /* thiz */,
+        jlong j_handle,
+        jstring j_prompt,
+        jint j_max_new_tokens,
+        jlong j_expected_gen) {
+    if (j_handle == 0L || !j_prompt) return nullptr;
+    auto* handle = reinterpret_cast<OpenJevNativeHandle*>(j_handle);
+    const int64_t expected_gen = static_cast<int64_t>(j_expected_gen);
+
+    std::lock_guard<std::mutex> lock(handle->mu);
+    if (!handle->ctx || !handle->vocab ||
+        handle->cancel_gen.load(std::memory_order_acquire) != expected_gen) {
+        return nullptr;
+    }
+
+    const std::string prompt = jstring_to_utf8(env, j_prompt);
+    if (prompt.empty()) return env->NewStringUTF("");
+
+    // Tokenize with parse_special = true so Qwen3 ChatML (<|im_start|>, <|im_end|>, <think>) works
+    int32_t cap = static_cast<int32_t>(prompt.size()) + 32;
+    std::vector<llama_token> prompt_tokens(static_cast<size_t>(cap));
+    int32_t n_tok = llama_tokenize(
+        handle->vocab,
+        prompt.data(),
+        static_cast<int32_t>(prompt.size()),
+        prompt_tokens.data(),
+        cap,
+        /*add_special=*/false,
+        /*parse_special=*/true);
+    if (n_tok < 0) {
+        if (n_tok == std::numeric_limits<int32_t>::min()) return nullptr;
+        cap = -n_tok;
+        prompt_tokens.resize(static_cast<size_t>(cap));
+        n_tok = llama_tokenize(
+            handle->vocab,
+            prompt.data(),
+            static_cast<int32_t>(prompt.size()),
+            prompt_tokens.data(),
+            cap,
+            /*add_special=*/false,
+            /*parse_special=*/true);
+    }
+    if (n_tok <= 0) return nullptr;
+    prompt_tokens.resize(static_cast<size_t>(n_tok));
+
+    const int32_t max_new = std::clamp<int32_t>(j_max_new_tokens, 8, 384);
+    const size_t need_cells = prompt_tokens.size() + static_cast<size_t>(max_new) + 16;
+    if (need_cells > static_cast<size_t>(handle->n_ctx)) {
+        LOGW("nativeGenerateText: prompt too long (%zu + %d > n_ctx=%d)",
+             prompt_tokens.size(), max_new, handle->n_ctx);
+        return nullptr;
+    }
+
+    ScoringGuard scoring_guard(handle, expected_gen);
+    BatchGuard batch_guard(handle->ctx);
+    if (!batch_guard.ptr) return nullptr;
+
+    llama_memory_t mem = llama_get_memory(handle->ctx);
+    if (!mem) return nullptr;
+
+    // Ensure KV cache has full room for prompt + generated tokens without fragmenting cached slots
+    const size_t used_by_slots = handle->slots[0].tokens.size() + handle->slots[1].tokens.size();
+    if (used_by_slots + need_cells > static_cast<size_t>(handle->n_ctx)) {
+        clear_prefix_slot(handle, 0);
+        clear_prefix_slot(handle, 1);
+    }
+
+    BranchCleanupGuard branch_guard(mem, handle->n_seq_max);
+    const llama_seq_id gen_seq = kFirstBranchSeqId;
+    llama_memory_seq_rm(mem, gen_seq, -1, -1);
+
+    const int32_t n_batch = std::max<int32_t>(1, static_cast<int32_t>(llama_n_batch(handle->ctx)));
+    const int32_t n_vocab = handle->n_vocab;
+
+    // 1. Chunked prefill of the ChatML prompt
+    int32_t pos = 0;
+    size_t offset = 0;
+    int32_t last_logit_idx = -1;
+    while (offset < prompt_tokens.size()) {
+        if (handle->cancel_gen.load(std::memory_order_acquire) != expected_gen) {
+            return nullptr;
+        }
+        const size_t chunk = std::min<size_t>(prompt_tokens.size() - offset, static_cast<size_t>(n_batch));
+        llama_batch_ext_clear(batch_guard.ptr);
+        for (size_t i = 0; i < chunk; ++i) {
+            const llama_pos p = static_cast<llama_pos>(pos + static_cast<int32_t>(i));
+            const bool is_last = (offset + i + 1 == prompt_tokens.size());
+            const int32_t idx = llama_batch_ext_add_token(batch_guard.ptr, gen_seq, prompt_tokens[offset + i]);
+            if (idx < 0 ||
+                !llama_batch_ext_set_pos(batch_guard.ptr, idx, &p) ||
+                !llama_batch_ext_set_output_logits(batch_guard.ptr, idx, is_last)) {
+                LOGW("nativeGenerateText prefill add failed at offset=%zu i=%zu", offset, i);
+                return nullptr;
+            }
+            if (is_last) {
+                last_logit_idx = idx;
+            }
+        }
+        const int32_t rc = llama_process(handle->ctx, LLAMA_PROCESS_TYPE_DECODE, batch_guard.ptr);
+        if (rc != 0) {
+            LOGW("nativeGenerateText prefill decode rc=%d", rc);
+            return nullptr;
+        }
+        pos += static_cast<int32_t>(chunk);
+        offset += chunk;
+    }
+
+    if (last_logit_idx < 0) return nullptr;
+
+    // 2. Greedy argmax decode loop
+    std::string generated;
+    generated.reserve(static_cast<size_t>(max_new) * 4);
+    int32_t cur_logit_idx = last_logit_idx;
+
+    for (int32_t step = 0; step < max_new; ++step) {
+        if (handle->cancel_gen.load(std::memory_order_acquire) != expected_gen) {
+            return nullptr;
+        }
+        const float* logits = llama_get_logits_ith(handle->ctx, cur_logit_idx);
+        if (!logits) break;
+
+        llama_token best_tid = 0;
+        float best_val = logits[0];
+        for (int32_t tid = 1; tid < n_vocab; ++tid) {
+            if (logits[tid] > best_val) {
+                best_val = logits[tid];
+                best_tid = tid;
+            }
+        }
+        if (llama_vocab_is_eog(handle->vocab, best_tid)) {
+            break;
+        }
+
+        char piece_buf[128];
+        const int32_t plen = llama_token_to_piece(
+            handle->vocab,
+            best_tid,
+            piece_buf,
+            static_cast<int32_t>(sizeof(piece_buf)),
+            /*lstrip=*/0,
+            /*special=*/false);
+        if (plen > 0) {
+            const size_t safe_len = std::min<size_t>(static_cast<size_t>(plen), sizeof(piece_buf));
+            generated.append(piece_buf, safe_len);
+        }
+
+        if (pos + 1 >= handle->n_ctx) break;
+        llama_batch_ext_clear(batch_guard.ptr);
+        const llama_pos p = static_cast<llama_pos>(pos);
+        const int32_t next_idx = llama_batch_ext_add_token(batch_guard.ptr, gen_seq, best_tid);
+        if (next_idx < 0 ||
+            !llama_batch_ext_set_pos(batch_guard.ptr, next_idx, &p) ||
+            !llama_batch_ext_set_output_logits(batch_guard.ptr, next_idx, true)) {
+            break;
+        }
+        const int32_t rc = llama_process(handle->ctx, LLAMA_PROCESS_TYPE_DECODE, batch_guard.ptr);
+        if (rc != 0) {
+            LOGW("nativeGenerateText step=%d decode rc=%d", step, rc);
+            break;
+        }
+        cur_logit_idx = next_idx;
+        ++pos;
+    }
+
+    return env->NewStringUTF(generated.c_str());
+}
+
 }  // extern "C"
