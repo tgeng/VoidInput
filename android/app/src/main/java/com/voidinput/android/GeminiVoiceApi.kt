@@ -28,7 +28,6 @@ import kotlin.math.sqrt
 
 enum class VoiceExecutionRoute {
     GEMINI_AUDIO_DIRECT,
-    ASR_THEN_GEMINI_TEXT,
     ASR_THEN_LOCAL_LLM,
     ASR_RAW_ONLY,
 }
@@ -52,13 +51,6 @@ object VoiceRoutingPolicy {
                     VoiceExecutionRoute.ASR_THEN_LOCAL_LLM
                 }
             }
-            VoidInputPrefs.VOICE_MODE_GEMINI_TEXT -> {
-                if (isOnline && hasKey) {
-                    VoiceExecutionRoute.ASR_THEN_GEMINI_TEXT
-                } else {
-                    VoiceExecutionRoute.ASR_THEN_LOCAL_LLM
-                }
-            }
             VoidInputPrefs.VOICE_MODE_RAW_ONLY -> VoiceExecutionRoute.ASR_RAW_ONLY
             else -> VoiceExecutionRoute.ASR_THEN_LOCAL_LLM
         }
@@ -71,11 +63,9 @@ object VoiceRoutingPolicy {
     ): String {
         return when (route) {
             VoiceExecutionRoute.GEMINI_AUDIO_DIRECT -> "✦ Gemini 音频"
-            VoiceExecutionRoute.ASR_THEN_GEMINI_TEXT -> "✦ Gemini 整理"
             VoiceExecutionRoute.ASR_RAW_ONLY -> "原文模式"
             VoiceExecutionRoute.ASR_THEN_LOCAL_LLM -> {
-                val wantedCloud = settings.voiceMode == VoidInputPrefs.VOICE_MODE_GEMINI_AUDIO ||
-                    settings.voiceMode == VoidInputPrefs.VOICE_MODE_GEMINI_TEXT
+                val wantedCloud = settings.voiceMode == VoidInputPrefs.VOICE_MODE_GEMINI_AUDIO
                 when {
                     wantedCloud && localModelReady -> "离线 · 本地"
                     wantedCloud -> "离线 · 原文"
@@ -812,105 +802,6 @@ object GeminiVoiceClient {
         Log.i(
             TAG,
             "Gemini SSE audio ($cleanModelId, ${audio.mimeType}, ${elapsed}ms, ${audio.bytes.size / 1024}KB -> ${streamedText.length} chars)",
-        )
-        VoicePolishResult(text = streamedText.trim(), usedLlm = true, latencyMs = elapsed)
-    }
-
-    suspend fun polishTranscriptText(
-        rawTranscript: String,
-        apiKey: String,
-        model: String,
-        baseUrl: String = "",
-        leftContext: String = "",
-    ): VoicePolishResult? = withContext(Dispatchers.IO) {
-        val trimmedRaw = rawTranscript.trim()
-        val cleanKey = apiKey.trim()
-        val cleanModel = model.trim().ifEmpty { VoidInputPrefs.DEFAULT_VOICE_GEMINI_MODEL }
-        if (trimmedRaw.isEmpty() || cleanKey.isEmpty()) return@withContext null
-
-        val t0 = SystemClock.uptimeMillis()
-        val prompt = buildString {
-            append(RamblingCleanupPrompt.SYSTEM_INSTRUCTION)
-            val ctx = leftContext.trim().takeLast(48)
-            if (ctx.isNotEmpty()) {
-                append("\n前文语境（不要重复输出）：").append(ctx)
-            }
-            append("\n\n").append(RamblingCleanupPrompt.buildUserPayload(trimmedRaw))
-        }
-        val parts = JSONArray().apply {
-            put(JSONObject().put("text", prompt))
-        }
-        val responseText = callGenerateContent(
-            apiKey = cleanKey,
-            model = cleanModel,
-            baseUrl = baseUrl,
-            parts = parts,
-            maxOutputTokens = ((trimmedRaw.length * 2) + 128).coerceIn(128, 1024),
-        ) ?: return@withContext null
-
-        val cleaned = RamblingCleanupPrompt.sanitizeOutput(trimmedRaw, responseText)
-        val elapsed = SystemClock.uptimeMillis() - t0
-        Log.i(TAG, "Gemini text cleanup ($cleanModel, ${elapsed}ms): rawLen=${trimmedRaw.length} -> outLen=${cleaned.length}")
-        VoicePolishResult(text = cleaned, usedLlm = true, latencyMs = elapsed)
-    }
-
-    /**
-     * Streams Gemini's rambling cleanup & punctuation of raw ASR text via
-     * `streamGenerateContent?alt=sse` (~200-400ms TTFT, skips server audio encoding completely!).
-     */
-    suspend fun polishTranscriptTextStreaming(
-        rawTranscript: String,
-        apiKey: String,
-        model: String,
-        baseUrl: String = "",
-        leftContext: String = "",
-        onDelta: suspend (String) -> Unit,
-    ): VoicePolishResult? = withContext(Dispatchers.IO) {
-        val trimmedRaw = rawTranscript.trim()
-        val cleanKey = apiKey.trim()
-        val cleanModel = model.trim().ifEmpty { VoidInputPrefs.DEFAULT_VOICE_GEMINI_MODEL }
-        if (trimmedRaw.isEmpty() || cleanKey.isEmpty()) return@withContext null
-
-        val t0 = SystemClock.uptimeMillis()
-        val prompt = buildString {
-            append(RamblingCleanupPrompt.SYSTEM_INSTRUCTION)
-            val ctx = leftContext.trim().takeLast(48)
-            if (ctx.isNotEmpty()) {
-                append("\n前文语境（不要重复输出）：").append(ctx)
-            }
-            append("\n\n").append(RamblingCleanupPrompt.buildUserPayload(trimmedRaw))
-        }
-        val parts = JSONArray().apply {
-            put(JSONObject().put("text", prompt))
-        }
-        val rootUrl = GeminiModelCatalog.normalizeBaseUrl(baseUrl)
-        val cleanModelId = cleanModel.removePrefix("models/").trim()
-        val endpoint = "$rootUrl/v1beta/models/$cleanModelId:streamGenerateContent?alt=sse"
-        val maxTokens = ((trimmedRaw.length * 2) + 128).coerceIn(128, 1024)
-
-        val thinkingMode = resolveThinkingConfigMode(cleanModelId)
-        val firstAttempt = executeStreamRequest(
-            endpoint = endpoint,
-            apiKey = cleanKey,
-            payloadJson = buildGeneratePayload(parts, maxTokens, thinkingMode).toString(),
-            onDelta = onDelta,
-        )
-        val streamedText = if (firstAttempt.httpCode == 400 && thinkingMode != ThinkingConfigMode.NONE) {
-            executeStreamRequest(
-                endpoint = endpoint,
-                apiKey = cleanKey,
-                payloadJson = buildGeneratePayload(parts, maxTokens, ThinkingConfigMode.NONE).toString(),
-                onDelta = onDelta,
-            ).fullText
-        } else {
-            firstAttempt.fullText
-        }
-
-        if (streamedText == null) return@withContext null
-        val elapsed = SystemClock.uptimeMillis() - t0
-        Log.i(
-            TAG,
-            "Gemini SSE text ($cleanModelId, ${elapsed}ms): rawLen=${trimmedRaw.length} -> outLen=${streamedText.length}",
         )
         VoicePolishResult(text = streamedText.trim(), usedLlm = true, latencyMs = elapsed)
     }

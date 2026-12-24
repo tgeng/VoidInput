@@ -138,7 +138,6 @@ data class KeyboardUiState(
     val voiceTranscript: String = "",
     val voiceAudioLevel: Float = 0f,
     val voiceNanoReady: Boolean = false,
-    val voiceCanRevertRaw: Boolean = false,
     val voiceStatusHint: String = "",
 )
 

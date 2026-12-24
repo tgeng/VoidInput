@@ -3090,17 +3090,10 @@ class SpatialAndHoneycombTest {
             VoiceRoutingPolicy.resolveStartRoute(noKeySettings, isOnline = true),
         )
 
-        val textSettings = VoidInputAndroidSettings(
-            voiceMode = VoidInputPrefs.VOICE_MODE_GEMINI_TEXT,
-            voiceGeminiApiKey = "AIza-test-key",
-        )
+        val rawOnlySettings = audioSettings.copy(voiceMode = VoidInputPrefs.VOICE_MODE_RAW_ONLY)
         assertEquals(
-            VoiceExecutionRoute.ASR_THEN_GEMINI_TEXT,
-            VoiceRoutingPolicy.resolveStartRoute(textSettings, isOnline = true),
-        )
-        assertEquals(
-            VoiceExecutionRoute.ASR_THEN_LOCAL_LLM,
-            VoiceRoutingPolicy.resolveStartRoute(textSettings, isOnline = false),
+            VoiceExecutionRoute.ASR_RAW_ONLY,
+            VoiceRoutingPolicy.resolveStartRoute(rawOnlySettings, isOnline = true),
         )
     }
 

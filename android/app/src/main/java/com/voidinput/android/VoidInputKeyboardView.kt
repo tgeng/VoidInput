@@ -152,7 +152,6 @@ interface KeyboardCallbacks {
     fun onVoiceGestureRelease(heldDurationMs: Long, inCancelZone: Boolean) {}
     fun onVoiceFinishAndSave() {}
     fun onVoiceCancel() {}
-    fun onVoiceRevertRaw() {}
     fun onCopySelection() {}
     fun onCutSelection() {}
     fun onDeleteSelection() {}
@@ -2680,27 +2679,6 @@ fun VoidInputKeyboardView(
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
-                        }
-
-                        if (state.voiceCanRevertRaw) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(palette.accentBg.copy(alpha = 0.14f))
-                                    .clickable {
-                                        tapHaptic()
-                                        callbacks.onVoiceRevertRaw()
-                                    }
-                                    .padding(horizontal = 8.dp, vertical = 3.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = "↺ 还原原话",
-                                    color = palette.accentBg,
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                            }
                         }
                     }
 

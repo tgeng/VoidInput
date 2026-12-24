@@ -379,8 +379,7 @@ private fun VoidInputSetupScreen(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         val voiceModes = listOf(
-                            VoidInputPrefs.VOICE_MODE_GEMINI_TEXT to "Gemini 文本整理 (极速)",
-                            VoidInputPrefs.VOICE_MODE_GEMINI_AUDIO to "Gemini 音频直传 (高准)",
+                            VoidInputPrefs.VOICE_MODE_GEMINI_AUDIO to "Gemini 音频直传 (推荐)",
                             VoidInputPrefs.VOICE_MODE_LOCAL to "本地离线模型",
                             VoidInputPrefs.VOICE_MODE_RAW_ONLY to "仅语音原文",
                         )
@@ -406,8 +405,7 @@ private fun VoidInputSetupScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
 
-                    val isGeminiVoiceMode = settings.voiceMode == VoidInputPrefs.VOICE_MODE_GEMINI_AUDIO ||
-                        settings.voiceMode == VoidInputPrefs.VOICE_MODE_GEMINI_TEXT
+                    val isGeminiVoiceMode = settings.voiceMode == VoidInputPrefs.VOICE_MODE_GEMINI_AUDIO
                     if (isGeminiVoiceMode) {
                         OutlinedTextField(
                             value = settings.voiceGeminiApiKey,

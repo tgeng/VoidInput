@@ -206,9 +206,6 @@ class VoidInputImeService :
     private var voiceInitialLeftContext: String = ""
     private val voicePolisher = LocalQwenVoicePolisher()
     private var voiceFinishJob: Job? = null
-    private var voiceRevertExpireJob: Job? = null
-    private var lastVoiceRawTranscript: String? = null
-    private var lastVoicePolishedText: String? = null
 
     /** Live listener for Android Do Not Disturb / Bedtime Sleep Mode to auto-mute key haptics */
     private var dndReceiverRegistered: Boolean = false
@@ -1752,7 +1749,6 @@ class VoidInputImeService :
         unregisterDndHapticReceiver()
         prefs.unregisterChangeListener(prefsChangeListener)
         voiceFinishJob?.cancel()
-        voiceRevertExpireJob?.cancel()
         voiceRecognizer?.cancel()
         voiceRecognizer = null
         cancelInFlightVoiceChunks()
@@ -3163,10 +3159,6 @@ class VoidInputImeService :
 
         override fun onVoiceCancel() {
             cancelBuiltInVoiceDictation()
-        }
-
-        override fun onVoiceRevertRaw() {
-            revertLastVoiceRawTranscript()
         }
 
         override fun onCopySelection() {
@@ -5040,7 +5032,6 @@ class VoidInputImeService :
         midSentencePreBefore = null
         cancelActiveLocalOpenJev(liveOnly = true)
         voiceFinishJob?.cancel()
-        clearVoiceRevertChip()
 
         if (!hasRecordAudioPermission()) {
             try {
@@ -5169,7 +5160,7 @@ class VoidInputImeService :
             voiceCancelHovered = false,
             voiceTranscript = "",
             voiceAudioLevel = 0.1f,
-            voiceNanoReady = localReady || chosenRoute == VoiceExecutionRoute.ASR_THEN_GEMINI_TEXT,
+            voiceNanoReady = localReady,
             voiceStatusHint = badge,
         )
 
@@ -5228,12 +5219,6 @@ class VoidInputImeService :
             return
         }
 
-        if (activeVoiceRoute == VoiceExecutionRoute.ASR_THEN_GEMINI_TEXT) {
-            val prewarmBaseUrl = settings.voiceGeminiBaseUrl
-            serviceScope.launch {
-                GeminiVoiceClient.prewarmConnection(prewarmBaseUrl)
-            }
-        }
         if (activeVoiceRoute != VoiceExecutionRoute.ASR_RAW_ONLY && localReady) {
             voicePolisher.warmupAsync(serviceScope, activeVoiceModelPath)
         }
@@ -5365,7 +5350,6 @@ class VoidInputImeService :
                         Toast.LENGTH_SHORT,
                     ).show()
                 }
-                clearVoiceRevertChip()
                 resetVoiceIdleState()
                 return@launch
             }
@@ -5375,59 +5359,11 @@ class VoidInputImeService :
                 resetVoiceIdleState()
                 return@launch
             }
-            val rawTranscript = recognizer.finishAndCollectFinalTranscript(waitMs = 380L)
+            val rawTranscript = recognizer.finishAndCollectFinalTranscript(waitMs = 550L)
                 .ifBlank { uiState.voiceTranscript.trim() }
             if (rawTranscript.isBlank()) {
                 resetVoiceIdleState()
                 return@launch
-            }
-
-            if (routeAtFinish == VoiceExecutionRoute.ASR_THEN_GEMINI_TEXT &&
-                VoiceNetworkMonitor.isOnline(this@VoidInputImeService)
-            ) {
-                // Fast SSE text streaming (~200-400ms TTFT, skips server audio encoder completely!)
-                val streamedBuilder = StringBuilder()
-                val streamRes = GeminiVoiceClient.polishTranscriptTextStreaming(
-                    rawTranscript = rawTranscript,
-                    apiKey = settings.voiceGeminiApiKey,
-                    model = settings.voiceGeminiModel,
-                    baseUrl = settings.voiceGeminiBaseUrl,
-                    leftContext = leftContext,
-                    onDelta = { delta ->
-                        withContext(Dispatchers.Main) {
-                            if (delta.isNotEmpty()) {
-                                streamedBuilder.append(delta)
-                                if (ic != null) {
-                                    commitVoiceResultText(ic, delta)
-                                }
-                            }
-                        }
-                    },
-                )
-                val streamedFinal = streamedBuilder.toString().trim()
-                if (streamRes != null && streamedFinal.isNotEmpty()) {
-                    val modifiedByLlm = streamedFinal != rawTranscript
-                    if (modifiedByLlm) {
-                        lastVoiceRawTranscript = rawTranscript
-                        lastVoicePolishedText = streamedFinal
-                        scheduleVoiceRevertChipExpire()
-                    } else {
-                        clearVoiceRevertChip()
-                    }
-                    uiState = uiState.copy(
-                        voiceStage = VoiceDictationStage.IDLE,
-                        voiceCancelHovered = false,
-                        voiceTranscript = "",
-                        voiceAudioLevel = 0f,
-                        voiceCanRevertRaw = modifiedByLlm,
-                        hasTextSelection = false,
-                        selectedCharCount = 0,
-                    )
-                    cachedClauseLeftContext = null
-                    requestRichCursorUpdates()
-                    return@launch
-                }
-                // Stream failed before outputting anything -> fall through transparently to local GGUF!
             }
 
             val polish: VoicePolishResult = when (routeAtFinish) {
@@ -5447,27 +5383,7 @@ class VoidInputImeService :
             if (ic != null) {
                 commitVoiceResultText(ic, finalText)
             }
-
-            val modifiedByLlm = polish.usedLlm && finalText != rawTranscript
-            if (modifiedByLlm) {
-                lastVoiceRawTranscript = rawTranscript
-                lastVoicePolishedText = finalText
-                scheduleVoiceRevertChipExpire()
-            } else {
-                clearVoiceRevertChip()
-            }
-
-            uiState = uiState.copy(
-                voiceStage = VoiceDictationStage.IDLE,
-                voiceCancelHovered = false,
-                voiceTranscript = "",
-                voiceAudioLevel = 0f,
-                voiceCanRevertRaw = modifiedByLlm,
-                hasTextSelection = false,
-                selectedCharCount = 0,
-            )
-            cachedClauseLeftContext = null
-            requestRichCursorUpdates()
+            resetVoiceIdleState()
         }
     }
 
@@ -5523,50 +5439,6 @@ class VoidInputImeService :
             voiceTranscript = "",
             voiceAudioLevel = 0f,
         )
-    }
-
-    private fun scheduleVoiceRevertChipExpire() {
-        voiceRevertExpireJob?.cancel()
-        voiceRevertExpireJob = serviceScope.launch {
-            delay(8000L)
-            clearVoiceRevertChip()
-        }
-    }
-
-    private fun clearVoiceRevertChip() {
-        voiceRevertExpireJob?.cancel()
-        voiceRevertExpireJob = null
-        lastVoiceRawTranscript = null
-        lastVoicePolishedText = null
-        if (uiState.voiceCanRevertRaw) {
-            uiState = uiState.copy(voiceCanRevertRaw = false)
-        }
-    }
-
-    private fun revertLastVoiceRawTranscript() {
-        val raw = lastVoiceRawTranscript ?: return
-        val polished = lastVoicePolishedText ?: return
-        val ic = currentInputConnection ?: return
-        clearVoiceRevertChip()
-        isApplyingEngineEdit = true
-        lastInternalEditAtMs = SystemClock.uptimeMillis()
-        try {
-            val before = ic.getTextBeforeCursor(polished.length + 4, 0)?.toString().orEmpty()
-            if (before.endsWith(polished)) {
-                ic.beginBatchEdit()
-                try {
-                    ic.deleteSurroundingText(polished.length, 0)
-                    ic.commitText(raw, 1)
-                } finally {
-                    ic.endBatchEdit()
-                }
-            }
-        } finally {
-            lastInternalEditAtMs = SystemClock.uptimeMillis()
-            isApplyingEngineEdit = false
-        }
-        cachedClauseLeftContext = null
-        requestRichCursorUpdates()
     }
 
     private fun collectVoiceImeCandidates(

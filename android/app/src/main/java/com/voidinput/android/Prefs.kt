@@ -153,7 +153,8 @@ class VoidInputPrefs(context: Context) {
 
         val voiceSavedMode = prefs.getString(KEY_VOICE_MODE, null)?.trim()
         val voiceMode = when (voiceSavedMode) {
-            VOICE_MODE_LOCAL, VOICE_MODE_GEMINI_AUDIO, VOICE_MODE_GEMINI_TEXT, VOICE_MODE_RAW_ONLY -> voiceSavedMode
+            VOICE_MODE_LOCAL, VOICE_MODE_GEMINI_AUDIO, VOICE_MODE_RAW_ONLY -> voiceSavedMode
+            "gemini_text" -> VOICE_MODE_GEMINI_AUDIO
             else -> VOICE_MODE_LOCAL
         }
         val voiceGeminiApiKey = prefs.getString(KEY_VOICE_GEMINI_API_KEY, "")?.trim().orEmpty()
@@ -199,7 +200,8 @@ class VoidInputPrefs(context: Context) {
             else -> OPENJEV_MODE_OFF
         }
         val normalizedVoiceMode = when (settings.voiceMode) {
-            VOICE_MODE_LOCAL, VOICE_MODE_GEMINI_AUDIO, VOICE_MODE_GEMINI_TEXT, VOICE_MODE_RAW_ONLY -> settings.voiceMode
+            VOICE_MODE_LOCAL, VOICE_MODE_GEMINI_AUDIO, VOICE_MODE_RAW_ONLY -> settings.voiceMode
+            "gemini_text" -> VOICE_MODE_GEMINI_AUDIO
             else -> VOICE_MODE_LOCAL
         }
         prefs.edit()
@@ -326,7 +328,6 @@ class VoidInputPrefs(context: Context) {
 
         const val VOICE_MODE_LOCAL = "local"
         const val VOICE_MODE_GEMINI_AUDIO = "gemini_audio"
-        const val VOICE_MODE_GEMINI_TEXT = "gemini_text"
         const val VOICE_MODE_RAW_ONLY = "raw_only"
         const val DEFAULT_VOICE_GEMINI_MODEL = "gemini-2.5-flash-lite"
 
