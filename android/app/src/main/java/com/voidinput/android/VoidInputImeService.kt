@@ -13,6 +13,7 @@ import android.graphics.Region
 import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.SystemClock
+import android.provider.Settings
 import android.text.InputType
 import android.text.SpannableString
 import android.text.Spanned
@@ -25,7 +26,11 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.HandwritingGesture
 import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodInfo
+import android.view.inputmethod.InputMethodManager
+import android.view.inputmethod.InputMethodSubtype
 import android.view.inputmethod.SelectGesture
+import android.widget.Toast
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -3062,6 +3067,33 @@ class VoidInputImeService :
             }
         }
 
+        override fun onLaunchVoiceInput() {
+            disarmTapCatchers(clearLastTap = true)
+            dismissReselectUiIfNeeded()
+            rescoreJob?.cancel()
+            quanpinGhostSettleJob?.cancel()
+            midSentenceReconcileJob?.cancel()
+            midSentencePreBefore = null
+            cancelActiveLocalOpenJev(liveOnly = true)
+            serviceScope.launch {
+                flushPendingLettersBeforeControl()
+                if (uiState.hasActiveClause && engine.isInitialized) {
+                    val committed = engine.commit(preserveSpace = false)
+                    if (committed.handled) {
+                        applySnapshotToInputConnection(committed, allowRescore = false)
+                    } else {
+                        engine.clearComposingKeepHistory()
+                    }
+                    uiState = uiState.copy(
+                        ghostKey = "",
+                        composingText = "",
+                        hasActiveClause = false,
+                    )
+                }
+                launchSystemGoogleVoiceIme()
+            }
+        }
+
         override fun onCopySelection() {
             val ic = currentInputConnection ?: return
             val selected = try {
@@ -4885,6 +4917,117 @@ class VoidInputImeService :
 
         lastTextTapSelStart = curAbs
         return true
+    }
+
+    private fun collectVoiceImeCandidates(
+        imm: InputMethodManager,
+        imeList: List<InputMethodInfo>,
+        enabledOnly: Boolean,
+    ): Pair<List<VoiceImeDescriptor>, Map<String, Pair<InputMethodInfo, InputMethodSubtype?>>> {
+        val descriptors = ArrayList<VoiceImeDescriptor>(imeList.size)
+        val lookup = HashMap<String, Pair<InputMethodInfo, InputMethodSubtype?>>(imeList.size)
+        for (imi in imeList) {
+            if (imi.packageName == packageName) continue
+            val subtypes = if (enabledOnly) {
+                try {
+                    imm.getEnabledInputMethodSubtypeList(imi, true)
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+            } else {
+                List(imi.subtypeCount) { idx -> imi.getSubtypeAt(idx) }
+            }
+            var voiceSubtype: InputMethodSubtype? = subtypes.firstOrNull {
+                it.mode.equals("voice", ignoreCase = true)
+            }
+            if (voiceSubtype == null) {
+                for (i in 0 until imi.subtypeCount) {
+                    val sub = imi.getSubtypeAt(i)
+                    if (sub.mode.equals("voice", ignoreCase = true)) {
+                        voiceSubtype = sub
+                        break
+                    }
+                }
+            }
+            descriptors.add(
+                VoiceImeDescriptor(
+                    imeId = imi.id,
+                    packageName = imi.packageName,
+                    hasVoiceSubtype = voiceSubtype != null,
+                    voiceSubtypeIndex = if (voiceSubtype != null) 0 else null,
+                )
+            )
+            lookup[imi.id] = imi to voiceSubtype
+        }
+        return descriptors to lookup
+    }
+
+    /**
+     * Switches directly to Google's official standalone Voice Typing IME (or another enabled
+     * voice-mode IME). Because Google Voice Typing declares `isAuxiliary = true`, Android returns
+     * automatically to VoidInput when the user finishes dictating.
+     */
+    private fun launchSystemGoogleVoiceIme() {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
+        val enabledList = try {
+            imm.enabledInputMethodList ?: emptyList()
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        val (enabledDescriptors, enabledLookup) = collectVoiceImeCandidates(
+            imm = imm,
+            imeList = enabledList,
+            enabledOnly = true,
+        )
+        val bestEnabled = VoiceImeResolver.pickBest(enabledDescriptors)
+        if (bestEnabled != null) {
+            val subtype = enabledLookup[bestEnabled.imeId]?.second
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    switchInputMethod(bestEnabled.imeId, subtype)
+                } else {
+                    switchInputMethod(bestEnabled.imeId)
+                }
+                return
+            } catch (e: Throwable) {
+                android.util.Log.w("VoidInputIme", "switchInputMethod(${bestEnabled.imeId}) failed", e)
+            }
+        }
+
+        // Google Voice Typing may be pre-installed (e.g. Pixel `com.google.android.tts`)
+        // but not yet toggled on in Android's On-screen keyboard settings.
+        val installedList = try {
+            imm.inputMethodList ?: emptyList()
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        val (installedDescriptors, _) = collectVoiceImeCandidates(
+            imm = imm,
+            imeList = installedList,
+            enabledOnly = false,
+        )
+        val bestInstalled = VoiceImeResolver.pickBest(installedDescriptors)
+        if (bestInstalled != null) {
+            Toast.makeText(
+                this,
+                "请在「屏幕键盘」中开启 Google 语音输入，开启后句号上划即可一键启动",
+                Toast.LENGTH_LONG,
+            ).show()
+            try {
+                val intent = Intent(Settings.ACTION_INPUT_METHOD_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+            } catch (e: Throwable) {
+                android.util.Log.w("VoidInputIme", "Failed to open ACTION_INPUT_METHOD_SETTINGS", e)
+            }
+        } else {
+            Toast.makeText(
+                this,
+                "未检测到系统语音输入法（请安装 Google 语音服务）",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
     }
 }
 

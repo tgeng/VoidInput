@@ -144,6 +144,7 @@ interface KeyboardCallbacks {
     }
     fun onSymbolPageHoldEnd(committedByGlide: Boolean, slidOutside: Boolean) {}
     fun onPaste() {}
+    fun onLaunchVoiceInput() {}
     fun onCopySelection() {}
     fun onCutSelection() {}
     fun onDeleteSelection() {}
@@ -2457,13 +2458,15 @@ fun VoidInputKeyboardView(
 
                 val commaSym = if (isExtSymbols) "<" else ","
                 val commaHovered = state.layer != KeyboardLayer.ALPHA && glideHoveredSymbol == commaSym
-                CommaSwipePasteKey(
+                SwipeUpActionKey(
                     label = when {
                         isExtSymbols -> "<"
                         state.layer == KeyboardLayer.SYMBOLS -> ","
                         state.mode == ActivationMode.ACTIVE -> "，"
                         else -> ","
                     },
+                    armedLabel = "粘贴",
+                    cornerHint = "贴",
                     bg = if (commaHovered) palette.accentBg else palette.funcKeyBg,
                     fg = if (commaHovered) palette.accentText else palette.keyText,
                     accentBg = palette.accentBg,
@@ -2482,7 +2485,7 @@ fun VoidInputKeyboardView(
                         tapHaptic()
                         callbacks.onSymbol(commaSym)
                     },
-                    onSwipeUpPaste = {
+                    onSwipeUpAction = {
                         callbacks.onPaste()
                     },
                 )
@@ -2561,16 +2564,22 @@ fun VoidInputKeyboardView(
 
                 val periodSym = if (isExtSymbols) ">" else "."
                 val periodHovered = state.layer != KeyboardLayer.ALPHA && glideHoveredSymbol == periodSym
-                FuncKey(
+                SwipeUpActionKey(
                     label = when {
                         isExtSymbols -> ">"
                         state.layer == KeyboardLayer.SYMBOLS -> "."
                         state.mode == ActivationMode.ACTIVE -> "。"
                         else -> "."
                     },
+                    armedLabel = "语音",
+                    cornerHint = "语",
                     bg = if (periodHovered) palette.accentBg else palette.funcKeyBg,
                     fg = if (periodHovered) palette.accentText else palette.keyText,
+                    accentBg = palette.accentBg,
+                    accentFg = palette.accentText,
+                    hintColor = palette.hintText,
                     height = keyHeight,
+                    hapticEnabled = hapticEnabled,
                     modifier = Modifier
                         .weight(0.95f)
                         .onGloballyPositioned {
@@ -2578,9 +2587,12 @@ fun VoidInputKeyboardView(
                                 symbolKeyBoundsRoot[state.layer to periodSym] = it.boundsInRoot()
                             }
                         },
-                    onClick = {
+                    onTap = {
                         tapHaptic()
                         callbacks.onSymbol(periodSym)
+                    },
+                    onSwipeUpAction = {
+                        callbacks.onLaunchVoiceInput()
                     },
                 )
 
@@ -3565,11 +3577,13 @@ private fun FuncKey(
 }
 
 /**
- * Comma key supporting normal tap (`,` / `，` / `<`) AND swipe-up to Paste (`↑` → `onPaste`).
+ * Symbol key supporting normal tap AND swipe-up quick action (e.g., `,` → Paste, `.` → Voice Typing).
  */
 @Composable
-private fun CommaSwipePasteKey(
+private fun SwipeUpActionKey(
     label: String,
+    armedLabel: String,
+    cornerHint: String,
     bg: Color,
     fg: Color,
     accentBg: Color,
@@ -3578,22 +3592,22 @@ private fun CommaSwipePasteKey(
     height: Dp,
     hapticEnabled: Boolean,
     onTap: () -> Unit,
-    onSwipeUpPaste: () -> Unit,
+    onSwipeUpAction: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val view = LocalView.current
     val density = LocalDensity.current
     val swipeUpThresholdPx = with(density) { 18.dp.toPx() }
     val latestOnTap by rememberUpdatedState(onTap)
-    val latestOnPaste by rememberUpdatedState(onSwipeUpPaste)
+    val latestOnSwipeUp by rememberUpdatedState(onSwipeUpAction)
     val latestHaptic by rememberUpdatedState(hapticEnabled)
-    var pasteArmed by remember { mutableStateOf(false) }
+    var actionArmed by remember { mutableStateOf(false) }
 
     Box(
         modifier = modifier
             .height(height)
             .clip(RoundedCornerShape(7.dp))
-            .background(if (pasteArmed) accentBg else bg)
+            .background(if (actionArmed) accentBg else bg)
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -3610,19 +3624,19 @@ private fun CommaSwipePasteKey(
                             val nextArmed = dy <= -swipeUpThresholdPx
                             if (nextArmed != armed) {
                                 armed = nextArmed
-                                pasteArmed = nextArmed
+                                actionArmed = nextArmed
                                 if (nextArmed && latestHaptic) {
                                     view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                 }
                             }
                             if (change.changedToUpIgnoreConsumed() || !change.pressed) {
                                 change.consume()
-                                pasteArmed = false
+                                actionArmed = false
                                 if (armed) {
                                     if (latestHaptic) {
                                         view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                                     }
-                                    latestOnPaste()
+                                    latestOnSwipeUp()
                                 } else if (!cancelled) {
                                     latestOnTap()
                                 }
@@ -3632,22 +3646,22 @@ private fun CommaSwipePasteKey(
                         }
                     } finally {
                         cancelled = true
-                        pasteArmed = false
+                        actionArmed = false
                     }
                 }
             },
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = if (pasteArmed) "粘贴" else label,
-            color = if (pasteArmed) accentFg else fg,
-            fontSize = if (pasteArmed) 11.5.sp else 15.sp,
+            text = if (actionArmed) armedLabel else label,
+            color = if (actionArmed) accentFg else fg,
+            fontSize = if (actionArmed) 11.5.sp else 15.sp,
             fontWeight = FontWeight.Medium,
             maxLines = 1,
         )
-        if (!pasteArmed) {
+        if (!actionArmed && cornerHint.isNotEmpty()) {
             Text(
-                text = "贴",
+                text = cornerHint,
                 color = hintColor.copy(alpha = 0.62f),
                 fontSize = 8.sp,
                 lineHeight = 9.sp,
@@ -6591,13 +6605,15 @@ private fun SplitHalfKeyboardContent(
                 )
                 val splitCommaSym = if (state.layer == KeyboardLayer.SYMBOLS_EXT) "<" else ","
                 val splitCommaHovered = state.layer != KeyboardLayer.ALPHA && glideHoveredSymbol == splitCommaSym
-                CommaSwipePasteKey(
+                SwipeUpActionKey(
                     label = when {
                         state.layer == KeyboardLayer.SYMBOLS_EXT -> "<"
                         state.layer == KeyboardLayer.SYMBOLS -> ","
                         state.mode == ActivationMode.ACTIVE -> "，"
                         else -> ","
                     },
+                    armedLabel = "粘贴",
+                    cornerHint = "贴",
                     bg = if (splitCommaHovered) palette.accentBg else palette.keyBg,
                     fg = if (splitCommaHovered) palette.accentText else palette.keyText,
                     accentBg = palette.accentBg,
@@ -6616,7 +6632,7 @@ private fun SplitHalfKeyboardContent(
                         tapHaptic()
                         callbacks.onSymbol(splitCommaSym)
                     },
-                    onSwipeUpPaste = {
+                    onSwipeUpAction = {
                         callbacks.onPaste()
                     },
                 )
@@ -6717,16 +6733,22 @@ private fun SplitHalfKeyboardContent(
                 )
                 val splitPeriodSym = if (state.layer == KeyboardLayer.SYMBOLS_EXT) ">" else "."
                 val splitPeriodHovered = state.layer != KeyboardLayer.ALPHA && glideHoveredSymbol == splitPeriodSym
-                FuncKey(
+                SwipeUpActionKey(
                     label = when {
                         state.layer == KeyboardLayer.SYMBOLS_EXT -> ">"
                         state.layer == KeyboardLayer.SYMBOLS -> "."
                         state.mode == ActivationMode.ACTIVE -> "。"
                         else -> "."
                     },
+                    armedLabel = "语音",
+                    cornerHint = "语",
                     bg = if (splitPeriodHovered) palette.accentBg else palette.keyBg,
                     fg = if (splitPeriodHovered) palette.accentText else palette.keyText,
+                    accentBg = palette.accentBg,
+                    accentFg = palette.accentText,
+                    hintColor = palette.hintText,
                     height = keyHeight,
+                    hapticEnabled = hapticEnabled,
                     modifier = Modifier
                         .weight(0.95f)
                         .onGloballyPositioned {
@@ -6734,9 +6756,12 @@ private fun SplitHalfKeyboardContent(
                                 symbolKeyBoundsRoot[state.layer to splitPeriodSym] = it.boundsInRoot()
                             }
                         },
-                    onClick = {
+                    onTap = {
                         tapHaptic()
                         callbacks.onSymbol(splitPeriodSym)
+                    },
+                    onSwipeUpAction = {
+                        callbacks.onLaunchVoiceInput()
                     },
                 )
                 FuncKey(

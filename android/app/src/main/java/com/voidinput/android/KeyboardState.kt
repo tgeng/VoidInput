@@ -365,3 +365,51 @@ object SelectionEdgeAdjuster {
         }
     }
 }
+
+/**
+ * Pure descriptor for an installed or enabled Android IME voice entry used to select
+ * Google Voice Typing (or a fallback voice IME) cleanly and deterministically.
+ */
+data class VoiceImeDescriptor(
+    val imeId: String,
+    val packageName: String,
+    val hasVoiceSubtype: Boolean,
+    val voiceSubtypeIndex: Int? = null,
+)
+
+/**
+ * Resolves the best available system voice input method, prioritizing Google's official
+ * standalone Voice Typing IME (`com.google.android.tts` / `com.google.android.googlequicksearchbox`)
+ * before falling back to any other voice-mode IME.
+ */
+object VoiceImeResolver {
+    private val PREFERRED_GOOGLE_VOICE_PACKAGES = listOf(
+        "com.google.android.tts",
+        "com.google.android.googlequicksearchbox",
+    )
+
+    fun pickBest(candidates: List<VoiceImeDescriptor>): VoiceImeDescriptor? {
+        if (candidates.isEmpty()) return null
+        return candidates
+            .mapNotNull { candidate ->
+                val rank = scoreCandidate(candidate)
+                if (rank > 0) Pair(rank, candidate) else null
+            }
+            .maxByOrNull { it.first }
+            ?.second
+    }
+
+    private fun scoreCandidate(candidate: VoiceImeDescriptor): Int {
+        val googleIdx = PREFERRED_GOOGLE_VOICE_PACKAGES.indexOf(candidate.packageName)
+        val isGoogleVoicePkg = googleIdx >= 0
+        val looksLikeVoiceService = candidate.imeId.contains("VoiceInputMethodService", ignoreCase = true) ||
+            candidate.imeId.contains("voiceime", ignoreCase = true)
+        return when {
+            isGoogleVoicePkg && candidate.hasVoiceSubtype -> 100 - googleIdx
+            isGoogleVoicePkg && looksLikeVoiceService -> 90 - googleIdx
+            candidate.hasVoiceSubtype -> 50
+            looksLikeVoiceService -> 25
+            else -> 0
+        }
+    }
+}

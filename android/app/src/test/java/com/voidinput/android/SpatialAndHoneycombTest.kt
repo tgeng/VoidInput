@@ -2862,6 +2862,60 @@ class SpatialAndHoneycombTest {
         assertEquals(160f, rightPt!!.first, 0.01f)
         assertEquals(120f, rightPt.second, 0.01f)
     }
+
+    @Test
+    fun voiceImeResolverPrioritizesGoogleVoiceTypingAndIgnoresKeyboardImes() {
+        val gboard = VoiceImeDescriptor(
+            imeId = "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME",
+            packageName = "com.google.android.inputmethod.latin",
+            hasVoiceSubtype = false,
+        )
+        val voidInput = VoiceImeDescriptor(
+            imeId = "com.voidinput.android/.VoidInputImeService",
+            packageName = "com.voidinput.android",
+            hasVoiceSubtype = false,
+        )
+        val thirdPartyVoice = VoiceImeDescriptor(
+            imeId = "com.example.whisper/.VoiceImeService",
+            packageName = "com.example.whisper",
+            hasVoiceSubtype = true,
+            voiceSubtypeIndex = 0,
+        )
+        val googleTtsVoice = VoiceImeDescriptor(
+            imeId = "com.google.android.tts/com.google.android.apps.speech.tts.googletts.settings.asr.voiceime.VoiceInputMethodService",
+            packageName = "com.google.android.tts",
+            hasVoiceSubtype = true,
+            voiceSubtypeIndex = 0,
+        )
+        val legacyGoogleVoice = VoiceImeDescriptor(
+            imeId = "com.google.android.googlequicksearchbox/com.google.android.voicesearch.ime.VoiceInputMethodService",
+            packageName = "com.google.android.googlequicksearchbox",
+            hasVoiceSubtype = true,
+            voiceSubtypeIndex = 0,
+        )
+
+        // Only regular keyboards enabled -> null
+        assertNull(VoiceImeResolver.pickBest(listOf(gboard, voidInput)))
+
+        // Falls back to third-party voice IME when Google Voice Typing is not enabled
+        assertEquals(
+            thirdPartyVoice,
+            VoiceImeResolver.pickBest(listOf(gboard, thirdPartyVoice, voidInput)),
+        )
+
+        // Strongly prefers Google Speech Services (com.google.android.tts) over legacy & third-party
+        assertEquals(
+            googleTtsVoice,
+            VoiceImeResolver.pickBest(listOf(thirdPartyVoice, legacyGoogleVoice, googleTtsVoice, gboard)),
+        )
+
+        // Handles Google Voice IME even if subtype metadata is implicit
+        val implicitGoogleTts = googleTtsVoice.copy(hasVoiceSubtype = false, voiceSubtypeIndex = null)
+        assertEquals(
+            implicitGoogleTts,
+            VoiceImeResolver.pickBest(listOf(thirdPartyVoice, implicitGoogleTts)),
+        )
+    }
 }
 
 
