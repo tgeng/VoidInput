@@ -2888,6 +2888,7 @@ fun VoidInputKeyboardView(
             palette = palette,
             hapticEnabled = hapticEnabled,
             compact = isFloating,
+            bottomClearance = if (isFloating) 0.dp else navBarBottomDp.coerceAtLeast(38.dp),
             onCancelZoneBoundsChanged = { bounds -> voiceCancelZoneBoundsRoot = bounds },
             onFinishAndSave = { callbacks.onVoiceFinishAndSave() },
             onCancel = { callbacks.onVoiceCancel() },
@@ -3870,6 +3871,7 @@ private fun VoiceDictationOverlay(
     palette: KeyboardPalette,
     hapticEnabled: Boolean,
     compact: Boolean,
+    bottomClearance: Dp = 0.dp,
     onCancelZoneBoundsChanged: (androidx.compose.ui.geometry.Rect?) -> Unit,
     onFinishAndSave: () -> Unit,
     onCancel: () -> Unit,
@@ -3917,7 +3919,12 @@ private fun VoiceDictationOverlay(
                     Modifier
                 }
             )
-            .padding(horizontal = if (compact) 10.dp else 14.dp, vertical = if (compact) 8.dp else 12.dp),
+            .padding(
+                start = if (compact) 10.dp else 14.dp,
+                end = if (compact) 10.dp else 14.dp,
+                top = if (compact) 8.dp else 12.dp,
+                bottom = (if (compact) 8.dp else 10.dp) + bottomClearance,
+            ),
     ) {
         Column(
             modifier = Modifier.fillMaxSize(),

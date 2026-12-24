@@ -2986,12 +2986,21 @@ class SpatialAndHoneycombTest {
             ),
         )
         assertEquals(
-            "嗯明天下午三点不对四点半开会",
+            "嗯明天下午三点不对四点半开会。",
             RamblingCleanupPrompt.sanitizeOutput(
                 raw = "嗯明天下午三点不对四点半开会",
                 candidate = "好的，我已经为您整理好了：明天下午四点半开会。",
             ),
         )
+        // Strict lexical faithfulness guard: reject off-topic hallucinations (e.g. copied example text!)
+        assertEquals(
+            "今天晚上我们去吃火锅吧。",
+            RamblingCleanupPrompt.sanitizeOutput(
+                raw = "今天晚上我们去吃火锅吧",
+                candidate = "明天四点半。",
+            ),
+        )
+        assertFalse(RamblingCleanupPrompt.SYSTEM_INSTRUCTION.contains("明天四点半"))
         assertTrue(
             RamblingCleanupPrompt.buildQwenChatMlPrompt("今天天气不错").contains("<think>\n\n</think>\n"),
         )

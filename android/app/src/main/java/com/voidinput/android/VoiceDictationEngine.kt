@@ -96,13 +96,14 @@ object VoiceTranscriptJoiner {
  * rambling voice dictation cleanup and punctuation restoration.
  */
 object RamblingCleanupPrompt {
+    // CRITICAL for small 0.6B models: NEVER include concrete domain examples (like "明天四点半")
+    // inside the system prompt, or the 0.6B model may copy the example text verbatim!
     const val SYSTEM_INSTRUCTION =
-        "你是语音听写整理助手。将用户的口语转写整理为自然、简洁、带完整标点符号的书面文字：\n" +
-            "1. 必须补全正确的中文或英文标点符号（，。？！），合理断句。\n" +
-            "2. 去掉口头禅、犹豫词和无意义重复（如“嗯、啊、呃、那个、就是说、um、uh”）。\n" +
-            "3. 识别自我纠正并只保留最终意图（如“明天三点不对四点半”→“明天四点半。”）。\n" +
-            "4. 精准保留中英文混说和技术名词，不要翻译英文单词，严禁回答问题或扩写。\n" +
-            "5. 只输出整理后的最终文本本身，不要任何解释、前缀或引号。"
+        "你是语音听写标点与去口癖工具。只对原文做最小必要修改：\n" +
+            "1. 严格忠实原文意思，保留所有实词与英文单词，绝不编造新内容。\n" +
+            "2. 补全正确的中文或英文标点符号（，。？！）。\n" +
+            "3. 去掉明显口头禅（嗯、啊、呃、就是说）和说话中途自我否定的前半句。\n" +
+            "4. 只输出整理后的正文，不要引号、前缀或任何解释。"
 
     private val FILLER_HINT_REGEX = Regex(
         "(嗯|呃|啊|哦|那个|就是|然后|不对|不是|改成|我是说|\\bum\\b|\\buh\\b|\\blike\\b|\\bactually\\b|\\bno wait\\b)",
@@ -140,12 +141,7 @@ object RamblingCleanupPrompt {
 
     fun buildUserPayload(rawTranscript: String, leftContext: String = ""): String {
         val trimmedRaw = rawTranscript.trim()
-        val ctx = leftContext.trim().takeLast(48)
-        return if (ctx.isNotEmpty()) {
-            "前文参考（仅作语境，不要重复输出）：$ctx\n口语转写：$trimmedRaw"
-        } else {
-            "口语转写：$trimmedRaw"
-        }
+        return "请只整理以下语音原文并补全标点：\n$trimmedRaw"
     }
 
     /**
@@ -208,14 +204,51 @@ object RamblingCleanupPrompt {
 
         // Reject obvious hallucinated expansion or assistant meta-chatter
         val maxAllowedLen = (trimmedRaw.length * 2) + 28
-        if (text.length > maxAllowedLen) return trimmedRaw
+        if (text.length > maxAllowedLen) return ensureMinimalPunctuationFallback(trimmedRaw)
         for (prefix in ASSISTANT_CHATTER_PREFIXES) {
             if (text.startsWith(prefix, ignoreCase = true) && !trimmedRaw.startsWith(prefix, ignoreCase = true)) {
-                return trimmedRaw
+                return ensureMinimalPunctuationFallback(trimmedRaw)
+            }
+        }
+
+        // Strict lexical faithfulness check: nearly all content chars in a true cleanup/punctuation
+        // edit must come from the spoken raw transcript. Rejects 0.6B topic drift / hallucination!
+        val rawCore = extractContentChars(trimmedRaw)
+        val outCore = extractContentChars(text)
+        if (outCore.isEmpty()) return ensureMinimalPunctuationFallback(trimmedRaw)
+        if (rawCore.length >= 4) {
+            val rawFreq = HashMap<Char, Int>(rawCore.length)
+            for (ch in rawCore) {
+                val lc = ch.lowercaseChar()
+                rawFreq[lc] = (rawFreq[lc] ?: 0) + 1
+            }
+            var overlapHits = 0
+            for (ch in outCore) {
+                val lc = ch.lowercaseChar()
+                val rem = rawFreq[lc] ?: 0
+                if (rem > 0) {
+                    overlapHits++
+                    rawFreq[lc] = rem - 1
+                }
+            }
+            val precision = overlapHits.toDouble() / outCore.length.toDouble()
+            val recall = overlapHits.toDouble() / rawCore.length.toDouble()
+            if (precision < 0.50 || (rawCore.length >= 8 && recall < 0.35)) {
+                return ensureMinimalPunctuationFallback(trimmedRaw)
             }
         }
 
         return text
+    }
+
+    private fun extractContentChars(s: String): String {
+        val sb = StringBuilder(s.length)
+        for (ch in s) {
+            if (ch.isLetterOrDigit() || ch.code in 0x4E00..0x9FFF) {
+                sb.append(ch)
+            }
+        }
+        return sb.toString()
     }
 
     /**
@@ -359,6 +392,7 @@ class ContinuousVoiceRecognizer(
     private var primaryLanguage: String = "zh-CN"
     private var preferOnDevice: Boolean = true
     private var useSegmentedSession: Boolean = true
+    private val failedOnDeviceLanguages = HashSet<String>()
 
     private val committedSegments = ArrayList<String>(8)
     private var currentPartial: String = ""
@@ -380,6 +414,7 @@ class ContinuousVoiceRecognizer(
         }
         primaryLanguage = primaryLanguageTag
         preferOnDevice = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            primaryLanguageTag !in failedOnDeviceLanguages &&
             try {
                 SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
             } catch (_: Throwable) {
@@ -617,12 +652,19 @@ class ContinuousVoiceRecognizer(
                     SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
                     -> {
                         Log.w(TAG, "SpeechRecognizer error=$error (onDevice=$preferOnDevice, segmented=$useSegmentedSession); downgrading cleanly")
-                        if (useSegmentedSession) {
+                        if (preferOnDevice && (error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                                error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE)
+                        ) {
+                            failedOnDeviceLanguages.add(primaryLanguage)
+                            preferOnDevice = false
+                            useSegmentedSession = false
+                        } else if (useSegmentedSession) {
                             useSegmentedSession = false
                         } else if (preferOnDevice) {
+                            failedOnDeviceLanguages.add(primaryLanguage)
                             preferOnDevice = false
                         }
-                        scheduleRestart(delayMs = 120L)
+                        scheduleRestart(delayMs = 80L)
                     }
                     SpeechRecognizer.ERROR_AUDIO,
                     SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
