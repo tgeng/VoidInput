@@ -1319,10 +1319,7 @@ private fun ForceTouchCalibrationCard(
     var recordedRounds by remember { mutableStateOf<List<ForceTouchTrainingRound>>(emptyList()) }
     var statusMessage by remember { mutableStateOf("") }
 
-    var liveFusedForce by remember { mutableFloatStateOf(0f) }
-    var liveBaseline by remember { mutableFloatStateOf(calibration.glideReference) }
-    var livePressThresh by remember { mutableFloatStateOf(calibration.glideReference + calibration.effectivePressDelta()) }
-    var liveReleaseThresh by remember { mutableFloatStateOf(calibration.glideReference) }
+    var liveTrendRatio by remember { mutableFloatStateOf(0f) }
     var livePressed by remember { mutableStateOf(false) }
     var livePressureRaw by remember { mutableFloatStateOf(0f) }
     var liveMajorDp by remember { mutableFloatStateOf(0f) }
@@ -1343,13 +1340,13 @@ private fun ForceTouchCalibrationCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    "触控板压感选区（模拟 Mac 触控板）",
+                    "触控板压感选区（短时形变趋势）",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
             }
             Text(
-                "空格滑动移光标时，加力按压即震动「按下」开始拖选文字，拖选时可适当放松，放轻至松开阈值即震动「松开」完成选区。",
+                "基于短时间内（~240ms）接触面积与压感的相对扩张率 + 低位移门控触发选区：滑动中因姿势导致的面积波动会被忽略；停住或微移时短促加力即震动进入并锁定选区，之后任意力度拖动都不会断开，直接抬手即结束选区。",
                 style = MaterialTheme.typography.bodySmall,
                 color = onSurfaceVariant,
             )
@@ -1373,7 +1370,7 @@ private fun ForceTouchCalibrationCard(
                         trainingRoundIdx = 0
                         trainingStep = 0
                         recordedRounds = emptyList()
-                        statusMessage = "请按提示完成 3 轮「轻滑 → 重按拖动 → 放轻」训练"
+                        statusMessage = "请按提示完成 3 轮「轻滑 → 停住短促加力按下」训练"
                     },
                     label = { Text("3 轮压感训练校准") },
                 )
@@ -1399,14 +1396,16 @@ private fun ForceTouchCalibrationCard(
                             down.consume()
                             val tracker = ForceTouchTracker(latestCalibration)
                             var curStep = 0
-                            val glideSamples = ArrayList<Float>(32)
                             var glideStartMs = SystemClock.uptimeMillis()
-                            var roundGlideMed = 0f
-                            var pressPeak = 0f
-                            val holdSamples = ArrayList<Float>(32)
+                            var maxGlideNoise = 0.03f
+                            var pressExpandPeak = 0f
                             var pressPhaseStartMs = 0L
-                            var releaseMin = 1f
                             var roundFinishedThisTouch = false
+                            val trainWindow = java.util.ArrayDeque<Triple<Long, Float, Float>>(32)
+                            var trainEma = 0f
+                            var hasTrainEma = false
+                            var trainPathDp = 0f
+                            var lastTrainPos = down.position
 
                             if (latestTrainingActive) {
                                 trainingStep = 0
@@ -1435,58 +1434,58 @@ private fun ForceTouchCalibrationCard(
                                     liveMajorDp = rawMaj / density.density
 
                                     if (latestTrainingActive && !roundFinishedThisTouch) {
-                                        liveFusedForce = fused
+                                        trainPathDp += (change.position - lastTrainPos).getDistance() / density.density
+                                        lastTrainPos = change.position
+                                        trainEma = if (!hasTrainEma) {
+                                            hasTrainEma = true
+                                            fused
+                                        } else {
+                                            trainEma * 0.55f + fused * 0.45f
+                                        }
+                                        trainWindow.addLast(Triple(nowMs, trainEma, trainPathDp))
+                                        while (trainWindow.size > 2 && (nowMs - trainWindow.first.first) > 240L) {
+                                            trainWindow.removeFirst()
+                                        }
+                                        var winMin = Float.MAX_VALUE
+                                        var hasLookback = false
+                                        for ((ts, v, pDp) in trainWindow) {
+                                            if (nowMs - ts >= 45L && (trainPathDp - pDp) <= 18f) {
+                                                if (v < winMin) winMin = v
+                                                hasLookback = true
+                                            }
+                                        }
+                                        val expRatio = if (hasLookback) ((trainEma - winMin) / winMin.coerceAtLeast(0.18f)).coerceAtLeast(0f) else 0f
+                                        liveTrendRatio = expRatio
+
                                         when (curStep) {
                                             0 -> {
-                                                // Step 0: Collect ~420ms of light gliding baseline
-                                                if (nowMs - glideStartMs >= 60L) {
-                                                    glideSamples.add(fused)
+                                                // Step 0: Measure low-travel light-glide noise floor (~500ms)
+                                                if (nowMs - glideStartMs >= 120L && expRatio > maxGlideNoise) {
+                                                    maxGlideNoise = expRatio.coerceAtMost(0.14f)
                                                 }
-                                                if (glideSamples.size >= 14 && (nowMs - glideStartMs) >= 480L) {
-                                                    val sorted = glideSamples.sorted()
-                                                    roundGlideMed = sorted[sorted.size / 2]
-                                                    liveBaseline = roundGlideMed
-                                                    livePressThresh = roundGlideMed + 0.09f
+                                                if ((nowMs - glideStartMs) >= 520L) {
                                                     curStep = 1
                                                     trainingStep = 1
-                                                    pressPeak = roundGlideMed
-                                                    holdSamples.clear()
+                                                    pressExpandPeak = 0f
                                                     pressPhaseStartMs = 0L
                                                     VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.SUBTLE_TICK)
                                                 }
                                             }
                                             1 -> {
-                                                // Step 1: Detect deliberate firm press + brief drag hold
-                                                if (fused > pressPeak) pressPeak = fused
-                                                if (fused >= roundGlideMed + 0.065f) {
+                                                // Step 1: Capture user's natural rapid press expansion pulse, then finish round!
+                                                if (expRatio > pressExpandPeak) pressExpandPeak = expRatio
+                                                if (expRatio >= maxOf(0.09f, maxGlideNoise * 1.3f)) {
                                                     if (pressPhaseStartMs == 0L) {
                                                         pressPhaseStartMs = nowMs
                                                         livePressed = true
                                                         VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.FORCE_CLICK_DOWN)
                                                     }
-                                                    holdSamples.add(fused)
-                                                    if (holdSamples.size >= 12 && (nowMs - pressPhaseStartMs) >= 380L) {
-                                                        curStep = 2
-                                                        trainingStep = 2
-                                                        releaseMin = fused
-                                                    }
                                                 }
-                                            }
-                                            2 -> {
-                                                // Step 2: Detect intentional lightening without lifting
-                                                if (fused < releaseMin) releaseMin = fused
-                                                val dropTarget = roundGlideMed + (pressPeak - roundGlideMed) * 0.45f
-                                                liveReleaseThresh = dropTarget
-                                                if (fused <= dropTarget) {
-                                                    livePressed = false
-                                                    VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.FORCE_CLICK_UP)
-                                                    val sortedHold = holdSamples.sorted()
-                                                    val holdMed = sortedHold.getOrNull(sortedHold.size / 2) ?: pressPeak
+                                                if (pressPhaseStartMs > 0L && (nowMs - pressPhaseStartMs) >= 240L) {
                                                     val round = ForceTouchTrainingRound(
-                                                        glideMedian = roundGlideMed,
-                                                        pressPeak = pressPeak,
-                                                        dragHoldMedian = holdMed,
-                                                        releaseLow = releaseMin,
+                                                        glideNoiseExpand = maxGlideNoise,
+                                                        pressExpandPeak = pressExpandPeak.coerceAtLeast(0.12f),
+                                                        releaseContractPeak = 0.14f,
                                                     )
                                                     val nextRounds = latestRecordedRounds + round
                                                     recordedRounds = nextRounds
@@ -1500,17 +1499,17 @@ private fun ForceTouchCalibrationCard(
                                                         trainingActive = false
                                                         trainingRoundIdx = 0
                                                         trainingStep = 0
-                                                        statusMessage = "✅ 3 轮校准完成！按下增量 Δ=${"%.2f".format(newCal.pressDelta)}，松开回差 ${(newCal.releaseRatio * 100).toInt()}%，可直接下方试手感。"
+                                                        statusMessage = "✅ 3 轮校准完成！按下扩张阈值 +${(newCal.effectivePressExpandRatio() * 100).toInt()}%，可直接下方试手感。"
                                                     } else {
                                                         trainingRoundIdx = nextRounds.size
                                                         trainingStep = 0
-                                                        statusMessage = "已完成 ${nextRounds.size}/3 轮，请抬手后开始第 ${nextRounds.size + 1} 轮。"
+                                                        statusMessage = "已完成 ${nextRounds.size}/3 轮，请直接抬手开始第 ${nextRounds.size + 1} 轮（可换指尖或指腹）。"
                                                     }
                                                 }
                                             }
                                         }
                                     } else if (!latestTrainingActive) {
-                                        // Free test mode using live ForceTouchTracker
+                                        // Free test mode using live short-window ForceTouchTracker
                                         tracker.updateCalibration(latestCalibration)
                                         val step = tracker.onFusedForceSample(
                                             timeMs = nowMs,
@@ -1519,10 +1518,7 @@ private fun ForceTouchCalibrationCard(
                                             fusedForce = fused,
                                             density = density.density,
                                         )
-                                        liveFusedForce = step.filteredForce
-                                        liveBaseline = step.baseline
-                                        livePressThresh = step.pressThreshold
-                                        liveReleaseThresh = step.releaseThreshold
+                                        liveTrendRatio = step.shortWindowDeltaRatio
                                         livePressed = step.state == ForceTouchState.PRESSED
                                         when (step.event) {
                                             ForceTouchEvent.PRESS_DOWN -> {
@@ -1544,7 +1540,7 @@ private fun ForceTouchCalibrationCard(
                             } finally {
                                 livePressed = false
                                 livePointerPos = null
-                                liveFusedForce = 0f
+                                liveTrendRatio = 0f
                                 if (latestTrainingActive && !roundFinishedThisTouch) {
                                     trainingStep = 0
                                     statusMessage = "第 ${latestRoundIdx + 1}/3 轮未完成（请勿中途抬手），请重试一次。"
@@ -1554,7 +1550,6 @@ private fun ForceTouchCalibrationCard(
                     },
                 contentAlignment = Alignment.Center,
             ) {
-                // Live glowing touch indicator inside the pad
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val ptr = livePointerPos
                     if (ptr != null) {
@@ -1581,14 +1576,13 @@ private fun ForceTouchCalibrationCard(
                         val r = (trainingRoundIdx + 1).coerceAtMost(3)
                         when (trainingStep) {
                             0 -> "第 $r/3 轮 · ① 轻轻在区域内滑动"
-                            1 -> "第 $r/3 轮 · ② 不抬手，用力按下去并略微拖动"
-                            else -> "第 $r/3 轮 · ③ 不抬手，放轻手指直至震动松开"
+                            else -> "第 $r/3 轮 · ② 停住或微移，短促加力按下（震动后直接抬手）"
                         }
                     } else {
                         when {
-                            livePressed -> "✦ 已按下（拖选文字中）· 放轻可松开"
-                            livePointerPos != null -> "⊹ 轻滑移光标 · 加力按压触发点击"
-                            else -> "在此区域模拟触控板：轻滑 → 重按 → 放轻"
+                            livePressed -> "✦ 已锁定选区模式 · 任意力度拖选，抬手即结束"
+                            livePointerPos != null -> "⊹ 轻滑移光标 · 停住短促加力即进入选区"
+                            else -> "在此试手感：指尖或指腹轻滑 → 停住加力按下 → 任意力度拖动 → 抬手结束"
                         }
                     }
                     Text(
@@ -1599,14 +1593,19 @@ private fun ForceTouchCalibrationCard(
                         textAlign = TextAlign.Center,
                     )
                     Text(
-                        text = "融合力度 ${"%.2f".format(liveFusedForce)} · 电容压感 ${"%.2f".format(livePressureRaw)} · 接触直径 ${"%.0f".format(liveMajorDp)}dp",
+                        text = if (livePressed) {
+                            "选区锁定中 · 接触直径 ${"%.0f".format(liveMajorDp)}dp · 压感 ${"%.2f".format(livePressureRaw)}"
+                        } else {
+                            "短时扩张 ${"+%.0f%%".format(liveTrendRatio.coerceAtLeast(0f) * 100f)} · 接触直径 ${"%.0f".format(liveMajorDp)}dp · 压感 ${"%.2f".format(livePressureRaw)}"
+                        },
                         color = onSurfaceVariant,
                         fontSize = 11.5.sp,
                     )
                 }
             }
 
-            // Live Force Meter with T_up (release) and T_down (press) threshold markers
+            // Unidirectional Short-Window Expansion Meter (0% ──▶ +35%)
+            val effPress = calibration.effectivePressExpandRatio()
             Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1614,25 +1613,20 @@ private fun ForceTouchCalibrationCard(
                     .clip(RoundedCornerShape(7.dp))
                     .background(surfaceVariant),
             ) {
-                val maxScale = 0.85f
-                val fillFrac = (liveFusedForce / maxScale).coerceIn(0f, 1f)
-                drawRoundRect(
-                    color = if (livePressed) primaryColor else primaryColor.copy(alpha = 0.55f),
-                    size = Size(size.width * fillFrac, size.height),
-                    cornerRadius = CornerRadius(7.dp.toPx(), 7.dp.toPx()),
-                )
-                val upX = ((liveReleaseThresh / maxScale).coerceIn(0f, 1f)) * size.width
-                val downX = ((livePressThresh / maxScale).coerceIn(0f, 1f)) * size.width
-                drawLine(
-                    color = Color(0xFF16A34A),
-                    start = Offset(upX, 0f),
-                    end = Offset(upX, size.height),
-                    strokeWidth = 2.5.dp.toPx(),
-                )
+                val maxPct = 0.35f
+                val normFill = if (livePressed) 1f else (liveTrendRatio / maxPct).coerceIn(0f, 1f)
+                if (normFill > 0f) {
+                    drawRect(
+                        color = if (livePressed) primaryColor else primaryColor.copy(alpha = 0.72f),
+                        size = Size(size.width * normFill, size.height),
+                    )
+                }
+                // Red line: +pressExpandRatio
+                val pressX = ((effPress / maxPct).coerceIn(0f, 1f)) * size.width
                 drawLine(
                     color = Color(0xFFDC2626),
-                    start = Offset(downX, 0f),
-                    end = Offset(downX, size.height),
+                    start = Offset(pressX, 0f),
+                    end = Offset(pressX, size.height),
                     strokeWidth = 2.5.dp.toPx(),
                 )
             }
@@ -1644,7 +1638,7 @@ private fun ForceTouchCalibrationCard(
                     } else {
                         append("默认参数 · ")
                     }
-                    append("按下增量 Δ=${"%.2f".format(calibration.effectivePressDelta())} · 绿线=松开阈值 · 红线=按下阈值")
+                    append("按下扩张阈值 +${(effPress * 100).toInt()}%(红线) · 进入选区后抬手即结束")
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = onSurfaceVariant,

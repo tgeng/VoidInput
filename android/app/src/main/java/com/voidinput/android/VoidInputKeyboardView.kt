@@ -5597,7 +5597,7 @@ private fun SpaceCursorSliderKey(
                                         latestOnForceSelectionToggle(true)
                                         android.util.Log.d(
                                             "VoidInputForce",
-                                            "PRESS_DOWN fused=${"%.3f".format(forceStep.filteredForce)} base=${"%.3f".format(forceStep.baseline)} thresh=${"%.3f".format(forceStep.pressThreshold)} rel=${"%.3f".format(forceStep.releaseThreshold)} p=${"%.3f".format(rawPressure)} maj=${"%.1f".format(rawMajor)}",
+                                            "PRESS_DOWN trend=${"%+.1f%%".format(forceStep.shortWindowDeltaRatio * 100f)} travel=${"%.1f".format(forceStep.recentTravelDp)}dp fused=${"%.3f".format(forceStep.filteredForce)} req=+${"%.1f%%".format(forceStep.pressThreshold * 100f)} p=${"%.3f".format(rawPressure)} maj=${"%.1f".format(rawMajor)}",
                                         )
                                     }
                                     ForceTouchEvent.RELEASE_UP -> {
@@ -5605,7 +5605,7 @@ private fun SpaceCursorSliderKey(
                                         latestOnForceSelectionToggle(false)
                                         android.util.Log.d(
                                             "VoidInputForce",
-                                            "RELEASE_UP fused=${"%.3f".format(forceStep.filteredForce)} base=${"%.3f".format(forceStep.baseline)} rel=${"%.3f".format(forceStep.releaseThreshold)} p=${"%.3f".format(rawPressure)} maj=${"%.1f".format(rawMajor)}",
+                                            "RELEASE_UP trend=${"%+.1f%%".format(forceStep.shortWindowDeltaRatio * 100f)} travel=${"%.1f".format(forceStep.recentTravelDp)}dp fused=${"%.3f".format(forceStep.filteredForce)} req=-${"%.1f%%".format(forceStep.releaseThreshold * 100f)} p=${"%.3f".format(rawPressure)} maj=${"%.1f".format(rawMajor)}",
                                         )
                                     }
                                     ForceTouchEvent.NONE -> Unit

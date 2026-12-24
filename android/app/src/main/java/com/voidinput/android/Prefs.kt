@@ -170,15 +170,21 @@ class VoidInputPrefs(context: Context) {
             ?.filter { it.isNotEmpty() }
             ?: emptyList()
 
+        val savedRelease = prefs.getFloat(KEY_FORCE_RELEASE_RATIO, ForceTouchCalibration.DEFAULT_RELEASE_CONTRACT_RATIO)
+        // Migrate legacy v1 releaseRatio (>= 0.31) cleanly to v2 short-window contraction ratio
+        val migratedRelease = if (savedRelease > 0.30f) {
+            ForceTouchCalibration.DEFAULT_RELEASE_CONTRACT_RATIO
+        } else {
+            savedRelease.coerceIn(0.065f, 0.30f)
+        }
         val forceTouchCalibration = ForceTouchCalibration(
-            pressDelta = prefs.getFloat(KEY_FORCE_PRESS_DELTA, ForceTouchCalibration.DEFAULT_PRESS_DELTA)
-                .coerceIn(0.055f, 0.36f),
-            releaseRatio = prefs.getFloat(KEY_FORCE_RELEASE_RATIO, ForceTouchCalibration.DEFAULT_RELEASE_RATIO)
-                .coerceIn(0.18f, 0.52f),
-            sensitivityScale = prefs.getFloat(KEY_FORCE_SENSITIVITY, 1.0f).coerceIn(0.6f, 1.5f),
+            pressDelta = prefs.getFloat(KEY_FORCE_PRESS_DELTA, ForceTouchCalibration.DEFAULT_PRESS_EXPAND_RATIO)
+                .coerceIn(0.075f, 0.36f),
+            releaseRatio = migratedRelease,
+            sensitivityScale = prefs.getFloat(KEY_FORCE_SENSITIVITY, 1.0f).coerceIn(0.65f, 1.45f),
             calibratedSamples = prefs.getInt(KEY_FORCE_SAMPLES, 0).coerceAtLeast(0),
-            glideReference = prefs.getFloat(KEY_FORCE_GLIDE_REF, 0.24f),
-            pressReference = prefs.getFloat(KEY_FORCE_PRESS_REF, 0.48f),
+            glideReference = prefs.getFloat(KEY_FORCE_GLIDE_REF, 0.05f),
+            pressReference = prefs.getFloat(KEY_FORCE_PRESS_REF, 0.24f),
         )
 
         return VoidInputAndroidSettings(

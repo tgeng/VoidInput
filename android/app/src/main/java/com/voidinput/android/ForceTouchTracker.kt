@@ -1,6 +1,7 @@
 package com.voidinput.android
 
 import android.view.MotionEvent
+import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.hypot
 import kotlin.math.sqrt
@@ -57,21 +58,36 @@ object TouchForceSnapshotBus {
 }
 
 /**
- * Persisted Force Touch calibration parameters tailored to the user's screen, protector, and thumb.
+ * Persisted Force Touch short-window relative impulse calibration parameters:
+ * - [pressDelta]: required short-window relative expansion ratio (`+ΔS / S_min`, e.g. `0.15` = +15%
+ *   rapid contact growth within ~240ms) to trigger `PRESS_DOWN`, invariant to fingertip vs thumb-pad posture.
+ * - [releaseRatio]: required short-window relative contraction ratio (`-ΔS / S_max`, e.g. `0.12` = -12%
+ *   rapid contact shrinkage within ~240ms) to trigger `RELEASE_UP`.
+ * - [sensitivityScale]: user fine-tune multiplier (`0.65` = lighter, `1.0` = balanced, `1.45` = firmer).
  */
 data class ForceTouchCalibration(
-    val pressDelta: Float = DEFAULT_PRESS_DELTA,
-    val releaseRatio: Float = DEFAULT_RELEASE_RATIO,
+    val pressDelta: Float = DEFAULT_PRESS_EXPAND_RATIO,
+    val releaseRatio: Float = DEFAULT_RELEASE_CONTRACT_RATIO,
     val sensitivityScale: Float = 1.0f,
     val calibratedSamples: Int = 0,
-    val glideReference: Float = 0.24f,
-    val pressReference: Float = 0.48f,
+    val glideReference: Float = 0.05f,
+    val pressReference: Float = 0.24f,
 ) {
-    fun effectivePressDelta(): Float = (pressDelta * sensitivityScale).coerceIn(0.055f, 0.36f)
+    /** Required short-window expansion ratio (`+ΔS / S_min`) to click down. */
+    fun effectivePressExpandRatio(): Float = (pressDelta * sensitivityScale).coerceIn(0.075f, 0.36f)
+
+    /** Required short-window contraction ratio (`-ΔS / S_max`) to click up. */
+    fun effectiveReleaseContractRatio(): Float = (releaseRatio * sensitivityScale).coerceIn(0.065f, 0.30f)
+
+    /** Backwards-compatible alias for UI summary formatting. */
+    fun effectivePressDelta(): Float = effectivePressExpandRatio()
 
     companion object {
-        const val DEFAULT_PRESS_DELTA = 0.13f
-        const val DEFAULT_RELEASE_RATIO = 0.36f
+        const val DEFAULT_PRESS_EXPAND_RATIO = 0.15f
+        const val DEFAULT_RELEASE_CONTRACT_RATIO = 0.12f
+        // Legacy aliases kept for Prefs compatibility
+        const val DEFAULT_PRESS_DELTA = DEFAULT_PRESS_EXPAND_RATIO
+        const val DEFAULT_RELEASE_RATIO = DEFAULT_RELEASE_CONTRACT_RATIO
         val DEFAULT = ForceTouchCalibration()
     }
 }
@@ -92,14 +108,21 @@ data class ForceTouchStepResult(
     val state: ForceTouchState,
     val fusedForce: Float,
     val filteredForce: Float,
+    /** Signed short-window relative trend: `+0.22f` = +22% expansion; `-0.16f` = -16% contraction. */
+    val shortWindowDeltaRatio: Float,
+    /** Cumulative pointer travel (dp) across the matched short-window impulse interval. */
+    val recentTravelDp: Float,
     val baseline: Float,
     val pressThreshold: Float,
     val releaseThreshold: Float,
 )
 
 /**
- * Fuses continuous physical capacitive `pressure` (64/128 levels on Pixel) with geometric contact
- * ellipse diameter `sqrt(touchMajor * touchMinor) / density` into a single smooth force metric.
+ * Fuses Pixel's geometric contact ellipse diameter (`sqrt(touchMajor * touchMinor) / density`) with
+ * physical capacitive `pressure` (which on Pixel 11 spans `0..4.05+`, NOT `0..1`!).
+ *
+ * Weights contact diameter higher (`0.68`) because `pressure` saturates around `4.05` on firm
+ * presses while `touchMajor`/`touchMinor` keep expanding smoothly across the entire press range.
  */
 object ForceTouchSignalFusion {
     fun computeFusedForce(
@@ -112,50 +135,67 @@ object ForceTouchSignalFusion {
         val majorDp = (touchMajorPx / safeDensity).coerceAtLeast(0f)
         val minorDp = if (touchMinorPx > 0.5f) (touchMinorPx / safeDensity).coerceAtLeast(0f) else majorDp
         val effectiveDiameterDp = if (majorDp > 0.5f) sqrt(majorDp * minorDp) else 0f
-        val normArea = (effectiveDiameterDp / 85f).coerceIn(0f, 1.5f)
-        val pressureValid = pressure > 0.005f && pressure < 0.995f
-        val areaValid = normArea > 0.02f
+        // Typical Pixel thumb diameter is 55..135dp -> normalize cleanly around 0.45..1.35
+        val normDiameter = (effectiveDiameterDp / 105f).coerceIn(0f, 2.2f)
+        // Pixel physical pressure spans ~0.0..4.05; generic devices span 0..1 (ignore constant 0.0 or 1.0)
+        val normPressure = when {
+            pressure > 1.05f -> (pressure / 4.2f).coerceIn(0f, 1.5f)
+            pressure > 0.005f && pressure < 0.995f -> pressure
+            else -> 0f
+        }
+        val areaValid = normDiameter > 0.04f
+        val pressureValid = normPressure > 0.02f
         return when {
-            pressureValid && areaValid -> 0.62f * pressure + 0.38f * normArea
-            areaValid -> normArea
-            pressureValid -> pressure
+            areaValid && pressureValid -> 0.68f * normDiameter + 0.32f * normPressure
+            areaValid -> normDiameter
+            pressureValid -> normPressure
             else -> 0f
         }
     }
 }
 
+private data class ForceHistoryPoint(
+    val timeMs: Long,
+    val value: Float,
+    val cumulativePathDp: Float,
+)
+
 /**
- * Mac Force Touch Trackpad state machine adapted for capacitive touchscreens:
- * 1. Dynamic sliding low-floor glide baseline (tracks light gliding regardless of finger size).
- * 2. Velocity-gated, debounced PRESS_DOWN when force surges cleanly above `baseline + pressDelta`.
- * 3. Frozen baseline + Schmitt Trigger hysteresis (`T_up < T_down`) during PRESSED drag so the
- *    user can relax thumb force while dragging selection without accidental un-clicks.
- * 4. Debounced RELEASE_UP when force drops below `releaseThreshold`, emitting a softer unclick.
+ * Posture-invariant Mac Force Touch impulse tracker using SHORT-WINDOW RELATIVE CHANGE (`ΔS / S`)
+ * paired with a SHORT-WINDOW DISPLACEMENT GATE and **LATCH-UNTIL-LIFT** selection semantics:
+ *
+ * - Fingertip vs flat thumb-pad changes absolute contact size by 2x-3x, AND slow posture drift
+ *   changes absolute size over 0.5-1s.
+ * - Area growth while sliding rapidly across the trackpad is almost always finger posture rolling
+ *   rather than an intentional press. By only pairing `emaS` with lookback anchors whose cumulative
+ *   path travel to `now` is small (`<= maxPressTravelDp`), posture roll during gliding is strictly
+ *   ignored, while "glide -> stop -> instant press" fires immediately!
+ * - Once `PRESS_DOWN` triggers, selection mode is **LATCHED** for the remainder of the touch gesture
+ *   regardless of how light or heavy the finger pressure becomes: selection finishes cleanly the
+ *   moment the finger lifts off the glass (`reset()`).
  */
 class ForceTouchTracker(
     private var calibration: ForceTouchCalibration = ForceTouchCalibration.DEFAULT,
     private val settleMs: Long = 75L,
-    private val pressHoldMs: Long = 32L,
-    private val releaseHoldMs: Long = 48L,
-    private val minPressedDurationMs: Long = 90L,
-    private val maxClickSpeedDpPerSec: Float = 320f,
+    private val windowMs: Long = 240L,
+    private val minLookbackMs: Long = 45L,
+    private val pressHoldMs: Long = 24L,
+    private val maxClickSpeedDpPerSec: Float = 220f,
+    private val maxPressTravelDp: Float = 16f,
 ) {
     private var state: ForceTouchState = ForceTouchState.HOVER
     private var startedAtMs: Long = -1L
     private var lastSampleTimeMs: Long = -1L
     private var lastX: Float = 0f
     private var lastY: Float = 0f
+    private var totalPathDp: Float = 0f
 
-    private var emaForce: Float = 0f
+    private var emaS: Float = 0f
     private var hasEma: Boolean = false
-    private var glideBaseline: Float = 0f
+    private val history = ArrayDeque<ForceHistoryPoint>(32)
 
     private var pressAboveSinceMs: Long = -1L
-    private var pressedAtMs: Long = -1L
-    private var frozenBaseline: Float = 0f
-    private var triggerForce: Float = 0f
-    private var releaseThreshold: Float = 0f
-    private var releaseBelowSinceMs: Long = -1L
+    private var prePressFloorS: Float = 0f
 
     fun updateCalibration(next: ForceTouchCalibration) {
         calibration = next
@@ -165,15 +205,12 @@ class ForceTouchTracker(
         state = ForceTouchState.HOVER
         startedAtMs = -1L
         lastSampleTimeMs = -1L
+        totalPathDp = 0f
         hasEma = false
-        emaForce = 0f
-        glideBaseline = 0f
+        emaS = 0f
+        history.clear()
         pressAboveSinceMs = -1L
-        pressedAtMs = -1L
-        frozenBaseline = 0f
-        triggerForce = 0f
-        releaseThreshold = 0f
-        releaseBelowSinceMs = -1L
+        prePressFloorS = 0f
     }
 
     val currentState: ForceTouchState
@@ -211,179 +248,191 @@ class ForceTouchTracker(
         density: Float,
     ): ForceTouchStepResult {
         val safeDensity = density.coerceAtLeast(1f)
+        val reqExpand = calibration.effectivePressExpandRatio()
+        val reqContract = calibration.effectiveReleaseContractRatio()
+
         if (startedAtMs < 0L) {
             startedAtMs = timeMs
             lastSampleTimeMs = timeMs
             lastX = xPx
             lastY = yPx
-            emaForce = fusedForce
-            glideBaseline = fusedForce
+            totalPathDp = 0f
+            emaS = fusedForce
             hasEma = true
-            val pThresh = glideBaseline + calibration.effectivePressDelta()
+            history.clear()
+            history.addLast(ForceHistoryPoint(timeMs, emaS, 0f))
             return ForceTouchStepResult(
                 event = ForceTouchEvent.NONE,
                 state = state,
                 fusedForce = fusedForce,
-                filteredForce = emaForce,
-                baseline = glideBaseline,
-                pressThreshold = pThresh,
-                releaseThreshold = glideBaseline,
+                filteredForce = emaS,
+                shortWindowDeltaRatio = 0f,
+                recentTravelDp = 0f,
+                baseline = emaS,
+                pressThreshold = reqExpand,
+                releaseThreshold = reqContract,
             )
         }
 
         val dtMs = (timeMs - lastSampleTimeMs).coerceAtLeast(1L)
         val distDp = hypot((xPx - lastX).toDouble(), (yPx - lastY).toDouble()).toFloat() / safeDensity
         val speedDpPerSec = (distDp * 1000f) / dtMs.toFloat()
+        totalPathDp += distDp
         lastSampleTimeMs = timeMs
         lastX = xPx
         lastY = yPx
 
-        // Fast low-pass filter (~2-3 frames responsiveness while rejecting single-frame jitter)
-        emaForce = if (!hasEma) {
+        // Fast 2-frame EMA: responsive to ~100ms press impulses while rejecting single-frame jitter
+        emaS = if (!hasEma) {
             hasEma = true
             fusedForce
         } else {
-            emaForce * 0.60f + fusedForce * 0.40f
+            emaS * 0.55f + fusedForce * 0.45f
         }
 
-        val effDelta = calibration.effectivePressDelta()
+        // Once selection mode has been triggered, latch permanently until finger lifts (`reset()`).
+        // Regardless of how lightly or heavily the user holds while dragging, selection NEVER drops!
+        if (state == ForceTouchState.PRESSED) {
+            return ForceTouchStepResult(
+                event = ForceTouchEvent.NONE,
+                state = ForceTouchState.PRESSED,
+                fusedForce = fusedForce,
+                filteredForce = emaS,
+                shortWindowDeltaRatio = 0f,
+                recentTravelDp = 0f,
+                baseline = prePressFloorS,
+                pressThreshold = reqExpand,
+                releaseThreshold = reqContract,
+            )
+        }
 
-        // Warm-up settle period right after trackpad activation: capture natural resting touch force
-        if ((timeMs - startedAtMs) < settleMs) {
-            glideBaseline = if (emaForce < glideBaseline) {
-                glideBaseline * 0.65f + emaForce * 0.35f
-            } else {
-                glideBaseline * 0.85f + emaForce * 0.15f
+        // Maintain sliding short-window history (`windowMs`, default 240ms)
+        history.addLast(ForceHistoryPoint(timeMs, emaS, totalPathDp))
+        val cutoff = timeMs - windowMs
+        while (history.size > 2 && history.first.timeMs < cutoff) {
+            history.removeFirst()
+        }
+
+        // Compute low-travel minimum inside `[timeMs - windowMs .. timeMs - minLookbackMs]`:
+        // Only pair `emaS` with lookback anchors whose cumulative path travel to `now` is small
+        // (`<= maxPressTravelDp`), so finger posture rolling during brisk gliding NEVER triggers
+        // false clicks, while "glide -> stop -> instant press" finds the anchor at the stop point!
+        var recentMin = Float.MAX_VALUE
+        var recentMinTravelDp = 0f
+        var hasExpandLookback = false
+        var shortWindowPathDp = 0f
+        for (pt in history) {
+            val age = timeMs - pt.timeMs
+            val travelDp = totalPathDp - pt.cumulativePathDp
+            if (age <= 140L && travelDp > shortWindowPathDp) {
+                shortWindowPathDp = travelDp
             }
-            val pThresh = glideBaseline + effDelta
+            if (age >= minLookbackMs && travelDp <= maxPressTravelDp && pt.value < recentMin) {
+                recentMin = pt.value
+                recentMinTravelDp = travelDp
+                hasExpandLookback = true
+            }
+        }
+
+        val expandRatio = if (hasExpandLookback) {
+            ((emaS - recentMin) / recentMin.coerceAtLeast(0.18f)).coerceAtLeast(0f)
+        } else {
+            0f
+        }
+        val reportedTravelDp = if (hasExpandLookback) recentMinTravelDp else shortWindowPathDp
+
+        // Warm-up settle period right after trackpad activation
+        if ((timeMs - startedAtMs) < settleMs) {
             return ForceTouchStepResult(
                 event = ForceTouchEvent.NONE,
                 state = state,
                 fusedForce = fusedForce,
-                filteredForce = emaForce,
-                baseline = glideBaseline,
-                pressThreshold = pThresh,
-                releaseThreshold = glideBaseline,
+                filteredForce = emaS,
+                shortWindowDeltaRatio = 0f,
+                recentTravelDp = shortWindowPathDp,
+                baseline = if (hasExpandLookback) recentMin else emaS,
+                pressThreshold = reqExpand,
+                releaseThreshold = reqContract,
             )
         }
 
-        if (state == ForceTouchState.HOVER) {
-            // Asymmetric sliding floor: follows lightening quickly, ignores deliberate press surges!
-            if (emaForce < glideBaseline) {
-                glideBaseline = glideBaseline * 0.76f + emaForce * 0.24f
-            } else if (emaForce < glideBaseline + effDelta * 0.50f) {
-                glideBaseline = glideBaseline * 0.975f + emaForce * 0.025f
-            }
+        val absRise = if (hasExpandLookback) emaS - recentMin else 0f
+        val expansionDetected = hasExpandLookback &&
+            expandRatio >= reqExpand &&
+            absRise >= 0.042f &&
+            speedDpPerSec <= maxClickSpeedDpPerSec
 
-            val pressThreshold = glideBaseline + effDelta
-            val velocityPermits = speedDpPerSec <= maxClickSpeedDpPerSec ||
-                emaForce >= pressThreshold + 0.055f
-
-            var event = ForceTouchEvent.NONE
-            if (emaForce >= pressThreshold && velocityPermits) {
-                if (pressAboveSinceMs < 0L) {
-                    pressAboveSinceMs = timeMs
-                } else if ((timeMs - pressAboveSinceMs) >= pressHoldMs) {
-                    state = ForceTouchState.PRESSED
-                    pressedAtMs = timeMs
-                    frozenBaseline = glideBaseline
-                    triggerForce = emaForce
-                    val excursion = (triggerForce - frozenBaseline).coerceAtLeast(effDelta)
-                    val rawRelease = frozenBaseline + excursion * calibration.releaseRatio.coerceIn(0.18f, 0.52f)
-                    // Guarantee crisp deadband between triggerForce and releaseThreshold
-                    releaseThreshold = rawRelease.coerceAtMost(triggerForce - 0.035f).coerceAtLeast(frozenBaseline * 0.85f)
-                    pressAboveSinceMs = -1L
-                    releaseBelowSinceMs = -1L
-                    event = ForceTouchEvent.PRESS_DOWN
-                }
-            } else {
+        var event = ForceTouchEvent.NONE
+        if (expansionDetected) {
+            if (pressAboveSinceMs < 0L) {
+                pressAboveSinceMs = timeMs
+            } else if ((timeMs - pressAboveSinceMs) >= pressHoldMs) {
+                state = ForceTouchState.PRESSED
+                prePressFloorS = recentMin
                 pressAboveSinceMs = -1L
+                history.clear()
+                event = ForceTouchEvent.PRESS_DOWN
             }
-
-            return ForceTouchStepResult(
-                event = event,
-                state = state,
-                fusedForce = fusedForce,
-                filteredForce = emaForce,
-                baseline = if (state == ForceTouchState.PRESSED) frozenBaseline else glideBaseline,
-                pressThreshold = pressThreshold,
-                releaseThreshold = if (state == ForceTouchState.PRESSED) releaseThreshold else glideBaseline,
-            )
         } else {
-            // PRESSED state: baseline is FROZEN; maintain selection until force relaxes cleanly below T_up
-            val pressThreshold = frozenBaseline + effDelta
-            var event = ForceTouchEvent.NONE
-            val heldLongEnough = (timeMs - pressedAtMs) >= minPressedDurationMs
-            if (heldLongEnough && emaForce <= releaseThreshold) {
-                if (releaseBelowSinceMs < 0L) {
-                    releaseBelowSinceMs = timeMs
-                } else if ((timeMs - releaseBelowSinceMs) >= releaseHoldMs) {
-                    state = ForceTouchState.HOVER
-                    glideBaseline = emaForce
-                    pressAboveSinceMs = -1L
-                    releaseBelowSinceMs = -1L
-                    event = ForceTouchEvent.RELEASE_UP
-                }
-            } else {
-                releaseBelowSinceMs = -1L
-            }
-
-            return ForceTouchStepResult(
-                event = event,
-                state = state,
-                fusedForce = fusedForce,
-                filteredForce = emaForce,
-                baseline = if (state == ForceTouchState.PRESSED) frozenBaseline else glideBaseline,
-                pressThreshold = pressThreshold,
-                releaseThreshold = releaseThreshold,
-            )
+            pressAboveSinceMs = -1L
         }
+
+        return ForceTouchStepResult(
+            event = event,
+            state = state,
+            fusedForce = fusedForce,
+            filteredForce = emaS,
+            shortWindowDeltaRatio = expandRatio,
+            recentTravelDp = reportedTravelDp,
+            baseline = if (hasExpandLookback) recentMin else emaS,
+            pressThreshold = reqExpand,
+            releaseThreshold = reqContract,
+        )
     }
 }
 
 /**
- * One completed guided calibration round recorded on the Settings Force Touch training pad.
+ * One completed guided calibration round measuring the user's real short-window relative
+ * expansion/contraction impulses (independent of fingertip vs thumb-pad posture).
  */
 data class ForceTouchTrainingRound(
-    val glideMedian: Float,
-    val pressPeak: Float,
-    val dragHoldMedian: Float,
-    val releaseLow: Float,
+    /** Highest accidental short-window expansion ratio observed during light gliding */
+    val glideNoiseExpand: Float,
+    /** Peak short-window relative expansion ratio (`+ΔS / S_min`) during firm press-down */
+    val pressExpandPeak: Float,
+    /** Peak short-window relative contraction ratio (`-ΔS / S_max`) during intentional lightening */
+    val releaseContractPeak: Float,
 )
 
 /**
- * Computes personalized Schmitt Trigger hysteresis thresholds (`pressDelta`, `releaseRatio`) from
- * 1..N user training rounds on the Settings Force Touch calibration pad.
+ * Computes personalized short-window impulse ratios (`pressExpandRatio`, `releaseContractRatio`)
+ * from 1..N user training rounds on the Settings Force Touch calibration pad.
  */
 object ForceTouchCalibrator {
     fun computeCalibration(
         rounds: List<ForceTouchTrainingRound>,
         currentSensitivityScale: Float = 1.0f,
     ): ForceTouchCalibration {
-        if (rounds.isEmpty()) return ForceTouchCalibration.DEFAULT.copy(sensitivityScale = currentSensitivityScale)
+        if (rounds.isEmpty()) {
+            return ForceTouchCalibration.DEFAULT.copy(sensitivityScale = currentSensitivityScale)
+        }
 
-        val glideMed = median(rounds.map { it.glideMedian })
-        val pressMed = median(rounds.map { it.pressPeak })
-        val holdMed = median(rounds.map { it.dragHoldMedian })
-        val relMed = median(rounds.map { it.releaseLow })
+        val noiseMed = median(rounds.map { it.glideNoiseExpand }).coerceIn(0.01f, 0.14f)
+        val pressPeakMed = median(rounds.map { it.pressExpandPeak }).coerceIn(0.10f, 0.65f)
+        val releasePeakMed = median(rounds.map { it.releaseContractPeak }).coerceIn(0.08f, 0.55f)
 
-        val excursion = (pressMed - glideMed).coerceIn(0.08f, 0.50f)
-        // Trigger comfortably at ~54% of the user's natural firm-press excursion above light glide
-        val pressDelta = (excursion * 0.54f).coerceIn(0.065f, 0.28f)
-
-        // Place release threshold cleanly BELOW the user's natural drag-hold force and ABOVE light release
-        val triggerLevel = glideMed + pressDelta
-        val safeBelowHold = ((holdMed - glideMed) * 0.72f) / (triggerLevel - glideMed).coerceAtLeast(0.05f)
-        val aboveLightRelease = ((relMed - glideMed) + (pressDelta * 0.22f)) / pressDelta.coerceAtLeast(0.05f)
-        val blendedRatio = ((safeBelowHold + aboveLightRelease) * 0.5f).coerceIn(0.24f, 0.46f)
+        // Place press threshold cleanly above light-glide noise AND comfortably reachable (~58% of press surge)
+        val pressRatio = maxOf(noiseMed * 1.45f, pressPeakMed * 0.58f).coerceIn(0.09f, 0.30f)
+        // Place release contraction threshold slightly lighter than press so clicking out feels effortless
+        val releaseRatio = (releasePeakMed * 0.56f).coerceIn(0.08f, minOf(0.24f, pressRatio * 0.92f))
 
         return ForceTouchCalibration(
-            pressDelta = pressDelta,
-            releaseRatio = blendedRatio,
-            sensitivityScale = currentSensitivityScale.coerceIn(0.6f, 1.5f),
+            pressDelta = pressRatio,
+            releaseRatio = releaseRatio,
+            sensitivityScale = currentSensitivityScale.coerceIn(0.65f, 1.45f),
             calibratedSamples = rounds.size,
-            glideReference = glideMed,
-            pressReference = pressMed,
+            glideReference = noiseMed,
+            pressReference = pressPeakMed,
         )
     }
 

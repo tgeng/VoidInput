@@ -3180,67 +3180,125 @@ class SpatialAndHoneycombTest {
 
     @Test
     fun forceTouchTrackerImplementsSchmittHysteresisDynamicBaselineAndCalibration() {
-        val cal = ForceTouchCalibration(pressDelta = 0.13f, releaseRatio = 0.36f, sensitivityScale = 1.0f)
-        val tracker = ForceTouchTracker(calibration = cal)
+        val cal = ForceTouchCalibration(pressDelta = 0.15f, releaseRatio = 0.12f, sensitivityScale = 1.0f)
         val density = 3f
 
-        // 1. Settle & light gliding around fusedForce=0.22 -> stays HOVER
-        var t = 0L
-        var x = 100f
-        repeat(10) {
-            val res = tracker.onFusedForceSample(t, x, 100f, fusedForce = 0.22f, density = density)
+        // 1. Slow posture roll while gliding (0.45 -> 0.72 slowly over 960ms) -> ZERO false PRESS_DOWN!
+        val driftTracker = ForceTouchTracker(calibration = cal)
+        var tDrift = 0L
+        for (i in 0 until 60) {
+            val slowS = 0.45f + (0.27f * i / 59f)
+            val res = driftTracker.onFusedForceSample(tDrift, 100f + i * 3f, 100f, fusedForce = slowS, density = density)
             assertEquals(ForceTouchEvent.NONE, res.event)
             assertEquals(ForceTouchState.HOVER, res.state)
+            tDrift += 16L
+        }
+
+        // 2. Fingertip posture (small resting area ~0.24) + rapid press (+29% in 100ms) -> PRESS_DOWN!
+        val tipTracker = ForceTouchTracker(calibration = cal)
+        var t = 0L
+        var x = 100f
+        repeat(8) {
+            assertEquals(ForceTouchEvent.NONE, tipTracker.onFusedForceSample(t, x, 100f, 0.24f, density).event)
+            t += 16L
+            x += 3f
+        }
+        var tipPressed = false
+        repeat(8) {
+            val res = tipTracker.onFusedForceSample(t, x, 100f, 0.32f, density)
+            if (res.event == ForceTouchEvent.PRESS_DOWN) tipPressed = true
+            t += 16L
+        }
+        assertTrue(tipPressed)
+        assertEquals(ForceTouchState.PRESSED, tipTracker.currentState)
+
+        // 3. Flat thumb-pad posture (large resting area ~0.82) + rapid press (+22%) -> PRESS_DOWN,
+        //    and ONCE PRESSED it LATCHES permanently until finger lift (`reset()`), even if force
+        //    drops dramatically down to barely touching (0.12) while still on the glass!
+        val padTracker = ForceTouchTracker(calibration = cal)
+        t = 0L
+        x = 100f
+        repeat(8) {
+            assertEquals(ForceTouchEvent.NONE, padTracker.onFusedForceSample(t, x, 100f, 0.82f, density).event)
             t += 16L
             x += 4f
         }
-
-        // 2. Deliberate press surge to 0.44 -> triggers PRESS_DOWN after ~32ms hold
-        var pressedDown = false
-        repeat(6) {
-            val res = tracker.onFusedForceSample(t, x, 100f, fusedForce = 0.44f, density = density)
-            if (res.event == ForceTouchEvent.PRESS_DOWN) pressedDown = true
+        var padPressed = false
+        repeat(8) {
+            val res = padTracker.onFusedForceSample(t, x, 100f, 1.02f, density)
+            if (res.event == ForceTouchEvent.PRESS_DOWN) padPressed = true
             t += 16L
         }
-        assertTrue(pressedDown)
-        assertEquals(ForceTouchState.PRESSED, tracker.currentState)
+        assertTrue(padPressed)
+        assertEquals(ForceTouchState.PRESSED, padTracker.currentState)
 
-        // 3. Hysteresis check: user relaxes thumb slightly while dragging (0.33, well below 0.44 trigger
-        //    but above releaseThreshold ~0.29) -> MUST remain PRESSED without dropping selection!
-        repeat(10) {
-            val res = tracker.onFusedForceSample(t, x, 100f, fusedForce = 0.33f, density = density)
+        // Even lightening drastically (1.02 -> 0.12) while dragging or stopped MUST keep selection latched!
+        for (i in 0 until 20) {
+            val lightS = (1.02f - 0.045f * i).coerceAtLeast(0.12f)
+            val res = padTracker.onFusedForceSample(t, x, 100f, lightS, density)
             assertEquals(ForceTouchEvent.NONE, res.event)
             assertEquals(ForceTouchState.PRESSED, res.state)
             t += 16L
-            x += 12f
+            x += 6f
         }
+        // Only lifting the finger (`reset()`) ends selection mode
+        padTracker.reset()
+        assertEquals(ForceTouchState.HOVER, padTracker.currentState)
 
-        // 4. User deliberately lightens thumb back down to 0.23 -> triggers RELEASE_UP after ~48ms hold
-        var releasedUp = false
-        repeat(8) {
-            val res = tracker.onFusedForceSample(t, x, 100f, fusedForce = 0.23f, density = density)
-            if (res.event == ForceTouchEvent.RELEASE_UP) releasedUp = true
-            t += 16L
-        }
-        assertTrue(releasedUp)
-        assertEquals(ForceTouchState.HOVER, tracker.currentState)
-
-        // 5. Calibrator produces reasonable personalized delta & release ratio from 3 rounds
+        // 4. Calibrator produces reasonable personalized expansion ratios from 3 rounds
         val rounds = listOf(
-            ForceTouchTrainingRound(glideMedian = 0.20f, pressPeak = 0.48f, dragHoldMedian = 0.36f, releaseLow = 0.22f),
-            ForceTouchTrainingRound(glideMedian = 0.22f, pressPeak = 0.50f, dragHoldMedian = 0.38f, releaseLow = 0.23f),
-            ForceTouchTrainingRound(glideMedian = 0.21f, pressPeak = 0.46f, dragHoldMedian = 0.35f, releaseLow = 0.21f),
+            ForceTouchTrainingRound(glideNoiseExpand = 0.05f, pressExpandPeak = 0.26f, releaseContractPeak = 0.21f),
+            ForceTouchTrainingRound(glideNoiseExpand = 0.06f, pressExpandPeak = 0.28f, releaseContractPeak = 0.22f),
+            ForceTouchTrainingRound(glideNoiseExpand = 0.04f, pressExpandPeak = 0.24f, releaseContractPeak = 0.19f),
         )
         val calibrated = ForceTouchCalibrator.computeCalibration(rounds)
         assertEquals(3, calibrated.calibratedSamples)
-        assertTrue(calibrated.pressDelta in 0.10f..0.22f)
-        assertTrue(calibrated.releaseRatio in 0.24f..0.46f)
+        assertTrue(calibrated.pressDelta in 0.10f..0.24f)
 
-        // 6. Signal fusion handles both physical pressure + ellipse area AND area-only fallback
-        val fusedBoth = ForceTouchSignalFusion.computeFusedForce(0.40f, 150f, 120f, density = 3f)
-        assertTrue(fusedBoth in 0.35f..0.55f)
-        val fusedAreaOnly = ForceTouchSignalFusion.computeFusedForce(1.0f, 150f, 120f, density = 3f)
-        assertTrue(fusedAreaOnly in 0.45f..0.60f)
+        // 5. Pixel 11 signal fusion accepts real > 1.0 physical pressure (e.g. 2.76..4.05) + ellipse area
+        val lightPixel = ForceTouchSignalFusion.computeFusedForce(2.76f, 187f, 165f, density = 2.44f)
+        val firmPixel = ForceTouchSignalFusion.computeFusedForce(4.05f, 270f, 220f, density = 2.44f)
+        assertTrue(firmPixel > lightPixel * 1.25f)
+
+        // 6. Slide-distance gate: rapid +32% posture-roll expansion WHILE briskly sliding (48dp in 128ms)
+        //    MUST NOT trigger PRESS_DOWN, whereas stopping and immediately pressing (+27% with <= 4dp travel)
+        //    MUST trigger PRESS_DOWN immediately and stay latched until finger lift!
+        val slideTracker = ForceTouchTracker(calibration = cal)
+        t = 0L
+        x = 50f
+        repeat(8) {
+            assertEquals(ForceTouchEvent.NONE, slideTracker.onFusedForceSample(t, x, 100f, 0.50f, density).event)
+            t += 16L
+            x += 18f // 6dp per frame -> 375dp/s
+        }
+        // Sudden posture roll (+32% over 128ms) while still sliding swiftly (48dp total travel!) -> BLOCKED!
+        for (i in 1..8) {
+            val rollS = 0.50f + (0.16f * i / 8f)
+            val res = slideTracker.onFusedForceSample(t, x, 100f, rollS, density)
+            assertEquals("Brisk slide posture roll must never false-trigger PRESS_DOWN", ForceTouchEvent.NONE, res.event)
+            assertEquals(ForceTouchState.HOVER, res.state)
+            t += 16L
+            x += 18f
+        }
+        // Now finger stops (only 1px/frame micro-shift) and presses (+27% from 0.66 -> 0.84) -> INSTANT PRESS_DOWN!
+        var stopPressed = false
+        repeat(8) {
+            val res = slideTracker.onFusedForceSample(t, x, 100f, 0.84f, density)
+            if (res.event == ForceTouchEvent.PRESS_DOWN) stopPressed = true
+            t += 16L
+            x += 1f
+        }
+        assertTrue("Glide -> stop -> press must trigger PRESS_DOWN promptly", stopPressed)
+        assertEquals(ForceTouchState.PRESSED, slideTracker.currentState)
+
+        // Subsequent dragging or lightening NEVER drops selection while finger stays on screen
+        repeat(15) {
+            val res = slideTracker.onFusedForceSample(t, x, 100f, 0.35f, density)
+            assertEquals(ForceTouchEvent.NONE, res.event)
+            assertEquals(ForceTouchState.PRESSED, res.state)
+            t += 16L
+            x += 18f
+        }
     }
 }
 
