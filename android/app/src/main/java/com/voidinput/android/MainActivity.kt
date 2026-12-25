@@ -166,7 +166,7 @@ private enum class SettingsTab(
 ) {
     INPUT("输入"),
     APPEARANCE("外观"),
-    AI_VOICE("AI 语音"),
+    AI_VOICE("AI"),
     CALIBRATION("校准"),
 }
 
