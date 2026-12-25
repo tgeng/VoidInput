@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import lexiconJson from '../src/data/lexicon.generated.json';
 import { AndroidVoidInputEngine } from '../src/android/engine-entry';
+import { UserLexicon } from '../src/core/user-lexicon';
 import type { LexiconData } from '../src/shared/types';
 
 function loadLexicon(): LexiconData {
@@ -2702,6 +2703,49 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
 
     for (const ch of 'lihao') engine.onLetter(ch, '');
     expect(engine.commit(false).commitText).toBe('你好');
+  });
+
+  it('prevents user-lexicon single-char boost and legacy clause pollution from overpowering real 2-char phrases (对齐/大致/石头/现在)', () => {
+    const poisonedUserLex = {
+      unigrams: {
+        da: { 打: 6, 大: 5 },
+        vi: { 只: 5, 直: 2 },
+        ui: { 是: 5, UI: 4 },
+        xm: { 显: 5, 现: 5 },
+        zd: { 再: 6, 在: 2 },
+        qi: { 琪: 4, 汽: 4, 气: 2, 其: 2, 凄: 1, 起: 1 },
+        xmzdklhe: { 现在况和: 1 },
+        aaxmzdhfbhaa: { 啊现在很帮啊: 1 },
+      },
+      bigrams: {},
+      updatedAt: Date.now(),
+    };
+
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, poisonedUserLex, { inputScheme: 'xiaohe' });
+
+    // 1. Legacy poisoned >=5-char and 1-count 4-char CJK clause fragments are sanitized on load
+    const exported = engine.exportUserLexicon();
+    expect(exported.unigrams['aaxmzdhfbhaa']).toBeUndefined();
+    expect(exported.unigrams['xmzdklhe']).toBeUndefined();
+
+    // 2. Real 2-char phrases win cleanly even with heavy single-char user-lexicon counts
+    for (const [raw, want] of [
+      ['dvqi', '对齐'],
+      ['davi', '大致'],
+      ['uitz', '石头'],
+      ['xmzd', '现在'],
+      ['kzpi', '口癖'],
+    ] as const) {
+      for (const ch of raw) engine.onLetter(ch, '');
+      expect(engine.commit(false).commitText).toBe(want);
+    }
+
+    // 3. Full 6-entry bucket ('qi') MUST retain a newly picked character ('齐') instead of evicting it
+    const ul = new UserLexicon(poisonedUserLex);
+    ul.recordSelection('qi', '齐', '对');
+    expect(ul.hasLearnedWord('qi', '齐')).toBe(true);
+    expect(ul.getBigramBoost('对', 'qi', '齐')).toBeGreaterThan(0);
   });
 });
 

@@ -93,7 +93,8 @@ function setNestedWeight(
   key: string,
   text: string,
   value: number,
-  onTrimmed?: (key: string, trimmedText: string) => void
+  onTrimmed?: (key: string, trimmedText: string) => void,
+  protectedText?: string
 ): void {
   if (!key || !text) return;
   if (value <= MIN_ACTIVE_WEIGHT) {
@@ -116,7 +117,15 @@ function setNestedWeight(
 
   const entries = Object.entries(bucket);
   if (entries.length > MAX_CANDIDATES_PER_KEY) {
-    entries.sort((a, b) => b[1] - a[1]);
+    entries.sort((a, b) => {
+      // Never immediately evict the just-confirmed candidate when a bucket is already full
+      // of older entries (e.g. picking '齐' when 'qi' already had 6 older candidates).
+      if (protectedText) {
+        if (a[0] === protectedText && b[0] !== protectedText) return -1;
+        if (b[0] === protectedText && a[0] !== protectedText) return 1;
+      }
+      return b[1] - a[1];
+    });
     const trimmed: Record<string, number> = {};
     for (const [k, v] of entries.slice(0, MAX_CANDIDATES_PER_KEY)) {
       trimmed[k] = v;
@@ -186,6 +195,15 @@ export class UserLexicon {
         if (!bucket || typeof bucket !== 'object') continue;
         for (const [text, val] of Object.entries(bucket)) {
           if (typeof val !== 'number') continue;
+          // Auto-sanitize legacy poisoned multi-char clause fragments on load:
+          // - Never retain >=5-char CJK sentence fragments (e.g. "啊现在很帮啊", "给安卓版加上").
+          // - Drop 1-occurrence 4-char CJK entries (e.g. "现在况和", "睡眠模是") while keeping
+          //   repeatedly confirmed 4-char idioms (count >= 2).
+          if (isPureCjkText(text)) {
+            const cjkLen = [...text].length;
+            if (cjkLen >= 5) continue;
+            if (cjkLen === 4 && val <= 1.05) continue;
+          }
           const normKey = normalizeUserLexiconRaw(k, text, 'xiaohe');
           if (!this.unigrams[normKey]) this.unigrams[normKey] = {};
           const prev = this.unigrams[normKey][text] ?? 0;
@@ -219,6 +237,10 @@ export class UserLexicon {
         const sep = mk.indexOf('|');
         const rawPart = sep > 0 ? mk.slice(0, sep) : '';
         const textPart = sep > 0 ? mk.slice(sep + 1) : '';
+        if (textPart && isPureCjkText(textPart)) {
+          const cjkLen = [...textPart].length;
+          if (cjkLen >= 5 || (cjkLen === 4 && entry.weight <= 1.05)) continue;
+        }
         const normKey =
           rawPart && textPart
             ? metaKey(normalizeUserLexiconRaw(rawPart, textPart, 'xiaohe'), textPart)
@@ -306,6 +328,8 @@ export class UserLexicon {
     const rawLower = raw.trim().toLowerCase();
     const chosen = text.trim();
     if (!rawLower || !chosen) return;
+    // Never memorize >=5-char CJK sentence fragments as unigram dictionary entries
+    if (isPureCjkText(chosen) && [...chosen].length >= 5) return;
 
     const normKey = normalizeUserLexiconRaw(rawLower, chosen, scheme ?? this.scheme);
     const mk = metaKey(normKey, chosen);
@@ -321,9 +345,16 @@ export class UserLexicon {
       demotions: prevMeta?.demotions ?? 0,
     };
 
-    setNestedWeight(this.unigrams, normKey, chosen, nextWeight, (k, trimmedText) => {
-      delete this.meta[metaKey(k, trimmedText)];
-    });
+    setNestedWeight(
+      this.unigrams,
+      normKey,
+      chosen,
+      nextWeight,
+      (k, trimmedText) => {
+        delete this.meta[metaKey(k, trimmedText)];
+      },
+      chosen
+    );
     pruneRecord(this.unigrams, MAX_UNIGRAM_KEYS, (k, bucket) => {
       for (const t of Object.keys(bucket)) {
         delete this.meta[metaKey(k, t)];

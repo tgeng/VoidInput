@@ -1436,16 +1436,20 @@ export class JointDecoder {
       }
     }
 
-    // Inject & boost user-learned single-char preferences
+    // Inject & boost user-learned single-char preferences.
+    // Cap 1-char CJK unigram boost gently (<= 1.15) so two adjacent learned single chars
+    // (e.g. "大"+"只", "是"+"头", "显"+"在") can NEVER overpower a genuine 2-char dictionary
+    // phrase ("大致", "石头", "现在"), while still breaking ties among single-char homophones!
     const learned = this.userLexicon.getLearnedCandidates(code);
     for (const item of learned) {
       if ([...item.text].length !== 1 || !/[\u4e00-\u9fff]/.test(item.text)) continue;
-      const boost = this.userLexicon.getUnigramBoost(code, item.text);
+      const rawBoost = this.userLexicon.getUnigramBoost(code, item.text);
+      const charBoost = Math.min(1.15, rawBoost * 0.28);
       const existing = out.find((c) => c.text === item.text);
       if (existing) {
-        existing.score += boost;
+        existing.score += charBoost;
       } else {
-        out.push({ text: item.text, score: 11.5 + boost });
+        out.push({ text: item.text, score: 10.5 + charBoost });
       }
     }
 
@@ -1940,9 +1944,10 @@ export class JointDecoder {
       const learned = this.userLexicon.getLearnedCandidates(canon, 'xiaohe');
       for (const item of learned) {
         if ([...item.text].length !== 1) continue;
-        const baseScore = merged.get(item.text) ?? 11.5;
-        const boost = this.userLexicon.getUnigramBoost(canon, item.text, 'xiaohe');
-        merged.set(item.text, Math.max(merged.get(item.text) ?? -Infinity, baseScore + boost));
+        const baseScore = merged.get(item.text) ?? 10.5;
+        const rawBoost = this.userLexicon.getUnigramBoost(canon, item.text, 'xiaohe');
+        const charBoost = Math.min(1.15, rawBoost * 0.28);
+        merged.set(item.text, Math.max(merged.get(item.text) ?? -Infinity, baseScore + charBoost));
       }
       return Array.from(merged.entries())
         .map(([text, score]) => ({ text, score }))

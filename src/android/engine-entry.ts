@@ -5020,18 +5020,96 @@ export class AndroidVoidInputEngine {
       /[A-Za-z]$/.test(leftBound) || /^[A-Za-z]/.test(rightBound);
     const isGluedAsciiLearn =
       isGluedAsciiSelection && /^[A-Za-z]+$/.test(learnText);
-    if (learnRaw && learnText && !isGluedAsciiLearn) {
-      this.userLexicon.recordSelection(learnRaw, learnText);
+    const prevContextText = leftBound.trim() ? leftBound.trim().slice(-4) : undefined;
+
+    // 1. Demote the replaced candidate immediately if it was a recent/low-count user-lexicon entry
+    //    (prevents multi-tap Honeycomb hunting like 对起 -> 对气 -> 对汽 -> 对齐 from poisoning buckets!)
+    if (textChanged && replacementSeg.lang !== 'punct') {
+      const spanOrigSegs = preBaseSegments.slice(opt.startSegIndex, opt.endSegIndex + 1);
+      const rejectedText = spanOrigSegs.map((s) => s.text).join('');
+      const rejectedRaw = spanOrigSegs.map((s) => s.raw).join('').toLowerCase();
+      if (rejectedRaw && rejectedText && rejectedText !== learnText) {
+        if (
+          this.userLexicon.demoteIfLowCountAndRecent(rejectedRaw, rejectedText, prevContextText, {
+            appearedInSameClause: true,
+          })
+        ) {
+          this.userLexiconDirty = true;
+        }
+        // Also demote single-char previous segment if user edited one char inside a multi-seg span
+        const origSingle = preBaseSegments[opt.startSegIndex];
+        if (
+          origSingle &&
+          origSingle.raw.toLowerCase() === learnRaw &&
+          origSingle.text !== learnText &&
+          this.userLexicon.demoteIfLowCountAndRecent(
+            origSingle.raw.toLowerCase(),
+            origSingle.text,
+            prevContextText,
+            { appearedInSameClause: true }
+          )
+        ) {
+          this.userLexiconDirty = true;
+        }
+      }
+    }
+
+    // 2. Guard against memorizing multi-segment half-edited CJK clauses (>= 4 chars) or raw pinyin gibberish
+    const isPureCjkLearn = /^[\u4e00-\u9fff]+$/.test(learnText);
+    const learnCjkLen = isPureCjkLearn ? [...learnText].length : 0;
+    const isMultiSegLongCjkClause =
+      isPureCjkLearn && (learnCjkLen >= 5 || (learnCjkLen === 4 && opt.endSegIndex > opt.startSegIndex));
+    if (learnRaw && learnText && !isGluedAsciiLearn && !isMultiSegLongCjkClause) {
+      this.userLexicon.recordSelection(learnRaw, learnText, prevContextText);
       this.userLexiconDirty = true;
     }
+
+    // 3. When a 1-char CJK fix completes an adjacent 2-char lexicon phrase (e.g. 对 + (其->齐) => 对齐,
+    //    选 + (取->区) => 选区), learn the 2-char phrase directly so future typing gets it right at Layer 1!
+    if (
+      textChanged &&
+      isPureCjkLearn &&
+      learnCjkLen === 1 &&
+      repIdx >= 0 &&
+      replacementSeg.lang === 'zh'
+    ) {
+      const decoder = this.decoder;
+      const lexicon = this.lexicon;
+      const tryLearnAdjacent2CharPhrase = (leftSeg: DecodedSegment | undefined, rightSeg: DecodedSegment | undefined): void => {
+        if (!decoder || !lexicon || !leftSeg || !rightSeg || rightSeg.spaceBefore) return;
+        if (leftSeg.lang !== 'zh' || rightSeg.lang !== 'zh') return;
+        const pairText = leftSeg.text + rightSeg.text;
+        if (!/^[\u4e00-\u9fff]{2}$/.test(pairText)) return;
+        const pairRaw = (leftSeg.raw + rightSeg.raw).toLowerCase();
+        const adapter = decoder.getShuangpinAdapter();
+        const canonKey =
+          decoder.getPinyinScheme() === 'quanpin'
+            ? null
+            : adapter.isCodeString(pairRaw) && pairRaw.length === 4 && adapter.isCompleteSequence(pairRaw)
+              ? adapter.toCanonicalSequence(pairRaw)
+              : null;
+        if (canonKey) {
+          const phraseHits = lexicon.phrases[canonKey];
+          if (phraseHits && phraseHits.some(([w]) => w === pairText)) {
+            this.userLexicon.recordSelection(pairRaw, pairText, prevContextText);
+            this.userLexiconDirty = true;
+          }
+        }
+      };
+      if (repIdx > 0) tryLearnAdjacent2CharPhrase(nextSegments[repIdx - 1], replacementSeg);
+      if (repIdx + 1 < nextSegments.length) tryLearnAdjacent2CharPhrase(replacementSeg, nextSegments[repIdx + 1]);
+    }
+
     if (
       opt.extraLearn?.raw &&
       opt.extraLearn.text &&
-      !(isGluedAsciiSelection && /^[A-Za-z]+$/.test(opt.extraLearn.text))
+      !(isGluedAsciiSelection && /^[A-Za-z]+$/.test(opt.extraLearn.text)) &&
+      !(/^[\u4e00-\u9fff]+$/.test(opt.extraLearn.text) && [...opt.extraLearn.text].length >= 4)
     ) {
       this.userLexicon.recordSelection(
         opt.extraLearn.raw.toLowerCase(),
-        opt.extraLearn.text
+        opt.extraLearn.text,
+        prevContextText
       );
       this.userLexiconDirty = true;
     }
