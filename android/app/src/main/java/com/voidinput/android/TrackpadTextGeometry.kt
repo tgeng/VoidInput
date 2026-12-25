@@ -3274,12 +3274,19 @@ internal object RangeGestureAreaResolver {
 
         var hitLineStart = false
         var hitLineEnd = false
+        val endInteriorBiasPx = (1.5f * safeDensity).coerceAtLeast(2f)
         val clampedEndX = if (endLine != null && endLine.width > 3f) {
             hitLineStart = ptrScreenX <= endLine.left + 1.5f
             hitLineEnd = ptrScreenX >= endLine.right - 1.5f
-            ptrScreenX.coerceIn(endLine.left + 1.5f, endLine.right - 1.5f)
+            val biasedX = when {
+                hitLineStart -> endLine.left + endInteriorBiasPx
+                hitLineEnd -> endLine.right - endInteriorBiasPx
+                draggingBackward -> ptrScreenX + endInteriorBiasPx
+                else -> ptrScreenX - endInteriorBiasPx
+            }
+            biasedX.coerceIn(endLine.left + 1f, endLine.right - 1f)
         } else {
-            ptrScreenX
+            if (draggingBackward) ptrScreenX + endInteriorBiasPx else ptrScreenX - endInteriorBiasPx
         }
 
         val startHalfW = (2.5f * safeDensity).coerceAtLeast(3f)
@@ -3295,7 +3302,9 @@ internal object RangeGestureAreaResolver {
         }
 
         val boxHalfH = (safeLineH * 0.28f).coerceAtLeast(4f * safeDensity)
-        val endHalfW = (2.0f * safeDensity).coerceAtLeast(2.5f)
+        // Razor-thin horizontal hairline (0.5px half-width) biased strictly toward the interior of
+        // the selected span so `INCLUSION_STRATEGY_ANY_OVERLAP` NEVER bleeds onto the outside neighbor char!
+        val endHalfW = 0.5f
         val startArea = LineBoundsF(
             left = clampedStartX - startHalfW * 0.75f,
             top = anchorCenterY - boxHalfH,

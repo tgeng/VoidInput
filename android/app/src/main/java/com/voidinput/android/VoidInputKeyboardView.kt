@@ -469,9 +469,15 @@ fun VoidInputImeRootView(
         val layout = state.trackpadTextLayout
         val allowSentenceEnd = mode != TrackpadInteractionMode.CURSOR
         if (trackpadHasMoved && !trackpadEdgeScrollActive && mode != TrackpadInteractionMode.CURSOR) {
+            val snappedX = if (next.mode == TrackpadHoverMode.BETWEEN_CHARS) next.beamX else pos.x
+            val snappedY = if (next.mode == TrackpadHoverMode.BETWEEN_CHARS) {
+                (next.beamTop + next.beamBottom) * 0.5f
+            } else {
+                pos.y
+            }
             callbacks.onTrackpadRangePointerMoved(
-                ptrWindowX = pos.x,
-                ptrWindowY = pos.y,
+                ptrWindowX = snappedX,
+                ptrWindowY = snappedY,
                 fallbackTargetOffset = next.targetOffset,
                 hasAbsoluteOffsets = layout?.hasAbsoluteOffsets == true,
                 mode = mode,
@@ -752,19 +758,23 @@ fun VoidInputImeRootView(
     }
 
     val liveTrackpadSelectionVisual = if (isTrackpadActive && activeTrackpadMode != TrackpadInteractionMode.CURSOR) {
+        val hoverBeam = trackpadHoverTarget?.takeIf { it.mode == TrackpadHoverMode.BETWEEN_CHARS }
+        val focusVisualX = hoverBeam?.beamX ?: trackpadPointerPos?.x
+        val focusVisualY = hoverBeam?.let { (it.beamTop + it.beamBottom) * 0.5f } ?: trackpadPointerPos?.y
         val usePixelLock = !trackpadEdgeScrollActive &&
             !activeTrackpadMode.isSelectionEdgeAdjust &&
             state.trackpadRangeAnchorWindowX != null &&
             state.trackpadRangeAnchorWindowY != null &&
-            trackpadPointerPos != null
+            focusVisualX != null &&
+            focusVisualY != null
         TrackpadSelectionHighlightBuilder.build(
             layout = state.trackpadTextLayout,
             anchorAbs = state.trackpadSelectionAnchorAbs,
             focusAbs = state.trackpadSelectionFocusAbs,
             anchorWindowX = if (usePixelLock) state.trackpadRangeAnchorWindowX else null,
             anchorWindowY = if (usePixelLock) state.trackpadRangeAnchorWindowY else null,
-            focusWindowX = if (usePixelLock) trackpadPointerPos?.x else null,
-            focusWindowY = if (usePixelLock) trackpadPointerPos?.y else null,
+            focusWindowX = if (usePixelLock) focusVisualX else null,
+            focusWindowY = if (usePixelLock) focusVisualY else null,
         )
     } else {
         null

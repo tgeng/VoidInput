@@ -3824,6 +3824,9 @@ class SpatialAndHoneycombTest {
         assertEquals(backSpec.endArea, backSpec.orderedStartArea)
         assertEquals(backSpec.startArea, backSpec.orderedEndArea)
         assertTrue(backSpec.orderedStartArea.top < backSpec.orderedEndArea.top)
+        // Razor-thin hairline biased strictly to the right (interior) of boundary X (390f) when dragging backward
+        assertTrue(backSpec.endArea.left > 390f)
+        assertEquals(1f, backSpec.endArea.width, 0.05f)
         // Host returned [120, 203] where anchor was 202 (startArea overlapped 1 char right) -> exact focus = 120
         assertEquals(
             120,
