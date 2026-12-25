@@ -2204,7 +2204,6 @@ fun VoidInputKeyboardView(
                         else -> ","
                     },
                     armedLabel = "粘贴",
-                    cornerHint = "贴",
                     bg = if (commaHovered) palette.accentBg else palette.funcKeyBg,
                     fg = if (commaHovered) palette.accentText else palette.keyText,
                     accentBg = palette.accentBg,
@@ -2365,7 +2364,6 @@ fun VoidInputKeyboardView(
                         state.mode == ActivationMode.ACTIVE -> "。"
                         else -> "."
                     },
-                    cornerHint = "语",
                     bg = if (periodHovered) palette.accentBg else palette.funcKeyBg,
                     fg = if (periodHovered) palette.accentText else palette.keyText,
                     accentBg = palette.accentBg,
@@ -3417,14 +3415,103 @@ private fun FuncKey(
     }
 }
 
+@Composable
+private fun PasteClipboardCornerIcon(
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.size(10.dp)) {
+        val w = size.width
+        val h = size.height
+        val strokePx = 1.05.dp.toPx()
+        // Clipboard body
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(w * 0.16f, h * 0.22f),
+            size = Size(w * 0.68f, h * 0.72f),
+            cornerRadius = CornerRadius(1.4.dp.toPx(), 1.4.dp.toPx()),
+            style = Stroke(width = strokePx),
+        )
+        // Top clip tab
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(w * 0.34f, h * 0.08f),
+            size = Size(w * 0.32f, h * 0.20f),
+            cornerRadius = CornerRadius(0.8.dp.toPx(), 0.8.dp.toPx()),
+        )
+        // Subtle content lines inside clipboard
+        drawLine(
+            color = color,
+            start = Offset(w * 0.32f, h * 0.50f),
+            end = Offset(w * 0.68f, h * 0.50f),
+            strokeWidth = strokePx * 0.85f,
+            cap = StrokeCap.Round,
+        )
+        drawLine(
+            color = color,
+            start = Offset(w * 0.32f, h * 0.70f),
+            end = Offset(w * 0.60f, h * 0.70f),
+            strokeWidth = strokePx * 0.85f,
+            cap = StrokeCap.Round,
+        )
+    }
+}
+
+@Composable
+private fun VoiceMicCornerIcon(
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.size(10.dp)) {
+        val w = size.width
+        val h = size.height
+        val strokePx = 1.05.dp.toPx()
+        // Mic capsule head
+        val capW = w * 0.34f
+        val capH = h * 0.50f
+        drawRoundRect(
+            color = color,
+            topLeft = Offset((w - capW) * 0.5f, h * 0.06f),
+            size = Size(capW, capH),
+            cornerRadius = CornerRadius(capW * 0.5f, capW * 0.5f),
+        )
+        // U-shaped cradle arc
+        val arcW = w * 0.62f
+        val arcH = h * 0.44f
+        drawArc(
+            color = color,
+            startAngle = 0f,
+            sweepAngle = 180f,
+            useCenter = false,
+            topLeft = Offset((w - arcW) * 0.5f, h * 0.28f),
+            size = Size(arcW, arcH),
+            style = Stroke(width = strokePx, cap = StrokeCap.Round),
+        )
+        // Stem and horizontal base
+        drawLine(
+            color = color,
+            start = Offset(w * 0.5f, h * 0.72f),
+            end = Offset(w * 0.5f, h * 0.90f),
+            strokeWidth = strokePx,
+            cap = StrokeCap.Round,
+        )
+        drawLine(
+            color = color,
+            start = Offset(w * 0.32f, h * 0.90f),
+            end = Offset(w * 0.68f, h * 0.90f),
+            strokeWidth = strokePx,
+            cap = StrokeCap.Round,
+        )
+    }
+}
+
 /**
- * Symbol key supporting normal tap AND swipe-up quick action (e.g., `,` → Paste, `.` → Voice Typing).
+ * Symbol key supporting normal tap AND swipe-up quick action (e.g., `,` → Paste).
  */
 @Composable
 private fun SwipeUpActionKey(
     label: String,
     armedLabel: String,
-    cornerHint: String,
     bg: Color,
     fg: Color,
     accentBg: Color,
@@ -3500,15 +3587,12 @@ private fun SwipeUpActionKey(
             fontWeight = FontWeight.Medium,
             maxLines = 1,
         )
-        if (!actionArmed && cornerHint.isNotEmpty()) {
-            Text(
-                text = cornerHint,
-                color = hintColor.copy(alpha = 0.62f),
-                fontSize = 8.sp,
-                lineHeight = 9.sp,
+        if (!actionArmed) {
+            PasteClipboardCornerIcon(
+                color = hintColor.copy(alpha = 0.68f),
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(top = 2.dp, end = 3.dp),
+                    .padding(top = 3.dp, end = 3.dp),
             )
         }
     }
@@ -3526,7 +3610,6 @@ private fun SwipeUpActionKey(
 @Composable
 private fun SwipeUpVoiceKey(
     label: String,
-    cornerHint: String,
     bg: Color,
     fg: Color,
     accentBg: Color,
@@ -3638,15 +3721,12 @@ private fun SwipeUpVoiceKey(
             fontWeight = FontWeight.Medium,
             maxLines = 1,
         )
-        if (!voiceArmed && cornerHint.isNotEmpty()) {
-            Text(
-                text = cornerHint,
-                color = hintColor.copy(alpha = 0.62f),
-                fontSize = 8.sp,
-                lineHeight = 9.sp,
+        if (!voiceArmed) {
+            VoiceMicCornerIcon(
+                color = hintColor.copy(alpha = 0.68f),
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(top = 2.dp, end = 3.dp),
+                    .padding(top = 3.dp, end = 3.dp),
             )
         }
     }
@@ -6932,7 +7012,6 @@ private fun SplitHalfKeyboardContent(
                         else -> ","
                     },
                     armedLabel = "粘贴",
-                    cornerHint = "贴",
                     bg = if (splitCommaHovered) palette.accentBg else palette.keyBg,
                     fg = if (splitCommaHovered) palette.accentText else palette.keyText,
                     accentBg = palette.accentBg,
@@ -7175,7 +7254,6 @@ private fun SplitHalfKeyboardContent(
                         state.mode == ActivationMode.ACTIVE -> "。"
                         else -> "."
                     },
-                    cornerHint = "语",
                     bg = if (splitPeriodHovered) palette.accentBg else palette.keyBg,
                     fg = if (splitPeriodHovered) palette.accentText else palette.keyText,
                     accentBg = palette.accentBg,
