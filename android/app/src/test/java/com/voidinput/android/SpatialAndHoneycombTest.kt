@@ -3525,8 +3525,12 @@ class SpatialAndHoneycombTest {
         val farDotDist = model.classifyBoundaryTap(925f, 470f, boundaryKey = ".", isSplit = false)
         assertEquals(listOf("."), farDotDist.map { it.key })
 
-        // 7. GeminiVoiceClient systemInstruction isolation & StreamingPrefixDeduplicator
+        // 7. GeminiVoiceClient systemInstruction isolation, Simplified Chinese lock & StreamingPrefixDeduplicator
         val sysInstr = GeminiVoiceClient.buildSystemInstruction("我们正在开发 VoidInput。")
+        assertTrue(sysInstr.contains("简体中文"))
+        assertTrue(sysInstr.contains("严禁输出任何繁体中文"))
+        assertTrue(RamblingCleanupPrompt.SYSTEM_INSTRUCTION.contains("简体中文"))
+        assertEquals("Hello World 123", ChineseScriptNormalizer.toSimplified("Hello World 123"))
         assertTrue(sysInstr.contains("<editor_context_reference readonly=\"true\">"))
         assertTrue(sysInstr.contains("我们正在开发 VoidInput。"))
         val payload = GeminiVoiceClient.buildGeneratePayload(

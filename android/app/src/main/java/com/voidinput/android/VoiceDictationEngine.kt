@@ -65,7 +65,7 @@ object VoiceTranscriptJoiner {
             appendPiece(sb, seg)
         }
         appendPiece(sb, partial)
-        return sb.toString().trim()
+        return ChineseScriptNormalizer.toSimplified(sb.toString().trim())
     }
 
     private fun appendPiece(sb: StringBuilder, piece: String) {
@@ -99,11 +99,12 @@ object RamblingCleanupPrompt {
     // CRITICAL for small 0.6B models: NEVER include concrete domain examples (like "明天四点半")
     // inside the system prompt, or the 0.6B model may copy the example text verbatim!
     const val SYSTEM_INSTRUCTION =
-        "你是语音听写标点与去口癖工具。只对原文做最小必要修改：\n" +
+        "你是简体中文语音听写标点与去口癖工具。只对原文做最小必要修改：\n" +
             "1. 严格忠实原文意思，保留所有实词与英文单词，绝不编造新内容。\n" +
-            "2. 补全正确的中文或英文标点符号（，。？！）。\n" +
-            "3. 去掉明显口头禅（嗯、啊、呃、就是说）和说话中途自我否定的前半句。\n" +
-            "4. 只输出整理后的正文，不要引号、前缀或任何解释。"
+            "2. 所有中文必须输出简体中文（zh-CN），严禁输出繁体字。\n" +
+            "3. 补全正确的中文或英文标点符号（，。？！）。\n" +
+            "4. 去掉明显口头禅（嗯、啊、呃、就是说）和说话中途自我否定的前半句。\n" +
+            "5. 只输出整理后的正文，不要引号、前缀或任何解释。"
 
     private val FILLER_HINT_REGEX = Regex(
         "(嗯|呃|啊|哦|那个|就是|然后|不对|不是|改成|我是说|\\bum\\b|\\buh\\b|\\blike\\b|\\bactually\\b|\\bno wait\\b)",
@@ -200,7 +201,8 @@ object RamblingCleanupPrompt {
             }
         }
 
-        if (text.isEmpty()) return trimmedRaw
+        if (text.isEmpty()) return ChineseScriptNormalizer.toSimplified(trimmedRaw)
+        text = ChineseScriptNormalizer.toSimplified(text)
 
         // Reject obvious hallucinated expansion or assistant meta-chatter
         val maxAllowedLen = (trimmedRaw.length * 2) + 28
@@ -238,7 +240,7 @@ object RamblingCleanupPrompt {
             }
         }
 
-        return text
+        return ChineseScriptNormalizer.toSimplified(text)
     }
 
     private fun extractContentChars(s: String): String {

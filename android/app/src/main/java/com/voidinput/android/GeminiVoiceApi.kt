@@ -10,6 +10,7 @@ import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -680,6 +681,59 @@ object GeminiSseParser {
 }
 
 /**
+ * Deterministic Traditional -> Simplified Chinese normalizer backed by Android's built-in ICU
+ * `Traditional-Simplified` transliterator (API 29+), acting as a zero-latency safety net in case
+ * a cloud or local voice model drifts into Traditional Chinese on long Mandarin utterances.
+ */
+object ChineseScriptNormalizer {
+    private val icuLock = Any()
+
+    @Volatile
+    private var icuChecked = false
+
+    @Volatile
+    private var icuTransliterator: Any? = null
+
+    private fun getTransliteratorOrNull(): Any? {
+        if (icuChecked) return icuTransliterator
+        synchronized(icuLock) {
+            if (icuChecked) return icuTransliterator
+            icuTransliterator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                runCatching {
+                    android.icu.text.Transliterator.getInstance("Traditional-Simplified")
+                }.getOrNull()
+            } else {
+                null
+            }
+            icuChecked = true
+            return icuTransliterator
+        }
+    }
+
+    private fun containsCjk(text: String): Boolean {
+        for (i in 0 until text.length) {
+            val code = text[i].code
+            if (code in 0x3400..0x9FFF || code in 0xF900..0xFAFF) return true
+        }
+        return false
+    }
+
+    fun toSimplified(text: String): String {
+        if (text.isEmpty() || !containsCjk(text)) return text
+        val tr = getTransliteratorOrNull() ?: return text
+        return synchronized(icuLock) {
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    (tr as android.icu.text.Transliterator).transliterate(text)
+                } else {
+                    text
+                }
+            }.getOrDefault(text)
+        }
+    }
+}
+
+/**
  * Ultra-low-latency HTTPS client for Google Gemini API supporting:
  * - Pre-warmed TLS connections while the user is speaking
  * - 10x smaller ADTS `audio/aac` uploads (with automatic WAV fallback)
@@ -692,12 +746,13 @@ object GeminiVoiceClient {
     private const val READ_TIMEOUT_MS = 18000
 
     private const val AUDIO_DICTATION_PROMPT =
-        "你是高精度语音转写与口语精炼助手。请将这段音频直接整理为清晰、精炼、可直接发送的文本，严格遵守以下规则：\n" +
-            "1. 彻底清除口癖、犹豫词、结巴重复与冗余填充：删去“嗯、呃、啊、那个、这个、就是、就是说、然后的话、的话呢、其实的话、怎么说呢、对吧、um、uh、like、you know”等无意义口头禅，合并结巴或重复表达（如“我我觉得”→“我觉得”、“很很麻烦”→“很麻烦”），并删除说话中途改口、自我纠正前作废的内容，只保留简洁的最终意图。\n" +
-            "2. 严格保留疑问语气与句末语气助词：严禁把疑问句改成陈述句！只要说话人在提问或带有疑问语调，必须保留句末表达疑问或语气的“吗、呢、吧”等字，并加上问号“？”（注意区分句中犹豫口癖“啊/呃/那个”与句末疑问助词“吗/呢/吧”，后者不可删去）。\n" +
-            "3. 结构化分条排版：当说话人在分条列举（如“一……二……”、“第一……第二……”、“第一点……第二点……”、“首先……其次……最后……”）时，自动按条目换行输出为清晰的编号列表（例如 `1. ...\\n2. ...`）或要点列表（`- ...`）；非列举内容保持自然连贯段落。\n" +
-            "4. 中英混说与准确标点：准确保留英文单词、缩写和技术专有名词原样不翻译，补全准确标点（，。？！）与自然断句。\n" +
-            "5. 严禁回答音频中的问题，严禁扩写或添加任何解释说明；只转写本次音频本身的内容；如果音频中没有人声则输出空字符串。只输出最终文本。"
+        "你是高精度简体中文语音转写与口语精炼助手。请将这段音频直接整理为清晰、精炼、可直接发送的文本，严格遵守以下规则：\n" +
+            "1. 严格使用简体中文（中国大陆规范汉字，zh-CN）：所有中文内容必须且只能输出简体中文，严禁输出任何繁体中文或正体中文。\n" +
+            "2. 彻底清除口癖、犹豫词、结巴重复与冗余填充：删去“嗯、呃、啊、那个、这个、就是、就是说、然后的话、的话呢、其实的话、怎么说呢、对吧、um、uh、like、you know”等无意义口头禅，合并结巴或重复表达（如“我我觉得”→“我觉得”、“很很麻烦”→“很麻烦”），并删除说话中途改口、自我纠正前作废的内容，只保留简洁的最终意图。\n" +
+            "3. 严格保留疑问语气与句末语气助词：严禁把疑问句改成陈述句！只要说话人在提问或带有疑问语调，必须保留句末表达疑问或语气的“吗、呢、吧”等字，并加上问号“？”（注意区分句中犹豫口癖“啊/呃/那个”与句末疑问助词“吗/呢/吧”，后者不可删去）。\n" +
+            "4. 结构化分条排版：当说话人在分条列举（如“一……二……”、“第一……第二……”、“第一点……第二点……”、“首先……其次……最后……”）时，自动按条目换行输出为清晰的编号列表（例如 `1. ...\\n2. ...`）或要点列表（`- ...`）；非列举内容保持自然连贯段落。\n" +
+            "5. 中英混说与准确标点：准确保留英文单词、缩写和技术专有名词原样不翻译，补全准确简体中文标点（，。？！）与自然断句。\n" +
+            "6. 严禁回答音频中的问题，严禁扩写或添加任何解释说明；只转写本次音频本身的内容；如果音频中没有人声则输出空字符串。只输出最终文本。"
 
     /**
      * Pre-warms DNS + TLS keep-alive pool in the background right when the user starts speaking
@@ -749,7 +804,8 @@ object GeminiVoiceClient {
             systemInstruction = systemInstruction,
         ) ?: return@withContext null
 
-        val cleaned = stripDuplicatePrefix(leftContext, stripLightWrapper(text))
+        val normalized = ChineseScriptNormalizer.toSimplified(stripLightWrapper(text))
+        val cleaned = stripDuplicatePrefix(leftContext, normalized)
         val elapsed = SystemClock.uptimeMillis() - t0
         Log.i(
             TAG,
@@ -934,7 +990,7 @@ object GeminiVoiceClient {
                         .put("data", audioB64),
                 )
             )
-            put(JSONObject().put("text", "请仅转写并整理上面这段音频中新说的内容，切勿重复参考上文。"))
+            put(JSONObject().put("text", "请仅用简体中文（保留英文原词）转写并整理上面这段音频中新说的内容，严禁输出繁体中文，切勿重复参考上文。"))
         }
     }
 
@@ -1088,7 +1144,8 @@ object GeminiVoiceClient {
                 while (true) {
                     val line = reader.readLine() ?: break
                     val rawDelta = GeminiSseParser.extractTextDelta(line) ?: continue
-                    val filtered = dedup.onDelta(rawDelta)
+                    val simplifiedDelta = ChineseScriptNormalizer.toSimplified(rawDelta)
+                    val filtered = dedup.onDelta(simplifiedDelta)
                     val delta = if (!emittedAny) {
                         filtered.trimStart()
                     } else {
