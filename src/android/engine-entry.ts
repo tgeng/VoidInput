@@ -6954,6 +6954,52 @@ export class AndroidVoidInputEngine {
       ...(correctionLogEntry ? { correctionLogEntry } : {}),
     };
   }
+
+  /**
+   * Inject compact daily trending hotwords JSON (`{ zh: [[xiaoheCode, phrase, score?]], en: [[lower, canonical, score?]] }`)
+   * into the live JointDecoder across all supported Shuangpin & Quanpin schemes.
+   */
+  setTrendingHotwords(payload: unknown): { ok: boolean; zhCount: number; enCount: number } {
+    if (!this.decoder) return { ok: false, zhCount: 0, enCount: 0 };
+    const zhMap: Record<string, string[]> = {};
+    const enMap: Record<string, string> = {};
+    let zhCount = 0;
+    let enCount = 0;
+    if (payload && typeof payload === 'object') {
+      const rec = payload as { zh?: unknown; en?: unknown };
+      if (Array.isArray(rec.zh)) {
+        for (const row of rec.zh) {
+          if (!Array.isArray(row) || row.length < 2) continue;
+          const code = typeof row[0] === 'string' ? row[0].trim().toLowerCase() : '';
+          const phrase = typeof row[1] === 'string' ? row[1].trim() : '';
+          if (!code || !phrase || code.length < 4 || code.length > 10 || code.length % 2 !== 0) {
+            continue;
+          }
+          if (!/^[a-z]+$/.test(code) || !/^[\u4e00-\u9fff]{2,5}$/.test(phrase)) continue;
+          if ([...phrase].length * 2 !== code.length) continue;
+          const bucket = zhMap[code] ?? (zhMap[code] = []);
+          if (!bucket.includes(phrase) && bucket.length < 8) {
+            bucket.push(phrase);
+            zhCount++;
+          }
+        }
+      }
+      if (Array.isArray(rec.en)) {
+        for (const row of rec.en) {
+          if (!Array.isArray(row) || row.length < 2) continue;
+          const lower = typeof row[0] === 'string' ? row[0].trim().toLowerCase() : '';
+          const canonical = typeof row[1] === 'string' ? row[1].trim() : '';
+          if (!lower || !canonical || lower.length < 2 || lower.length > 20) continue;
+          if (!(lower in enMap)) {
+            enMap[lower] = canonical;
+            enCount++;
+          }
+        }
+      }
+    }
+    this.decoder.setTrendingHotwords(zhMap, enMap);
+    return { ok: true, zhCount, enCount };
+  }
 }
 
 // Mount global JSON-RPC singleton for QuickJS on Android
@@ -7218,6 +7264,17 @@ const rpc = {
     return JSON.stringify(
       engine.forceReinterpretSelection(selectedText, mode, leftContext)
     );
+  },
+  setTrendingHotwords(rawPayloadJson: string | null | undefined): string {
+    if (!rawPayloadJson || rawPayloadJson === 'null') {
+      return JSON.stringify(engine.setTrendingHotwords(null));
+    }
+    try {
+      const parsed = JSON.parse(rawPayloadJson);
+      return JSON.stringify(engine.setTrendingHotwords(parsed));
+    } catch {
+      return JSON.stringify({ ok: false, zhCount: 0, enCount: 0 });
+    }
   },
 };
 

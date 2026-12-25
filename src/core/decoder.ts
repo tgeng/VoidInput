@@ -485,6 +485,8 @@ export class JointDecoder {
   private readonly lexicon: LexiconData;
   private readonly spellChecker: EnglishSpellChecker;
   private hotwords: HotwordBundle | null = null;
+  private trendingZhMap: Record<string, string[]> = {};
+  private trendingEnMap: Record<string, string> = {};
   private userLexicon: UserLexicon = new UserLexicon();
   private maxPhraseKeyLen = 8;
   private charToReadings: Map<string, Array<{ code: string; freq: number }>> | null = null;
@@ -613,9 +615,7 @@ export class JointDecoder {
     this.promotedNeighborCache.clear();
     this.promotedRawPoolCache.clear();
     this.userLexicon.setScheme(this.pinyinScheme);
-    if (this.hotwords) {
-      this.setHotwords(this.hotwords);
-    }
+    this.syncSpellCheckerHotwords();
   }
 
   /** Update active Fuzzy Pinyin (模糊音) rules (empty array disables fuzzy expansion with 0 overhead). */
@@ -782,27 +782,51 @@ export class JointDecoder {
 
   setHotwords(bundle: HotwordBundle): void {
     this.hotwords = bundle;
-    const filteredEnMap: Record<string, string> = {};
-    for (const [rawKey, canonical] of Object.entries(bundle.enMap ?? {})) {
-      const lower = rawKey.trim().toLowerCase();
-      const display = canonical.trim();
-      if (!lower || !display) continue;
-      const isCustom = Boolean(bundle.customEnMap?.[lower]);
-      // Protect Chinese Xiaohe input from accidental hijack by pure-lowercase non-dictionary
-      // scraped <code>/<pre> tokens (e.g. `antvge` = "按退格") unless explicitly user-configured.
-      if (
-        !isCustom &&
-        display === display.toLowerCase() &&
-        lower.length >= 2 &&
-        this.adapter.isCompleteSequence(lower) &&
-        !this.spellChecker.hasBaseWord(lower)
-      ) {
-        continue;
-      }
-      filteredEnMap[rawKey] = canonical;
-    }
-    this.spellChecker.setHotwords(filteredEnMap, bundle.customEnMap);
+    this.syncSpellCheckerHotwords();
     this.recomputeMaxPhraseKeyLen();
+  }
+
+  /**
+   * Inject daily synced trending hotwords (`zhMap` keyed by canonical 2-key-per-char Xiaohe code,
+   * `enMap` keyed by lowercase token -> canonical casing) independently from per-page `setHotwords()`.
+   */
+  setTrendingHotwords(
+    zhMap: Record<string, string[]>,
+    enMap: Record<string, string>
+  ): void {
+    this.trendingZhMap = zhMap ?? {};
+    this.trendingEnMap = enMap ?? {};
+    this.syncSpellCheckerHotwords();
+    this.recomputeMaxPhraseKeyLen();
+  }
+
+  private syncSpellCheckerHotwords(): void {
+    const filteredEnMap: Record<string, string> = {};
+    const addFiltered = (source?: Record<string, string>) => {
+      if (!source) return;
+      for (const [rawKey, canonical] of Object.entries(source)) {
+        const lower = rawKey.trim().toLowerCase();
+        const display = canonical.trim();
+        if (!lower || !display) continue;
+        const isCustom = Boolean(this.hotwords?.customEnMap?.[lower]);
+        // Protect Chinese Shuangpin input from accidental hijack by pure-lowercase non-dictionary
+        // tokens (e.g. `antvge` = "按退格") unless explicitly user-configured.
+        if (
+          !isCustom &&
+          display === display.toLowerCase() &&
+          lower.length >= 2 &&
+          this.adapter.isCompleteSequence(lower) &&
+          !this.spellChecker.hasBaseWord(lower)
+        ) {
+          continue;
+        }
+        filteredEnMap[lower] = display;
+      }
+    };
+    // Trending terms first, then per-page hotwords take precedence if both define the same token.
+    addFiltered(this.trendingEnMap);
+    addFiltered(this.hotwords?.enMap);
+    this.spellChecker.setHotwords(filteredEnMap, this.hotwords?.customEnMap);
   }
 
   getEnglishLexicon(): LexiconData['english'] {
@@ -1354,6 +1378,7 @@ export class JointDecoder {
     scanKeys(this.hotwords?.zhMap);
     scanKeys(this.hotwords?.customZhMap);
     scanKeys(this.hotwords?.scrapedZhMap);
+    scanKeys(this.trendingZhMap);
     const userMax = this.userLexicon.getMaxLearnedKeyLength();
     if (userMax > maxLen) {
       maxLen = userMax;
@@ -1523,6 +1548,28 @@ export class JointDecoder {
         }
       } else {
         out.push({ text: item.text, score: 9.4 + boost });
+      }
+    }
+
+    // Daily synced trending hotwords: boost brand-new OOV trending phrases cleanly while NEVER
+    // overriding existing high-frequency dictionary phrases (still available in Honeycomb/OpenJev).
+    const xhCanon = this.adapter.toCanonicalSequence(code);
+    const trendingList = xhCanon ? this.trendingZhMap[xhCanon] : undefined;
+    if (trendingList && trendingList.length > 0) {
+      const trendingBase =
+        lexList && lexList.length > 0
+          ? Math.min(7.5, lexList[0][1] - 1.5)
+          : code.length === 4
+            ? 8.6
+            : 9.6;
+      for (let i = 0; i < trendingList.length; i++) {
+        const term = trendingList[i];
+        if (!term || seen.has(term) || [...term].length !== expectedChars) continue;
+        seen.add(term);
+        out.push({
+          text: term,
+          score: trendingBase - i * 0.15,
+        });
       }
     }
 
@@ -1977,6 +2024,23 @@ export class JointDecoder {
           if ([...p].length !== charCount) continue;
           const prev = merged.get(p);
           merged.set(p, prev !== undefined ? prev + 3.0 : 12.5);
+        }
+      }
+      const trendingHw = this.trendingZhMap[canon];
+      if (trendingHw && trendingHw.length > 0) {
+        const topBase = base && base.length > 0 ? base[0][1] : undefined;
+        const trendingBase =
+          topBase !== undefined
+            ? Math.min(7.5, topBase - 1.5)
+            : charCount === 2
+              ? 8.6
+              : 9.6;
+        for (let i = 0; i < trendingHw.length; i++) {
+          const p = trendingHw[i];
+          if ([...p].length !== charCount) continue;
+          if (!merged.has(p)) {
+            merged.set(p, trendingBase - i * 0.15);
+          }
         }
       }
       const learned = this.userLexicon.getLearnedCandidates(canon, 'xiaohe');

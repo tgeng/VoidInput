@@ -2747,6 +2747,48 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(ul.hasLearnedWord('qi', '齐')).toBe(true);
     expect(ul.getBigramBoost('对', 'qi', '齐')).toBeGreaterThan(0);
   });
+
+  it('injects daily trending hotwords across Xiaohe & Quanpin without hijacking common base phrases', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, null, { inputScheme: 'xiaohe' });
+
+    const stats = engine.setTrendingHotwords({
+      version: 1,
+      zh: [
+        ['ufduqpso', '深度求索', 9.5],
+        ['yuukkeji', '宇树科技', 9.2],
+        // Attempting to collide with everyday high-frequency phrase `我们` (`womf`) MUST NOT hijack it
+        ['womf', '沃门', 9.9],
+      ],
+      en: [
+        ['deepseek', 'DeepSeek', 9.8],
+        ['switch2', 'Switch2', 8.5],
+      ],
+    });
+    expect(stats.ok).toBe(true);
+    expect(stats.zhCount).toBe(3);
+    expect(stats.enCount).toBe(2);
+
+    // 1. OOV trending Chinese phrases win cleanly in Xiaohe
+    for (const ch of 'ufduqpso') engine.onLetter(ch, '');
+    expect(engine.commit(false).commitText).toBe('深度求索');
+
+    for (const ch of 'yuukkeji') engine.onLetter(ch, '');
+    expect(engine.commit(false).commitText).toBe('宇树科技');
+
+    // 2. Common base phrase `我们` is NEVER hijacked by a colliding trending word
+    for (const ch of 'womf') engine.onLetter(ch, '');
+    expect(engine.commit(false).commitText).toBe('我们');
+
+    // 3. Trending English brand preserves canonical mixed-case spelling
+    for (const ch of 'deepseek') engine.onLetter(ch, '');
+    expect(engine.commit(false).commitText).toBe('DeepSeek');
+
+    // 4. Same trending payload works seamlessly in Quanpin mode too!
+    engine.updateSettings({ inputScheme: 'quanpin' });
+    for (const ch of 'shenduqiusuo') engine.onLetter(ch, '');
+    expect(engine.commit(false).commitText).toBe('深度求索');
+  });
 });
 
 

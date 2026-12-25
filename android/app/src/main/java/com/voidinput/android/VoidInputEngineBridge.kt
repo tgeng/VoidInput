@@ -691,6 +691,14 @@ class VoidInputEngineBridge(private val context: Context) {
         )
     }
 
+    suspend fun setTrendingHotwordsJson(rawJson: String?) = withContext(jsDispatcher) {
+        val qjs = quickJs ?: return@withContext
+        val arg = if (rawJson.isNullOrBlank()) "null" else JSONObject.quote(rawJson)
+        runCatching {
+            qjs.evaluate<String>("VoidInputEngine.setTrendingHotwords($arg)")
+        }
+    }
+
     fun close() {
         try {
             quickJs?.close()

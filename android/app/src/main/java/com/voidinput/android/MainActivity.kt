@@ -560,6 +560,75 @@ private fun VoidInputSetupScreen(
                                     checked = settings.hapticEnabled,
                                     onCheckedChange = { updateSettings(settings.copy(hapticEnabled = it)) },
                                 )
+
+                                HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                                var hotwordStatus by remember(modelRevision) {
+                                    mutableStateOf(TrendingHotwordsManager.readStatus(context))
+                                }
+                                var hotwordSyncing by remember { mutableStateOf(false) }
+                                var hotwordMessage by remember { mutableStateOf("") }
+                                SettingSwitchRow(
+                                    title = "每日自动同步网络热词",
+                                    subtitle = "仅 Wi-Fi 单向拉取公开热词表（维基/Google Trends/热榜），不上传任何个人数据",
+                                    checked = settings.autoUpdateHotwords,
+                                    onCheckedChange = { enabled ->
+                                        updateSettings(settings.copy(autoUpdateHotwords = enabled))
+                                    },
+                                )
+                                if (settings.autoUpdateHotwords) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .padding(end = 8.dp),
+                                        ) {
+                                            Text(
+                                                text = if (hotwordStatus.zhCount > 0 || hotwordStatus.enCount > 0) {
+                                                    "已缓存 ${hotwordStatus.zhCount} 个中文热词 · ${hotwordStatus.enCount} 个英文热词"
+                                                } else {
+                                                    "尚未同步热词（点击右侧按钮立即拉取）"
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            if (hotwordMessage.isNotBlank()) {
+                                                Text(
+                                                    text = hotwordMessage,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = if (hotwordMessage.startsWith("⚠")) {
+                                                        MaterialTheme.colorScheme.error
+                                                    } else {
+                                                        MaterialTheme.colorScheme.primary
+                                                    },
+                                                )
+                                            }
+                                        }
+                                        OutlinedButton(
+                                            enabled = !hotwordSyncing,
+                                            onClick = {
+                                                hotwordSyncing = true
+                                                hotwordMessage = "正在同步..."
+                                                scope.launch {
+                                                    val res = TrendingHotwordsManager.syncIfDue(context, force = true)
+                                                    hotwordSyncing = false
+                                                    hotwordStatus = res.status
+                                                    if (res.ok) {
+                                                        prefs.notifyHotwordsUpdated()
+                                                        hotwordMessage = "✅ ${res.message}"
+                                                    } else {
+                                                        hotwordMessage = "⚠ ${res.message}"
+                                                    }
+                                                }
+                                            },
+                                        ) {
+                                            Text(if (hotwordSyncing) "同步中..." else "立即更新")
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

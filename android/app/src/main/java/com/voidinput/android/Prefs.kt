@@ -142,6 +142,8 @@ data class VoidInputAndroidSettings(
     val autoSpaceCjkLatin: Boolean = true,
     /** Auto-capitalize sentence-initial English words and standalone `I` / `I'm` / `I've`. */
     val autoCapitalize: Boolean = true,
+    /** Periodically pull read-only daily trending hotwords JSON over HTTPS (no user data uploaded). */
+    val autoUpdateHotwords: Boolean = true,
     /** Record local JSONL correction log (`corrections.jsonl`) on user reselect/reconvert edits (opt-in, default off for Play Store privacy). */
     val logCorrections: Boolean = false,
     val openjevMode: String = VoidInputPrefs.OPENJEV_MODE_OFF,
@@ -249,6 +251,7 @@ class VoidInputPrefs(context: Context) {
             autoPunctuation = prefs.getBoolean(KEY_AUTO_PUNCT, true),
             autoSpaceCjkLatin = prefs.getBoolean(KEY_AUTO_SPACE, true),
             autoCapitalize = prefs.getBoolean(KEY_AUTO_CAP, true),
+            autoUpdateHotwords = prefs.getBoolean(KEY_AUTO_UPDATE_HOTWORDS, true),
             logCorrections = prefs.getBoolean(KEY_LOG_CORRECTIONS, false),
             openjevMode = openjevMode,
             localModelId = localModelId,
@@ -287,6 +290,7 @@ class VoidInputPrefs(context: Context) {
             .putBoolean(KEY_AUTO_PUNCT, settings.autoPunctuation)
             .putBoolean(KEY_AUTO_SPACE, settings.autoSpaceCjkLatin)
             .putBoolean(KEY_AUTO_CAP, settings.autoCapitalize)
+            .putBoolean(KEY_AUTO_UPDATE_HOTWORDS, settings.autoUpdateHotwords)
             .putBoolean(KEY_LOG_CORRECTIONS, settings.logCorrections)
             .putString(KEY_OPENJEV_MODE, normalizedMode)
             .putString(
@@ -396,6 +400,10 @@ class VoidInputPrefs(context: Context) {
             .apply()
     }
 
+    fun notifyHotwordsUpdated(epochMs: Long = System.currentTimeMillis()) {
+        prefs.edit().putLong(KEY_HOTWORDS_REV, epochMs).apply()
+    }
+
     fun registerChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) {
         prefs.registerOnSharedPreferenceChangeListener(listener)
     }
@@ -426,6 +434,8 @@ class VoidInputPrefs(context: Context) {
         private const val KEY_AUTO_PUNCT = "auto_punctuation"
         private const val KEY_AUTO_SPACE = "auto_space_cjk_latin"
         private const val KEY_AUTO_CAP = "auto_capitalize_english"
+        private const val KEY_AUTO_UPDATE_HOTWORDS = "auto_update_hotwords"
+        private const val KEY_HOTWORDS_REV = "hotwords_sync_rev"
         private const val KEY_LOG_CORRECTIONS = "log_corrections"
         private const val KEY_OPENJEV_MODE = "openjev_mode"
         private const val KEY_LOCAL_MODEL_ID = "local_model_id"

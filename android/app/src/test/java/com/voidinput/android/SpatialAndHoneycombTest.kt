@@ -3637,6 +3637,28 @@ class SpatialAndHoneycombTest {
         assertTrue(SymbolInputPolicy.isLikelyChineseContext(""))
         assertFalse(SymbolInputPolicy.isLikelyChineseContext("const x = "))
 
+        // 12. TrendingHotwordsManager schema validation & 24h sync policy
+        val validHotJson = """{"version":1,"updatedAt":"2026-12-25T01:30:00Z","zh":[["ufduqpso","深度求索",9.5]],"en":[["deepseek","DeepSeek",9.8]]}"""
+        val parsedHot = TrendingHotwordsManager.parseAndValidatePayload(validHotJson)
+        assertNotNull(parsedHot)
+        assertEquals(1, parsedHot!!.zhCount)
+        assertEquals(1, parsedHot.enCount)
+        assertNull(TrendingHotwordsManager.parseAndValidatePayload("""{"version":0,"zh":[],"en":[]}"""))
+        assertNull(TrendingHotwordsManager.parseAndValidatePayload("not json"))
+        assertTrue(TrendingHotwordsManager.isSyncDue(TrendingHotwordsStatus(), nowMs = 10_000L))
+        assertFalse(
+            TrendingHotwordsManager.isSyncDue(
+                TrendingHotwordsStatus(zhCount = 100, enCount = 50, lastSyncEpochMs = 1_000_000L),
+                nowMs = 1_000_000L + 60_000L,
+            )
+        )
+        assertTrue(
+            TrendingHotwordsManager.isSyncDue(
+                TrendingHotwordsStatus(zhCount = 100, enCount = 50, lastSyncEpochMs = 1_000_000L),
+                nowMs = 1_000_000L + TrendingHotwordsManager.SYNC_INTERVAL_MS,
+            )
+        )
+
         // 9. HoldGlide ?123 -> slide onto =\< -> Page 2 symbol commit returns to ALPHA; lifting on =\< stays on Page 2
         val holdSm = ModifierHoldStateMachine()
         assertEquals(KeyboardLayer.SYMBOLS, holdSm.onLayerHoldStart(KeyboardLayer.ALPHA, KeyboardLayer.SYMBOLS))

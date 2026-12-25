@@ -315,6 +315,7 @@ class VoidInputImeService :
         engine = VoidInputEngineBridge(this)
         serviceScope.launch {
             engine.initialize(prefs.loadUserLexiconJson(), settings)
+            applyCachedTrendingHotwordsAndSyncIfDue()
             val meta = engine.getSchemeMeta(settings.inputScheme)
             uiState = uiState.copy(
                 engineReady = true,
@@ -328,6 +329,31 @@ class VoidInputImeService :
                 },
             )
             refreshOpenJevHealth()
+        }
+    }
+
+    private fun applyCachedTrendingHotwordsAndSyncIfDue() {
+        serviceScope.launch {
+            if (!engine.isInitialized) return@launch
+            if (!settings.autoUpdateHotwords) {
+                engine.setTrendingHotwordsJson(null)
+                return@launch
+            }
+            val cached = withContext(Dispatchers.IO) {
+                TrendingHotwordsManager.loadCachedJson(this@VoidInputImeService)
+            }
+            if (!cached.isNullOrBlank()) {
+                engine.setTrendingHotwordsJson(cached)
+            }
+            val res = TrendingHotwordsManager.syncIfDue(this@VoidInputImeService, force = false)
+            if (res.updated && settings.autoUpdateHotwords && engine.isInitialized) {
+                val fresh = withContext(Dispatchers.IO) {
+                    TrendingHotwordsManager.loadCachedJson(this@VoidInputImeService)
+                }
+                if (!fresh.isNullOrBlank()) {
+                    engine.setTrendingHotwordsJson(fresh)
+                }
+            }
         }
     }
 
@@ -1642,6 +1668,9 @@ class VoidInputImeService :
     private fun reloadSettingsIfChanged() {
         val latest = prefs.loadSettings()
         if (latest == settings) {
+            if (settings.autoUpdateHotwords && engine.isInitialized) {
+                applyCachedTrendingHotwordsAndSyncIfDue()
+            }
             if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
                 refreshOpenJevHealth()
             }
@@ -1714,6 +1743,7 @@ class VoidInputImeService :
                 }
             }
             refreshOpenJevHealth()
+            applyCachedTrendingHotwordsAndSyncIfDue()
         }
     }
 
