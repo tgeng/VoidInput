@@ -463,19 +463,25 @@ object SymbolInputPolicy {
     }
 
     /**
-     * Keycap display label on the symbol keyboard so paired bracket/quote keys clearly indicate
-     * they insert a matched pair (while dedicated closing keys `)`, `]`, `}`, `>` remain single).
+     * Returns `true` when the character immediately following the caret is an existing content
+     * character (e.g. placing a quote in front of `你` or `hello`), in which case only the single
+     * opening symbol should be inserted without auto-closing.
+     *
+     * Allows auto-closing at end-of-text, before whitespace/newline, before closing delimiters
+     * (for nested pairs like `（“|”）` or `fn((|))`), and before trailing clause/sentence punctuation.
      */
-    fun keycapLabel(symbol: String): String = when (symbol) {
-        "(" -> "()"
-        "[" -> "[]"
-        "{" -> "{}"
-        "<" -> "<>"
-        "\"" -> "\"\""
-        "'" -> "''"
-        "`" -> "``"
-        else -> symbol
+    fun shouldSuppressAutoCloseBefore(charAfter: Char?): Boolean {
+        if (charAfter == null) return false
+        if (charAfter.isWhitespace() || charAfter == '\u200B' || charAfter == '\uFEFF' || charAfter == '\u00A0' || charAfter == '\u3000') {
+            return false
+        }
+        return charAfter !in AUTO_CLOSE_ALLOWED_AFTER_CHARS
     }
+
+    private val AUTO_CLOSE_ALLOWED_AFTER_CHARS = setOf(
+        ')', '）', ']', '】', '}', '>', '》', '”', '’',
+        '。', '，', '！', '？', '；', '、', '.', ',', '!', '?', ';',
+    )
 
     /**
      * Heuristic check for whether quotes/brackets in Active Chinese mode should default to
@@ -495,31 +501,54 @@ object SymbolInputPolicy {
 
     /**
      * Resolves a paired `(open, close)` symbol for bracket & quote keys.
-     * Returns `null` for non-paired symbols, or for `'` immediately after an ASCII letter
-     * (e.g. `don't`, `I'm`) where a single apostrophe is intended.
+     * Returns `null` when:
+     * - the symbol is not a pairable opening bracket/quote,
+     * - `'` is immediately after an ASCII letter (e.g. `don't`, `I'm`), OR
+     * - [charAfter] is an existing content character right after the caret (only insert open char).
      */
     fun resolvePair(
         symbol: String,
         useChinesePunct: Boolean,
         charBefore: Char?,
-    ): PairedSymbol? = when (symbol) {
-        "(" -> if (useChinesePunct) PairedSymbol("（", "）") else PairedSymbol("(", ")")
-        "[" -> PairedSymbol("[", "]")
-        "{" -> PairedSymbol("{", "}")
-        "<" -> if (useChinesePunct) PairedSymbol("《", "》") else PairedSymbol("<", ">")
-        "\"" -> if (useChinesePunct) PairedSymbol("“", "”") else PairedSymbol("\"", "\"")
+        charAfter: Char? = null,
+    ): PairedSymbol? {
+        if (shouldSuppressAutoCloseBefore(charAfter)) return null
+        return when (symbol) {
+            "(" -> if (useChinesePunct) PairedSymbol("（", "）") else PairedSymbol("(", ")")
+            "[" -> PairedSymbol("[", "]")
+            "{" -> PairedSymbol("{", "}")
+            "<" -> if (useChinesePunct) PairedSymbol("《", "》") else PairedSymbol("<", ">")
+            "\"" -> if (useChinesePunct) PairedSymbol("“", "”") else PairedSymbol("\"", "\"")
+            "'" -> {
+                val afterAsciiLetter = charBefore != null && (charBefore in 'a'..'z' || charBefore in 'A'..'Z')
+                if (afterAsciiLetter) {
+                    null
+                } else if (useChinesePunct) {
+                    PairedSymbol("‘", "’")
+                } else {
+                    PairedSymbol("'", "'")
+                }
+            }
+            "`" -> PairedSymbol("`", "`")
+            else -> null
+        }
+    }
+
+    /**
+     * Resolves just the localized opening character when auto-closing is suppressed before an
+     * existing content character (e.g. tapping `"` before `你好` in Chinese mode inserts `“`).
+     */
+    fun resolveSingleOpening(
+        symbol: String,
+        useChinesePunct: Boolean,
+        charBefore: Char?,
+    ): String = when (symbol) {
+        "\"" -> if (useChinesePunct) "“" else "\""
         "'" -> {
             val afterAsciiLetter = charBefore != null && (charBefore in 'a'..'z' || charBefore in 'A'..'Z')
-            if (afterAsciiLetter) {
-                null
-            } else if (useChinesePunct) {
-                PairedSymbol("‘", "’")
-            } else {
-                PairedSymbol("'", "'")
-            }
+            if (!afterAsciiLetter && useChinesePunct) "‘" else "'"
         }
-        "`" -> PairedSymbol("`", "`")
-        else -> null
+        else -> symbol
     }
 
     /**

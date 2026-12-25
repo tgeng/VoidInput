@@ -2986,10 +2986,16 @@ class VoidInputImeService :
                     } catch (_: Throwable) {
                         null
                     }
+                    val charAfter = try {
+                        ic.getTextAfterCursor(1, 0)?.firstOrNull()
+                    } catch (_: Throwable) {
+                        null
+                    }
                     val pair = SymbolInputPolicy.resolvePair(
                         symbol = ch,
                         useChinesePunct = false,
                         charBefore = charBefore,
+                        charAfter = charAfter,
                     )
                     if (pair != null) {
                         ic.beginBatchEdit()
@@ -3018,6 +3024,11 @@ class VoidInputImeService :
                 cachedClauseLeftContext = null
                 val leftCtx = getLeftContext()
                 val trailingCtx = getSameLineAfterContext(currentInputConnection)
+                val charAfter = try {
+                    currentInputConnection?.getTextAfterCursor(1, 0)?.firstOrNull()
+                } catch (_: Throwable) {
+                    trailingCtx.firstOrNull()
+                }
                 val contextForPairing = uiState.composingText.ifEmpty { leftCtx }
                 val charBefore = contextForPairing.lastOrNull()
                 val useZhPunct = settings.autoPunctuation &&
@@ -3035,15 +3046,17 @@ class VoidInputImeService :
                         symbol = ch,
                         useChinesePunct = useZhPunct,
                         charBefore = charBefore,
+                        charAfter = charAfter,
                     )
                 }
 
                 // For `(` / `<`, pass raw ASCII to `engine.onPunctuation` so its exact Chinese
                 // context detector decides `（`/`(` and `《`/`<`; for `"`/`'`, pass localized open.
                 val punctArg = when {
-                    pair == null -> ch
-                    ch == "(" || ch == "<" -> ch
-                    else -> pair.open
+                    pair != null && (ch == "(" || ch == "<") -> ch
+                    pair != null -> pair.open
+                    isQuanpinClauseApostrophe -> ch
+                    else -> SymbolInputPolicy.resolveSingleOpening(ch, useZhPunct, charBefore)
                 }
 
                 val snap = engine.onPunctuation(punctArg, leftCtx, trailingCtx, touchDist)
