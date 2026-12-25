@@ -3212,7 +3212,17 @@ internal data class RangeGestureSpec(
     val hitLineStart: Boolean,
     val hitLineEnd: Boolean,
     val cancelToAnchor: Boolean,
-)
+) {
+    /**
+     * Android AOSP `TextView.performSelectRangeGesture` requires `selectionStartArea` to be
+     * earlier in reading order than `selectionEndArea` (rejecting reversed areas with FAILED!).
+     */
+    val orderedStartArea: LineBoundsF
+        get() = if (draggingBackward) endArea else startArea
+
+    val orderedEndArea: LineBoundsF
+        get() = if (draggingBackward) startArea else endArea
+}
 
 internal object RangeGestureAreaResolver {
     fun buildSpec(
@@ -3284,12 +3294,12 @@ internal object RangeGestureAreaResolver {
             rawStartCenterX
         }
 
-        val boxHalfH = (2f * safeDensity).coerceAtLeast(2.5f)
-        val endHalfW = (1.5f * safeDensity).coerceAtLeast(2f)
+        val boxHalfH = (safeLineH * 0.28f).coerceAtLeast(4f * safeDensity)
+        val endHalfW = (2.0f * safeDensity).coerceAtLeast(2.5f)
         val startArea = LineBoundsF(
-            left = clampedStartX - startHalfW * 0.6f,
+            left = clampedStartX - startHalfW * 0.75f,
             top = anchorCenterY - boxHalfH,
-            right = clampedStartX + startHalfW * 0.6f,
+            right = clampedStartX + startHalfW * 0.75f,
             bottom = anchorCenterY + boxHalfH,
         )
         val endArea = LineBoundsF(

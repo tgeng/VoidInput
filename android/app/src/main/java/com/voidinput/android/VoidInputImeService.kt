@@ -5464,7 +5464,8 @@ class VoidInputImeService :
         lastRangeGestureProbeAtMs = SystemClock.uptimeMillis()
 
         if (spec.cancelToAnchor) {
-            trackpadHostHitTestOwnedFocus = true
+            // Do NOT mark `trackpadHostHitTestOwnedFocus = true` here — no SelectRangeGesture
+            // succeeded yet, so if a subsequent move hits an unsupported area it must fall back!
             trackpadSelectionFocusAbs = anchor
             if (uiState.trackpadSelectionAnchorAbs != anchor || uiState.trackpadSelectionFocusAbs != anchor) {
                 uiState = uiState.copy(
@@ -5479,12 +5480,16 @@ class VoidInputImeService :
             return
         }
 
+        // CRITICAL: AOSP TextView requires selectionStartArea <= selectionEndArea in reading order;
+        // always pass `spec.orderedStartArea` (earlier) and `spec.orderedEndArea` (later)!
+        val firstArea = spec.orderedStartArea
+        val secondArea = spec.orderedEndArea
         val gesture = SelectRangeGesture.Builder()
             .setSelectionStartArea(
-                RectF(spec.startArea.left, spec.startArea.top, spec.startArea.right, spec.startArea.bottom)
+                RectF(firstArea.left, firstArea.top, firstArea.right, firstArea.bottom)
             )
             .setSelectionEndArea(
-                RectF(spec.endArea.left, spec.endArea.top, spec.endArea.right, spec.endArea.bottom)
+                RectF(secondArea.left, secondArea.top, secondArea.right, secondArea.bottom)
             )
             .setGranularity(HandwritingGesture.GRANULARITY_CHARACTER)
             .build()
@@ -5544,9 +5549,10 @@ class VoidInputImeService :
                 keyboardCallbacks.onTrackpadHoverTargetChanged(req.fallbackTargetOffset, req.hasAbsoluteOffsets, req.mode)
             }
             else -> {
-                if (!trackpadHostHitTestOwnedFocus) {
-                    keyboardCallbacks.onTrackpadHoverTargetChanged(req.fallbackTargetOffset, req.hasAbsoluteOffsets, req.mode)
-                }
+                // Always fall back cleanly when SelectRangeGesture returns FAILED/timeout so
+                // selection & deletion NEVER freeze at 0 characters!
+                trackpadHostHitTestOwnedFocus = false
+                keyboardCallbacks.onTrackpadHoverTargetChanged(req.fallbackTargetOffset, req.hasAbsoluteOffsets, req.mode)
             }
         }
     }

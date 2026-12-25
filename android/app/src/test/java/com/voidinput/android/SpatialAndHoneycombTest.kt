@@ -3820,6 +3820,10 @@ class SpatialAndHoneycombTest {
         assertFalse(backSpec.cancelToAnchor)
         assertFalse(backSpec.hitLineEnd)
         assertEquals(224f, backSpec.endArea.centerY, 0.5f)
+        // CRITICAL: orderedStartArea must be the EARLIER (top) area so AOSP SelectRangeGesture succeeds!
+        assertEquals(backSpec.endArea, backSpec.orderedStartArea)
+        assertEquals(backSpec.startArea, backSpec.orderedEndArea)
+        assertTrue(backSpec.orderedStartArea.top < backSpec.orderedEndArea.top)
         // Host returned [120, 203] where anchor was 202 (startArea overlapped 1 char right) -> exact focus = 120
         assertEquals(
             120,
