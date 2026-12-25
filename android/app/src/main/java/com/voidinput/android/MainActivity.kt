@@ -14,6 +14,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -28,7 +29,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -100,11 +104,23 @@ class MainActivity : ComponentActivity() {
         val openJevClient = OpenJevClient()
 
         setContent {
-            val colors = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
+            var liveThemeConfig by remember { mutableStateOf(prefs.loadSettings().themeConfig) }
+            val effectiveDark = liveThemeConfig.mode.resolveIsDark(isSystemInDarkTheme())
+            val resolvedPalette = rememberKeyboardPalette(liveThemeConfig)
+            val baseScheme = if (effectiveDark) darkColorScheme() else lightColorScheme()
+            val colors = if (liveThemeConfig.preset != KeyboardThemePreset.DEFAULT || liveThemeConfig.hasAccentOverride) {
+                baseScheme.copy(
+                    primary = resolvedPalette.accentBg,
+                    onPrimary = resolvedPalette.accentText,
+                )
+            } else {
+                baseScheme
+            }
             MaterialTheme(colorScheme = colors) {
                 VoidInputSetupScreen(
                     prefs = prefs,
                     openJevClient = openJevClient,
+                    onThemeConfigChanged = { liveThemeConfig = it },
                     onEnableIme = {
                         startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
                     },
@@ -138,6 +154,7 @@ class MainActivity : ComponentActivity() {
 private fun VoidInputSetupScreen(
     prefs: VoidInputPrefs,
     openJevClient: OpenJevClient,
+    onThemeConfigChanged: (KeyboardThemeConfig) -> Unit = {},
     onEnableIme: () -> Unit,
     onSwitchIme: () -> Unit,
 ) {
@@ -158,7 +175,9 @@ private fun VoidInputSetupScreen(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                settings = prefs.loadSettings()
+                val refreshed = prefs.loadSettings()
+                settings = refreshed
+                onThemeConfigChanged(refreshed.themeConfig)
                 modelRevision++
             }
         }
@@ -203,6 +222,7 @@ private fun VoidInputSetupScreen(
     fun updateSettings(next: VoidInputAndroidSettings) {
         settings = next
         prefs.saveSettings(next)
+        onThemeConfigChanged(next.themeConfig)
     }
 
     val importGgufLauncher = rememberLauncherForActivityResult(
@@ -405,6 +425,14 @@ private fun VoidInputSetupScreen(
                     }
                 }
             }
+
+            // Theme & Custom Color Appearance Card
+            KeyboardThemeSettingsCard(
+                themeConfig = settings.themeConfig,
+                onThemeConfigChanged = { nextTheme ->
+                    updateSettings(settings.copy(themeConfig = nextTheme))
+                },
+            )
 
             // Foldable & Keyboard settings
             Card(modifier = Modifier.fillMaxWidth()) {
@@ -2247,5 +2275,438 @@ private fun SettingSwitchRow(
     ) {
         Text(title, style = MaterialTheme.typography.bodyMedium)
         Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun KeyboardThemeSettingsCard(
+    themeConfig: KeyboardThemeConfig,
+    onThemeConfigChanged: (KeyboardThemeConfig) -> Unit,
+) {
+    val systemDark = isSystemInDarkTheme()
+    val previewPalette = rememberKeyboardPalette(themeConfig, systemDark)
+    val effectiveDark = previewPalette.isDark
+    var accentHexInput by remember(themeConfig.accentOverrideArgb) {
+        mutableStateOf(
+            if (themeConfig.accentOverrideArgb != 0) {
+                KeyboardThemeResolver.formatHexColor(themeConfig.accentOverrideArgb)
+            } else {
+                ""
+            }
+        )
+    }
+    var customBgHexInput by remember(themeConfig.customBgArgb) {
+        mutableStateOf(
+            if (themeConfig.customBgArgb != 0) {
+                KeyboardThemeResolver.formatHexColor(themeConfig.customBgArgb)
+            } else {
+                ""
+            }
+        )
+    }
+    var customKeyHexInput by remember(themeConfig.customKeyArgb) {
+        mutableStateOf(
+            if (themeConfig.customKeyArgb != 0) {
+                KeyboardThemeResolver.formatHexColor(themeConfig.customKeyArgb)
+            } else {
+                ""
+            }
+        )
+    }
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "主题与配色外观",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        "默认跟随系统自动切换明暗，支持主题预设、系统动态色与自定义颜色",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (themeConfig != KeyboardThemeConfig.DEFAULT) {
+                    TextButton(onClick = { onThemeConfigChanged(KeyboardThemeConfig.DEFAULT) }) {
+                        Text("恢复默认")
+                    }
+                }
+            }
+
+            // Live Mini-Keyboard Preview
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = previewPalette.bg,
+                border = BorderStroke(1.dp, previewPalette.hintText.copy(alpha = 0.22f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 9.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        listOf("q" to "iu", "w" to "ei", "e" to "e", "r" to "uan", "t" to "ue", "y" to "un", "u" to "sh", "i" to "ch").forEach { (k, h) ->
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(30.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(previewPalette.keyBg),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(k, color = previewPalette.keyText, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                    Text(h, color = previewPalette.hintText, fontSize = 7.sp)
+                                }
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1.1f)
+                                .height(28.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(previewPalette.funcKeyBg),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("?123", color = previewPalette.keyText, fontSize = 10.sp)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(0.95f)
+                                .height(28.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(previewPalette.accentBg.copy(alpha = 0.22f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("忘", color = previewPalette.accentBg, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(2.8f)
+                                .height(28.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(previewPalette.keyBg),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("忘筌 · 实时预览", color = previewPalette.hintText, fontSize = 9.sp)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(0.9f)
+                                .height(28.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(previewPalette.funcKeyBg),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("⌫", color = previewPalette.keyText, fontSize = 11.sp)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1.3f)
+                                .height(28.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(previewPalette.accentBg),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("发送", color = previewPalette.accentText, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+
+            // 1. Light / Dark Mode selector (default: SYSTEM)
+            Text(
+                "明暗模式",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                ThemeMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = themeConfig.mode == mode,
+                        onClick = { onThemeConfigChanged(themeConfig.copy(mode = mode)) },
+                        label = {
+                            Text(
+                                if (mode == ThemeMode.SYSTEM) {
+                                    "${mode.label}（当前${if (systemDark) "深色" else "浅色"}）"
+                                } else {
+                                    mode.label
+                                }
+                            )
+                        },
+                    )
+                }
+            }
+
+            // 2. Theme Presets with live color swatch previews
+            Text(
+                "主题预设",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                KeyboardThemePreset.entries.forEach { preset ->
+                    val selected = themeConfig.preset == preset
+                    val swatchBg = Color(if (effectiveDark) preset.previewDarkBg else preset.previewLightBg)
+                    val swatchKey = Color(if (effectiveDark) preset.previewDarkKey else preset.previewLightKey)
+                    val swatchAccent = Color(if (effectiveDark) preset.previewDarkAccent else preset.previewLightAccent)
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (selected) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                        },
+                        border = BorderStroke(
+                            width = if (selected) 1.5.dp else 1.dp,
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                            },
+                        ),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onThemeConfigChanged(themeConfig.copy(preset = preset)) },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(swatchBg)
+                                        .border(0.6.dp, Color.Gray.copy(alpha = 0.5f), CircleShape)
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(swatchKey)
+                                        .border(0.6.dp, Color.Gray.copy(alpha = 0.5f), CircleShape)
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(swatchAccent)
+                                )
+                            }
+                            Text(
+                                text = preset.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 3. Accent Color Override Swatches (works on ANY preset!)
+            Text(
+                "自定义强调色（回车键 / 蜂巢高亮 / 光标指针）",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            ColorSwatchRow(
+                swatches = KeyboardThemeConfig.ACCENT_SWATCHES,
+                selectedArgb = themeConfig.accentOverrideArgb,
+                defaultPreviewColor = previewPalette.accentBg,
+                onSelect = { argb ->
+                    onThemeConfigChanged(themeConfig.copy(accentOverrideArgb = argb))
+                },
+            )
+            HexColorInputRow(
+                label = "强调色 Hex（如 #2F81F7）",
+                value = accentHexInput,
+                onValueChange = { raw ->
+                    accentHexInput = raw
+                    val parsed = KeyboardThemeResolver.parseHexColor(raw)
+                    if (raw.isBlank()) {
+                        if (themeConfig.accentOverrideArgb != 0) {
+                            onThemeConfigChanged(themeConfig.copy(accentOverrideArgb = 0))
+                        }
+                    } else if (parsed != null && parsed != themeConfig.accentOverrideArgb) {
+                        onThemeConfigChanged(themeConfig.copy(accentOverrideArgb = parsed))
+                    }
+                },
+            )
+
+            // 4. Custom Background & Keycap Colors (expanded when CUSTOM preset is selected)
+            if (themeConfig.preset == KeyboardThemePreset.CUSTOM) {
+                HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                Text(
+                    "自定义键盘底色（文字对比度自动按 WCAG 适配）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                ColorSwatchRow(
+                    swatches = KeyboardThemeConfig.CUSTOM_BG_SWATCHES,
+                    selectedArgb = themeConfig.customBgArgb,
+                    defaultPreviewColor = previewPalette.bg,
+                    onSelect = { argb ->
+                        onThemeConfigChanged(themeConfig.copy(customBgArgb = argb))
+                    },
+                )
+                HexColorInputRow(
+                    label = "底色 Hex（如 #0F172A）",
+                    value = customBgHexInput,
+                    onValueChange = { raw ->
+                        customBgHexInput = raw
+                        val parsed = KeyboardThemeResolver.parseHexColor(raw)
+                        if (raw.isBlank()) {
+                            if (themeConfig.customBgArgb != 0) {
+                                onThemeConfigChanged(themeConfig.copy(customBgArgb = 0))
+                            }
+                        } else if (parsed != null && parsed != themeConfig.customBgArgb) {
+                            onThemeConfigChanged(themeConfig.copy(customBgArgb = parsed))
+                        }
+                    },
+                )
+
+                Text(
+                    "自定义键帽颜色",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                ColorSwatchRow(
+                    swatches = KeyboardThemeConfig.CUSTOM_KEY_SWATCHES,
+                    selectedArgb = themeConfig.customKeyArgb,
+                    defaultPreviewColor = previewPalette.keyBg,
+                    onSelect = { argb ->
+                        onThemeConfigChanged(themeConfig.copy(customKeyArgb = argb))
+                    },
+                )
+                HexColorInputRow(
+                    label = "键帽色 Hex（如 #1E293B）",
+                    value = customKeyHexInput,
+                    onValueChange = { raw ->
+                        customKeyHexInput = raw
+                        val parsed = KeyboardThemeResolver.parseHexColor(raw)
+                        if (raw.isBlank()) {
+                            if (themeConfig.customKeyArgb != 0) {
+                                onThemeConfigChanged(themeConfig.copy(customKeyArgb = 0))
+                            }
+                        } else if (parsed != null && parsed != themeConfig.customKeyArgb) {
+                            onThemeConfigChanged(themeConfig.copy(customKeyArgb = parsed))
+                        }
+                    },
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ColorSwatchRow(
+    swatches: List<Pair<String, Int>>,
+    selectedArgb: Int,
+    defaultPreviewColor: Color,
+    onSelect: (Int) -> Unit,
+) {
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        swatches.forEach { (label, argb) ->
+            val selected = selectedArgb == argb
+            val fill = if (argb == 0) defaultPreviewColor else Color(argb)
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { onSelect(argb) }
+                    .padding(horizontal = 3.dp, vertical = 2.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(fill)
+                        .border(
+                            width = if (selected) 2.5.dp else 1.dp,
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                            },
+                            shape = CircleShape,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (selected) {
+                        val checkColor = Color(KeyboardThemeResolver.bestForegroundFor(if (argb == 0) 0xFF2F81F7.toInt() else argb))
+                        Text("✓", color = checkColor, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 10.sp,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HexColorInputRow(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+) {
+    val parsed = KeyboardThemeResolver.parseHexColor(value)
+    val isInvalid = value.isNotBlank() && parsed == null
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        OutlinedTextField(
+            value = value,
+            onValueChange = { if (it.length <= 7) onValueChange(it) },
+            label = { Text(label) },
+            singleLine = true,
+            isError = isInvalid,
+            modifier = Modifier.weight(1f),
+        )
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(if (parsed != null) Color(parsed) else MaterialTheme.colorScheme.surfaceVariant)
+                .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f), RoundedCornerShape(8.dp)),
+        )
     }
 }

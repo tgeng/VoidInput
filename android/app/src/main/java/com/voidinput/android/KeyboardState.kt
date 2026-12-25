@@ -140,6 +140,10 @@ data class KeyboardUiState(
     val voiceAudioLevel: Float = 0f,
     val voiceNanoReady: Boolean = false,
     val voiceStatusHint: String = "",
+    /** Customizable keyboard theme & Light/Dark appearance mode (default follows system) */
+    val themeConfig: KeyboardThemeConfig = KeyboardThemeConfig.DEFAULT,
+    /** Live Android system night-mode flag updated via onConfigurationChanged / onStartInputView */
+    val systemDarkTheme: Boolean? = null,
 )
 
 object EditorInfoClassifier {

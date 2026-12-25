@@ -234,53 +234,6 @@ internal fun resolveIsSplitKeyboard(splitMode: SplitKeyboardMode, config: Config
                 config.orientation == Configuration.ORIENTATION_LANDSCAPE
     }
 
-private data class KeyboardPalette(
-    val bg: Color,
-    val keyBg: Color,
-    val keyPressedBg: Color,
-    val funcKeyBg: Color,
-    val accentBg: Color,
-    val accentText: Color,
-    val keyText: Color,
-    val hintText: Color,
-    val barBg: Color,
-    val chipBg: Color,
-)
-
-@Composable
-private fun rememberKeyboardPalette(): KeyboardPalette {
-    val dark = isSystemInDarkTheme()
-    return remember(dark) {
-        if (dark) {
-            KeyboardPalette(
-                bg = Color(0xFF14161A),
-                keyBg = Color(0xFF282C34),
-                keyPressedBg = Color(0xFF3E4654),
-                funcKeyBg = Color(0xFF1F232A),
-                accentBg = Color(0xFF2F81F7),
-                accentText = Color.White,
-                keyText = Color(0xFFF0F3F7),
-                hintText = Color(0xFF8B949E),
-                barBg = Color(0xFF181B20),
-                chipBg = Color(0xFF252A33),
-            )
-        } else {
-            KeyboardPalette(
-                bg = Color(0xFFE8ECF2),
-                keyBg = Color(0xFFFFFFFF),
-                keyPressedBg = Color(0xFFDCE6F7),
-                funcKeyBg = Color(0xFFD5DCE6),
-                accentBg = Color(0xFF1A73E8),
-                accentText = Color.White,
-                keyText = Color(0xFF1F2328),
-                hintText = Color(0xFF6B7280),
-                barBg = Color(0xFFF1F4F9),
-                chipBg = Color(0xFFE0E6EF),
-            )
-        }
-    }
-}
-
 /**
  * Full IME root view:
  * - Supports BOTH bottom-docked mode AND a Floating, Drag-to-Move, Corner-Drag-to-Resize
@@ -298,7 +251,7 @@ fun VoidInputImeRootView(
     val view = LocalView.current
     val density = LocalDensity.current
     val config = LocalConfiguration.current
-    val palette = rememberKeyboardPalette()
+    val palette = rememberKeyboardPalette(state.themeConfig, state.systemDarkTheme)
 
     val isSplit = resolveIsSplitKeyboard(state.splitMode, config)
     val isSplitFloating = isSplit && state.splitFloatingKeyboard
@@ -774,6 +727,8 @@ fun VoidInputImeRootView(
                 onPillTargetsChanged = { targets ->
                     honeycombPillTargets = targets
                 },
+                isDark = palette.isDark,
+                accentColor = palette.accentBg,
                 modifier = overlayModifier,
             )
         }
@@ -1276,7 +1231,7 @@ fun VoidInputImeRootView(
             val latestCatcherLabel by rememberUpdatedState(state.cursorCatcherLabel)
             val latestCatcherLineH by rememberUpdatedState(state.cursorCatcherLineHeightPx)
             val catcherDragPx = with(density) { 14.dp.toPx() }
-            val isDarkPill = isSystemInDarkTheme()
+            val isDarkPill = palette.isDark
 
             val maxCatcherBottom = if (isFloatingActive) {
                 rootHeightPx
@@ -1462,7 +1417,7 @@ fun VoidInputImeRootView(
                         thumbPos.y < topEdgePx ||
                         thumbPos.y > rootHeightPx - bottomEdgePx
                     ))
-                val deleteHighlightColor = if (isSystemInDarkTheme()) Color(0xFFEF4444) else Color(0xFFDC2626)
+                val deleteHighlightColor = if (palette.isDark) Color(0xFFEF4444) else Color(0xFFDC2626)
                 TrackpadPointerOverlay(
                     caretPos = ptr,
                     hoverTarget = trackpadHoverTarget,
@@ -1499,7 +1454,7 @@ fun VoidInputKeyboardView(
     onDirectSlideFinished: (Offset) -> Unit = {},
     onSteerPointerChanged: (Offset?) -> Unit = {},
 ) {
-    val palette = rememberKeyboardPalette()
+    val palette = rememberKeyboardPalette(state.themeConfig, state.systemDarkTheme)
     val config = LocalConfiguration.current
     val view = LocalView.current
 
@@ -4225,7 +4180,7 @@ private fun SelectionEditKeyboardPanel(
     callbacks: KeyboardCallbacks,
 ) {
     val view = LocalView.current
-    val dark = isSystemInDarkTheme()
+    val dark = palette.isDark
     val destructiveBg = if (dark) Color(0xFF4C1D24) else Color(0xFFFEE2E2)
     val destructiveFg = if (dark) Color(0xFFFCA5A5) else Color(0xFFB91C1C)
     val forceBg = if (dark) Color(0xFF1E3A5F) else Color(0xFFDBEAFE)
@@ -4449,7 +4404,7 @@ private fun SplitHalfSelectionEditContent(
     callbacks: KeyboardCallbacks,
 ) {
     val view = LocalView.current
-    val dark = isSystemInDarkTheme()
+    val dark = palette.isDark
     val destructiveBg = if (dark) Color(0xFF4C1D24) else Color(0xFFFEE2E2)
     val destructiveFg = if (dark) Color(0xFFFCA5A5) else Color(0xFFB91C1C)
     val forceBg = if (dark) Color(0xFF1E3A5F) else Color(0xFFDBEAFE)
@@ -4589,7 +4544,7 @@ private fun RepeatingBackspaceKey(
 
     var bsBoundsRoot by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
     var deleteTrackpadActive by remember { mutableStateOf(false) }
-    val deleteTint = if (isSystemInDarkTheme()) Color(0xFFEF4444) else Color(0xFFDC2626)
+    val deleteTint = if (palette.isDark) Color(0xFFEF4444) else Color(0xFFDC2626)
 
     Box(
         modifier = modifier
@@ -5012,7 +4967,7 @@ private fun KeyboardTrackpadVeilOverlay(
     if (!trackpadActive) return
     val isDelete = trackpadMode == TrackpadInteractionMode.DELETE_SELECT
     val badgeColor = if (isDelete) {
-        if (isSystemInDarkTheme()) Color(0xFFEF4444) else Color(0xFFDC2626)
+        if (palette.isDark) Color(0xFFEF4444) else Color(0xFFDC2626)
     } else {
         palette.accentBg
     }

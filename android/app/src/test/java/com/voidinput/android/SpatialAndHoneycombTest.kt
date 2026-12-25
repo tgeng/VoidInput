@@ -3701,6 +3701,85 @@ class SpatialAndHoneycombTest {
             kotlin.math.abs(hover.targetOffset - hLocalIdx) <= 1,
         )
     }
+
+    @Test
+    fun keyboardThemeDefaultsToSystemDayNightAndEnforcesWcagContrastAcrossPresetsAndCustomColors() {
+        // 1. Default theme must follow system Day/Night automatically
+        assertEquals(ThemeMode.SYSTEM, KeyboardThemeConfig.DEFAULT.mode)
+        assertEquals(KeyboardThemePreset.DEFAULT, KeyboardThemeConfig.DEFAULT.preset)
+        val sysDark = KeyboardThemeResolver.resolveArgb(KeyboardThemeConfig.DEFAULT, systemDark = true)
+        val sysLight = KeyboardThemeResolver.resolveArgb(KeyboardThemeConfig.DEFAULT, systemDark = false)
+        assertTrue(sysDark.isDark)
+        assertFalse(sysLight.isDark)
+        assertTrue(sysDark.bg != sysLight.bg)
+
+        // 2. Explicit LIGHT / DARK overrides ignore systemDark
+        val forcedLight = KeyboardThemeResolver.resolveArgb(
+            KeyboardThemeConfig(mode = ThemeMode.LIGHT),
+            systemDark = true,
+        )
+        val forcedDark = KeyboardThemeResolver.resolveArgb(
+            KeyboardThemeConfig(mode = ThemeMode.DARK),
+            systemDark = false,
+        )
+        assertFalse(forcedLight.isDark)
+        assertTrue(forcedDark.isDark)
+
+        // 3. Every preset in BOTH Light & Dark must satisfy WCAG AA contrast (>= 4.5)
+        for (preset in KeyboardThemePreset.entries) {
+            for (dark in listOf(true, false)) {
+                val pal = KeyboardThemeResolver.resolveArgb(
+                    KeyboardThemeConfig(mode = ThemeMode.SYSTEM, preset = preset),
+                    systemDark = dark,
+                )
+                val keyContrast = KeyboardThemeResolver.contrastRatio(pal.keyBg, pal.keyText)
+                val accentContrast = KeyboardThemeResolver.contrastRatio(pal.accentBg, pal.accentText)
+                assertTrue(
+                    "Preset ${preset.id} (dark=$dark) key contrast too low: $keyContrast",
+                    keyContrast >= 4.5,
+                )
+                assertTrue(
+                    "Preset ${preset.id} (dark=$dark) accent contrast too low: $accentContrast",
+                    accentContrast >= 4.5,
+                )
+            }
+        }
+
+        // 4. Accent override adapts foreground text automatically (bright yellow -> dark text, deep indigo -> light text)
+        val brightYellow = KeyboardThemeResolver.parseHexColor("#FACC15")!!
+        val deepIndigo = KeyboardThemeResolver.parseHexColor("312e81")!!
+        assertEquals("#FACC15", KeyboardThemeResolver.formatHexColor(brightYellow))
+        assertEquals("#312E81", KeyboardThemeResolver.formatHexColor(deepIndigo))
+        assertNull(KeyboardThemeResolver.parseHexColor("#12345"))
+        assertNull(KeyboardThemeResolver.parseHexColor("#GGGGGG"))
+
+        val yellowPal = KeyboardThemeResolver.resolveArgb(
+            KeyboardThemeConfig(preset = KeyboardThemePreset.DEFAULT, accentOverrideArgb = brightYellow),
+            systemDark = true,
+        )
+        assertEquals(brightYellow, yellowPal.accentBg)
+        assertTrue(KeyboardThemeResolver.relativeLuminance(yellowPal.accentText) < 0.1)
+
+        val indigoPal = KeyboardThemeResolver.resolveArgb(
+            KeyboardThemeConfig(preset = KeyboardThemePreset.DEFAULT, accentOverrideArgb = deepIndigo),
+            systemDark = false,
+        )
+        assertEquals(deepIndigo, indigoPal.accentBg)
+        assertTrue(KeyboardThemeResolver.relativeLuminance(indigoPal.accentText) > 0.8)
+
+        // 5. Custom bg + keycap automatically computes isDark & high-contrast keyText
+        val customLight = KeyboardThemeResolver.resolveArgb(
+            KeyboardThemeConfig(
+                preset = KeyboardThemePreset.CUSTOM,
+                customBgArgb = KeyboardThemeResolver.parseHexColor("#F4EFE8")!!,
+                customKeyArgb = KeyboardThemeResolver.parseHexColor("#FFFBF5")!!,
+                accentOverrideArgb = KeyboardThemeResolver.parseHexColor("#059669")!!,
+            ),
+            systemDark = true,
+        )
+        assertFalse(customLight.isDark)
+        assertTrue(KeyboardThemeResolver.contrastRatio(customLight.keyBg, customLight.keyText) >= 10.0)
+    }
 }
 
 

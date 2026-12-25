@@ -260,6 +260,8 @@ class VoidInputImeService :
         val initialScheme = ShuangpinSchemeOption.fromId(settings.inputScheme)
         val initialEffectiveHaptic = settings.hapticEnabled && !VoidKeyHaptics.isSystemDndOrSleepActive(this)
         val initialTrackpadHaptic = HapticPolicy.shouldEmitTrackpadHaptic(settings.hapticEnabled)
+        val initialSystemDark =
+            (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         uiState = uiState.copy(
             showXiaoheHints = settings.showXiaoheHints,
             schemeShortName = initialScheme.shortName,
@@ -274,6 +276,8 @@ class VoidInputImeService :
             effectiveHapticEnabled = initialEffectiveHaptic,
             trackpadHapticEnabled = initialTrackpadHaptic,
             forceTouchCalibration = settings.forceTouchCalibration,
+            themeConfig = settings.themeConfig,
+            systemDarkTheme = initialSystemDark,
         )
         registerDndHapticReceiver()
         val voiceModelPath = LocalModelManager.resolveActiveModelFile(this, settings)?.absolutePath
@@ -346,6 +350,11 @@ class VoidInputImeService :
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        val systemDark =
+            (newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        if (uiState.systemDarkTheme != systemDark) {
+            uiState = uiState.copy(systemDarkTheme = systemDark)
+        }
         configureNavigationBarAppearance(config = newConfig, configureEdgeToEdge = false)
         // Clear stale touchable rects & key geometries immediately when folding/unfolding Pixel Fold
         floatingTouchableRects = emptyList()
@@ -369,10 +378,14 @@ class VoidInputImeService :
                 win.navigationBarColor = android.graphics.Color.TRANSPARENT
             }
         }
-        val isDark =
+        val systemDark =
             (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val effectiveDark = KeyboardThemeResolver.resolveArgb(
+            config = settings.themeConfig,
+            systemDark = systemDark,
+        ).isDark
         WindowCompat.getInsetsController(win, win.decorView)
-            .isAppearanceLightNavigationBars = !isDark
+            .isAppearanceLightNavigationBars = !effectiveDark
     }
 
     /**
@@ -1403,6 +1416,9 @@ class VoidInputImeService :
 
         rescoreJob?.cancel()
         val schemeOpt = ShuangpinSchemeOption.fromId(settings.inputScheme)
+        val curSystemDark =
+            (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        configureNavigationBarAppearance(resources.configuration, configureEdgeToEdge = false)
         uiState = uiState.copy(
             mode = mode,
             layer = KeyboardLayer.ALPHA,
@@ -1444,6 +1460,8 @@ class VoidInputImeService :
             floatingSplitLayout = prefs.loadFloatingLayout(isSplit = true),
             dockedSplitLayout = prefs.loadDockedSplitLayout(),
             isManipulatingFloatingKeyboard = false,
+            themeConfig = settings.themeConfig,
+            systemDarkTheme = curSystemDark,
         )
 
         val editorAutoCapAllowed = EnglishAutoCap.isAutoCapAllowedForEditor(attribute?.inputType ?: 0)
@@ -1664,8 +1682,11 @@ class VoidInputImeService :
         val layoutChanged = latest.floatingKeyboard != settings.floatingKeyboard ||
             latest.splitFloatingKeyboard != settings.splitFloatingKeyboard ||
             latest.splitMode != settings.splitMode
+        val themeChanged = latest.themeConfig != settings.themeConfig
         settings = latest
         val schemeOpt = ShuangpinSchemeOption.fromId(settings.inputScheme)
+        val curSystemDark =
+            (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         uiState = uiState.copy(
             showXiaoheHints = settings.showXiaoheHints,
             schemeShortName = schemeOpt.shortName,
@@ -1677,7 +1698,12 @@ class VoidInputImeService :
             effectiveHapticEnabled = settings.hapticEnabled && !VoidKeyHaptics.isSystemDndOrSleepActive(this),
             trackpadHapticEnabled = HapticPolicy.shouldEmitTrackpadHaptic(settings.hapticEnabled),
             forceTouchCalibration = settings.forceTouchCalibration,
+            themeConfig = settings.themeConfig,
+            systemDarkTheme = curSystemDark,
         )
+        if (themeChanged) {
+            configureNavigationBarAppearance(resources.configuration, configureEdgeToEdge = false)
+        }
         if (layoutChanged) {
             floatingTouchableRects = emptyList()
             window?.window?.decorView?.requestLayout()

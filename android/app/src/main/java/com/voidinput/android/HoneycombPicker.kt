@@ -1020,9 +1020,11 @@ fun HoneycombRadialOverlay(
     onDragReleaseCandidate: (Int?) -> Unit,
     onDismiss: () -> Unit,
     onPillTargetsChanged: (List<HoneycombPillTarget>) -> Unit = {},
+    isDark: Boolean? = null,
+    accentColor: Color? = null,
     modifier: Modifier = Modifier,
 ) {
-    val dark = isSystemInDarkTheme()
+    val dark = isDark ?: isSystemInDarkTheme()
     val density = LocalDensity.current
 
     // Crisp, clearly distinguishable per-reading palette in BOTH dark & light mode
@@ -1036,9 +1038,9 @@ fun HoneycombRadialOverlay(
     val alt2Fill = if (dark) Color(0xF542301C) else Color(0xFAFCECD9)
     val alt2Stroke = if (dark) Color(0x88E3A052) else Color(0x66C27803)
 
-    val hoverFill = if (dark) Color(0xFF2F81F7) else Color(0xFF1A73E8)
+    val hoverFill = accentColor ?: if (dark) Color(0xFF2F81F7) else Color(0xFF1A73E8)
     val gridLineColor = if (dark) Color(0x558B949E) else Color(0x3857606A)
-    val accentBorder = if (dark) Color(0xFF58A6FF) else Color(0xFF1A73E8)
+    val accentBorder = accentColor?.copy(alpha = 0.92f) ?: if (dark) Color(0xFF58A6FF) else Color(0xFF1A73E8)
     val textPrimary = if (dark) Color(0xFFF0F6FC) else Color(0xFF1F2328)
     val textSecondary = if (dark) Color(0xFFD0D7DE) else Color(0xFF32383F)
     val pillSurface = if (dark) Color(0xF51C2536) else Color(0xFAEDF4FF)

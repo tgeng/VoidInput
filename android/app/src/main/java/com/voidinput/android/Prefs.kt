@@ -160,6 +160,7 @@ data class VoidInputAndroidSettings(
     val voiceGeminiBaseUrl: String = "",
     val voiceCachedModels: List<String> = emptyList(),
     val forceTouchCalibration: ForceTouchCalibration = ForceTouchCalibration.DEFAULT,
+    val themeConfig: KeyboardThemeConfig = KeyboardThemeConfig.DEFAULT,
 )
 
 class VoidInputPrefs(context: Context) {
@@ -229,6 +230,14 @@ class VoidInputPrefs(context: Context) {
             )
         }
 
+        val themeConfig = KeyboardThemeConfig(
+            mode = ThemeMode.fromId(prefs.getString(KEY_THEME_MODE, ThemeMode.SYSTEM.id)),
+            preset = KeyboardThemePreset.fromId(prefs.getString(KEY_THEME_PRESET, KeyboardThemePreset.DEFAULT.id)),
+            accentOverrideArgb = prefs.getInt(KEY_THEME_ACCENT_ARGB, 0),
+            customBgArgb = prefs.getInt(KEY_THEME_CUSTOM_BG_ARGB, 0),
+            customKeyArgb = prefs.getInt(KEY_THEME_CUSTOM_KEY_ARGB, 0),
+        )
+
         return VoidInputAndroidSettings(
             showXiaoheHints = prefs.getBoolean(KEY_XIAOHE_HINTS, true),
             splitMode = SplitKeyboardMode.fromKey(prefs.getString(KEY_SPLIT_MODE, "auto")),
@@ -255,6 +264,7 @@ class VoidInputPrefs(context: Context) {
             voiceGeminiBaseUrl = voiceGeminiBaseUrl,
             voiceCachedModels = voiceCachedModels,
             forceTouchCalibration = forceTouchCalibration,
+            themeConfig = themeConfig,
         )
     }
 
@@ -311,6 +321,11 @@ class VoidInputPrefs(context: Context) {
             .putInt(KEY_FORCE_SAMPLES, settings.forceTouchCalibration.calibratedSamples)
             .putFloat(KEY_FORCE_GLIDE_REF, settings.forceTouchCalibration.glideReference)
             .putFloat(KEY_FORCE_PRESS_REF, settings.forceTouchCalibration.pressReference)
+            .putString(KEY_THEME_MODE, settings.themeConfig.mode.id)
+            .putString(KEY_THEME_PRESET, settings.themeConfig.preset.id)
+            .putInt(KEY_THEME_ACCENT_ARGB, settings.themeConfig.accentOverrideArgb)
+            .putInt(KEY_THEME_CUSTOM_BG_ARGB, settings.themeConfig.customBgArgb)
+            .putInt(KEY_THEME_CUSTOM_KEY_ARGB, settings.themeConfig.customKeyArgb)
             .apply()
     }
 
@@ -443,6 +458,11 @@ class VoidInputPrefs(context: Context) {
         private const val KEY_USER_LEXICON = "user_lexicon_json"
         private const val KEY_SPATIAL_COMPACT = "spatial_offsets_compact_json"
         private const val KEY_SPATIAL_SPLIT = "spatial_offsets_split_json"
+        private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_THEME_PRESET = "theme_preset"
+        private const val KEY_THEME_ACCENT_ARGB = "theme_accent_argb"
+        private const val KEY_THEME_CUSTOM_BG_ARGB = "theme_custom_bg_argb"
+        private const val KEY_THEME_CUSTOM_KEY_ARGB = "theme_custom_key_argb"
         private const val APP_STATE_PREFIX = "app_active_"
     }
 }
