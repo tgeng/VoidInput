@@ -2929,7 +2929,15 @@ class VoidInputImeService :
         }
 
         override fun onSymbol(ch: String, touchDist: List<TouchKeyProb>?) {
+            val shouldAutoReturn = SymbolInputPolicy.shouldAutoReturnToAlpha(
+                currentLayer = uiState.layer,
+                symbol = ch,
+                isLayerHeld = modifierHold.isLayerHeld,
+            )
             modifierHold.onSymbolCommitted()
+            if (shouldAutoReturn) {
+                uiState = uiState.copy(layer = KeyboardLayer.ALPHA, shiftOnce = false)
+            }
             disarmTapCatchers(clearLastTap = true)
             dismissReselectUiIfNeeded()
             midSentenceReconcileJob?.cancel()
@@ -2942,8 +2950,31 @@ class VoidInputImeService :
             clearSwipeSpacingState()
             if (uiState.mode != ActivationMode.ACTIVE || !engine.isInitialized) {
                 val ic = currentInputConnection
-                if (ic != null && !commitStandaloneIWithBoundaryIfNeeded(ic, ch)) {
-                    ic.commitText(ch, 1)
+                if (ic != null) {
+                    val charBefore = try {
+                        ic.getTextBeforeCursor(1, 0)?.firstOrNull()
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    val pair = SymbolInputPolicy.resolvePair(
+                        symbol = ch,
+                        useChinesePunct = false,
+                        charBefore = charBefore,
+                    )
+                    if (pair != null) {
+                        ic.beginBatchEdit()
+                        try {
+                            if (!commitStandaloneIWithBoundaryIfNeeded(ic, pair.open)) {
+                                ic.commitText(pair.open, 1)
+                            }
+                            // newCursorPosition = 0 keeps the caret immediately before `pair.close` -> `(|)`
+                            ic.commitText(pair.close, 0)
+                        } finally {
+                            ic.endBatchEdit()
+                        }
+                    } else if (!commitStandaloneIWithBoundaryIfNeeded(ic, ch)) {
+                        ic.commitText(ch, 1)
+                    }
                 }
                 if (ch == "。" || ch == "！" || ch == "？") {
                     refreshAutoCapShiftIfNeeded(explicitBefore = ch)
@@ -2955,17 +2986,63 @@ class VoidInputImeService :
                 swipeCommitJob?.join()
                 flushPendingLettersBeforeControl()
                 cachedClauseLeftContext = null
+                val leftCtx = getLeftContext()
                 val trailingCtx = getSameLineAfterContext(currentInputConnection)
-                val snap = engine.onPunctuation(ch, getLeftContext(), trailingCtx, touchDist)
+                val contextForPairing = uiState.composingText.ifEmpty { leftCtx }
+                val charBefore = contextForPairing.lastOrNull()
+                val useZhPunct = settings.autoPunctuation &&
+                    SymbolInputPolicy.isLikelyChineseContext(contextForPairing)
+
+                // Preserve Quanpin syllable separator `'` inside an active clause (e.g. `xi'an`)
+                val isQuanpinClauseApostrophe = ch == "'" &&
+                    uiState.hasActiveClause &&
+                    settings.inputScheme == ShuangpinSchemeOption.QUANPIN.id
+
+                val pair = if (isQuanpinClauseApostrophe) {
+                    null
+                } else {
+                    SymbolInputPolicy.resolvePair(
+                        symbol = ch,
+                        useChinesePunct = useZhPunct,
+                        charBefore = charBefore,
+                    )
+                }
+
+                // For `(` / `<`, pass raw ASCII to `engine.onPunctuation` so its exact Chinese
+                // context detector decides `（`/`(` and `《`/`<`; for `"`/`'`, pass localized open.
+                val punctArg = when {
+                    pair == null -> ch
+                    ch == "(" || ch == "<" -> ch
+                    else -> pair.open
+                }
+
+                val snap = engine.onPunctuation(punctArg, leftCtx, trailingCtx, touchDist)
+                val ic = currentInputConnection
                 if (snap.handled) {
                     applySnapshotToInputConnection(snap)
+                    if (pair != null && ic != null && !snap.commitText.isNullOrEmpty()) {
+                        val emittedOpen = snap.commitText.last()
+                        val closing = SymbolInputPolicy.closingForEmittedOpen(emittedOpen) ?: pair.close
+                        lastInternalEditAtMs = SystemClock.uptimeMillis()
+                        ic.commitText(closing, 0)
+                    }
                 } else {
                     val committed = engine.commit(preserveSpace = true, trailingContext = trailingCtx)
                     if (committed.handled) {
                         applySnapshotToInputConnection(committed)
                     }
                     lastInternalEditAtMs = SystemClock.uptimeMillis()
-                    currentInputConnection?.commitText(ch, 1)
+                    if (pair != null && ic != null) {
+                        ic.beginBatchEdit()
+                        try {
+                            ic.commitText(pair.open, 1)
+                            ic.commitText(pair.close, 0)
+                        } finally {
+                            ic.endBatchEdit()
+                        }
+                    } else {
+                        ic?.commitText(punctArg, 1)
+                    }
                 }
             }
         }

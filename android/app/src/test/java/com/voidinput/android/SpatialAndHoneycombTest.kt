@@ -3603,6 +3603,40 @@ class SpatialAndHoneycombTest {
         assertTrue(split.all { it.length <= 30 })
         assertEquals(longRaw, split.joinToString(""))
 
+        // 11. SymbolInputPolicy: auto-return to ALPHA on non-digits + paired brackets/quotes
+        assertFalse(SymbolInputPolicy.shouldAutoReturnToAlpha(KeyboardLayer.SYMBOLS, "2", isLayerHeld = false))
+        assertFalse(SymbolInputPolicy.shouldAutoReturnToAlpha(KeyboardLayer.SYMBOLS, "0", isLayerHeld = false))
+        assertTrue(SymbolInputPolicy.shouldAutoReturnToAlpha(KeyboardLayer.SYMBOLS, "@", isLayerHeld = false))
+        assertTrue(SymbolInputPolicy.shouldAutoReturnToAlpha(KeyboardLayer.SYMBOLS, "(", isLayerHeld = false))
+        assertTrue(SymbolInputPolicy.shouldAutoReturnToAlpha(KeyboardLayer.SYMBOLS_EXT, "{", isLayerHeld = false))
+        assertFalse(SymbolInputPolicy.shouldAutoReturnToAlpha(KeyboardLayer.SYMBOLS, "@", isLayerHeld = true))
+        assertFalse(SymbolInputPolicy.shouldAutoReturnToAlpha(KeyboardLayer.ALPHA, ",", isLayerHeld = false))
+
+        assertEquals("()", SymbolInputPolicy.keycapLabel("("))
+        assertEquals("{}", SymbolInputPolicy.keycapLabel("{"))
+        assertEquals("[]", SymbolInputPolicy.keycapLabel("["))
+        assertEquals("<>", SymbolInputPolicy.keycapLabel("<"))
+        assertEquals("\"\"", SymbolInputPolicy.keycapLabel("\""))
+        assertEquals("''", SymbolInputPolicy.keycapLabel("'"))
+        assertEquals(")", SymbolInputPolicy.keycapLabel(")"))
+
+        assertEquals(SymbolInputPolicy.PairedSymbol("（", "）"), SymbolInputPolicy.resolvePair("(", true, '说'))
+        assertEquals(SymbolInputPolicy.PairedSymbol("(", ")"), SymbolInputPolicy.resolvePair("(", false, 'a'))
+        assertEquals(SymbolInputPolicy.PairedSymbol("“", "”"), SymbolInputPolicy.resolvePair("\"", true, '：'))
+        assertEquals(SymbolInputPolicy.PairedSymbol("\"", "\""), SymbolInputPolicy.resolvePair("\"", false, '='))
+        assertEquals(SymbolInputPolicy.PairedSymbol("《", "》"), SymbolInputPolicy.resolvePair("<", true, '看'))
+        assertEquals(SymbolInputPolicy.PairedSymbol("<", ">"), SymbolInputPolicy.resolvePair("<", false, 'T'))
+        assertEquals(SymbolInputPolicy.PairedSymbol("[", "]"), SymbolInputPolicy.resolvePair("[", true, '的'))
+        assertEquals(SymbolInputPolicy.PairedSymbol("{", "}"), SymbolInputPolicy.resolvePair("{", false, ' '))
+        assertEquals(SymbolInputPolicy.PairedSymbol("`", "`"), SymbolInputPolicy.resolvePair("`", false, ' '))
+        // Smart apostrophe guard: don't / I'm stays single `'`
+        assertNull(SymbolInputPolicy.resolvePair("'", false, 'n'))
+        assertEquals(SymbolInputPolicy.PairedSymbol("‘", "’"), SymbolInputPolicy.resolvePair("'", true, '说'))
+        assertNull(SymbolInputPolicy.resolvePair(")", true, '字'))
+        assertTrue(SymbolInputPolicy.isLikelyChineseContext("他说："))
+        assertTrue(SymbolInputPolicy.isLikelyChineseContext(""))
+        assertFalse(SymbolInputPolicy.isLikelyChineseContext("const x = "))
+
         // 9. HoldGlide ?123 -> slide onto =\< -> Page 2 symbol commit returns to ALPHA; lifting on =\< stays on Page 2
         val holdSm = ModifierHoldStateMachine()
         assertEquals(KeyboardLayer.SYMBOLS, holdSm.onLayerHoldStart(KeyboardLayer.ALPHA, KeyboardLayer.SYMBOLS))

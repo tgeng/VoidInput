@@ -2073,7 +2073,7 @@ fun VoidInputKeyboardView(
                     row3.subList(0, 4).forEach { sym ->
                         val isHovered = glideHoveredSymbol == sym
                         FuncKey(
-                            label = sym,
+                            label = SymbolInputPolicy.keycapLabel(sym),
                             bg = if (isHovered) palette.accentBg else palette.keyBg,
                             fg = if (isHovered) palette.accentText else palette.keyText,
                             height = keyHeight,
@@ -2092,7 +2092,7 @@ fun VoidInputKeyboardView(
                     row3.subList(4, 7).forEach { sym ->
                         val isHovered = glideHoveredSymbol == sym
                         FuncKey(
-                            label = sym,
+                            label = SymbolInputPolicy.keycapLabel(sym),
                             bg = if (isHovered) palette.accentBg else palette.keyBg,
                             fg = if (isHovered) palette.accentText else palette.keyText,
                             height = keyHeight,
@@ -2202,7 +2202,7 @@ fun VoidInputKeyboardView(
                 val commaHovered = state.layer != KeyboardLayer.ALPHA && glideHoveredSymbol == commaSym
                 SwipeUpActionKey(
                     label = when {
-                        isExtSymbols -> "<"
+                        isExtSymbols -> SymbolInputPolicy.keycapLabel("<")
                         state.layer == KeyboardLayer.SYMBOLS -> ","
                         state.mode == ActivationMode.ACTIVE -> "，"
                         else -> ","
@@ -3065,7 +3065,7 @@ private fun SplitableSymbolRow(
         leftKeys.forEach { sym ->
             val isHovered = hoveredSymbol == sym
             FuncKey(
-                label = sym,
+                label = SymbolInputPolicy.keycapLabel(sym),
                 bg = if (isHovered) palette.accentBg else palette.keyBg,
                 fg = if (isHovered) palette.accentText else palette.keyText,
                 height = keyHeight,
@@ -3081,7 +3081,7 @@ private fun SplitableSymbolRow(
         rightKeys.forEach { sym ->
             val isHovered = hoveredSymbol == sym
             FuncKey(
-                label = sym,
+                label = SymbolInputPolicy.keycapLabel(sym),
                 bg = if (isHovered) palette.accentBg else palette.keyBg,
                 fg = if (isHovered) palette.accentText else palette.keyText,
                 height = keyHeight,
@@ -6849,7 +6849,7 @@ private fun SplitHalfKeyboardContent(
                 r1.forEach { sym ->
                     val isHovered = glideHoveredSymbol == sym
                     FuncKey(
-                        label = sym,
+                        label = SymbolInputPolicy.keycapLabel(sym),
                         bg = if (isHovered) palette.accentBg else palette.keyBg,
                         fg = if (isHovered) palette.accentText else palette.keyText,
                         height = keyHeight,
@@ -6871,7 +6871,7 @@ private fun SplitHalfKeyboardContent(
                 r2.forEach { sym ->
                     val isHovered = glideHoveredSymbol == sym
                     FuncKey(
-                        label = sym,
+                        label = SymbolInputPolicy.keycapLabel(sym),
                         bg = if (isHovered) palette.accentBg else palette.keyBg,
                         fg = if (isHovered) palette.accentText else palette.keyText,
                         height = keyHeight,
@@ -6929,7 +6929,7 @@ private fun SplitHalfKeyboardContent(
                 r3.forEach { sym ->
                     val isHovered = glideHoveredSymbol == sym
                     FuncKey(
-                        label = sym,
+                        label = SymbolInputPolicy.keycapLabel(sym),
                         bg = if (isHovered) palette.accentBg else palette.keyBg,
                         fg = if (isHovered) palette.accentText else palette.keyText,
                         height = keyHeight,
@@ -7056,7 +7056,7 @@ private fun SplitHalfKeyboardContent(
                 val splitCommaHovered = state.layer != KeyboardLayer.ALPHA && glideHoveredSymbol == splitCommaSym
                 SwipeUpActionKey(
                     label = when {
-                        state.layer == KeyboardLayer.SYMBOLS_EXT -> "<"
+                        state.layer == KeyboardLayer.SYMBOLS_EXT -> SymbolInputPolicy.keycapLabel("<")
                         state.layer == KeyboardLayer.SYMBOLS -> ","
                         state.mode == ActivationMode.ACTIVE -> "，"
                         else -> ","

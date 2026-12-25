@@ -435,3 +435,109 @@ object VoiceImeResolver {
         }
     }
 }
+
+/**
+ * Pure policy for symbol keyboard ergonomics:
+ * 1. Auto-returning to [KeyboardLayer.ALPHA] after tapping a non-digit symbol (digits `0..9` stay
+ *    on the number/symbol layer so multi-digit numbers like `2026` type uninterrupted; hold-and-glide
+ *    stays managed by [ModifierHoldStateMachine]).
+ * 2. Paired bracket & quote auto-insertion with the caret placed cleanly inside the pair.
+ */
+object SymbolInputPolicy {
+    data class PairedSymbol(
+        val open: String,
+        val close: String,
+    )
+
+    fun isDigit(symbol: String): Boolean =
+        symbol.length == 1 && symbol[0] in '0'..'9'
+
+    fun shouldAutoReturnToAlpha(
+        currentLayer: KeyboardLayer,
+        symbol: String,
+        isLayerHeld: Boolean,
+    ): Boolean {
+        if (currentLayer == KeyboardLayer.ALPHA) return false
+        if (isLayerHeld) return false
+        return !isDigit(symbol)
+    }
+
+    /**
+     * Keycap display label on the symbol keyboard so paired bracket/quote keys clearly indicate
+     * they insert a matched pair (while dedicated closing keys `)`, `]`, `}`, `>` remain single).
+     */
+    fun keycapLabel(symbol: String): String = when (symbol) {
+        "(" -> "()"
+        "[" -> "[]"
+        "{" -> "{}"
+        "<" -> "<>"
+        "\"" -> "\"\""
+        "'" -> "''"
+        "`" -> "``"
+        else -> symbol
+    }
+
+    /**
+     * Heuristic check for whether quotes/brackets in Active Chinese mode should default to
+     * full-width Chinese punctuation (`“”`, `‘’`, `（）`, `《》`) vs ASCII (`""`, `''`, `()`, `<>`).
+     */
+    fun isLikelyChineseContext(textBefore: String): Boolean {
+        val trimmed = textBefore.trimEnd()
+        if (trimmed.isEmpty()) return true
+        val last = trimmed.last()
+        val isAsciiCodeOrWord = last in 'a'..'z' ||
+            last in 'A'..'Z' ||
+            last in '0'..'9' ||
+            last == '_' || last == '=' || last == '(' || last == '[' ||
+            last == '{' || last == '<' || last == ':' || last == '/' || last == '\\'
+        return !isAsciiCodeOrWord
+    }
+
+    /**
+     * Resolves a paired `(open, close)` symbol for bracket & quote keys.
+     * Returns `null` for non-paired symbols, or for `'` immediately after an ASCII letter
+     * (e.g. `don't`, `I'm`) where a single apostrophe is intended.
+     */
+    fun resolvePair(
+        symbol: String,
+        useChinesePunct: Boolean,
+        charBefore: Char?,
+    ): PairedSymbol? = when (symbol) {
+        "(" -> if (useChinesePunct) PairedSymbol("（", "）") else PairedSymbol("(", ")")
+        "[" -> PairedSymbol("[", "]")
+        "{" -> PairedSymbol("{", "}")
+        "<" -> if (useChinesePunct) PairedSymbol("《", "》") else PairedSymbol("<", ">")
+        "\"" -> if (useChinesePunct) PairedSymbol("“", "”") else PairedSymbol("\"", "\"")
+        "'" -> {
+            val afterAsciiLetter = charBefore != null && (charBefore in 'a'..'z' || charBefore in 'A'..'Z')
+            if (afterAsciiLetter) {
+                null
+            } else if (useChinesePunct) {
+                PairedSymbol("‘", "’")
+            } else {
+                PairedSymbol("'", "'")
+            }
+        }
+        "`" -> PairedSymbol("`", "`")
+        else -> null
+    }
+
+    /**
+     * Given an opening bracket/quote char actually emitted by the engine (e.g. `（` or `(`),
+     * returns its matching closing symbol to place immediately after the caret.
+     */
+    fun closingForEmittedOpen(openChar: Char): String? = when (openChar) {
+        '(' -> ")"
+        '（' -> "）"
+        '[' -> "]"
+        '{' -> "}"
+        '<' -> ">"
+        '《' -> "》"
+        '"' -> "\""
+        '“' -> "”"
+        '\'' -> "'"
+        '‘' -> "’"
+        '`' -> "`"
+        else -> null
+    }
+}
