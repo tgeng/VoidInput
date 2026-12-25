@@ -4197,6 +4197,24 @@ class VoidInputImeService :
                     trackpadMode = mode,
                     trackpadSelectionAnchorAbs = resolvedAnchorAbs,
                     trackpadSelectionFocusAbs = resolvedFocusAbs,
+                    trackpadRangeAnchorWindowX = if (mode != TrackpadInteractionMode.CURSOR) {
+                        trackpadRangeAnchorScreenX?.let { sx ->
+                            val loc = IntArray(2)
+                            window?.window?.decorView?.getLocationOnScreen(loc)
+                            sx - loc[0]
+                        } ?: initCx
+                    } else {
+                        null
+                    },
+                    trackpadRangeAnchorWindowY = if (mode != TrackpadInteractionMode.CURSOR) {
+                        trackpadRangeAnchorScreenY?.let { sy ->
+                            val loc = IntArray(2)
+                            window?.window?.decorView?.getLocationOnScreen(loc)
+                            sy - loc[1]
+                        } ?: initCy
+                    } else {
+                        null
+                    },
                     trackpadCursorX = initCx,
                     trackpadCursorY = initCy,
                     trackpadTextLayout = initialLayout,
@@ -4338,6 +4356,8 @@ class VoidInputImeService :
                         trackpadMode = TrackpadInteractionMode.CURSOR,
                         trackpadSelectionAnchorAbs = null,
                         trackpadSelectionFocusAbs = null,
+                        trackpadRangeAnchorWindowX = null,
+                        trackpadRangeAnchorWindowY = null,
                         trackpadCursorX = null,
                         trackpadCursorY = null,
                         trackpadTextLayout = null,
@@ -4412,6 +4432,8 @@ class VoidInputImeService :
                     trackpadMode = TrackpadInteractionMode.SELECT,
                     trackpadSelectionAnchorAbs = anchorAbs,
                     trackpadSelectionFocusAbs = anchorAbs,
+                    trackpadRangeAnchorWindowX = trackpadRangeAnchorScreenX?.minus(winLocForce[0]),
+                    trackpadRangeAnchorWindowY = trackpadRangeAnchorScreenY?.minus(winLocForce[1]),
                 )
                 applyFocusSafeSelection(ic, anchorAbs)
             } else {
@@ -4455,6 +4477,8 @@ class VoidInputImeService :
                     trackpadMode = TrackpadInteractionMode.CURSOR,
                     trackpadSelectionAnchorAbs = null,
                     trackpadSelectionFocusAbs = null,
+                    trackpadRangeAnchorWindowX = null,
+                    trackpadRangeAnchorWindowY = null,
                 )
             }
         }
@@ -4667,6 +4691,8 @@ class VoidInputImeService :
                     trackpadMode = TrackpadInteractionMode.CURSOR,
                     trackpadSelectionAnchorAbs = null,
                     trackpadSelectionFocusAbs = null,
+                    trackpadRangeAnchorWindowX = null,
+                    trackpadRangeAnchorWindowY = null,
                     trackpadCursorX = null,
                     trackpadCursorY = null,
                     trackpadTextLayout = null,

@@ -3601,15 +3601,15 @@ class SpatialAndHoneycombTest {
     }
 
     @Test
-    fun deleteSelectSuppressesConflictingEstimatedOverlayAndCalibratesScrolledBoldParagraph() {
-        // 1. Estimated red/blue selection rects must NEVER be drawn on top of live native host selection
-        assertFalse(
+    fun deleteSelectRendersPixelLockedRedOverlayAndCalibratesScrolledBoldParagraph() {
+        // 1. Red/blue range highlight renders in DELETE_SELECT & SELECT (never in CURSOR mode)
+        assertTrue(
             TrackpadSelectionHighlightBuilder.shouldRenderEstimatedOverlay(
                 mode = TrackpadInteractionMode.DELETE_SELECT,
                 hasLiveHostSelection = true,
             ),
         )
-        assertFalse(
+        assertTrue(
             TrackpadSelectionHighlightBuilder.shouldRenderEstimatedOverlay(
                 mode = TrackpadInteractionMode.SELECT,
                 hasLiveHostSelection = true,
@@ -3621,7 +3621,6 @@ class SpatialAndHoneycombTest {
                 hasLiveHostSelection = false,
             ),
         )
-        // Fallback coordinate-only host without absolute offsets still renders estimated overlay
         assertTrue(
             TrackpadSelectionHighlightBuilder.shouldRenderEstimatedOverlay(
                 mode = TrackpadInteractionMode.DELETE_SELECT,
@@ -3700,6 +3699,21 @@ class SpatialAndHoneycombTest {
             "Expected hover offset near 'h' ($hLocalIdx), got ${hover.targetOffset}",
             kotlin.math.abs(hover.targetOffset - hLocalIdx) <= 1,
         )
+
+        // 3. Pixel-locked red overlay pins top edge to pointer X and bottom edge to anchor X with 0px drift
+        val pixelVisual = TrackpadSelectionHighlightBuilder.build(
+            layout = built,
+            anchorAbs = fullText.length,
+            focusAbs = hLocalIdx,
+            anchorWindowX = caretX,
+            anchorWindowY = caretY,
+            focusWindowX = hTargetX,
+            focusWindowY = visibleBounds[0].centerY,
+        )
+        assertEquals(6, pixelVisual.rects.size)
+        assertEquals(hTargetX, pixelVisual.rects.first().left, 0.5f)
+        assertEquals(caretX, pixelVisual.rects.last().right, 0.5f)
+        assertEquals(caretX, pixelVisual.anchorBeamX!!, 0.5f)
     }
 
     @Test

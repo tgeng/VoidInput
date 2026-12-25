@@ -3021,22 +3021,22 @@ data class TrackpadSelectionVisual(
 
 internal object TrackpadSelectionHighlightBuilder {
     /**
-     * When the host editor supports absolute offsets (`hasAbsoluteOffsets == true`), VoidInput
-     * drives Android's native system selection live via `ic.setSelection(anchor, focus)`.
-     * Suppressing our estimated red/blue selection rects and beams in that case guarantees
-     * 100% single-source-of-truth agreement with the system selection (zero double-highlight
-     * disagreement on bold/rich-text/scrolled editors), while keeping the estimated overlay as
-     * a fallback for coordinate-only hosts where native selection cannot be driven.
+     * Render the translucent red delete-preview highlight (with strikethrough + anchor bar)
+     * in `DELETE_SELECT` and blue selection highlight in `SELECT` whenever range mode is active.
      */
     fun shouldRenderEstimatedOverlay(
         mode: TrackpadInteractionMode,
         hasLiveHostSelection: Boolean,
-    ): Boolean = mode != TrackpadInteractionMode.CURSOR && !hasLiveHostSelection
+    ): Boolean = mode != TrackpadInteractionMode.CURSOR
 
     fun build(
         layout: TrackpadTextLayout?,
         anchorAbs: Int?,
         focusAbs: Int?,
+        anchorWindowX: Float? = null,
+        anchorWindowY: Float? = null,
+        focusWindowX: Float? = null,
+        focusWindowY: Float? = null,
     ): TrackpadSelectionVisual {
         if (anchorAbs == null || focusAbs == null) {
             return TrackpadSelectionVisual(emptyList())
@@ -3046,6 +3046,78 @@ internal object TrackpadSelectionHighlightBuilder {
         val count = (hiAbs - loAbs).coerceAtLeast(0)
         if (layout == null || layout.lines.isEmpty()) {
             return TrackpadSelectionVisual(emptyList(), selectedCharCount = count)
+        }
+
+        // Pixel-locked path: when both anchor and live focus window coordinates are known (e.g.
+        // API 34+ SelectRangeGesture host-native hit-testing), anchor the top/bottom red highlight
+        // edges directly to the exact anchor & pointer pixel coordinates across visible lines so
+        // the red overlay, mouse pointer dot, and host native selection stay locked at 0px drift!
+        if (anchorWindowX != null &&
+            anchorWindowY != null &&
+            focusWindowX != null &&
+            focusWindowY != null
+        ) {
+            fun nearestLineIdx(y: Float): Int {
+                var bestIdx = 0
+                var bestDist = Float.MAX_VALUE
+                for (i in layout.lines.indices) {
+                    val lb = layout.lines[i]
+                    val d = when {
+                        y < lb.top -> lb.top - y
+                        y > lb.bottom -> y - lb.bottom
+                        else -> 0f
+                    }
+                    if (d < bestDist || (d == bestDist && abs(y - lb.centerY) < abs(y - layout.lines[bestIdx].centerY))) {
+                        bestDist = d
+                        bestIdx = i
+                    }
+                }
+                return bestIdx
+            }
+
+            val aIdx = nearestLineIdx(anchorWindowY)
+            val aLine = layout.lines[aIdx]
+            val ax = anchorWindowX.coerceIn(aLine.left, aLine.right.coerceAtLeast(aLine.left))
+            if (count == 0) {
+                return TrackpadSelectionVisual(
+                    rects = emptyList(),
+                    anchorBeamX = ax,
+                    anchorBeamTop = aLine.top,
+                    anchorBeamBottom = aLine.bottom,
+                    selectedCharCount = 0,
+                )
+            }
+            val fIdx = nearestLineIdx(focusWindowY)
+            val fLine = layout.lines[fIdx]
+            val fx = focusWindowX.coerceIn(fLine.left, fLine.right.coerceAtLeast(fLine.left))
+            val rects = ArrayList<LineBoundsF>((abs(aIdx - fIdx) + 1).coerceAtLeast(1))
+            if (aIdx == fIdx) {
+                val left = minOf(ax, fx)
+                val right = maxOf(ax, fx)
+                if (right > left + 0.5f) {
+                    rects.add(LineBoundsF(left, aLine.top, right, aLine.bottom))
+                }
+            } else {
+                val topIdx = minOf(aIdx, fIdx)
+                val botIdx = maxOf(aIdx, fIdx)
+                val topX = if (fIdx < aIdx) fx else ax
+                val botX = if (fIdx < aIdx) ax else fx
+                for (i in topIdx..botIdx) {
+                    val line = layout.lines[i]
+                    val l = if (i == topIdx) topX else line.left
+                    val r = if (i == botIdx) botX else line.right
+                    if (r > l + 0.5f) {
+                        rects.add(LineBoundsF(l, line.top, r, line.bottom))
+                    }
+                }
+            }
+            return TrackpadSelectionVisual(
+                rects = rects,
+                anchorBeamX = ax,
+                anchorBeamTop = aLine.top,
+                anchorBeamBottom = aLine.bottom,
+                selectedCharCount = count,
+            )
         }
 
         val base = layout.baseOffset

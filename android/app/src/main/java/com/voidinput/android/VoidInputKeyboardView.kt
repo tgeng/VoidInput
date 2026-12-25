@@ -752,10 +752,19 @@ fun VoidInputImeRootView(
     }
 
     val liveTrackpadSelectionVisual = if (isTrackpadActive && activeTrackpadMode != TrackpadInteractionMode.CURSOR) {
+        val usePixelLock = !trackpadEdgeScrollActive &&
+            !activeTrackpadMode.isSelectionEdgeAdjust &&
+            state.trackpadRangeAnchorWindowX != null &&
+            state.trackpadRangeAnchorWindowY != null &&
+            trackpadPointerPos != null
         TrackpadSelectionHighlightBuilder.build(
             layout = state.trackpadTextLayout,
             anchorAbs = state.trackpadSelectionAnchorAbs,
             focusAbs = state.trackpadSelectionFocusAbs,
+            anchorWindowX = if (usePixelLock) state.trackpadRangeAnchorWindowX else null,
+            anchorWindowY = if (usePixelLock) state.trackpadRangeAnchorWindowY else null,
+            focusWindowX = if (usePixelLock) trackpadPointerPos?.x else null,
+            focusWindowY = if (usePixelLock) trackpadPointerPos?.y else null,
         )
     } else {
         null

@@ -91,6 +91,8 @@ data class KeyboardUiState(
     val trackpadMode: TrackpadInteractionMode = TrackpadInteractionMode.CURSOR,
     val trackpadSelectionAnchorAbs: Int? = null,
     val trackpadSelectionFocusAbs: Int? = null,
+    val trackpadRangeAnchorWindowX: Float? = null,
+    val trackpadRangeAnchorWindowY: Float? = null,
     /** True when the host editor currently has a non-empty text selection -> switches keyboard to Selection Edit Mode */
     val hasTextSelection: Boolean = false,
     val selectedCharCount: Int = 0,
