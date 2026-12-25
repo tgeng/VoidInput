@@ -254,6 +254,40 @@ object RamblingCleanupPrompt {
     }
 
     /**
+     * Splits very long offline transcripts into bounded chunks (<= [maxChunkChars]) at natural
+     * punctuation or whitespace boundaries so small on-device models (e.g. Qwen3-0.6B with 1024 ctx)
+     * never truncate or time out during multi-minute offline voice dictations.
+     */
+    internal fun splitLongTranscript(raw: String, maxChunkChars: Int = 160): List<String> {
+        val text = raw.trim()
+        if (text.length <= maxChunkChars) return if (text.isEmpty()) emptyList() else listOf(text)
+        val out = ArrayList<String>()
+        var start = 0
+        val breakChars = setOf('。', '！', '？', '，', '；', '\n', '.', '!', '?', ',', ';', ' ')
+        while (start < text.length) {
+            val remaining = text.length - start
+            if (remaining <= maxChunkChars) {
+                val tail = text.substring(start).trim()
+                if (tail.isNotEmpty()) out.add(tail)
+                break
+            }
+            val hardEnd = start + maxChunkChars
+            var splitAt = -1
+            for (i in hardEnd downTo (start + maxChunkChars / 2)) {
+                if (text[i - 1] in breakChars) {
+                    splitAt = i
+                    break
+                }
+            }
+            if (splitAt <= start) splitAt = hardEnd
+            val piece = text.substring(start, splitAt).trim()
+            if (piece.isNotEmpty()) out.add(piece)
+            start = splitAt
+        }
+        return out
+    }
+
+    /**
      * Lightweight fallback punctuation helper if no local GGUF model is loaded and ASR omitted
      * terminal punctuation on a multi-word Chinese sentence.
      */
@@ -332,29 +366,36 @@ class LocalQwenVoicePolisher {
 
         val t0 = SystemClock.uptimeMillis()
         try {
-            val prompt = RamblingCleanupPrompt.buildQwenChatMlPrompt(trimmedRaw, leftContext)
-            val maxTokens = (trimmedRaw.length + 48).coerceIn(48, 256)
-            val rawCandidate = withTimeoutOrNull(INFERENCE_TIMEOUT_MS) {
-                OpenJevLocalEngine.generateText(
-                    modelPath = modelPath,
-                    prompt = prompt,
-                    maxNewTokens = maxTokens,
-                )
+            val chunks = RamblingCleanupPrompt.splitLongTranscript(trimmedRaw, maxChunkChars = 160)
+            val cleanedParts = ArrayList<String>(chunks.size)
+            var anyUsedLlm = false
+            for (chunk in chunks) {
+                val prompt = RamblingCleanupPrompt.buildQwenChatMlPrompt(chunk, leftContext)
+                val maxTokens = (chunk.length + 48).coerceIn(48, 256)
+                val rawCandidate = withTimeoutOrNull(INFERENCE_TIMEOUT_MS) {
+                    OpenJevLocalEngine.generateText(
+                        modelPath = modelPath,
+                        prompt = prompt,
+                        maxNewTokens = maxTokens,
+                    )
+                }
+                if (!rawCandidate.isNullOrBlank()) {
+                    anyUsedLlm = true
+                    cleanedParts.add(RamblingCleanupPrompt.sanitizeOutput(chunk, rawCandidate))
+                } else {
+                    cleanedParts.add(RamblingCleanupPrompt.ensureMinimalPunctuationFallback(chunk))
+                }
             }
-            val cleaned = if (!rawCandidate.isNullOrBlank()) {
-                RamblingCleanupPrompt.sanitizeOutput(trimmedRaw, rawCandidate)
-            } else {
-                RamblingCleanupPrompt.ensureMinimalPunctuationFallback(trimmedRaw)
-            }
+            val cleaned = VoiceTranscriptJoiner.join(cleanedParts)
             val elapsed = SystemClock.uptimeMillis() - t0
             isAvailable = true
             Log.i(
                 TAG,
-                "Local Qwen cleanup (${elapsed}ms): rawLen=${trimmedRaw.length} -> outLen=${cleaned.length} used=${!rawCandidate.isNullOrBlank()}",
+                "Local Qwen cleanup (${elapsed}ms, ${chunks.size} chunk(s)): rawLen=${trimmedRaw.length} -> outLen=${cleaned.length} used=$anyUsedLlm",
             )
             VoicePolishResult(
                 text = cleaned,
-                usedLlm = !rawCandidate.isNullOrBlank(),
+                usedLlm = anyUsedLlm,
                 latencyMs = elapsed,
             )
         } catch (e: Throwable) {

@@ -199,9 +199,12 @@ object FastVoiceAudioEncoder {
     private const val TAG = "VoidInputAudioEnc"
     private const val SAMPLE_RATE = 16_000
     private const val AAC_BITRATE = 24_000
+    // Serialize hardware/C2 MediaCodec creation across concurrent VAD chunks so long dictations
+    // never exhaust per-process codec instances or hit vendor MediaCodec contention crashes.
+    private val codecLock = Any()
 
     fun encodePcm16Mono(pcmBytes: ByteArray): EncodedAudioPayload {
-        val aac = encodeToAdtsAacOrNull(pcmBytes)
+        val aac = synchronized(codecLock) { encodeToAdtsAacOrNull(pcmBytes) }
         return if (aac != null && aac.size >= 16) {
             EncodedAudioPayload(aac, "audio/aac")
         } else {
@@ -231,10 +234,11 @@ object FastVoiceAudioEncoder {
             var inputOffset = 0
             var inputDone = false
             var outputDone = false
-            var spinSafety = 0
+            // Wall-clock deadline scaled to audio length (4s..12s) avoids premature truncation on
+            // longer chunks while guaranteeing the encoder can never deadlock indefinitely.
+            val deadlineMs = SystemClock.uptimeMillis() + maxOf(4_000L, (pcmBytes.size / 16L).coerceAtMost(12_000L))
 
-            while (!outputDone && spinSafety < 4000) {
-                spinSafety++
+            while (!outputDone && SystemClock.uptimeMillis() < deadlineMs) {
                 if (!inputDone) {
                     val inIdx = codec.dequeueInputBuffer(5_000L)
                     if (inIdx >= 0) {
@@ -288,7 +292,12 @@ object FastVoiceAudioEncoder {
                     }
                 }
             }
-            out.toByteArray()
+            if (!outputDone) {
+                Log.w(TAG, "AAC encoder timed out before EOS (pcmBytes=${pcmBytes.size}), falling back to WAV")
+                null
+            } else {
+                out.toByteArray()
+            }
         } catch (e: Throwable) {
             Log.w(TAG, "AAC MediaCodec encoding failed, falling back to WAV: ${e.message}")
             null
@@ -305,37 +314,53 @@ object FastVoiceAudioEncoder {
     }
 }
 
+enum class SpeechSliceDecision {
+    NONE,
+    EMIT_SPEECH,
+    DROP_SILENCE,
+}
+
 /**
  * Pure VAD pause-chunk state machine for concurrent background upload while speaking.
  *
- * Emits a completed chunk boundary ONLY when:
- * 1. The current chunk contains real speech (`peakLevel >= SPEECH_THRESHOLD`) AND
- * 2. Either the chunk is `>= MIN_CHUNK_MS` and followed by `>= PAUSE_SILENCE_MS` of silence,
- *    OR the chunk reaches `MAX_CHUNK_MS` during a non-stop long monologue.
+ * Emits a completed chunk boundary when:
+ * 1. Normal pause slice: the chunk has clear speech (`level >= speechThreshold`), is `>= minChunkMs`,
+ *    and is followed by `>= pauseSilenceMs` of silence.
+ * 2. Hard duration ceiling (`maxChunkMs`, default 15s):
+ *    - If any speech (even soft voice `peakLevel >= softSpeechThreshold`) was heard -> `EMIT_SPEECH`
+ *      so long monologues never grow unbounded in RAM or time out on upload.
+ *    - If pure dead silence for the entire window -> `DROP_SILENCE` to discard silent PCM cleanly.
  */
 class SpeechPauseTracker(
     private val minChunkMs: Long = 2500L,
     private val pauseSilenceMs: Long = 550L,
-    private val maxChunkMs: Long = 16_000L,
+    private val maxChunkMs: Long = 15_000L,
     private val speechThreshold: Float = 0.16f,
     private val silenceThreshold: Float = 0.12f,
+    private val softSpeechThreshold: Float = 0.105f,
 ) {
     private var chunkDurationMs: Long = 0L
     private var trailingSilenceMs: Long = 0L
     private var hasSpeechInChunk: Boolean = false
+    private var peakLevelInChunk: Float = 0f
 
     fun reset() {
         chunkDurationMs = 0L
         trailingSilenceMs = 0L
         hasSpeechInChunk = false
+        peakLevelInChunk = 0f
     }
 
     /**
      * Feed one audio frame (`frameMs` milliseconds, normalized `level` in `0f..1f`).
-     * Returns `true` when the accumulated chunk should be sliced & uploaded in background now.
+     * Returns whether to keep recording (`NONE`), upload a completed chunk (`EMIT_SPEECH`), or
+     * discard a prolonged dead-silence buffer (`DROP_SILENCE`).
      */
-    fun onFrame(frameMs: Long, level: Float): Boolean {
+    fun onFrameDecision(frameMs: Long, level: Float): SpeechSliceDecision {
         chunkDurationMs += frameMs
+        if (level > peakLevelInChunk) {
+            peakLevelInChunk = level
+        }
         if (level >= speechThreshold) {
             hasSpeechInChunk = true
             trailingSilenceMs = 0L
@@ -346,20 +371,38 @@ class SpeechPauseTracker(
             trailingSilenceMs = 0L
         }
 
-        if (!hasSpeechInChunk) return false
-
-        val shouldSlice = (chunkDurationMs >= minChunkMs && trailingSilenceMs >= pauseSilenceMs) ||
-            (chunkDurationMs >= maxChunkMs)
-        if (shouldSlice) {
+        if (hasSpeechInChunk && chunkDurationMs >= minChunkMs && trailingSilenceMs >= pauseSilenceMs) {
             reset()
+            return SpeechSliceDecision.EMIT_SPEECH
         }
-        return shouldSlice
+
+        if (chunkDurationMs >= maxChunkMs) {
+            val decision = if (hasSpeechInChunk || peakLevelInChunk >= softSpeechThreshold) {
+                SpeechSliceDecision.EMIT_SPEECH
+            } else {
+                SpeechSliceDecision.DROP_SILENCE
+            }
+            reset()
+            return decision
+        }
+
+        return SpeechSliceDecision.NONE
     }
+
+    /**
+     * Convenience wrapper returning `true` only when a speech chunk should be sliced & uploaded now.
+     */
+    fun onFrame(frameMs: Long, level: Float): Boolean =
+        onFrameDecision(frameMs, level) == SpeechSliceDecision.EMIT_SPEECH
 }
 
 /**
  * Low-overhead 16kHz mono PCM audio recorder with VAD pause-chunk callbacks for concurrent
  * background AAC compression & upload while the user is still speaking.
+ *
+ * Thread-safety invariant: the dedicated `workerThread` exclusively owns `AudioRecord.release()`
+ * in its `finally` block. `stopAndDrainFinalPcm()` and `cancel()` only clear `recording` and call
+ * `rec.stop()` to unblock `rec.read()`, eliminating native `AudioRecord` use-after-free crashes.
  */
 class PcmWavRecorder(
     private val onAudioLevel: (Float) -> Unit,
@@ -370,7 +413,7 @@ class PcmWavRecorder(
         private const val SAMPLE_RATE = 16_000
         private const val FRAME_BYTES = 1280 // 40ms @ 16kHz 16-bit mono
         private const val FRAME_MS = 40L
-        private const val MAX_CHUNK_PCM_BYTES = SAMPLE_RATE * 2 * 60 // 60s safety cap per chunk
+        private const val MAX_CHUNK_PCM_BYTES = SAMPLE_RATE * 2 * 20 // 20s hard safety cap per chunk
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -425,40 +468,75 @@ class PcmWavRecorder(
                 rec.startRecording()
             } catch (e: Throwable) {
                 Log.w(TAG, "startRecording failed", e)
-                stopInternalLocked(discard = true)
+                recording = false
+                recorder = null
+                try {
+                    rec.release()
+                } catch (_: Throwable) {
+                }
                 return false
             }
 
             val t = Thread({
                 val chunk = ByteArray(FRAME_BYTES)
-                while (recording) {
-                    val n = try {
-                        rec.read(chunk, 0, chunk.size)
-                    } catch (_: Throwable) {
-                        -1
+                try {
+                    while (recording) {
+                        val n = try {
+                            rec.read(chunk, 0, chunk.size)
+                        } catch (_: Throwable) {
+                            -1
+                        }
+                        if (n > 0) {
+                            val level = computeRmsLevel(chunk, n)
+                            var readyChunk: Pair<Int, ByteArray>? = null
+                            synchronized(lock) {
+                                if (!recording) return@synchronized
+                                if (pcmBuffer.size() + n <= MAX_CHUNK_PCM_BYTES) {
+                                    pcmBuffer.write(chunk, 0, n)
+                                }
+                                if (onBackgroundChunkReady != null) {
+                                    when (pauseTracker.onFrameDecision(FRAME_MS, level)) {
+                                        SpeechSliceDecision.EMIT_SPEECH -> {
+                                            val pcmCopy = pcmBuffer.toByteArray()
+                                            pcmBuffer = ByteArrayOutputStream(65536)
+                                            val idx = nextChunkIndex++
+                                            readyChunk = idx to pcmCopy
+                                        }
+                                        SpeechSliceDecision.DROP_SILENCE -> {
+                                            // Keep RAM flat during long pauses without wasting an API call
+                                            pcmBuffer = ByteArrayOutputStream(65536)
+                                        }
+                                        SpeechSliceDecision.NONE -> Unit
+                                    }
+                                } else if (pcmBuffer.size() >= MAX_CHUNK_PCM_BYTES) {
+                                    // Safety bound if recorder used without chunk callback
+                                    pcmBuffer = ByteArrayOutputStream(65536)
+                                }
+                            }
+                            val chunkToEmit = readyChunk
+                            if (chunkToEmit != null) {
+                                try {
+                                    onBackgroundChunkReady?.invoke(chunkToEmit.first, chunkToEmit.second)
+                                } catch (e: Throwable) {
+                                    Log.w(TAG, "onBackgroundChunkReady failed", e)
+                                }
+                            }
+                            mainHandler.post {
+                                if (recording) onAudioLevel(level)
+                            }
+                        } else if (n < 0) {
+                            break
+                        }
                     }
-                    if (n > 0) {
-                        val level = computeRmsLevel(chunk, n)
-                        var readyChunk: Pair<Int, ByteArray>? = null
-                        synchronized(lock) {
-                            if (pcmBuffer.size() + n <= MAX_CHUNK_PCM_BYTES) {
-                                pcmBuffer.write(chunk, 0, n)
-                            }
-                            if (onBackgroundChunkReady != null && pauseTracker.onFrame(FRAME_MS, level)) {
-                                val pcmCopy = pcmBuffer.toByteArray()
-                                pcmBuffer = ByteArrayOutputStream(65536)
-                                val idx = nextChunkIndex++
-                                readyChunk = idx to pcmCopy
-                            }
-                        }
-                        if (readyChunk != null) {
-                            onBackgroundChunkReady?.invoke(readyChunk!!.first, readyChunk!!.second)
-                        }
-                        mainHandler.post {
-                            if (recording) onAudioLevel(level)
-                        }
-                    } else if (n < 0) {
-                        break
+                } finally {
+                    // Worker thread exclusively owns native AudioRecord.release() after read() exits.
+                    try {
+                        rec.stop()
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        rec.release()
+                    } catch (_: Throwable) {
                     }
                 }
             }, "voidinput-pcm-recorder").apply {
@@ -478,25 +556,23 @@ class PcmWavRecorder(
         val pcm: ByteArray
         val idx: Int
         val threadToJoin: Thread?
+        val recToStop: AudioRecord?
         synchronized(lock) {
             recording = false
             threadToJoin = workerThread
             workerThread = null
-            val rec = recorder
+            recToStop = recorder
             recorder = null
-            if (rec != null) {
-                try {
-                    rec.stop()
-                } catch (_: Throwable) {
-                }
-                try {
-                    rec.release()
-                } catch (_: Throwable) {
-                }
+        }
+        // Only stop() here to unblock rec.read(); workerThread's finally block releases native memory safely.
+        if (recToStop != null) {
+            try {
+                recToStop.stop()
+            } catch (_: Throwable) {
             }
         }
         try {
-            threadToJoin?.join(400L)
+            threadToJoin?.join(600L)
         } catch (_: Throwable) {
         }
         synchronized(lock) {
@@ -510,32 +586,30 @@ class PcmWavRecorder(
     }
 
     fun cancel() {
+        val recToStop: AudioRecord?
         synchronized(lock) {
-            stopInternalLocked(discard = true)
+            recToStop = stopInternalLocked(discard = true)
+        }
+        if (recToStop != null) {
+            try {
+                recToStop.stop()
+            } catch (_: Throwable) {
+            }
         }
         mainHandler.post { onAudioLevel(0f) }
     }
 
-    private fun stopInternalLocked(discard: Boolean) {
+    private fun stopInternalLocked(discard: Boolean): AudioRecord? {
         recording = false
         workerThread = null
         val rec = recorder
         recorder = null
-        if (rec != null) {
-            try {
-                rec.stop()
-            } catch (_: Throwable) {
-            }
-            try {
-                rec.release()
-            } catch (_: Throwable) {
-            }
-        }
         if (discard) {
             pcmBuffer = ByteArrayOutputStream(0)
             nextChunkIndex = 0
             pauseTracker.reset()
         }
+        return rec
     }
 
     private fun computeRmsLevel(buf: ByteArray, len: Int): Float {
@@ -743,7 +817,7 @@ object ChineseScriptNormalizer {
 object GeminiVoiceClient {
     private const val TAG = "VoidInputGeminiVoice"
     private const val CONNECT_TIMEOUT_MS = 6000
-    private const val READ_TIMEOUT_MS = 18000
+    private const val READ_TIMEOUT_MS = 25_000
 
     private const val AUDIO_DICTATION_PROMPT =
         "你是高精度简体中文语音转写与口语精炼助手。请将这段音频直接整理为清晰、精炼、可直接发送的文本，严格遵守以下规则：\n" +
@@ -800,7 +874,7 @@ object GeminiVoiceClient {
             model = cleanModel,
             baseUrl = baseUrl,
             parts = parts,
-            maxOutputTokens = 1024,
+            maxOutputTokens = 2048,
             systemInstruction = systemInstruction,
         ) ?: return@withContext null
 
@@ -846,7 +920,7 @@ object GeminiVoiceClient {
                 apiKey = cleanKey,
                 payloadJson = buildGeneratePayload(
                     parts = parts,
-                    maxOutputTokens = 1024,
+                    maxOutputTokens = 2048,
                     thinkingMode = mode,
                     systemInstruction = systemInstruction,
                 ).toString(),
@@ -1212,7 +1286,18 @@ object GeminiVoiceClient {
         var lastResult: Pair<Int, String> = -1 to "no attempt"
         for (mode in modes) {
             val payload = buildGeneratePayload(parts, maxOutputTokens, mode, systemInstruction)
-            val res = httpRequest("POST", endpoint, apiKey, payload.toString(), READ_TIMEOUT_MS)
+            val payloadStr = payload.toString()
+            var res = httpRequest("POST", endpoint, apiKey, payloadStr, READ_TIMEOUT_MS)
+            // Retry once on transient rate limit / server blip / socket timeout during long dictations
+            if (res.first == 429 || res.first == 500 || res.first == 502 || res.first == 503 || res.first == 504 || res.first == -1) {
+                try {
+                    Thread.sleep(600L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return res
+                }
+                res = httpRequest("POST", endpoint, apiKey, payloadStr, READ_TIMEOUT_MS)
+            }
             lastResult = res
             if (res.first in 200..299) {
                 cachedWorkingThinkingMode[cleanModel.lowercase()] = mode

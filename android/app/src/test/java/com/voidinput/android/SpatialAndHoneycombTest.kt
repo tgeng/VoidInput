@@ -3586,6 +3586,23 @@ class SpatialAndHoneycombTest {
         assertEquals("", SecretStore.decrypt(""))
         assertEquals("AIzaTestPlain", SecretStore.decrypt("AIzaTestPlain"))
 
+        // 10. Long voice dictation VAD safety & offline transcript chunking
+        val longTracker = SpeechPauseTracker(minChunkMs = 2500L, pauseSilenceMs = 550L, maxChunkMs = 400L)
+        // Prolonged dead silence (0.08f floor) -> DROP_SILENCE at maxChunkMs (never wastes API call or RAM)
+        var lastDecision = SpeechSliceDecision.NONE
+        repeat(10) { lastDecision = longTracker.onFrameDecision(40L, 0.08f) }
+        assertEquals(SpeechSliceDecision.DROP_SILENCE, lastDecision)
+        // Soft continuous speech (0.12f < 0.16f normal threshold) -> EMIT_SPEECH at maxChunkMs (never dropped!)
+        repeat(10) { lastDecision = longTracker.onFrameDecision(40L, 0.12f) }
+        assertEquals(SpeechSliceDecision.EMIT_SPEECH, lastDecision)
+
+        // Offline long-transcript chunking splits cleanly at punctuation boundaries
+        val longRaw = "今天我们来讨论一下长语音输入的问题。第一个问题是后台并发编码容易抢占硬件编码器。第二个问题是轻声说话超过一分钟会截断。第三个问题是屏幕自动锁屏会打断录音。"
+        val split = RamblingCleanupPrompt.splitLongTranscript(longRaw, maxChunkChars = 30)
+        assertTrue(split.size >= 3)
+        assertTrue(split.all { it.length <= 30 })
+        assertEquals(longRaw, split.joinToString(""))
+
         // 9. HoldGlide ?123 -> slide onto =\< -> Page 2 symbol commit returns to ALPHA; lifting on =\< stays on Page 2
         val holdSm = ModifierHoldStateMachine()
         assertEquals(KeyboardLayer.SYMBOLS, holdSm.onLayerHoldStart(KeyboardLayer.ALPHA, KeyboardLayer.SYMBOLS))
