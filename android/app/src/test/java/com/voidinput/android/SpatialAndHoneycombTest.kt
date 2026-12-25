@@ -3780,6 +3780,94 @@ class SpatialAndHoneycombTest {
         assertFalse(customLight.isDark)
         assertTrue(KeyboardThemeResolver.contrastRatio(customLight.keyBg, customLight.keyText) >= 10.0)
     }
+
+    @Test
+    fun rangeGestureAreaResolverLocksPointerToExactHostSelectionEdgesAndCancelsAtAnchor() {
+        val visibleLines = listOf(
+            LineBoundsF(32f, 200f, 960f, 248f), // line 0: shuangpin-schemes.test.ts: 69/69
+            LineBoundsF(32f, 252f, 820f, 300f), // line 1: passed （含小鹤 + 全拼模糊音单
+            LineBoundsF(32f, 304f, 180f, 352f), // line 2: 测）。
+            LineBoundsF(32f, 356f, 64f, 404f),  // line 3: •
+            LineBoundsF(32f, 408f, 680f, 456f), // line 4: (cd android && ./gradlew
+            LineBoundsF(32f, 460f, 320f, 508f), // line 5: assembleD
+        )
+
+        // 1. Dragging backward from end of line 5 (320, 484) up to 'h' on line 0 (390, 224)
+        val backSpec = RangeGestureAreaResolver.buildSpec(
+            anchorScreenX = 320f,
+            anchorScreenY = 484f,
+            ptrScreenX = 390f,
+            ptrScreenY = 224f,
+            visibleLinesScreen = visibleLines,
+            lineHeightPx = 52f,
+            density = 3f,
+        )
+        assertTrue(backSpec.draggingBackward)
+        assertFalse(backSpec.cancelToAnchor)
+        assertFalse(backSpec.hitLineEnd)
+        assertEquals(224f, backSpec.endArea.centerY, 0.5f)
+        // Host returned [120, 203] where anchor was 202 (startArea overlapped 1 char right) -> exact focus = 120
+        assertEquals(
+            120,
+            RangeGestureAreaResolver.resolveExactFocus(
+                anchorAbs = 202,
+                hostLo = 120,
+                hostHi = 203,
+                spec = backSpec,
+                minAbs = 0,
+                maxAbs = 300,
+            ),
+        )
+
+        // 2. Dragging into blank right margin of short line 2 ("测）。", right=180) clamps cleanly inside line 2
+        //    and sets hitLineEnd=true so exact focus lands AFTER '。' (hostLo + 1)
+        val shortMarginSpec = RangeGestureAreaResolver.buildSpec(
+            anchorScreenX = 320f,
+            anchorScreenY = 484f,
+            ptrScreenX = 640f,
+            ptrScreenY = 328f,
+            visibleLinesScreen = visibleLines,
+            lineHeightPx = 52f,
+            density = 3f,
+        )
+        assertTrue(shortMarginSpec.draggingBackward)
+        assertTrue(shortMarginSpec.hitLineEnd)
+        assertTrue((shortMarginSpec.endArea.left + shortMarginSpec.endArea.right) * 0.5f <= 180f)
+        assertEquals(
+            165,
+            RangeGestureAreaResolver.resolveExactFocus(
+                anchorAbs = 202,
+                hostLo = 164,
+                hostHi = 202,
+                spec = shortMarginSpec,
+                minAbs = 0,
+                maxAbs = 300,
+            ),
+        )
+
+        // 3. Sliding back within 6dp of anchor cancels cleanly to anchor (0 chars deleted)
+        val cancelSpec = RangeGestureAreaResolver.buildSpec(
+            anchorScreenX = 320f,
+            anchorScreenY = 484f,
+            ptrScreenX = 312f,
+            ptrScreenY = 486f,
+            visibleLinesScreen = visibleLines,
+            lineHeightPx = 52f,
+            density = 3f,
+        )
+        assertTrue(cancelSpec.cancelToAnchor)
+        assertEquals(
+            202,
+            RangeGestureAreaResolver.resolveExactFocus(
+                anchorAbs = 202,
+                hostLo = 199,
+                hostHi = 202,
+                spec = cancelSpec,
+                minAbs = 0,
+                maxAbs = 300,
+            ),
+        )
+    }
 }
 
 

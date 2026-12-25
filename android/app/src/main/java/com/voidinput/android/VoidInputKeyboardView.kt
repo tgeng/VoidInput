@@ -196,6 +196,13 @@ interface KeyboardCallbacks {
         hasAbsoluteOffsets: Boolean,
         mode: TrackpadInteractionMode = TrackpadInteractionMode.CURSOR,
     ) {}
+    fun onTrackpadRangePointerMoved(
+        ptrWindowX: Float,
+        ptrWindowY: Float,
+        fallbackTargetOffset: Int,
+        hasAbsoluteOffsets: Boolean,
+        mode: TrackpadInteractionMode,
+    ) {}
     fun onTrackpadEdgeScrollStep(
         dxChars: Int,
         dyLines: Int,
@@ -461,6 +468,16 @@ fun VoidInputImeRootView(
         }
         val layout = state.trackpadTextLayout
         val allowSentenceEnd = mode != TrackpadInteractionMode.CURSOR
+        if (trackpadHasMoved && !trackpadEdgeScrollActive && mode != TrackpadInteractionMode.CURSOR) {
+            callbacks.onTrackpadRangePointerMoved(
+                ptrWindowX = pos.x,
+                ptrWindowY = pos.y,
+                fallbackTargetOffset = next.targetOffset,
+                hasAbsoluteOffsets = layout?.hasAbsoluteOffsets == true,
+                mode = mode,
+            )
+            return
+        }
         if (trackpadHasMoved &&
             !trackpadEdgeScrollActive &&
             layout != null &&

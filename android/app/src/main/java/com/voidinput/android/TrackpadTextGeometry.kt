@@ -3123,3 +3123,148 @@ internal object TrackpadSelectionHighlightBuilder {
         return line.chars.lastOrNull { it.offset < localOffset }?.right ?: line.chars.first().left
     }
 }
+
+/**
+ * Pure-Kotlin geometry resolver for Android 14+ (API 34+) host-native `SelectRangeGesture`
+ * hit-testing during `DELETE_SELECT` / `SELECT` drag operations.
+ *
+ * Asking the host editor itself (`TextView` / Compose `BasicTextField` / `WebView`) to resolve
+ * `(ptrScreenX, ptrScreenY)` via official `InputConnection.performHandwritingGesture` eliminates
+ * open-loop layout estimation drift so the floating mouse pointer dot and the system selection
+ * edge stay locked to 0px across bold, custom-font, mixed CJK/ASCII, bulleted, and scrolled text.
+ */
+internal data class RangeGestureSpec(
+    val startArea: LineBoundsF,
+    val endArea: LineBoundsF,
+    val draggingBackward: Boolean,
+    val hitLineStart: Boolean,
+    val hitLineEnd: Boolean,
+    val cancelToAnchor: Boolean,
+)
+
+internal object RangeGestureAreaResolver {
+    fun buildSpec(
+        anchorScreenX: Float,
+        anchorScreenY: Float,
+        ptrScreenX: Float,
+        ptrScreenY: Float,
+        visibleLinesScreen: List<LineBoundsF>,
+        lineHeightPx: Float,
+        density: Float,
+    ): RangeGestureSpec {
+        val safeLineH = lineHeightPx.coerceAtLeast(16f)
+        val safeDensity = density.coerceAtLeast(1f)
+
+        fun nearestLine(y: Float): LineBoundsF? {
+            if (visibleLinesScreen.isEmpty()) return null
+            var best = visibleLinesScreen[0]
+            var bestDist = Float.MAX_VALUE
+            for (lb in visibleLinesScreen) {
+                val d = when {
+                    y < lb.top -> lb.top - y
+                    y > lb.bottom -> y - lb.bottom
+                    else -> 0f
+                }
+                if (d < bestDist || (d == bestDist && abs(y - lb.centerY) < abs(y - best.centerY))) {
+                    bestDist = d
+                    best = lb
+                }
+            }
+            return best
+        }
+
+        val anchorLine = nearestLine(anchorScreenY)
+        val endLine = nearestLine(ptrScreenY)
+        val anchorCenterY = anchorLine?.centerY ?: anchorScreenY
+        val endCenterY = endLine?.centerY ?: ptrScreenY
+
+        val sameLine = if (anchorLine != null && endLine != null) {
+            abs(endLine.centerY - anchorLine.centerY) <= safeLineH * 0.45f
+        } else {
+            abs(ptrScreenY - anchorScreenY) <= safeLineH * 0.45f
+        }
+        val draggingBackward = when {
+            !sameLine -> endCenterY < anchorCenterY
+            else -> ptrScreenX < anchorScreenX
+        }
+        val cancelThresholdPx = (6f * safeDensity).coerceAtLeast(10f)
+        val cancelToAnchor = sameLine && abs(ptrScreenX - anchorScreenX) <= cancelThresholdPx
+
+        var hitLineStart = false
+        var hitLineEnd = false
+        val clampedEndX = if (endLine != null && endLine.width > 3f) {
+            hitLineStart = ptrScreenX <= endLine.left + 1.5f
+            hitLineEnd = ptrScreenX >= endLine.right - 1.5f
+            ptrScreenX.coerceIn(endLine.left + 1.5f, endLine.right - 1.5f)
+        } else {
+            ptrScreenX
+        }
+
+        val startHalfW = (2.5f * safeDensity).coerceAtLeast(3f)
+        val rawStartCenterX = if (draggingBackward) {
+            anchorScreenX - startHalfW
+        } else {
+            anchorScreenX + startHalfW
+        }
+        val clampedStartX = if (anchorLine != null && anchorLine.width > 3f) {
+            rawStartCenterX.coerceIn(anchorLine.left + 1.5f, anchorLine.right - 1.5f)
+        } else {
+            rawStartCenterX
+        }
+
+        val boxHalfH = (2f * safeDensity).coerceAtLeast(2.5f)
+        val endHalfW = (1.5f * safeDensity).coerceAtLeast(2f)
+        val startArea = LineBoundsF(
+            left = clampedStartX - startHalfW * 0.6f,
+            top = anchorCenterY - boxHalfH,
+            right = clampedStartX + startHalfW * 0.6f,
+            bottom = anchorCenterY + boxHalfH,
+        )
+        val endArea = LineBoundsF(
+            left = clampedEndX - endHalfW,
+            top = endCenterY - boxHalfH,
+            right = clampedEndX + endHalfW,
+            bottom = endCenterY + boxHalfH,
+        )
+        return RangeGestureSpec(
+            startArea = startArea,
+            endArea = endArea,
+            draggingBackward = draggingBackward,
+            hitLineStart = hitLineStart,
+            hitLineEnd = hitLineEnd,
+            cancelToAnchor = cancelToAnchor,
+        )
+    }
+
+    /**
+     * Given the host's newly selected `[hostLo, hostHi]` after a successful `SelectRangeGesture`
+     * and our known exact starting [anchorAbs], compute the exact focus offset under the pointer.
+     */
+    fun resolveExactFocus(
+        anchorAbs: Int,
+        hostLo: Int,
+        hostHi: Int,
+        spec: RangeGestureSpec,
+        minAbs: Int,
+        maxAbs: Int,
+    ): Int {
+        if (spec.cancelToAnchor) return anchorAbs.coerceIn(minAbs, maxAbs)
+        val lo = minOf(hostLo, hostHi).coerceIn(minAbs, maxAbs)
+        val hi = maxOf(hostLo, hostHi).coerceIn(minAbs, maxAbs)
+        return if (spec.draggingBackward) {
+            val base = lo.coerceAtMost(anchorAbs)
+            if (spec.hitLineEnd && base < anchorAbs) {
+                (base + 1).coerceAtMost(anchorAbs)
+            } else {
+                base
+            }
+        } else {
+            val base = hi.coerceAtLeast(anchorAbs)
+            if (spec.hitLineStart && base > anchorAbs) {
+                (base - 1).coerceAtLeast(anchorAbs)
+            } else {
+                base
+            }
+        }.coerceIn(minAbs, maxAbs)
+    }
+}
