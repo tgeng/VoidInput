@@ -5383,7 +5383,7 @@ class VoidInputImeService :
         if (chosenRoute == VoiceExecutionRoute.GEMINI_AUDIO_DIRECT) {
             cancelInFlightVoiceChunks()
             voiceInitialLeftContext = try {
-                currentInputConnection?.getTextBeforeCursor(48, 0)?.toString().orEmpty()
+                currentInputConnection?.getTextBeforeCursor(160, 0)?.toString().orEmpty()
             } catch (_: Throwable) {
                 ""
             }
@@ -5421,7 +5421,7 @@ class VoidInputImeService :
                         } else {
                             ""
                         }
-                        val chunkCtx = (capturedCtx + prevText).takeLast(48)
+                        val chunkCtx = (capturedCtx + prevText).takeLast(160)
                         val encoded = FastVoiceAudioEncoder.encodePcm16Mono(pcmBytes)
                         GeminiVoiceClient.transcribeEncodedAudio(
                             audio = encoded,
@@ -5563,7 +5563,7 @@ class VoidInputImeService :
         voiceFinishJob = serviceScope.launch {
             val ic = currentInputConnection
             val leftContext = try {
-                ic?.getTextBeforeCursor(48, 0)?.toString().orEmpty()
+                ic?.getTextBeforeCursor(160, 0)?.toString().orEmpty()
             } catch (_: Throwable) {
                 ""
             }
@@ -5635,7 +5635,7 @@ class VoidInputImeService :
                     val encoded = withContext(Dispatchers.IO) {
                         FastVoiceAudioEncoder.encodePcm16Mono(finalPcm)
                     }
-                    val streamContext = (leftContext + committedPrefix.toString()).takeLast(48)
+                    val streamContext = (leftContext + committedPrefix.toString()).takeLast(160)
                     var firstStreamDelta = true
                     val streamResult = GeminiVoiceClient.transcribeEncodedAudioStreaming(
                         audio = encoded,

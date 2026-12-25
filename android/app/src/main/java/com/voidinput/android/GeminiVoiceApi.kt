@@ -738,13 +738,15 @@ object GeminiVoiceClient {
         if (cleanKey.isEmpty() || audio.bytes.size < 16) return@withContext null
 
         val t0 = SystemClock.uptimeMillis()
-        val parts = buildAudioParts(audio, leftContext)
+        val systemInstruction = buildSystemInstruction(leftContext)
+        val parts = buildAudioParts(audio)
         val text = callGenerateContent(
             apiKey = cleanKey,
             model = cleanModel,
             baseUrl = baseUrl,
             parts = parts,
             maxOutputTokens = 1024,
+            systemInstruction = systemInstruction,
         ) ?: return@withContext null
 
         val cleaned = stripDuplicatePrefix(leftContext, stripLightWrapper(text))
@@ -774,7 +776,8 @@ object GeminiVoiceClient {
         if (cleanKey.isEmpty() || audio.bytes.size < 16) return@withContext null
 
         val t0 = SystemClock.uptimeMillis()
-        val parts = buildAudioParts(audio, leftContext)
+        val systemInstruction = buildSystemInstruction(leftContext)
+        val parts = buildAudioParts(audio)
         val rootUrl = GeminiModelCatalog.normalizeBaseUrl(baseUrl)
         val cleanModelId = cleanModel.removePrefix("models/").trim()
         val endpoint = "$rootUrl/v1beta/models/$cleanModelId:streamGenerateContent?alt=sse"
@@ -785,7 +788,13 @@ object GeminiVoiceClient {
             val attempt = executeStreamRequest(
                 endpoint = endpoint,
                 apiKey = cleanKey,
-                payloadJson = buildGeneratePayload(parts, 1024, mode).toString(),
+                payloadJson = buildGeneratePayload(
+                    parts = parts,
+                    maxOutputTokens = 1024,
+                    thinkingMode = mode,
+                    systemInstruction = systemInstruction,
+                ).toString(),
+                leftContext = leftContext,
                 onDelta = onDelta,
             )
             if (attempt.httpCode in 200..299 && attempt.fullText != null) {
@@ -894,13 +903,29 @@ object GeminiVoiceClient {
         }
     }
 
-    private fun buildAudioParts(audio: EncodedAudioPayload, leftContext: String): JSONArray {
+    private const val MAX_CONTEXT_CHARS = 160
+    private val TRAILING_BOUNDARY_PUNCTS = setOf('，', '。', '！', '？', ',', '.', '!', '?', '：', ':', '；', ';', '、')
+
+    /**
+     * Builds the `systemInstruction` text with strict role & XML separation so Gemini receives
+     * up to 160 chars of preceding editor text for domain terms, proper nouns, and punctuation
+     * continuity WITHOUT confusing background context for new speech to copy.
+     */
+    internal fun buildSystemInstruction(leftContext: String): String {
+        val ctx = leftContext.trim().takeLast(MAX_CONTEXT_CHARS)
+        if (ctx.isEmpty()) return AUDIO_DICTATION_PROMPT
+        return buildString {
+            append(AUDIO_DICTATION_PROMPT)
+            append("\n\n<editor_context_reference readonly=\"true\">\n")
+            append(ctx)
+            append("\n</editor_context_reference>\n")
+            append("严格隔离规则：以上 <editor_context_reference> 是输入框光标之前【已经存在】的历史文字，仅供参考话题背景、中英文专有名词拼写和标点衔接。严禁重复、抄写、改写或补全其中的任何已有文字！你的输出会直接拼接在光标之后，因此只能输出本次音频中新说的内容。")
+        }
+    }
+
+    private fun buildAudioParts(audio: EncodedAudioPayload): JSONArray {
         val audioB64 = Base64.encodeToString(audio.bytes, Base64.NO_WRAP)
-        // Intentionally do NOT echo raw pre-existing editor `leftContext` into the prompt:
-        // fast Flash-Lite models frequently copy prompt context verbatim into the transcription,
-        // duplicating text already sitting in the editor! Only transcribe the recorded audio itself.
         return JSONArray().apply {
-            put(JSONObject().put("text", AUDIO_DICTATION_PROMPT))
             put(
                 JSONObject().put(
                     "inline_data",
@@ -909,24 +934,118 @@ object GeminiVoiceClient {
                         .put("data", audioB64),
                 )
             )
+            put(JSONObject().put("text", "请仅转写并整理上面这段音频中新说的内容，切勿重复参考上文。"))
         }
     }
 
     /**
-     * Defensive post-processor: if a multi-chunk VAD boundary or model response still starts with
-     * an exact suffix already present in [leftContext] (>= 3 chars), strip the duplicated prefix.
+     * Deterministic prefix-deduplication safety net: strips any prefix of [output] (>= 3 chars)
+     * that repeats a suffix of [leftContext] (both exact matches AND punctuation-altered echoes
+     * such as `。` changed to `，`).
      */
     internal fun stripDuplicatePrefix(leftContext: String, output: String): String {
         val trimmedOut = output.trimStart()
-        val trimmedLeft = leftContext.trimEnd()
+        val trimmedLeft = leftContext.trimEnd().takeLast(MAX_CONTEXT_CHARS)
         if (trimmedLeft.length < 3 || trimmedOut.length < 3) return output
-        val maxCheck = minOf(trimmedLeft.length, trimmedOut.length, 48)
-        for (len in maxCheck downTo 3) {
+
+        // 1. Exact suffix match against full trimmedLeft (longest first)
+        val maxExact = minOf(trimmedLeft.length, trimmedOut.length)
+        for (len in maxExact downTo 3) {
             if (trimmedLeft.endsWith(trimmedOut.substring(0, len))) {
                 return trimmedOut.substring(len).trimStart()
             }
         }
+
+        // 2. Punctuation-adjusted suffix match (e.g. editor ended with `。`, model echoed with `，`)
+        val leftEndsWithPunct = trimmedLeft.last() in TRAILING_BOUNDARY_PUNCTS
+        if (leftEndsWithPunct) {
+            val baseLeft = trimmedLeft.dropLast(1).trimEnd()
+            if (baseLeft.length >= 3) {
+                val maxBase = minOf(baseLeft.length, trimmedOut.length)
+                for (len in maxBase downTo 3) {
+                    if (baseLeft.endsWith(trimmedOut.substring(0, len))) {
+                        var rest = trimmedOut.substring(len).trimStart()
+                        if (rest.isNotEmpty() && rest[0] in TRAILING_BOUNDARY_PUNCTS) {
+                            rest = rest.substring(1).trimStart()
+                        }
+                        return rest
+                    }
+                }
+            }
+        }
+
         return output
+    }
+
+    /**
+     * Streaming zero-overhead prefix deduplicator for `streamGenerateContent?alt=sse`.
+     *
+     * - When the model obeys `systemInstruction` (the normal 99% case), the very first 1-2 chars
+     *   diverge from all suffixes of [leftContext] and flush immediately with 0ms added latency.
+     * - If the model still echoes a suffix (or all) of [leftContext], holds only while matching
+     *   and silently strips the echoed prefix once new dictated content begins.
+     */
+    internal class StreamingPrefixDeduplicator(private val leftContext: String) {
+        private val trimmedLeft = leftContext.trimEnd().takeLast(MAX_CONTEXT_CHARS)
+        private val targets: List<String> = buildList {
+            if (trimmedLeft.length >= 3) {
+                add(trimmedLeft)
+                if (trimmedLeft.last() in TRAILING_BOUNDARY_PUNCTS) {
+                    val base = trimmedLeft.dropLast(1).trimEnd()
+                    if (base.length >= 3) add(base)
+                }
+            }
+        }
+        private val maxTargetLen = targets.maxOfOrNull { it.length } ?: 0
+        private val pending = StringBuilder()
+        private var resolved = targets.isEmpty()
+
+        fun onDelta(delta: String): String {
+            if (delta.isEmpty()) return ""
+            if (resolved) return delta
+
+            pending.append(delta)
+            val buf = pending.toString().trimStart()
+            if (buf.isEmpty()) return ""
+
+            // Keep buffering ONLY while `buf` is still a strict prefix of some suffix of `leftContext`
+            // (length <= maxTargetLen + 1 to absorb a single trailing echoed punctuation char).
+            if (buf.length <= maxTargetLen && isPrefixOfAnyTargetSuffix(buf)) {
+                return ""
+            }
+            if (buf.length == maxTargetLen + 1 &&
+                buf.last() in TRAILING_BOUNDARY_PUNCTS &&
+                isPrefixOfAnyTargetSuffix(buf.dropLast(1))
+            ) {
+                return ""
+            }
+
+            resolved = true
+            pending.setLength(0)
+            return stripDuplicatePrefix(trimmedLeft, buf)
+        }
+
+        fun finish(): String {
+            if (resolved) return ""
+            resolved = true
+            val buf = pending.toString().trimStart()
+            pending.setLength(0)
+            if (buf.isEmpty()) return ""
+            return stripDuplicatePrefix(trimmedLeft, buf)
+        }
+
+        private fun isPrefixOfAnyTargetSuffix(buf: String): Boolean {
+            for (target in targets) {
+                val maxStart = target.length - 3
+                for (start in 0..maxStart) {
+                    val suffixLen = target.length - start
+                    if (buf.length <= suffixLen && target.regionMatches(start, buf, 0, buf.length)) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
     }
 
     private data class StreamAttemptResult(
@@ -938,6 +1057,7 @@ object GeminiVoiceClient {
         endpoint: String,
         apiKey: String,
         payloadJson: String,
+        leftContext: String,
         onDelta: suspend (String) -> Unit,
     ): StreamAttemptResult {
         var conn: HttpURLConnection? = null
@@ -962,15 +1082,17 @@ object GeminiVoiceClient {
             }
 
             val accumulated = StringBuilder()
+            val dedup = StreamingPrefixDeduplicator(leftContext)
             var emittedAny = false
             conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
                 while (true) {
                     val line = reader.readLine() ?: break
                     val rawDelta = GeminiSseParser.extractTextDelta(line) ?: continue
+                    val filtered = dedup.onDelta(rawDelta)
                     val delta = if (!emittedAny) {
-                        rawDelta.trimStart()
+                        filtered.trimStart()
                     } else {
-                        rawDelta
+                        filtered
                     }
                     if (delta.isNotEmpty()) {
                         emittedAny = true
@@ -978,6 +1100,12 @@ object GeminiVoiceClient {
                         onDelta(delta)
                     }
                 }
+            }
+            val tail = dedup.finish().let { if (!emittedAny) it.trimStart() else it }
+            if (tail.isNotEmpty()) {
+                emittedAny = true
+                accumulated.append(tail)
+                onDelta(tail)
             }
             StreamAttemptResult(code, accumulated.toString())
         } catch (e: Throwable) {
@@ -994,8 +1122,16 @@ object GeminiVoiceClient {
         baseUrl: String,
         parts: JSONArray,
         maxOutputTokens: Int,
+        systemInstruction: String? = null,
     ): String? {
-        val (code, body) = callGenerateContentWithStatus(apiKey, model, baseUrl, parts, maxOutputTokens)
+        val (code, body) = callGenerateContentWithStatus(
+            apiKey = apiKey,
+            model = model,
+            baseUrl = baseUrl,
+            parts = parts,
+            maxOutputTokens = maxOutputTokens,
+            systemInstruction = systemInstruction,
+        )
         if (code !in 200..299) {
             Log.w(TAG, "Gemini generateContent failed HTTP $code: ${extractApiErrorMessage(body)}")
             return null
@@ -1009,6 +1145,7 @@ object GeminiVoiceClient {
         baseUrl: String,
         parts: JSONArray,
         maxOutputTokens: Int,
+        systemInstruction: String? = null,
     ): Pair<Int, String> {
         val rootUrl = GeminiModelCatalog.normalizeBaseUrl(baseUrl)
         val cleanModel = model.removePrefix("models/").trim()
@@ -1017,7 +1154,7 @@ object GeminiVoiceClient {
         val modes = resolveThinkingConfigFallbackChain(cleanModel)
         var lastResult: Pair<Int, String> = -1 to "no attempt"
         for (mode in modes) {
-            val payload = buildGeneratePayload(parts, maxOutputTokens, mode)
+            val payload = buildGeneratePayload(parts, maxOutputTokens, mode, systemInstruction)
             val res = httpRequest("POST", endpoint, apiKey, payload.toString(), READ_TIMEOUT_MS)
             lastResult = res
             if (res.first in 200..299) {
@@ -1029,10 +1166,11 @@ object GeminiVoiceClient {
         return lastResult
     }
 
-    private fun buildGeneratePayload(
+    internal fun buildGeneratePayload(
         parts: JSONArray,
         maxOutputTokens: Int,
         thinkingMode: ThinkingConfigMode,
+        systemInstruction: String? = null,
     ): JSONObject {
         val genCfg = JSONObject()
             .put("temperature", 0.1)
@@ -1051,9 +1189,19 @@ object GeminiVoiceClient {
                 .put("role", "user")
                 .put("parts", parts)
         )
-        return JSONObject()
-            .put("contents", contents)
-            .put("generationConfig", genCfg)
+        return JSONObject().apply {
+            if (!systemInstruction.isNullOrBlank()) {
+                put(
+                    "systemInstruction",
+                    JSONObject().put(
+                        "parts",
+                        JSONArray().put(JSONObject().put("text", systemInstruction)),
+                    ),
+                )
+            }
+            put("contents", contents)
+            put("generationConfig", genCfg)
+        }
     }
 
     private fun httpRequest(

@@ -3525,15 +3525,48 @@ class SpatialAndHoneycombTest {
         val farDotDist = model.classifyBoundaryTap(925f, 470f, boundaryKey = ".", isSplit = false)
         assertEquals(listOf("."), farDotDist.map { it.key })
 
-        // 7. GeminiVoiceClient duplicate left-context prefix stripper
+        // 7. GeminiVoiceClient systemInstruction isolation & StreamingPrefixDeduplicator
+        val sysInstr = GeminiVoiceClient.buildSystemInstruction("我们正在开发 VoidInput。")
+        assertTrue(sysInstr.contains("<editor_context_reference readonly=\"true\">"))
+        assertTrue(sysInstr.contains("我们正在开发 VoidInput。"))
+        val payload = GeminiVoiceClient.buildGeneratePayload(
+            parts = org.json.JSONArray().put(org.json.JSONObject().put("text", "test")),
+            maxOutputTokens = 256,
+            thinkingMode = GeminiVoiceClient.ThinkingConfigMode.LEVEL_MINIMAL,
+            systemInstruction = sysInstr,
+        )
+        assertTrue(payload.has("systemInstruction"))
+
         assertEquals(
             "但是我觉得这样更好。",
             GeminiVoiceClient.stripDuplicatePrefix("今天天气不错，", "今天天气不错，但是我觉得这样更好。"),
         )
         assertEquals(
+            "然后明天上线。",
+            GeminiVoiceClient.stripDuplicatePrefix("今天开会讨论一下。", "今天开会讨论一下，然后明天上线。"),
+        )
+        assertEquals(
             "好的没问题。",
             GeminiVoiceClient.stripDuplicatePrefix("完全无关的前文", "好的没问题。"),
         )
+
+        // Streaming dedup: 0-delay passthrough when no echo occurs
+        val fastDedup = GeminiVoiceClient.StreamingPrefixDeduplicator("测试一下。")
+        assertEquals("你好", fastDedup.onDelta("你好"))
+        assertEquals("世界", fastDedup.onDelta("世界"))
+        assertEquals("", fastDedup.finish())
+
+        // Streaming dedup: silently strips echoed prefix across multiple SSE chunks
+        val echoDedup = GeminiVoiceClient.StreamingPrefixDeduplicator("今天开会讨论一下。")
+        assertEquals("", echoDedup.onDelta("今天开会"))
+        assertEquals("", echoDedup.onDelta("讨论一下，"))
+        assertEquals("另外还有两件事。", echoDedup.onDelta("另外还有两件事。"))
+        assertEquals("", echoDedup.finish())
+
+        // Streaming dedup: drops echo-only output completely on finish
+        val pureEchoDedup = GeminiVoiceClient.StreamingPrefixDeduplicator("这是原来的句子。")
+        assertEquals("", pureEchoDedup.onDelta("这是原来的句子。"))
+        assertEquals("", pureEchoDedup.finish())
     }
 }
 
