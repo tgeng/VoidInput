@@ -101,6 +101,37 @@ data class DockedSplitLayout(
     }
 }
 
+enum class FuzzyPinyinOption(
+    val id: String,
+    val label: String,
+    val isInitial: Boolean,
+) {
+    Z_ZH("z_zh", "z ↔ zh", true),
+    C_CH("c_ch", "c ↔ ch", true),
+    S_SH("s_sh", "s ↔ sh", true),
+    L_N("l_n", "l ↔ n", true),
+    F_H("f_h", "f ↔ h", true),
+    R_L("r_l", "r ↔ l", true),
+    AN_ANG("an_ang", "an ↔ ang", false),
+    EN_ENG("en_eng", "en ↔ eng", false),
+    IN_ING("in_ing", "in ↔ ing", false),
+    IAN_IANG("ian_iang", "ian ↔ iang", false),
+    UAN_UANG("uan_uang", "uan ↔ uang", false);
+
+    companion object {
+        private val validIds = entries.map { it.id }.toSet()
+
+        fun normalize(raw: Collection<String>): Set<String> =
+            raw.map { it.trim() }.filter { it in validIds }.toSet()
+
+        fun parseCsv(csv: String?): Set<String> =
+            if (csv.isNullOrBlank()) emptySet() else normalize(csv.split(','))
+
+        fun toCsv(rules: Set<String>): String =
+            entries.map { it.id }.filter { it in rules }.joinToString(",")
+    }
+}
+
 data class VoidInputAndroidSettings(
     val showXiaoheHints: Boolean = true,
     val splitMode: SplitKeyboardMode = SplitKeyboardMode.AUTO,
@@ -121,6 +152,8 @@ data class VoidInputAndroidSettings(
     val openjevUrl: String = "",
     val openjevModel: String = "qwen2.5-0.5b",
     val inputScheme: String = "xiaohe",
+    /** Enabled Fuzzy Pinyin (模糊音) rule IDs (empty = disabled with 0 overhead). */
+    val fuzzyPinyin: Set<String> = emptySet(),
     val voiceMode: String = VoidInputPrefs.VOICE_MODE_LOCAL,
     val voiceGeminiApiKey: String = "",
     val voiceGeminiModel: String = VoidInputPrefs.DEFAULT_VOICE_GEMINI_MODEL,
@@ -215,6 +248,7 @@ class VoidInputPrefs(context: Context) {
             openjevModel = prefs.getString(KEY_OPENJEV_MODEL, "qwen2.5-0.5b")?.trim()
                 ?.ifEmpty { "qwen2.5-0.5b" } ?: "qwen2.5-0.5b",
             inputScheme = prefs.getString(KEY_INPUT_SCHEME, "xiaohe") ?: "xiaohe",
+            fuzzyPinyin = FuzzyPinyinOption.parseCsv(prefs.getString(KEY_FUZZY_PINYIN, "")),
             voiceMode = voiceMode,
             voiceGeminiApiKey = voiceGeminiApiKey,
             voiceGeminiModel = voiceGeminiModel,
@@ -258,6 +292,7 @@ class VoidInputPrefs(context: Context) {
             .putString(KEY_OPENJEV_URL, settings.openjevUrl.trim())
             .putString(KEY_OPENJEV_MODEL, settings.openjevModel.trim().ifEmpty { "qwen2.5-0.5b" })
             .putString(KEY_INPUT_SCHEME, settings.inputScheme)
+            .putString(KEY_FUZZY_PINYIN, FuzzyPinyinOption.toCsv(settings.fuzzyPinyin))
             .putString(KEY_VOICE_MODE, normalizedVoiceMode)
             .putString(KEY_VOICE_GEMINI_API_KEY, settings.voiceGeminiApiKey.trim())
             .putString(
@@ -391,6 +426,7 @@ class VoidInputPrefs(context: Context) {
         private const val KEY_OPENJEV_URL = "openjev_url"
         private const val KEY_OPENJEV_MODEL = "openjev_model"
         private const val KEY_INPUT_SCHEME = "input_scheme"
+        private const val KEY_FUZZY_PINYIN = "fuzzy_pinyin"
         private const val KEY_VOICE_MODE = "voice_mode"
         private const val KEY_VOICE_GEMINI_API_KEY = "voice_gemini_api_key"
         private const val KEY_VOICE_GEMINI_MODEL = "voice_gemini_model"

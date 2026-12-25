@@ -35,6 +35,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -318,6 +319,87 @@ private fun VoidInputSetupScreen(
                                 selected = settings.inputScheme == scheme.id,
                                 onClick = { updateSettings(settings.copy(inputScheme = scheme.id)) },
                                 label = { Text(scheme.displayName) },
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "模糊音（全拼 / 双拼通用）",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                if (settings.fuzzyPinyin.isEmpty()) {
+                                    "当前未开启（零开销）· 可按需勾选声母或韵母模糊音"
+                                } else {
+                                    "已开启 ${settings.fuzzyPinyin.size} 项模糊音"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (settings.fuzzyPinyin.isNotEmpty()) {
+                            TextButton(
+                                onClick = { updateSettings(settings.copy(fuzzyPinyin = emptySet())) },
+                            ) {
+                                Text("全部关闭")
+                            }
+                        }
+                    }
+                    Text(
+                        "声母模糊音",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        FuzzyPinyinOption.entries.filter { it.isInitial }.forEach { opt ->
+                            val enabled = opt.id in settings.fuzzyPinyin
+                            FilterChip(
+                                selected = enabled,
+                                onClick = {
+                                    val next = if (enabled) {
+                                        settings.fuzzyPinyin - opt.id
+                                    } else {
+                                        settings.fuzzyPinyin + opt.id
+                                    }
+                                    updateSettings(settings.copy(fuzzyPinyin = next))
+                                },
+                                label = { Text(opt.label) },
+                            )
+                        }
+                    }
+                    Text(
+                        "韵母模糊音（前后鼻音）",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        FuzzyPinyinOption.entries.filter { !it.isInitial }.forEach { opt ->
+                            val enabled = opt.id in settings.fuzzyPinyin
+                            FilterChip(
+                                selected = enabled,
+                                onClick = {
+                                    val next = if (enabled) {
+                                        settings.fuzzyPinyin - opt.id
+                                    } else {
+                                        settings.fuzzyPinyin + opt.id
+                                    }
+                                    updateSettings(settings.copy(fuzzyPinyin = next))
+                                },
+                                label = { Text(opt.label) },
                             )
                         }
                     }

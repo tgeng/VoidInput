@@ -3256,11 +3256,16 @@ class VoidInputImeService :
             uiState = uiState.copy(layer = next, shiftOnce = false)
         }
 
-        override fun onSymbolLayerHoldEnd(committedByGlide: Boolean, slidOutside: Boolean) {
+        override fun onSymbolLayerHoldEnd(
+            committedByGlide: Boolean,
+            slidOutside: Boolean,
+            stayedOnPageToggle: Boolean,
+        ) {
             val next = modifierHold.onLayerHoldEnd(
                 currentLayer = uiState.layer,
                 committedByGlide = committedByGlide,
                 slidOutside = slidOutside,
+                stayedOnPageToggle = stayedOnPageToggle,
             )
             if (uiState.layer != next) {
                 uiState = uiState.copy(layer = next, shiftOnce = false)
@@ -3268,7 +3273,10 @@ class VoidInputImeService :
         }
 
         override fun onToggleSymbolPage() {
-            modifierHold.reset()
+            val preserveLayerHold = modifierHold.isLayerHeld
+            if (!preserveLayerHold) {
+                modifierHold.reset()
+            }
             if (uiState.reselectActive) {
                 dismissReselectUiIfNeeded()
                 serviceScope.launch {

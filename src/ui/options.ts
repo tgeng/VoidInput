@@ -7,6 +7,11 @@ import {
   setSiteState,
 } from '../shared/storage';
 import { isInputSchemeId } from '../core/shuangpin';
+import {
+  FUZZY_PINYIN_RULES,
+  normalizeFuzzyPinyinRules,
+  type FuzzyPinyinRuleId,
+} from '../core/fuzzy-pinyin';
 import type {
   AIBackendPreference,
   BackendHealthStatus,
@@ -27,6 +32,8 @@ function byId<T extends HTMLElement>(id: string): T {
 
 const saveBadgeEl = byId<HTMLSpanElement>('saveBadge');
 const pinyinSchemeEl = byId<HTMLSelectElement>('pinyinScheme');
+const fuzzyPinyinGridEl = byId<HTMLDivElement>('fuzzyPinyinGrid');
+const clearFuzzyPinyinBtnEl = byId<HTMLButtonElement>('clearFuzzyPinyinBtn');
 const defaultActiveEl = byId<HTMLInputElement>('defaultActive');
 const enableGoogleDocsEl = byId<HTMLInputElement>('enableGoogleDocs');
 const toggleHotkeyEl = byId<HTMLSelectElement>('toggleHotkey');
@@ -95,10 +102,37 @@ function parseHotwords(raw: string): string[] {
   return result;
 }
 
+function renderFuzzyPinyinGrid(activeRules: readonly FuzzyPinyinRuleId[]): void {
+  const activeSet = new Set(activeRules);
+  fuzzyPinyinGridEl.innerHTML = '';
+  for (const rule of FUZZY_PINYIN_RULES) {
+    const label = document.createElement('label');
+    label.style.cssText =
+      'display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border-radius:8px;border:1px solid var(--border, #d0d7de);font-size:12px;cursor:pointer;user-select:none;';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.value = rule.id;
+    cb.checked = activeSet.has(rule.id);
+    cb.addEventListener('change', () => {
+      const checkedIds = Array.from(
+        fuzzyPinyinGridEl.querySelectorAll<HTMLInputElement>('input[type="checkbox"]:checked')
+      ).map((el) => el.value);
+      void persistPatch({ fuzzyPinyin: normalizeFuzzyPinyinRules(checkedIds) });
+    });
+    const text = document.createElement('span');
+    text.textContent = rule.label;
+    text.title = rule.example;
+    label.appendChild(cb);
+    label.appendChild(text);
+    fuzzyPinyinGridEl.appendChild(label);
+  }
+}
+
 function populateSettingsForm(settings: VoidInputSettings): void {
   pinyinSchemeEl.value = isInputSchemeId(settings.pinyinScheme)
     ? settings.pinyinScheme
     : 'xiaohe';
+  renderFuzzyPinyinGrid(normalizeFuzzyPinyinRules(settings.fuzzyPinyin));
   defaultActiveEl.checked = settings.defaultActive;
   enableGoogleDocsEl.checked = settings.enableGoogleDocs;
   toggleHotkeyEl.value = settings.toggleHotkey;
@@ -293,6 +327,11 @@ function bindEvents(): void {
       ? pinyinSchemeEl.value
       : ('xiaohe' as InputSchemeId);
     void persistPatch({ pinyinScheme: scheme });
+  });
+
+  clearFuzzyPinyinBtnEl.addEventListener('click', () => {
+    renderFuzzyPinyinGrid([]);
+    void persistPatch({ fuzzyPinyin: [] });
   });
 
   defaultActiveEl.addEventListener('change', () => {

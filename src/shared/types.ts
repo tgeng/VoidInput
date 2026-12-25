@@ -5,8 +5,9 @@
  */
 
 import type { InputSchemeId, ShuangpinSchemeId } from '../core/shuangpin';
+import type { FuzzyPinyinRuleId } from '../core/fuzzy-pinyin';
 
-export type { InputSchemeId, ShuangpinSchemeId };
+export type { InputSchemeId, ShuangpinSchemeId, FuzzyPinyinRuleId };
 
 export type AppScopeKey = string;
 
@@ -26,6 +27,8 @@ export interface VoidInputSettings {
   defaultActive: boolean;
   enableGoogleDocs: boolean;
   pinyinScheme: InputSchemeId;
+  /** Enabled Fuzzy Pinyin (模糊音) rules (empty = disabled with 0 overhead) */
+  fuzzyPinyin?: FuzzyPinyinRuleId[];
   toggleHotkey: ToggleHotkey;
   secondaryHotkey: ToggleHotkey;
   /** Shortcut chord to force-open the candidate menu on any word (default: 'Ctrl+Space') */

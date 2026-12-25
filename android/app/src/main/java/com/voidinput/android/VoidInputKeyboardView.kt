@@ -139,7 +139,11 @@ interface KeyboardCallbacks {
     fun onSymbolLayerHoldStart() {
         onToggleLayer()
     }
-    fun onSymbolLayerHoldEnd(committedByGlide: Boolean, slidOutside: Boolean) {}
+    fun onSymbolLayerHoldEnd(
+        committedByGlide: Boolean,
+        slidOutside: Boolean,
+        stayedOnPageToggle: Boolean = false,
+    ) {}
     fun onToggleSymbolPage()
     fun onSymbolPageHoldStart() {
         onToggleSymbolPage()
@@ -1556,6 +1560,8 @@ fun VoidInputKeyboardView(
     val symbolKeyBoundsRoot = remember {
         mutableStateMapOf<Pair<KeyboardLayer, String>, androidx.compose.ui.geometry.Rect>()
     }
+    var symbolPageToggleBoundsRoot by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
+    var symbolPageToggleGlideHovered by remember { mutableStateOf(false) }
     var voiceCancelZoneBoundsRoot by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
     val latestShiftOnce by rememberUpdatedState(state.shiftOnce)
     val latestMode by rememberUpdatedState(state.mode)
@@ -2044,8 +2050,8 @@ fun VoidInputKeyboardView(
                         label = if (isExtSymbols) "?123" else "=\\<",
                         currentLayer = state.layer,
                         enableHoldGlide = state.layer == KeyboardLayer.SYMBOLS,
-                        bg = palette.funcKeyBg,
-                        fg = palette.keyText,
+                        bg = if (symbolPageToggleGlideHovered) palette.accentBg else palette.funcKeyBg,
+                        fg = if (symbolPageToggleGlideHovered) palette.accentText else palette.keyText,
                         height = keyHeight,
                         symbolKeyBoundsRoot = symbolKeyBoundsRoot,
                         hapticEnabled = hapticEnabled,
@@ -2062,13 +2068,15 @@ fun VoidInputKeyboardView(
                             tapHaptic()
                             callbacks.onSymbol(sym)
                         },
-                        onHoldEnd = { committedByGlide, slidOutside ->
+                        onHoldEnd = { committedByGlide, slidOutside, _ ->
                             callbacks.onSymbolPageHoldEnd(
                                 committedByGlide = committedByGlide,
                                 slidOutside = slidOutside,
                             )
                         },
-                        modifier = Modifier.weight(1.45f),
+                        modifier = Modifier
+                            .weight(1.45f)
+                            .onGloballyPositioned { symbolPageToggleBoundsRoot = it.boundsInRoot() },
                     )
                     row3.subList(0, 4).forEach { sym ->
                         val isHovered = glideHoveredSymbol == sym
@@ -2171,6 +2179,9 @@ fun VoidInputKeyboardView(
                     fg = palette.keyText,
                     height = keyHeight,
                     symbolKeyBoundsRoot = symbolKeyBoundsRoot,
+                    pageToggleBoundsRoot = symbolPageToggleBoundsRoot,
+                    onPageToggleGlideHoverChanged = { symbolPageToggleGlideHovered = it },
+                    onTogglePageDuringGlide = { callbacks.onToggleSymbolPage() },
                     hapticEnabled = hapticEnabled,
                     onGlideHoverChanged = { glideHoveredSymbol = it },
                     onTapFallback = {
@@ -2185,10 +2196,11 @@ fun VoidInputKeyboardView(
                         tapHaptic()
                         callbacks.onSymbol(sym)
                     },
-                    onHoldEnd = { committedByGlide, slidOutside ->
+                    onHoldEnd = { committedByGlide, slidOutside, stayedOnPageToggle ->
                         callbacks.onSymbolLayerHoldEnd(
                             committedByGlide = committedByGlide,
                             slidOutside = slidOutside,
+                            stayedOnPageToggle = stayedOnPageToggle,
                         )
                     },
                     modifier = Modifier.weight(1.35f),
@@ -3276,8 +3288,11 @@ private fun HoldGlideSymbolToggleKey(
     onTapFallback: () -> Unit,
     onHoldStart: () -> Unit,
     onCommitGlideSymbol: (String) -> Unit,
-    onHoldEnd: (committedByGlide: Boolean, slidOutside: Boolean) -> Unit,
+    onHoldEnd: (committedByGlide: Boolean, slidOutside: Boolean, stayedOnPageToggle: Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    pageToggleBoundsRoot: androidx.compose.ui.geometry.Rect? = null,
+    onPageToggleGlideHoverChanged: (Boolean) -> Unit = {},
+    onTogglePageDuringGlide: (() -> Unit)? = null,
 ) {
     val view = LocalView.current
     val density = LocalDensity.current
@@ -3290,6 +3305,9 @@ private fun HoldGlideSymbolToggleKey(
     val latestOnHoldStart by rememberUpdatedState(onHoldStart)
     val latestOnCommit by rememberUpdatedState(onCommitGlideSymbol)
     val latestOnHoldEnd by rememberUpdatedState(onHoldEnd)
+    val latestPageToggleBounds by rememberUpdatedState(pageToggleBoundsRoot)
+    val latestOnPageToggleHover by rememberUpdatedState(onPageToggleGlideHoverChanged)
+    val latestOnTogglePage by rememberUpdatedState(onTogglePageDuringGlide)
     var selfBoundsRoot by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
 
     Box(
@@ -3323,6 +3341,7 @@ private fun HoldGlideSymbolToggleKey(
 
                     latestOnHoldStart()
                     var hoveredSym: String? = null
+                    var inPageToggle = false
                     var slidOutside = false
                     var completedUp = false
 
@@ -3335,7 +3354,26 @@ private fun HoldGlideSymbolToggleKey(
                             if (!insideSelf) {
                                 slidOutside = true
                             }
-                            val candidate = if (insideSelf) {
+                            val toggleRect = latestPageToggleBounds
+                            val nowInPageToggle = !insideSelf &&
+                                latestOnTogglePage != null &&
+                                toggleRect != null &&
+                                toggleRect.inflate(keyGapMarginPx).contains(rootPos)
+                            if (nowInPageToggle != inPageToggle) {
+                                inPageToggle = nowInPageToggle
+                                latestOnPageToggleHover(nowInPageToggle)
+                                if (nowInPageToggle) {
+                                    if (hoveredSym != null) {
+                                        hoveredSym = null
+                                        latestOnHover(null)
+                                    }
+                                    if (latestHaptic) {
+                                        VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.SUBTLE_TICK)
+                                    }
+                                    latestOnTogglePage?.invoke()
+                                }
+                            }
+                            val candidate = if (insideSelf || nowInPageToggle) {
                                 null
                             } else {
                                 findSymbolAtRootPoint(
@@ -3357,12 +3395,14 @@ private fun HoldGlideSymbolToggleKey(
                                 change.consume()
                                 completedUp = true
                                 val commitSym = hoveredSym
+                                val liftedOnToggle = inPageToggle
                                 latestOnHover(null)
+                                latestOnPageToggleHover(false)
                                 if (commitSym != null) {
                                     latestOnCommit(commitSym)
-                                    latestOnHoldEnd(true, false)
+                                    latestOnHoldEnd(true, false, false)
                                 } else {
-                                    latestOnHoldEnd(false, slidOutside && !insideSelf)
+                                    latestOnHoldEnd(false, slidOutside && !insideSelf, liftedOnToggle)
                                 }
                                 break
                             }
@@ -3370,8 +3410,9 @@ private fun HoldGlideSymbolToggleKey(
                         }
                     } finally {
                         latestOnHover(null)
+                        latestOnPageToggleHover(false)
                         if (!completedUp) {
-                            latestOnHoldEnd(false, true)
+                            latestOnHoldEnd(false, true, false)
                         }
                     }
                 }
@@ -6425,6 +6466,8 @@ private fun SplitHalfKeyboardContent(
     var edgeButtonBoundsRoot by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
     var splitSwipeTrail by remember { mutableStateOf<List<SwipePoint>>(emptyList()) }
     var splitSwipeVisualActive by remember { mutableStateOf(false) }
+    var splitSymbolPageToggleBoundsRoot by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
+    var splitSymbolPageToggleGlideHovered by remember { mutableStateOf(false) }
     val latestShiftOnce by rememberUpdatedState(state.shiftOnce)
     val latestMode by rememberUpdatedState(state.mode)
 
@@ -6852,8 +6895,8 @@ private fun SplitHalfKeyboardContent(
                         label = if (isPage2) "?123" else "=\\<",
                         currentLayer = state.layer,
                         enableHoldGlide = state.layer == KeyboardLayer.SYMBOLS,
-                        bg = palette.funcKeyBg,
-                        fg = palette.keyText,
+                        bg = if (splitSymbolPageToggleGlideHovered) palette.accentBg else palette.funcKeyBg,
+                        fg = if (splitSymbolPageToggleGlideHovered) palette.accentText else palette.keyText,
                         height = keyHeight,
                         symbolKeyBoundsRoot = symbolKeyBoundsRoot,
                         hapticEnabled = hapticEnabled,
@@ -6870,13 +6913,15 @@ private fun SplitHalfKeyboardContent(
                             tapHaptic()
                             callbacks.onSymbol(sym)
                         },
-                        onHoldEnd = { committedByGlide, slidOutside ->
+                        onHoldEnd = { committedByGlide, slidOutside, _ ->
                             callbacks.onSymbolPageHoldEnd(
                                 committedByGlide = committedByGlide,
                                 slidOutside = slidOutside,
                             )
                         },
-                        modifier = Modifier.weight(1.25f),
+                        modifier = Modifier
+                            .weight(1.25f)
+                            .onGloballyPositioned { splitSymbolPageToggleBoundsRoot = it.boundsInRoot() },
                     )
                 }
 
@@ -6980,6 +7025,9 @@ private fun SplitHalfKeyboardContent(
                     fg = palette.keyText,
                     height = keyHeight,
                     symbolKeyBoundsRoot = symbolKeyBoundsRoot,
+                    pageToggleBoundsRoot = splitSymbolPageToggleBoundsRoot,
+                    onPageToggleGlideHoverChanged = { splitSymbolPageToggleGlideHovered = it },
+                    onTogglePageDuringGlide = { callbacks.onToggleSymbolPage() },
                     hapticEnabled = hapticEnabled,
                     onGlideHoverChanged = onGlideSymbolHoverChanged,
                     onTapFallback = {
@@ -6994,10 +7042,11 @@ private fun SplitHalfKeyboardContent(
                         tapHaptic()
                         callbacks.onSymbol(sym)
                     },
-                    onHoldEnd = { committedByGlide, slidOutside ->
+                    onHoldEnd = { committedByGlide, slidOutside, stayedOnPageToggle ->
                         callbacks.onSymbolLayerHoldEnd(
                             committedByGlide = committedByGlide,
                             slidOutside = slidOutside,
+                            stayedOnPageToggle = stayedOnPageToggle,
                         )
                     },
                     modifier = Modifier.weight(1.3f),

@@ -1,4 +1,5 @@
 import { isInputSchemeId } from '../core/shuangpin';
+import { normalizeFuzzyPinyinRules } from '../core/fuzzy-pinyin';
 import {
   DEFAULT_SETTINGS,
   STORAGE_KEY_SETTINGS,
@@ -26,6 +27,7 @@ export async function loadSettings(): Promise<VoidInputSettings> {
   const merged: VoidInputSettings = { ...DEFAULT_SETTINGS, ...(raw ?? {}) };
   merged.enableGoogleDocs = Boolean(merged.enableGoogleDocs);
   merged.logCorrections = Boolean(merged.logCorrections);
+  merged.fuzzyPinyin = normalizeFuzzyPinyinRules(merged.fuzzyPinyin);
   if (!isInputSchemeId(merged.pinyinScheme)) {
     merged.pinyinScheme = DEFAULT_SETTINGS.pinyinScheme;
   }
@@ -50,6 +52,7 @@ export async function saveSettings(
   const next: VoidInputSettings = { ...current, ...patch };
   next.enableGoogleDocs = Boolean(next.enableGoogleDocs);
   next.logCorrections = Boolean(next.logCorrections);
+  next.fuzzyPinyin = normalizeFuzzyPinyinRules(next.fuzzyPinyin);
   if (hasChromeStorage()) {
     await chrome.storage.local.set({ [STORAGE_KEY_SETTINGS]: next });
   }

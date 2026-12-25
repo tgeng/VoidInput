@@ -25,7 +25,11 @@ export interface QuanpinEdge {
   canon: string;
   /** True for standalone 1-letter vowel syllables ('a', 'e', 'o') used to penalize accidental EN splits like are=a+re */
   isSingleVowel: boolean;
+  /** Non-positive penalty when matched via a fuzzy-only syllable (e.g. `tin` -> `ting`) */
+  fuzzyPenalty?: number;
 }
+
+export type ExtraFuzzyQuanpinMap = ReadonlyMap<string, { canon: string; penalty: number }>;
 
 const PINYIN_ALIASES: Readonly<Record<string, string>> = {
   lue: 'lve',
@@ -95,12 +99,14 @@ export class QuanpinIndex {
     }
   }
 
-  isValidSyllable(syl: string): boolean {
-    return this.pinyinToCanon.has(syl.toLowerCase());
+  isValidSyllable(syl: string, extraFuzzy?: ExtraFuzzyQuanpinMap): boolean {
+    const lower = syl.toLowerCase();
+    return this.pinyinToCanon.has(lower) || Boolean(extraFuzzy?.has(lower));
   }
 
-  toCanonicalSyllable(syl: string): string | null {
-    return this.pinyinToCanon.get(syl.toLowerCase()) ?? null;
+  toCanonicalSyllable(syl: string, extraFuzzy?: ExtraFuzzyQuanpinMap): string | null {
+    const lower = syl.toLowerCase();
+    return this.pinyinToCanon.get(lower) ?? extraFuzzy?.get(lower)?.canon ?? null;
   }
 
   fromCanonicalSyllable(canon: string): string | null {
@@ -121,7 +127,7 @@ export class QuanpinIndex {
    * Apostrophe `'` acts as a zero-cost hard syllable boundary (`xi'an`, `fang'an`);
    * no syllable edge may cross an apostrophe.
    */
-  buildSyllableEdges(rawLower: string): QuanpinEdge[][] {
+  buildSyllableEdges(rawLower: string, extraFuzzy?: ExtraFuzzyQuanpinMap): QuanpinEdge[][] {
     const n = rawLower.length;
     const edges: QuanpinEdge[][] = Array.from({ length: n }, () => []);
 
@@ -150,6 +156,19 @@ export class QuanpinIndex {
             canon,
             isSingleVowel: SINGLE_VOWELS.has(sub),
           });
+        } else if (extraFuzzy) {
+          const fuzzy = extraFuzzy.get(sub);
+          if (fuzzy) {
+            edges[pos].push({
+              start: pos,
+              letterStart,
+              end: letterStart + len,
+              rawSyl: sub,
+              canon: fuzzy.canon,
+              isSingleVowel: false,
+              fuzzyPenalty: fuzzy.penalty,
+            });
+          }
         }
       }
     }
@@ -161,11 +180,11 @@ export class QuanpinIndex {
    * Returns true if the entire `rawLower` can be cleanly segmented into valid Quanpin syllables
    * (allowing `'` syllable boundaries).
    */
-  canSegmentFull(rawLower: string): boolean {
+  canSegmentFull(rawLower: string, extraFuzzy?: ExtraFuzzyQuanpinMap): boolean {
     const lower = rawLower.toLowerCase();
     const n = lower.length;
     if (n === 0) return false;
-    const edges = this.buildSyllableEdges(lower);
+    const edges = this.buildSyllableEdges(lower, extraFuzzy);
     const reach = new Uint8Array(n + 1);
     reach[0] = 1;
     for (let i = 0; i < n; i++) {
@@ -181,11 +200,11 @@ export class QuanpinIndex {
    * Returns true if `rawLower` can be segmented into 0+ complete Quanpin syllables
    * followed by an optional valid incomplete syllable prefix (e.g. `zhongg`, `nih`, `zh`).
    */
-  canSegmentWithTrailingPrefix(rawLower: string): boolean {
+  canSegmentWithTrailingPrefix(rawLower: string, extraFuzzy?: ExtraFuzzyQuanpinMap): boolean {
     const lower = rawLower.toLowerCase();
     const n = lower.length;
     if (n === 0) return false;
-    const edges = this.buildSyllableEdges(lower);
+    const edges = this.buildSyllableEdges(lower, extraFuzzy);
     const reach = new Uint8Array(n + 1);
     reach[0] = 1;
     for (let i = 0; i < n; i++) {

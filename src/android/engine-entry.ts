@@ -40,6 +40,7 @@ import {
   type ShuangpinSchemeId,
 } from '../core/shuangpin';
 import { getQuanpinIndex } from '../core/quanpin';
+import { normalizeFuzzyPinyinRules, type FuzzyPinyinRuleId } from '../core/fuzzy-pinyin';
 import { UserLexicon } from '../core/user-lexicon';
 import {
   CHINESE_PUNCTUATION_MAP,
@@ -72,6 +73,8 @@ export interface AndroidEngineSettings {
   /** Auto-capitalize sentence-start English words & standalone `I` / `I'm` / `I've` (default false in headless tests; true on Android IME). */
   autoCapitalizeEnglish?: boolean;
   inputScheme: ShuangpinSchemeId | 'quanpin' | 'ziranma' | 'ms_shuangpin';
+  /** Enabled Fuzzy Pinyin (模糊音) rules, e.g. ['en_eng', 'in_ing', 'z_zh'] */
+  fuzzyPinyin?: FuzzyPinyinRuleId[];
   openjevMinConfidence: number;
   openjevEnabled?: boolean;
   openjevModel?: string;
@@ -560,6 +563,7 @@ export class AndroidVoidInputEngine {
     }
     this.decoder = new JointDecoder(lexicon, this.userLexicon, {
       pinyinScheme: scheme,
+      fuzzyPinyin: normalizeFuzzyPinyinRules(this.settings.fuzzyPinyin),
       touchMode: true,
       enableNeighborKeyCorrection: true,
     });
@@ -592,6 +596,7 @@ export class AndroidVoidInputEngine {
     }
     this.userLexicon.setScheme(scheme);
     this.decoder?.setPinyinScheme(scheme);
+    this.decoder?.setFuzzyPinyin(normalizeFuzzyPinyinRules(this.settings.fuzzyPinyin));
   }
 
   setHotwords(hotwords: HotwordBundle): void {
@@ -1643,7 +1648,7 @@ export class AndroidVoidInputEngine {
         ? !bypassGhostNewWord
         : !/[A-Z]/.test(lastTok.raw) &&
           lastSeg?.lang === 'zh' &&
-          adapter.isCompleteSequence(lastTok.raw) &&
+          this.decoder.isCompleteShuangpinSequence(lastTok.raw) &&
           !bypassOddZhAfterGlued);
 
     if (canHoldOddGhost) {
@@ -1836,7 +1841,7 @@ export class AndroidVoidInputEngine {
           ? !bypassGhostNewWord
           : !/[A-Z]/.test(lastTok.raw) &&
             (!lastSeg || lastSeg.lang === 'zh') &&
-            adapter.isCompleteSequence(lastTok.raw) &&
+            this.decoder.isCompleteShuangpinSequence(lastTok.raw) &&
             !bypassOddZhAfterGlued);
 
       if (canHoldOddGhost) {

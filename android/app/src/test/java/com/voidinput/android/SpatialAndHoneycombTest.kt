@@ -3567,6 +3567,37 @@ class SpatialAndHoneycombTest {
         val pureEchoDedup = GeminiVoiceClient.StreamingPrefixDeduplicator("这是原来的句子。")
         assertEquals("", pureEchoDedup.onDelta("这是原来的句子。"))
         assertEquals("", pureEchoDedup.finish())
+
+        // 8. FuzzyPinyinOption CSV round-trip & normalization
+        val parsedFuzzy = FuzzyPinyinOption.parseCsv("en_eng,in_ing,invalid_id,z_zh,en_eng")
+        assertEquals(setOf("en_eng", "in_ing", "z_zh"), parsedFuzzy)
+        assertEquals("z_zh,en_eng,in_ing", FuzzyPinyinOption.toCsv(parsedFuzzy))
+        assertEquals(emptySet<String>(), FuzzyPinyinOption.parseCsv(""))
+
+        // 9. HoldGlide ?123 -> slide onto =\< -> Page 2 symbol commit returns to ALPHA; lifting on =\< stays on Page 2
+        val holdSm = ModifierHoldStateMachine()
+        assertEquals(KeyboardLayer.SYMBOLS, holdSm.onLayerHoldStart(KeyboardLayer.ALPHA, KeyboardLayer.SYMBOLS))
+        // Glide onto =\< toggles layer to SYMBOLS_EXT while hold remains active; glide to `{` and lift -> ALPHA
+        assertEquals(
+            KeyboardLayer.ALPHA,
+            holdSm.onLayerHoldEnd(
+                currentLayer = KeyboardLayer.SYMBOLS_EXT,
+                committedByGlide = true,
+                slidOutside = false,
+                stayedOnPageToggle = false,
+            ),
+        )
+        // Glide onto =\< and lift right on =\< without selecting a symbol -> stays on SYMBOLS_EXT!
+        holdSm.onLayerHoldStart(KeyboardLayer.ALPHA, KeyboardLayer.SYMBOLS)
+        assertEquals(
+            KeyboardLayer.SYMBOLS_EXT,
+            holdSm.onLayerHoldEnd(
+                currentLayer = KeyboardLayer.SYMBOLS_EXT,
+                committedByGlide = false,
+                slidOutside = true,
+                stayedOnPageToggle = true,
+            ),
+        )
     }
 }
 

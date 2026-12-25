@@ -255,6 +255,7 @@ class VoidInputEngineBridge(private val context: Context) {
             put("autoSpaceCjkLatin", settings.autoSpaceCjkLatin)
             put("autoCapitalizeEnglish", settings.autoCapitalize && autoCapAllowed)
             put("inputScheme", settings.inputScheme)
+            put("fuzzyPinyin", JSONArray(FuzzyPinyinOption.entries.map { it.id }.filter { it in settings.fuzzyPinyin }))
             put("openjevEnabled", openjevEnabled)
             put("openjevModel", openjevModel)
             if (pageSummary != null) {

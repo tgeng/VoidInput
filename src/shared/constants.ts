@@ -43,6 +43,7 @@ export const DEFAULT_SETTINGS: VoidInputSettings = {
   defaultActive: true,
   enableGoogleDocs: true,
   pinyinScheme: 'xiaohe',
+  fuzzyPinyin: [],
   toggleHotkey: 'ctrl-space',
   secondaryHotkey: 'alt-shift-v',
   reselectHotkey: 'Shift',

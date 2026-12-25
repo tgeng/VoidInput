@@ -2651,6 +2651,58 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(somethingDot.composingText.toLowerCase()).toBe('something.');
     engine.commit(false);
   });
+
+  it('supports configurable Fuzzy Pinyin (en<->eng, in<->ing, z<->zh, l<->n) across Shuangpin and Quanpin', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, undefined, { inputScheme: 'xiaohe', fuzzyPinyin: [] });
+
+    // 1. Disabled by default: Xiaohe `tb` (tin) is illegal -> stays raw/EN, NOT 听
+    engine.onLetter('t', '');
+    const offSnap = engine.onLetter('b', '');
+    expect(offSnap.composingText).not.toBe('听');
+    engine.commit(false);
+
+    // 2. Enable en<->eng, in<->ing, z<->zh, l<->n in Xiaohe Shuangpin
+    engine.updateSettings({ fuzzyPinyin: ['en_eng', 'in_ing', 'z_zh', 'l_n'] });
+
+    // 2a. Fuzzy-only syllable `tb` (`tin` -> `ting` 听) & `mbtm` (`mintian` -> `mingtian` 明天)
+    engine.onLetter('t', '');
+    const tinSnap = engine.onLetter('b', '');
+    expect(tinSnap.composingText).toBe('听');
+    engine.commit(false);
+
+    for (const ch of 'mbtm') engine.onLetter(ch, '');
+    expect(engine.commit(false).commitText).toBe('明天');
+
+    // 2b. `df` (`den` -> `deng` 等) & `dfdd` (`dendai` -> `dengdai` 等待)
+    for (const ch of 'dfdd') engine.onLetter(ch, '');
+    expect(engine.commit(false).commitText).toBe('等待');
+
+    // 2c. Exact `jbtm` (今天) still ranks #1 cleanly when in<->ing is enabled
+    for (const ch of 'jbtm') engine.onLetter(ch, '');
+    expect(engine.commit(false).commitText).toBe('今天');
+
+    // 2d. `z<->zh` (`zidc` -> 知道) & `l<->n` (`lihc` -> 你好)
+    for (const ch of 'zidc') engine.onLetter(ch, '');
+    expect(engine.commit(false).commitText).toBe('知道');
+
+    for (const ch of 'lihc') engine.onLetter(ch, '');
+    expect(engine.commit(false).commitText).toBe('你好');
+
+    // 3. Quanpin with fuzzy rules: `tindao` -> 听到, `zidao` -> 知道, `mintian` -> 明天, `lihao` -> 你好
+    engine.updateSettings({ inputScheme: 'quanpin', fuzzyPinyin: ['en_eng', 'in_ing', 'z_zh', 'l_n'] });
+    for (const ch of 'tindao') engine.onLetter(ch, '');
+    expect(engine.commit(false).commitText).toBe('听到');
+
+    for (const ch of 'mintian') engine.onLetter(ch, '');
+    expect(engine.commit(false).commitText).toBe('明天');
+
+    for (const ch of 'zidao') engine.onLetter(ch, '');
+    expect(engine.commit(false).commitText).toBe('知道');
+
+    for (const ch of 'lihao') engine.onLetter(ch, '');
+    expect(engine.commit(false).commitText).toBe('你好');
+  });
 });
 
 

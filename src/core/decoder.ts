@@ -37,7 +37,13 @@ import {
   scoreChineseBos2,
   scoreChineseTrigram,
 } from './bigram';
-import { getQuanpinIndex, type QuanpinIndex } from './quanpin';
+import { getQuanpinIndex, type ExtraFuzzyQuanpinMap, type QuanpinIndex } from './quanpin';
+import {
+  getFuzzyPinyinIndex,
+  normalizeFuzzyPinyinRules,
+  type FuzzyPinyinIndex,
+  type FuzzyPinyinRuleId,
+} from './fuzzy-pinyin';
 import { getShuangpinAdapter, type ShuangpinAdapter } from './shuangpin';
 import {
   EnglishSpellChecker,
@@ -484,6 +490,12 @@ export class JointDecoder {
   private charToReadings: Map<string, Array<{ code: string; freq: number }>> | null = null;
   private pinyinScheme: InputSchemeId = 'xiaohe';
   private adapter: ShuangpinAdapter = getShuangpinAdapter('xiaohe');
+  private fuzzyRules: FuzzyPinyinRuleId[] = [];
+  private fuzzyIndex: FuzzyPinyinIndex = getFuzzyPinyinIndex('xiaohe', []);
+  private fuzzyRawCharCache = new Map<string, Array<[string, number]> | undefined>();
+  private fuzzyRawPhraseCache = new Map<string, Array<[string, number]> | undefined>();
+  private fuzzyCanonCharCache = new Map<string, Array<[string, number]> | undefined>();
+  private fuzzyCanonPhraseCache = new Map<string, Array<[string, number]> | undefined>();
   private touchMode = false;
   private activeTouchMode = false;
   private explicitNeighborKeyCorrection: boolean | undefined = undefined;
@@ -499,7 +511,12 @@ export class JointDecoder {
     lexicon: LexiconData,
     userLexicon?: UserLexicon,
     options?:
-      | { pinyinScheme?: InputSchemeId; touchMode?: boolean; enableNeighborKeyCorrection?: boolean }
+      | {
+          pinyinScheme?: InputSchemeId;
+          fuzzyPinyin?: readonly FuzzyPinyinRuleId[];
+          touchMode?: boolean;
+          enableNeighborKeyCorrection?: boolean;
+        }
       | InputSchemeId
   ) {
     this.lexicon = lexicon;
@@ -511,6 +528,9 @@ export class JointDecoder {
       this.adapter = getShuangpinAdapter(this.pinyinScheme);
     }
     if (typeof options === 'object') {
+      if (options?.fuzzyPinyin) {
+        this.fuzzyRules = normalizeFuzzyPinyinRules(options.fuzzyPinyin);
+      }
       if (options?.touchMode) {
         this.touchMode = true;
       }
@@ -518,6 +538,7 @@ export class JointDecoder {
         this.explicitNeighborKeyCorrection = Boolean(options.enableNeighborKeyCorrection);
       }
     }
+    this.fuzzyIndex = getFuzzyPinyinIndex(this.adapter.id, this.fuzzyRules);
     if (userLexicon) {
       this.userLexicon = userLexicon;
       this.recomputeMaxPhraseKeyLen();
@@ -586,6 +607,8 @@ export class JointDecoder {
     if (nextScheme === this.pinyinScheme) return;
     this.pinyinScheme = nextScheme;
     this.adapter = getShuangpinAdapter(nextScheme);
+    this.fuzzyIndex = getFuzzyPinyinIndex(this.adapter.id, this.fuzzyRules);
+    this.clearFuzzyCaches();
     this.compositionalPairPoolCache.clear();
     this.promotedNeighborCache.clear();
     this.promotedRawPoolCache.clear();
@@ -593,6 +616,109 @@ export class JointDecoder {
     if (this.hotwords) {
       this.setHotwords(this.hotwords);
     }
+  }
+
+  /** Update active Fuzzy Pinyin (模糊音) rules (empty array disables fuzzy expansion with 0 overhead). */
+  setFuzzyPinyin(rules: readonly FuzzyPinyinRuleId[]): void {
+    const norm = normalizeFuzzyPinyinRules(rules);
+    if (
+      norm.length === this.fuzzyRules.length &&
+      norm.every((r, idx) => r === this.fuzzyRules[idx])
+    ) {
+      return;
+    }
+    this.fuzzyRules = norm;
+    this.fuzzyIndex = getFuzzyPinyinIndex(this.adapter.id, this.fuzzyRules);
+    this.clearFuzzyCaches();
+    this.compositionalPairPoolCache.clear();
+    this.promotedNeighborCache.clear();
+    this.promotedRawPoolCache.clear();
+  }
+
+  getFuzzyPinyin(): readonly FuzzyPinyinRuleId[] {
+    return this.fuzzyRules;
+  }
+
+  /** True if `seq` is a complete even-length Shuangpin sequence (including active fuzzy-only pairs). */
+  isCompleteShuangpinSequence(seq: string): boolean {
+    return this.isCompleteSequenceWithFuzzy(seq.toLowerCase());
+  }
+
+  private clearFuzzyCaches(): void {
+    this.fuzzyRawCharCache.clear();
+    this.fuzzyRawPhraseCache.clear();
+    this.fuzzyCanonCharCache.clear();
+    this.fuzzyCanonPhraseCache.clear();
+  }
+
+  private getFuzzyQuanpinMap(): ExtraFuzzyQuanpinMap | undefined {
+    return this.fuzzyIndex.isEmpty ? undefined : this.fuzzyIndex.getFuzzyOnlyQuanpinSyllables();
+  }
+
+  private isValidPairWithFuzzy(pair: string): boolean {
+    if (this.adapter.isValidPair(pair)) return true;
+    return !this.fuzzyIndex.isEmpty && this.fuzzyIndex.isValidFuzzyRawPair(pair);
+  }
+
+  private hasIllegalPairWithFuzzy(seq: string): boolean {
+    if (this.fuzzyIndex.isEmpty) return this.adapter.hasIllegalPair(seq);
+    const len = seq.length;
+    for (let i = 0; i + 1 < len; i += 2) {
+      if (!this.isValidPairWithFuzzy(seq.slice(i, i + 2))) return true;
+    }
+    return false;
+  }
+
+  private isCompleteSequenceWithFuzzy(seq: string): boolean {
+    if (this.fuzzyIndex.isEmpty) return this.adapter.isCompleteSequence(seq);
+    if (seq.length < 2 || seq.length % 2 !== 0) return false;
+    return !this.hasIllegalPairWithFuzzy(seq);
+  }
+
+  private getCanonCharsWithFuzzy(canon: string): Array<[string, number]> | undefined {
+    if (this.fuzzyIndex.isEmpty) return this.lexicon.chars[canon];
+    if (this.fuzzyCanonCharCache.has(canon)) return this.fuzzyCanonCharCache.get(canon);
+    const variants = this.fuzzyIndex.expandCanonPair(canon);
+    const merged = new Map<string, number>();
+    for (const v of variants) {
+      const list = this.lexicon.chars[v.canon];
+      if (!list) continue;
+      for (const [ch, freq] of list) {
+        const eff = freq + v.penalty;
+        const prev = merged.get(ch);
+        if (prev === undefined || eff > prev) merged.set(ch, eff);
+      }
+    }
+    const out =
+      merged.size > 0
+        ? Array.from(merged.entries()).sort((a, b) => b[1] - a[1])
+        : undefined;
+    if (this.fuzzyCanonCharCache.size > 512) this.fuzzyCanonCharCache.clear();
+    this.fuzzyCanonCharCache.set(canon, out);
+    return out;
+  }
+
+  private getCanonPhrasesWithFuzzy(canon: string): Array<[string, number]> | undefined {
+    if (this.fuzzyIndex.isEmpty) return this.lexicon.phrases[canon];
+    if (this.fuzzyCanonPhraseCache.has(canon)) return this.fuzzyCanonPhraseCache.get(canon);
+    const variants = this.fuzzyIndex.expandCanonSequence(canon, 16);
+    const merged = new Map<string, number>();
+    for (const v of variants) {
+      const list = this.lexicon.phrases[v.canon];
+      if (!list) continue;
+      for (const [p, freq] of list) {
+        const eff = freq + v.penalty;
+        const prev = merged.get(p);
+        if (prev === undefined || eff > prev) merged.set(p, eff);
+      }
+    }
+    const out =
+      merged.size > 0
+        ? Array.from(merged.entries()).sort((a, b) => b[1] - a[1])
+        : undefined;
+    if (this.fuzzyCanonPhraseCache.size > 1024) this.fuzzyCanonPhraseCache.clear();
+    this.fuzzyCanonPhraseCache.set(canon, out);
+    return out;
   }
 
   setUserLexicon(userLexicon: UserLexicon): void {
@@ -800,13 +926,63 @@ export class JointDecoder {
   }
 
   private getLexiconChars(code: string): Array<[string, number]> | undefined {
-    const canon = this.adapter.toCanonicalPair(code);
-    return canon ? this.lexicon.chars[canon] : undefined;
+    if (this.fuzzyIndex.isEmpty) {
+      const canon = this.adapter.toCanonicalPair(code);
+      return canon ? this.lexicon.chars[canon] : undefined;
+    }
+    if (this.fuzzyRawCharCache.has(code)) return this.fuzzyRawCharCache.get(code);
+    const variants = this.fuzzyIndex.expandRawPairToCanons(code);
+    if (variants.length === 0) {
+      const canon = this.adapter.toCanonicalPair(code);
+      return canon ? this.lexicon.chars[canon] : undefined;
+    }
+    const merged = new Map<string, number>();
+    for (const v of variants) {
+      const list = this.lexicon.chars[v.canon];
+      if (!list) continue;
+      for (const [ch, freq] of list) {
+        const eff = freq + v.penalty;
+        const prev = merged.get(ch);
+        if (prev === undefined || eff > prev) merged.set(ch, eff);
+      }
+    }
+    const out =
+      merged.size > 0
+        ? Array.from(merged.entries()).sort((a, b) => b[1] - a[1])
+        : undefined;
+    if (this.fuzzyRawCharCache.size > 512) this.fuzzyRawCharCache.clear();
+    this.fuzzyRawCharCache.set(code, out);
+    return out;
   }
 
   private getLexiconPhrases(code: string): Array<[string, number]> | undefined {
-    const canon = this.adapter.toCanonicalSequence(code);
-    return canon ? this.lexicon.phrases[canon] : undefined;
+    if (this.fuzzyIndex.isEmpty) {
+      const canon = this.adapter.toCanonicalSequence(code);
+      return canon ? this.lexicon.phrases[canon] : undefined;
+    }
+    if (this.fuzzyRawPhraseCache.has(code)) return this.fuzzyRawPhraseCache.get(code);
+    const variants = this.fuzzyIndex.expandRawSequenceToCanons(code, 16);
+    if (variants.length === 0) {
+      const canon = this.adapter.toCanonicalSequence(code);
+      return canon ? this.lexicon.phrases[canon] : undefined;
+    }
+    const merged = new Map<string, number>();
+    for (const v of variants) {
+      const list = this.lexicon.phrases[v.canon];
+      if (!list) continue;
+      for (const [p, freq] of list) {
+        const eff = freq + v.penalty;
+        const prev = merged.get(p);
+        if (prev === undefined || eff > prev) merged.set(p, eff);
+      }
+    }
+    const out =
+      merged.size > 0
+        ? Array.from(merged.entries()).sort((a, b) => b[1] - a[1])
+        : undefined;
+    if (this.fuzzyRawPhraseCache.size > 1024) this.fuzzyRawPhraseCache.clear();
+    this.fuzzyRawPhraseCache.set(code, out);
+    return out;
   }
 
   private getVerifiedChinesePhrases(code: string): string[] {
@@ -1617,11 +1793,11 @@ export class JointDecoder {
   private hasExactQuanpinPhrase(lower: string): boolean {
     const n = lower.length;
     if (n < 2 || n > 28) return false;
-    const edges = this.quanpin.buildSyllableEdges(lower);
+    const edges = this.quanpin.buildSyllableEdges(lower, this.getFuzzyQuanpinMap());
     const dfs = (pos: number, depth: number, canonAcc: string, hasMidSingleVowel: boolean): boolean => {
       if (pos === n) {
         if (depth < 2) return false;
-        const phrases = this.lexicon.phrases[canonAcc];
+        const phrases = this.getCanonPhrasesWithFuzzy(canonAcc);
         if (phrases && phrases.length > 0) {
           const topFreq = phrases[0][1];
           // Rare phrases (e.g. `change` -> `嫦娥` freq 5.22) or un-apostrophized mid-word single-vowel splits
@@ -1663,7 +1839,7 @@ export class JointDecoder {
     const len = lower.length;
     if (len < 1 || len > 160) return null;
 
-    const edges = this.quanpin.buildSyllableEdges(lower);
+    const edges = this.quanpin.buildSyllableEdges(lower, this.getFuzzyQuanpinMap());
     const reach = new Uint8Array(len + 1);
     reach[0] = 1;
     for (let i = 0; i < len; i++) {
@@ -1752,10 +1928,10 @@ export class JointDecoder {
       }));
     };
 
-    // Helper: lookup canonical 1-char candidates (lexicon + hotwords + UserLexicon)
+    // Helper: lookup canonical 1-char candidates (lexicon + fuzzy + hotwords + UserLexicon)
     const getCanonCharCands = (canon: string): ScoredCandidate[] => {
       const merged = new Map<string, number>();
-      const base = this.lexicon.chars[canon];
+      const base = this.getCanonCharsWithFuzzy(canon);
       if (base) {
         for (const [ch, freq] of base) {
           merged.set(ch, Math.max(merged.get(ch) ?? -Infinity, freq));
@@ -1773,10 +1949,10 @@ export class JointDecoder {
         .sort((a, b) => b.score - a.score);
     };
 
-    // Helper: lookup canonical 2..4-char phrase candidates (lexicon + hotwords + UserLexicon + productive X不X/X一X)
+    // Helper: lookup canonical 2..4-char phrase candidates (lexicon + fuzzy + hotwords + UserLexicon + productive X不X/X一X)
     const getCanonPhraseCands = (canon: string, charCount: number): ScoredCandidate[] => {
       const merged = new Map<string, number>();
-      const base = this.lexicon.phrases[canon];
+      const base = this.getCanonPhrasesWithFuzzy(canon);
       if (base) {
         for (const [p, freq] of base) {
           if ([...p].length !== charCount) continue;
@@ -2076,7 +2252,7 @@ export class JointDecoder {
       return null;
     }
 
-    const hasIllegal = this.adapter.hasIllegalPair(lower);
+    const hasIllegal = this.hasIllegalPairWithFuzzy(lower);
     const hasZhPrior = priors.some(
       (p) => p.lang === 'zh' && p.start >= 0 && p.end <= len && p.start < p.end
     );
@@ -4049,9 +4225,9 @@ export class JointDecoder {
 
     const illegalXiaohe = this.isQuanpin
       ? isTrailing
-        ? !this.quanpin.canSegmentWithTrailingPrefix(lower)
-        : !this.quanpin.canSegmentFull(lower)
-      : this.adapter.hasIllegalPair(lower);
+        ? !this.quanpin.canSegmentWithTrailingPrefix(lower, this.getFuzzyQuanpinMap())
+        : !this.quanpin.canSegmentFull(lower, this.getFuzzyQuanpinMap())
+      : this.hasIllegalPairWithFuzzy(lower);
     const shieldBonus =
       !this.isQuanpin &&
       this.pinyinScheme !== 'xiaohe' &&
@@ -4699,7 +4875,7 @@ export class JointDecoder {
     const len = lower.length;
     if (len < 4 || len > 160) return null;
 
-    const edges = this.quanpin.buildSyllableEdges(lower);
+    const edges = this.quanpin.buildSyllableEdges(lower, this.getFuzzyQuanpinMap());
     const validPriors = priors.filter((p) => p.start >= 0 && p.end <= len && p.start < p.end);
     const priorByStart = new Map<number, AiSpanPrior>();
     for (const p of validPriors) priorByStart.set(p.start, p);
@@ -4840,7 +5016,7 @@ export class JointDecoder {
         if (!crossesAnyPrior(pos, curPos)) {
           const sliceRaw = raw.slice(pos, curPos);
           if (depth === 1) {
-            const base = this.lexicon.chars[canonAcc];
+            const base = this.getCanonCharsWithFuzzy(canonAcc);
             if (base && base.length > 0) {
               const singleVowelPen = sylsAcc[0].length === 1 ? -2.5 : 0;
               const joinPenalty = pos > 0 ? -0.9 : 0;
@@ -4871,7 +5047,7 @@ export class JointDecoder {
               }
             }
           } else {
-            const base = this.lexicon.phrases[canonAcc];
+            const base = this.getCanonPhrasesWithFuzzy(canonAcc);
             const learned = this.userLexicon.getLearnedCandidates(canonAcc, 'xiaohe').filter((c) => [...c.text].length === depth);
             const hw = this.hotwords?.customZhMap?.[canonAcc] ?? this.hotwords?.zhMap?.[canonAcc];
             const prod =
@@ -5230,7 +5406,7 @@ export class JointDecoder {
         const rawSlice = raw.slice(pos, pos + edgeLen);
         if (/[A-Z]/.test(rawSlice)) break;
         const sub = lower.slice(pos, pos + edgeLen);
-        if (this.adapter.hasIllegalPair(sub)) break;
+        if (this.hasIllegalPairWithFuzzy(sub)) break;
 
         if (edgeLen === 2) {
           const charCands = this.getZhCharCandidates(sub);
@@ -5749,7 +5925,7 @@ export class JointDecoder {
       !/^(?:i|it|he|she|we|you|they|that|what|who|where|there|here|can|don|won|isn|aren|wasn|weren|hasn|haven|hadn|doesn|didn|wouldn|couldn|shouldn|let)'(?:re|ll|ve|d|m|s|t)$/i.test(
         lower
       ) &&
-      this.quanpin.canSegmentFull(lower.replace(/'+$/, ''));
+      this.quanpin.canSegmentFull(lower.replace(/'+$/, ''), this.getFuzzyQuanpinMap());
     if (!/^[a-zA-Z]+$/.test(raw) && !mayBeChineseWithSemicolon && !mayBeQuanpinWithApostrophe) {
       const exactNonAlpha = this.spellChecker.lookupExact(lower);
       const learnedNonAlpha = !exactNonAlpha ? this.getLearnedEnglishCandidate(lower) : null;
@@ -6011,7 +6187,7 @@ export class JointDecoder {
         !this.isCompoundEnglishWord(lower) &&
         !this.isMorphologicalEnglishWord(lower)
       ) {
-        const hasIllegal = this.adapter.hasIllegalPair(lower);
+        const hasIllegal = this.hasIllegalPairWithFuzzy(lower);
         const mixedHasDictPhrase = Boolean(
           mixedHyp?.segments.some(
             (s) =>

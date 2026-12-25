@@ -459,6 +459,17 @@
           </select>
         </div>
 
+        <div class="field-row" style="align-items: flex-start; flex-direction: column; gap: 10px;">
+          <div class="field-info" style="width: 100%; display: flex; justify-content: space-between; align-items: center;">
+            <div>
+              <div class="field-label">模糊音（可选 · 默认关闭）</div>
+              <div class="field-help">全拼与双拼均生效；按需勾选平翘舌、前后鼻音或边鼻音，未开启时零额外开销。</div>
+            </div>
+            <button id="clearFuzzyPinyinBtn" type="button" class="btn-secondary" style="padding: 4px 10px; font-size: 12px;">全部关闭</button>
+          </div>
+          <div id="fuzzyPinyinGrid" style="display: flex; flex-wrap: wrap; gap: 8px; width: 100%;"></div>
+        </div>
+
         <div class="field-row">
           <div class="field-info">
             <div class="field-label">新网页 / PWA 默认启用忘筌</div>

@@ -1171,6 +1171,7 @@ export class VoidInputController {
       this.userLexicon,
       {
         pinyinScheme: this.settings.pinyinScheme,
+        fuzzyPinyin: this.settings.fuzzyPinyin ?? [],
         enableNeighborKeyCorrection: false,
       }
     );
@@ -1541,6 +1542,7 @@ export class VoidInputController {
     setHeuristicEnglishLexicon(data.english);
     this.decoder = new JointDecoder(data, this.userLexicon, {
       pinyinScheme: this.settings.pinyinScheme,
+      fuzzyPinyin: this.settings.fuzzyPinyin ?? [],
       touchMode: this.touchMode,
       enableNeighborKeyCorrection: this.touchMode,
     });
@@ -1730,6 +1732,7 @@ export class VoidInputController {
       }
       this.decoder.setPinyinScheme(this.settings.pinyinScheme);
     }
+    this.decoder.setFuzzyPinyin(this.settings.fuzzyPinyin ?? []);
     this.stateManager.setDefaultActive(this.settings.defaultActive);
     this.shiftDetector.setEnabledHotkeys(this.getEffectiveToggleHotkeys());
     this.reselectShiftDetector.setEnabledHotkeys(

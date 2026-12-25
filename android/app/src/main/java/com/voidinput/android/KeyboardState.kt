@@ -291,11 +291,15 @@ class ModifierHoldStateMachine {
     /**
      * Called when the `?123` / `=\<` pointer lifts UP (or is cancelled).
      * Returns the resulting `KeyboardLayer`.
+     *
+     * When [stayedOnPageToggle] is true (user held `?123`, slid onto `=\<` to switch to Page 2,
+     * and lifted right there without sliding to a symbol), stays on [currentLayer] (`SYMBOLS_EXT`).
      */
     fun onLayerHoldEnd(
         currentLayer: KeyboardLayer,
         committedByGlide: Boolean,
         slidOutside: Boolean,
+        stayedOnPageToggle: Boolean = false,
     ): KeyboardLayer {
         if (!isLayerHeld) return currentLayer
         val wasChord = layerUsedChord
@@ -304,7 +308,9 @@ class ModifierHoldStateMachine {
         isLayerHeld = false
         layerUsedChord = false
         return when {
-            committedByGlide || wasChord || slidOutside -> returnTo
+            committedByGlide || wasChord -> returnTo
+            stayedOnPageToggle -> currentLayer
+            slidOutside -> returnTo
             else -> target
         }
     }
