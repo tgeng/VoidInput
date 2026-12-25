@@ -1,6 +1,7 @@
 package com.voidinput.android
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
@@ -41,7 +42,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -156,7 +159,6 @@ class MainActivity : ComponentActivity() {
             level == TRIM_MEMORY_RUNNING_CRITICAL
         ) {
             OpenJevLocalEngine.unload()
-            OpenJevNpuEngine.unload()
         }
     }
 }
@@ -196,8 +198,7 @@ private fun VoidInputSetupScreen(
     var remoteStatus by remember { mutableStateOf("未测试（点击右侧按钮检测远程服务）") }
     var localTestStatus by remember { mutableStateOf("下载或导入 GGUF 后可在此一键实测端侧概率推理") }
     var localTesting by remember { mutableStateOf(false) }
-    var npuTestStatus by remember { mutableStateOf("下载或导入 .litertlm 模型后可在此一键实测 Tensor NPU 约束推理") }
-    var npuTesting by remember { mutableStateOf(false) }
+    var showLicensesDialog by remember { mutableStateOf(false) }
     var modelRevision by remember { mutableIntStateOf(0) }
     val downloadState by LocalModelManager.downloadState.collectAsState()
     val importState by LocalModelManager.importState.collectAsState()
@@ -223,13 +224,9 @@ private fun VoidInputSetupScreen(
             DownloadStatus.COMPLETED -> {
                 settings = prefs.loadSettings()
                 modelRevision++
-                val preset = downloadState.activeModelId?.let { LocalModelManager.findAnyPreset(it) }
+                val preset = downloadState.activeModelId?.let { LocalModelManager.findPreset(it) }
                 val presetName = preset?.displayName ?: "模型"
-                if (preset?.format == ModelFormat.LITERTLM || preset?.format == ModelFormat.LITERT_DIRECT) {
-                    npuTestStatus = "✅ $presetName 下载完成并已启用"
-                } else {
-                    localTestStatus = "✅ $presetName 下载完成并已启用"
-                }
+                localTestStatus = "✅ $presetName 下载完成并已启用"
             }
             DownloadStatus.CANCELLED, DownloadStatus.ERROR -> {
                 modelRevision++
@@ -242,11 +239,7 @@ private fun VoidInputSetupScreen(
         if (importState.status == ImportStatus.COMPLETED) {
             settings = prefs.loadSettings()
             modelRevision++
-            if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_NPU) {
-                npuTestStatus = "已切换为导入 NPU 模型，可点击「测试 NPU 推理」验证"
-            } else {
-                localTestStatus = "已切换为导入模型，可点击「测试离线推理」验证"
-            }
+            localTestStatus = "已切换为导入模型，可点击「测试离线推理」验证"
         }
     }
 
@@ -261,13 +254,6 @@ private fun VoidInputSetupScreen(
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         LocalModelManager.startImportFromUri(context, uri)
-    }
-
-    val importNpuLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        LocalModelManager.startImportNpuFromUri(context, uri)
     }
 
     val isModelTransferActive =
@@ -821,8 +807,7 @@ private fun VoidInputSetupScreen(
                                 ) {
                                     val modeOptions = listOf(
                                         VoidInputPrefs.OPENJEV_MODE_LOCAL to "本地离线模型 (GGUF)",
-                                        VoidInputPrefs.OPENJEV_MODE_NPU to "Tensor NPU (实验)",
-                                        VoidInputPrefs.OPENJEV_MODE_REMOTE to "远程 OpenJev (HTTP)",
+                                        VoidInputPrefs.OPENJEV_MODE_REMOTE to "自定义远程服务",
                                         VoidInputPrefs.OPENJEV_MODE_OFF to "关闭（仅词库+规则）",
                                     )
                                     modeOptions.forEach { (modeKey, modeLabel) ->
@@ -831,9 +816,6 @@ private fun VoidInputSetupScreen(
                                             onClick = {
                                                 if (modeKey != VoidInputPrefs.OPENJEV_MODE_LOCAL) {
                                                     OpenJevLocalEngine.unload()
-                                                }
-                                                if (modeKey != VoidInputPrefs.OPENJEV_MODE_NPU) {
-                                                    OpenJevNpuEngine.unload()
                                                 }
                                                 updateSettings(settings.copy(openjevMode = modeKey))
                                             },
@@ -1104,380 +1086,16 @@ private fun VoidInputSetupScreen(
                                         )
                                     }
 
-                                    VoidInputPrefs.OPENJEV_MODE_NPU -> {
-                                        val hasTensorNpu = remember { OpenJevNpuCapabilities.hasTensorEdgeTpuVendorLibs() }
-                                        Text(
-                                            "Google LiteRT-LM + EdgeTPU NPU 硬件加速：通过 LLGuidance 音节/候选正则约束单次解码，零幻觉且显著降低 CPU 发热。",
-                                            style = MaterialTheme.typography.bodySmall,
-                                        )
-                                        Text(
-                                            text = if (hasTensorNpu) {
-                                                "✅ 已检测到 Google Tensor EdgeTPU NPU 运行时 (libedgetpu_litert.so)"
-                                            } else {
-                                                "⚠ 当前设备未检测到 libedgetpu_litert.so（仅支持 Pixel Tensor NPU 机型）"
-                                            },
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = if (hasTensorNpu) {
-                                                MaterialTheme.colorScheme.primary
-                                            } else {
-                                                MaterialTheme.colorScheme.error
-                                            },
-                                        )
-
-                                        val activeNpuFile = remember(modelRevision, downloadState, settings.npuModelId, settings.npuModelPath) {
-                                            LocalModelManager.resolveActiveNpuModelFile(context, settings)
-                                        }
-
-                                        LocalModelManager.NPU_PRESETS.forEach { preset ->
-                                            val downloadedFile = remember(modelRevision, downloadState) {
-                                                LocalModelManager.getNpuPresetFile(context, preset.id)
-                                            }
-                                            val partBytes = remember(modelRevision, downloadState) {
-                                                LocalModelManager.getPresetPartBytes(context, preset.id)
-                                            }
-                                            val isSelected = settings.npuModelId == preset.id
-                                            val isThisDownloading =
-                                                downloadState.activeModelId == preset.id &&
-                                                    (downloadState.status == DownloadStatus.DOWNLOADING ||
-                                                        downloadState.status == DownloadStatus.VERIFYING)
-
-                                            Surface(
-                                                shape = MaterialTheme.shapes.medium,
-                                                tonalElevation = if (isSelected) 4.dp else 1.dp,
-                                                border = if (isSelected && downloadedFile != null) {
-                                                    BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
-                                                } else {
-                                                    BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                                                },
-                                                modifier = Modifier.fillMaxWidth(),
-                                            ) {
-                                                Column(
-                                                    modifier = Modifier.padding(12.dp),
-                                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                                ) {
-                                                    Row(
-                                                        modifier = Modifier.fillMaxWidth(),
-                                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                    ) {
-                                                        Text(
-                                                            text = preset.displayName,
-                                                            style = MaterialTheme.typography.titleSmall,
-                                                            fontWeight = FontWeight.SemiBold,
-                                                        )
-                                                        Text(
-                                                            text = preset.badge,
-                                                            style = MaterialTheme.typography.labelSmall,
-                                                            color = MaterialTheme.colorScheme.primary,
-                                                        )
-                                                    }
-                                                    Text(
-                                                        text = preset.description,
-                                                        style = MaterialTheme.typography.bodySmall,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    )
-
-                                                    if (isThisDownloading) {
-                                                        LinearProgressIndicator(
-                                                            progress = { downloadState.percent / 100f },
-                                                            modifier = Modifier.fillMaxWidth(),
-                                                        )
-                                                        Row(
-                                                            modifier = Modifier.fillMaxWidth(),
-                                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                                            verticalAlignment = Alignment.CenterVertically,
-                                                        ) {
-                                                            val progressLabel = if (downloadState.status == DownloadStatus.VERIFYING) {
-                                                                if (preset.format == ModelFormat.LITERT_DIRECT) {
-                                                                    "正在校验 System-1 LiteRT 模型包..."
-                                                                } else {
-                                                                    "正在校验 LITERTLM 文件头..."
-                                                                }
-                                                            } else {
-                                                                "${LocalModelManager.formatBytes(downloadState.bytesDownloaded)} / ${LocalModelManager.formatBytes(downloadState.totalBytes)} (${downloadState.percent}%)"
-                                                            }
-                                                            Text(
-                                                                text = progressLabel,
-                                                                style = MaterialTheme.typography.bodySmall,
-                                                            )
-                                                            TextButton(
-                                                                onClick = { LocalModelManager.cancelDownload() },
-                                                            ) {
-                                                                Text("取消")
-                                                            }
-                                                        }
-                                                    } else {
-                                                        Row(
-                                                            modifier = Modifier.fillMaxWidth(),
-                                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                            verticalAlignment = Alignment.CenterVertically,
-                                                        ) {
-                                                            if (downloadedFile != null) {
-                                                                val sizeLabel = LocalModelManager.formatBytes(
-                                                                    LocalModelManager.calculateModelSizeBytes(downloadedFile)
-                                                                )
-                                                                if (isSelected) {
-                                                                    Button(
-                                                                        onClick = {},
-                                                                        enabled = false,
-                                                                    ) {
-                                                                        Text("已启用 ($sizeLabel)")
-                                                                    }
-                                                                } else {
-                                                                    OutlinedButton(
-                                                                        onClick = {
-                                                                            scope.launch {
-                                                                                OpenJevNpuEngine.unloadAndAwait()
-                                                                                updateSettings(
-                                                                                    settings.copy(
-                                                                                        npuModelId = preset.id,
-                                                                                        npuModelPath = "",
-                                                                                    )
-                                                                                )
-                                                                            }
-                                                                        },
-                                                                    ) {
-                                                                        Text("启用 ($sizeLabel)")
-                                                                    }
-                                                                }
-                                                                TextButton(
-                                                                    onClick = {
-                                                                        scope.launch {
-                                                                            LocalModelManager.deletePresetModel(context, preset.id)
-                                                                            modelRevision++
-                                                                            if (settings.npuModelId == preset.id) {
-                                                                                npuTestStatus = "已删除 ${preset.displayName}"
-                                                                            }
-                                                                        }
-                                                                    },
-                                                                ) {
-                                                                    Text("删除")
-                                                                }
-                                                            } else {
-                                                                Button(
-                                                                    enabled = !isModelTransferActive,
-                                                                    onClick = {
-                                                                        LocalModelManager.startPresetDownload(context, preset)
-                                                                    },
-                                                                ) {
-                                                                    Text(
-                                                                        if (partBytes > 0L) {
-                                                                            "继续下载 (已存 ${LocalModelManager.formatBytes(partBytes)})"
-                                                                        } else {
-                                                                            "下载模型"
-                                                                        }
-                                                                    )
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        if (downloadState.status == DownloadStatus.ERROR && !downloadState.errorMessage.isNullOrBlank()) {
-                                            Text(
-                                                text = "⚠ ${downloadState.errorMessage}",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.error,
-                                            )
-                                        }
-
-                                        val localDirectBundles = remember(modelRevision, downloadState, settings.npuModelPath) {
-                                            val presetDirNames = LocalModelManager.NPU_PRESETS
-                                                .filter { it.format == ModelFormat.LITERT_DIRECT }
-                                                .map { it.fileName }
-                                                .toSet()
-                                            LocalModelManager.findLocalDirectNpuBundles(context)
-                                                .filter { it.name !in presetDirNames }
-                                        }
-                                        for (bundleDir in localDirectBundles) {
-                                            val isBundleSelected =
-                                                settings.npuModelId == LocalModelManager.CUSTOM_MODEL_ID &&
-                                                    settings.npuModelPath == bundleDir.absolutePath
-                                            val bundleBytes = remember(bundleDir, modelRevision) {
-                                                LocalModelManager.calculateModelSizeBytes(bundleDir)
-                                            }
-                                            Surface(
-                                                shape = MaterialTheme.shapes.medium,
-                                                tonalElevation = if (isBundleSelected) 4.dp else 1.dp,
-                                                border = if (isBundleSelected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
-                                                modifier = Modifier.fillMaxWidth(),
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .padding(12.dp),
-                                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                ) {
-                                                    Column(modifier = Modifier.weight(1f)) {
-                                                        Text(
-                                                            text = "System-1 Direct NPU：${bundleDir.name}",
-                                                            style = MaterialTheme.typography.titleSmall,
-                                                            fontWeight = FontWeight.SemiBold,
-                                                        )
-                                                        Text(
-                                                            text = "直读原始 Logits · ${LocalModelManager.formatBytes(bundleBytes)}",
-                                                            style = MaterialTheme.typography.bodySmall,
-                                                        )
-                                                    }
-                                                    if (isBundleSelected) {
-                                                        Text(
-                                                            text = "使用中",
-                                                            style = MaterialTheme.typography.labelMedium,
-                                                            color = MaterialTheme.colorScheme.primary,
-                                                        )
-                                                    } else {
-                                                        OutlinedButton(
-                                                            onClick = {
-                                                                scope.launch {
-                                                                    OpenJevNpuEngine.unloadAndAwait()
-                                                                    updateSettings(
-                                                                        settings.copy(
-                                                                            npuModelId = LocalModelManager.CUSTOM_MODEL_ID,
-                                                                            npuModelPath = bundleDir.absolutePath,
-                                                                        )
-                                                                    )
-                                                                    modelRevision++
-                                                                }
-                                                            },
-                                                        ) {
-                                                            Text("启用")
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        if (settings.npuModelId == LocalModelManager.CUSTOM_MODEL_ID &&
-                                            settings.npuModelPath.isNotBlank() &&
-                                            localDirectBundles.none { it.absolutePath == settings.npuModelPath }
-                                        ) {
-                                            val customFile = File(settings.npuModelPath)
-                                            val customValid = OpenJevNpuCapabilities.isValidAnyNpuModel(customFile)
-                                            Surface(
-                                                shape = MaterialTheme.shapes.medium,
-                                                tonalElevation = 4.dp,
-                                                border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary),
-                                                modifier = Modifier.fillMaxWidth(),
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .padding(12.dp),
-                                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                ) {
-                                                    Column(modifier = Modifier.weight(1f)) {
-                                                        Text(
-                                                            text = "本地导入：${customFile.name}",
-                                                            style = MaterialTheme.typography.titleSmall,
-                                                            fontWeight = FontWeight.SemiBold,
-                                                        )
-                                                        Text(
-                                                            text = if (customValid) {
-                                                                "已启用 · ${LocalModelManager.formatBytes(customFile.length())}"
-                                                            } else {
-                                                                "文件不存在或已失效"
-                                                            },
-                                                            style = MaterialTheme.typography.bodySmall,
-                                                        )
-                                                    }
-                                                    TextButton(
-                                                        onClick = {
-                                                            scope.launch {
-                                                                LocalModelManager.deleteCustomModel(context, settings.npuModelPath)
-                                                                updateSettings(
-                                                                    settings.copy(
-                                                                        npuModelId = LocalModelManager.DEFAULT_NPU_MODEL_ID,
-                                                                        npuModelPath = "",
-                                                                    )
-                                                                )
-                                                                modelRevision++
-                                                            }
-                                                        },
-                                                    ) {
-                                                        Text("移除")
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        ) {
-                                            OutlinedButton(
-                                                modifier = Modifier.weight(1f),
-                                                enabled = !isModelTransferActive,
-                                                onClick = {
-                                                    importNpuLauncher.launch(arrayOf("*/*"))
-                                                },
-                                            ) {
-                                                Text(if (importState.status == ImportStatus.IMPORTING) "导入中..." else "导入 .litertlm")
-                                            }
-                                            Button(
-                                                modifier = Modifier.weight(1f),
-                                                enabled = !npuTesting && activeNpuFile != null && hasTensorNpu,
-                                                onClick = {
-                                                    val modelFile = activeNpuFile ?: return@Button
-                                                    val cacheDir = File(context.applicationContext.cacheDir, "litertlm").apply {
-                                                        if (!exists()) mkdirs()
-                                                    }
-                                                    val cfg = NpuEngineInitConfig(
-                                                        modelPath = modelFile.absolutePath,
-                                                        nativeLibraryDir = context.applicationInfo.nativeLibraryDir,
-                                                        cacheDir = cacheDir.absolutePath,
-                                                        maxNumTokens = 1024,
-                                                    )
-                                                    npuTesting = true
-                                                    npuTestStatus = "正在初始化 Tensor NPU 并运行 2 句中文约束推理自检..."
-                                                    scope.launch {
-                                                        val res = OpenJevNpuEngine.runSelfTest(cfg)
-                                                        npuTesting = false
-                                                        npuTestStatus = when {
-                                                            !res.ok -> "⚠ ${res.summary}"
-                                                            res.summary.contains("nonCpuFull=0") && !res.summary.contains("nonCpuFull=1") ->
-                                                                "⚠ 未命中 NPU，已回退 CPU（端侧 ODC 编译仅允许系统白名单或离线 AOT 模型；日常建议切回本地 GGUF Qwen3-0.6B）\n${res.summary}"
-                                                            res.summary.contains("nonCpuFull=0") ->
-                                                                "⚠ 部分子图回退 CPU，请留意以下详情：\n${res.summary}"
-                                                            else -> "✅ ${res.summary}"
-                                                        }
-                                                    }
-                                                },
-                                            ) {
-                                                Text(if (npuTesting) "NPU 推理中..." else "测试 NPU 推理")
-                                            }
-                                        }
-
-                                        if (!importState.message.isNullOrBlank()) {
-                                            Text(
-                                                text = importState.message!!,
-                                                style = MaterialTheme.typography.bodySmall,
-                                            )
-                                        }
-                                        Text(
-                                            text = npuTestStatus,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = if (npuTestStatus.startsWith("⚠")) {
-                                                MaterialTheme.colorScheme.error
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurface
-                                            },
-                                        )
-                                    }
-
                                     VoidInputPrefs.OPENJEV_MODE_REMOTE -> {
                                         Text(
-                                            "连接电脑或局域网 / Tailscale 上运行的 OpenJev 服务（scripts/openjev-server.py）。",
+                                            "连接自托管 OpenJev 服务（HTTPS 或本机 127.0.0.1 调试桥接）。",
                                             style = MaterialTheme.typography.bodySmall,
                                         )
                                         OutlinedTextField(
                                             value = settings.openjevUrl,
                                             onValueChange = { updateSettings(settings.copy(openjevUrl = it)) },
                                             label = { Text("OpenJev 服务地址") },
-                                            placeholder = { Text("http://100.x.y.z:8765") },
+                                            placeholder = { Text("https://openjev.example.com 或 http://127.0.0.1:8765") },
                                             singleLine = true,
                                             modifier = Modifier.fillMaxWidth(),
                                         )
@@ -1583,12 +1201,80 @@ private fun VoidInputSetupScreen(
                                 }
                             }
                         }
+
+                        // About, Privacy Policy & Open-Source Licenses Card
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    "关于与隐私安全",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    "忘筌默认 100% 本地离线运行，绝不采集或上传您的输入内容；可选 Gemini API Key 经 Android Keystore 硬件加密仅存本机，并已禁用云端备份。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    OutlinedButton(
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            runCatching {
+                                                val intent = Intent(
+                                                    Intent.ACTION_VIEW,
+                                                    Uri.parse("https://github.com/tgeng/VoidInput/blob/main/docs/PRIVACY_POLICY.md"),
+                                                )
+                                                context.startActivity(intent)
+                                            }
+                                        },
+                                    ) {
+                                        Text("隐私政策")
+                                    }
+                                    OutlinedButton(
+                                        modifier = Modifier.weight(1f),
+                                        onClick = { showLicensesDialog = true },
+                                    ) {
+                                        Text("开源许可")
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))
             }
         }
+    }
+
+    if (showLicensesDialog) {
+        AlertDialog(
+            onDismissRequest = { showLicensesDialog = false },
+            title = { Text("开源组件与模型许可") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "• llama.cpp — MIT License\n" +
+                            "• QuickJS / quickjs-kt — MIT License\n" +
+                            "• Qwen3 / Qwen2.5 (可选端侧下载) — Apache-2.0 License\n" +
+                            "• AndroidX & Jetpack Compose — Apache-2.0 License\n" +
+                            "• 忘筌 (VoidInput) — Open Source",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showLicensesDialog = false }) {
+                    Text("关闭")
+                }
+            },
+        )
     }
 }
 
@@ -1813,12 +1499,12 @@ private fun ForceTouchCalibrationCard(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
-                "触控板压感打点采集 & 校准",
+                "触控板压感手感校准",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
             Text(
-                "在下方触控板区单指滑动，控制上方光标按 1 → 5 顺序移动并自然按压圆圈。所有 240Hz 原始压感/椭圆/朝向/位移数据会自动落盘，既用于自动校准也可导出分析优化手感。",
+                "在下方触控板区单指滑动，控制上方光标按 1 → 5 顺序移动并自然按压圆圈。完成 3 轮即可自动适配您的手指按压力度（仅保存在本机）。",
                 style = MaterialTheme.typography.bodySmall,
                 color = onSurfaceVariant,
             )
@@ -1832,18 +1518,18 @@ private fun ForceTouchCalibrationCard(
                     onClick = {
                         verifyMode = false
                         resetRoundBuffers(generateFreshTargets = true)
-                        statusMessage = "采集模式：按 1 → 5 自然力度点按，重复 3~5 轮即可采集完整样本并自动校准"
+                        statusMessage = "校准模式：按 1 → 5 自然力度点按，重复 3 轮即可自动更新个人手感阈值"
                     },
-                    label = { Text("打点采集 & 校准") },
+                    label = { Text("开始校准") },
                 )
                 FilterChip(
                     selected = verifyMode,
                     onClick = {
                         verifyMode = true
                         resetRoundBuffers(generateFreshTargets = true)
-                        statusMessage = "实测验收：使用当前正式算法，检验 1 → 5 命中率与滑动误触"
+                        statusMessage = "手感测试：使用当前校准参数检验 1 → 5 命中率与防误触"
                     },
-                    label = { Text("实测验收") },
+                    label = { Text("手感测试") },
                 )
             }
 

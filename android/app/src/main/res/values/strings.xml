@@ -2,5 +2,5 @@
 <resources>
     <string name="app_name">忘筌 · VoidInput</string>
     <string name="ime_name">忘筌输入法</string>
-    <string name="subtype_xiaohe">忘筌 · 小鹤双拼 / EN</string>
+    <string name="subtype_xiaohe">忘筌 · 中英混输</string>
 </resources>

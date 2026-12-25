@@ -142,16 +142,14 @@ data class VoidInputAndroidSettings(
     val autoSpaceCjkLatin: Boolean = true,
     /** Auto-capitalize sentence-initial English words and standalone `I` / `I'm` / `I've`. */
     val autoCapitalize: Boolean = true,
-    /** Record local JSONL correction log (`corrections.jsonl`) on user reselect/reconvert edits for accuracy diagnostics. */
-    val logCorrections: Boolean = true,
+    /** Record local JSONL correction log (`corrections.jsonl`) on user reselect/reconvert edits (opt-in, default off for Play Store privacy). */
+    val logCorrections: Boolean = false,
     val openjevMode: String = VoidInputPrefs.OPENJEV_MODE_OFF,
     val localModelId: String = LocalModelManager.DEFAULT_MODEL_ID,
     val localModelPath: String = "",
-    val npuModelId: String = LocalModelManager.DEFAULT_NPU_MODEL_ID,
-    val npuModelPath: String = "",
     val openjevUrl: String = "",
     val openjevModel: String = "qwen2.5-0.5b",
-    val inputScheme: String = "xiaohe",
+    val inputScheme: String = "quanpin",
     /** Enabled Fuzzy Pinyin (模糊音) rule IDs (empty = disabled with 0 overhead). */
     val fuzzyPinyin: Set<String> = emptySet(),
     val voiceMode: String = VoidInputPrefs.VOICE_MODE_LOCAL,
@@ -172,7 +170,9 @@ class VoidInputPrefs(context: Context) {
         val openjevUrl = prefs.getString(KEY_OPENJEV_URL, "")?.trim().orEmpty()
         val savedMode = prefs.getString(KEY_OPENJEV_MODE, null)?.trim()
         val openjevMode = when (savedMode) {
-            OPENJEV_MODE_LOCAL, OPENJEV_MODE_NPU, OPENJEV_MODE_REMOTE, OPENJEV_MODE_OFF -> savedMode
+            OPENJEV_MODE_LOCAL, OPENJEV_MODE_REMOTE, OPENJEV_MODE_OFF -> savedMode
+            // Gracefully migrate legacy Tensor NPU installs to local GGUF (if downloaded) or Off.
+            "npu" -> if (LocalModelManager.hasAnyDownloadedModel(appContext)) OPENJEV_MODE_LOCAL else OPENJEV_MODE_OFF
             else -> when {
                 openjevUrl.isNotBlank() -> OPENJEV_MODE_REMOTE
                 LocalModelManager.hasAnyDownloadedModel(appContext) -> OPENJEV_MODE_LOCAL
@@ -184,11 +184,6 @@ class VoidInputPrefs(context: Context) {
             ?.ifEmpty { LocalModelManager.DEFAULT_MODEL_ID }
             ?: LocalModelManager.DEFAULT_MODEL_ID
         val localModelPath = prefs.getString(KEY_LOCAL_MODEL_PATH, "")?.trim().orEmpty()
-        val npuModelId = prefs.getString(KEY_NPU_MODEL_ID, LocalModelManager.DEFAULT_NPU_MODEL_ID)
-            ?.trim()
-            ?.ifEmpty { LocalModelManager.DEFAULT_NPU_MODEL_ID }
-            ?: LocalModelManager.DEFAULT_NPU_MODEL_ID
-        val npuModelPath = prefs.getString(KEY_NPU_MODEL_PATH, "")?.trim().orEmpty()
 
         val voiceSavedMode = prefs.getString(KEY_VOICE_MODE, null)?.trim()
         val voiceMode = when (voiceSavedMode) {
@@ -196,7 +191,14 @@ class VoidInputPrefs(context: Context) {
             "gemini_text" -> VOICE_MODE_GEMINI_AUDIO
             else -> VOICE_MODE_LOCAL
         }
-        val voiceGeminiApiKey = prefs.getString(KEY_VOICE_GEMINI_API_KEY, "")?.trim().orEmpty()
+        val storedApiKey = prefs.getString(KEY_VOICE_GEMINI_API_KEY, "")?.trim().orEmpty()
+        val voiceGeminiApiKey = SecretStore.decrypt(storedApiKey)
+        if (storedApiKey.isNotEmpty() && !SecretStore.isEncrypted(storedApiKey)) {
+            val upgraded = SecretStore.encrypt(voiceGeminiApiKey)
+            if (SecretStore.isEncrypted(upgraded)) {
+                prefs.edit().putString(KEY_VOICE_GEMINI_API_KEY, upgraded).apply()
+            }
+        }
         val voiceGeminiModel = prefs.getString(KEY_VOICE_GEMINI_MODEL, DEFAULT_VOICE_GEMINI_MODEL)
             ?.trim()
             ?.ifEmpty { DEFAULT_VOICE_GEMINI_MODEL }
@@ -247,16 +249,14 @@ class VoidInputPrefs(context: Context) {
             autoPunctuation = prefs.getBoolean(KEY_AUTO_PUNCT, true),
             autoSpaceCjkLatin = prefs.getBoolean(KEY_AUTO_SPACE, true),
             autoCapitalize = prefs.getBoolean(KEY_AUTO_CAP, true),
-            logCorrections = prefs.getBoolean(KEY_LOG_CORRECTIONS, true),
+            logCorrections = prefs.getBoolean(KEY_LOG_CORRECTIONS, false),
             openjevMode = openjevMode,
             localModelId = localModelId,
             localModelPath = localModelPath,
-            npuModelId = npuModelId,
-            npuModelPath = npuModelPath,
             openjevUrl = openjevUrl,
             openjevModel = prefs.getString(KEY_OPENJEV_MODEL, "qwen2.5-0.5b")?.trim()
                 ?.ifEmpty { "qwen2.5-0.5b" } ?: "qwen2.5-0.5b",
-            inputScheme = prefs.getString(KEY_INPUT_SCHEME, "xiaohe") ?: "xiaohe",
+            inputScheme = prefs.getString(KEY_INPUT_SCHEME, "quanpin") ?: "quanpin",
             fuzzyPinyin = FuzzyPinyinOption.parseCsv(prefs.getString(KEY_FUZZY_PINYIN, "")),
             voiceMode = voiceMode,
             voiceGeminiApiKey = voiceGeminiApiKey,
@@ -270,7 +270,7 @@ class VoidInputPrefs(context: Context) {
 
     fun saveSettings(settings: VoidInputAndroidSettings) {
         val normalizedMode = when (settings.openjevMode) {
-            OPENJEV_MODE_LOCAL, OPENJEV_MODE_NPU, OPENJEV_MODE_REMOTE, OPENJEV_MODE_OFF -> settings.openjevMode
+            OPENJEV_MODE_LOCAL, OPENJEV_MODE_REMOTE, OPENJEV_MODE_OFF -> settings.openjevMode
             else -> OPENJEV_MODE_OFF
         }
         val normalizedVoiceMode = when (settings.voiceMode) {
@@ -294,17 +294,12 @@ class VoidInputPrefs(context: Context) {
                 settings.localModelId.trim().ifEmpty { LocalModelManager.DEFAULT_MODEL_ID }
             )
             .putString(KEY_LOCAL_MODEL_PATH, settings.localModelPath.trim())
-            .putString(
-                KEY_NPU_MODEL_ID,
-                settings.npuModelId.trim().ifEmpty { LocalModelManager.DEFAULT_NPU_MODEL_ID }
-            )
-            .putString(KEY_NPU_MODEL_PATH, settings.npuModelPath.trim())
             .putString(KEY_OPENJEV_URL, settings.openjevUrl.trim())
             .putString(KEY_OPENJEV_MODEL, settings.openjevModel.trim().ifEmpty { "qwen2.5-0.5b" })
             .putString(KEY_INPUT_SCHEME, settings.inputScheme)
             .putString(KEY_FUZZY_PINYIN, FuzzyPinyinOption.toCsv(settings.fuzzyPinyin))
             .putString(KEY_VOICE_MODE, normalizedVoiceMode)
-            .putString(KEY_VOICE_GEMINI_API_KEY, settings.voiceGeminiApiKey.trim())
+            .putString(KEY_VOICE_GEMINI_API_KEY, SecretStore.encrypt(settings.voiceGeminiApiKey.trim()))
             .putString(
                 KEY_VOICE_GEMINI_MODEL,
                 settings.voiceGeminiModel.trim().ifEmpty { DEFAULT_VOICE_GEMINI_MODEL }
@@ -411,7 +406,6 @@ class VoidInputPrefs(context: Context) {
 
     companion object {
         const val OPENJEV_MODE_LOCAL = "local"
-        const val OPENJEV_MODE_NPU = "npu"
         const val OPENJEV_MODE_REMOTE = "remote"
         const val OPENJEV_MODE_OFF = "off"
 
@@ -436,8 +430,6 @@ class VoidInputPrefs(context: Context) {
         private const val KEY_OPENJEV_MODE = "openjev_mode"
         private const val KEY_LOCAL_MODEL_ID = "local_model_id"
         private const val KEY_LOCAL_MODEL_PATH = "local_model_path"
-        private const val KEY_NPU_MODEL_ID = "npu_model_id"
-        private const val KEY_NPU_MODEL_PATH = "npu_model_path"
         private const val KEY_OPENJEV_URL = "openjev_url"
         private const val KEY_OPENJEV_MODEL = "openjev_model"
         private const val KEY_INPUT_SCHEME = "input_scheme"

@@ -28,7 +28,7 @@ object CorrectionLogStorage {
     private val fileLock = Any()
 
     fun resolveFile(context: Context): File {
-        val dir = context.getExternalFilesDir(null) ?: context.filesDir
+        val dir = context.filesDir
         if (!dir.exists()) dir.mkdirs()
         return File(dir, FILE_NAME)
     }

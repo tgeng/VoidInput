@@ -3578,6 +3578,14 @@ class SpatialAndHoneycombTest {
         assertEquals("z_zh,en_eng,in_ing", FuzzyPinyinOption.toCsv(parsedFuzzy))
         assertEquals(emptySet<String>(), FuzzyPinyinOption.parseCsv(""))
 
+        // 9. Play Store privacy defaults & SecretStore graceful JVM behavior
+        val defaultSettings = VoidInputAndroidSettings()
+        assertFalse(defaultSettings.logCorrections)
+        assertEquals("quanpin", defaultSettings.inputScheme)
+        assertEquals("", SecretStore.encrypt("   "))
+        assertEquals("", SecretStore.decrypt(""))
+        assertEquals("AIzaTestPlain", SecretStore.decrypt("AIzaTestPlain"))
+
         // 9. HoldGlide ?123 -> slide onto =\< -> Page 2 symbol commit returns to ALPHA; lifting on =\< stays on Page 2
         val holdSm = ModifierHoldStateMachine()
         assertEquals(KeyboardLayer.SYMBOLS, holdSm.onLayerHoldStart(KeyboardLayer.ALPHA, KeyboardLayer.SYMBOLS))

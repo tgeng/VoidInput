@@ -1,16 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Only used when user explicitly configures a local/LAN/Tailscale OpenJev server URL or Gemini Voice API -->
+    <!-- Optional: only used when the user downloads an offline GGUF model, enables Gemini Voice, or configures a remote OpenJev server -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- Used to detect offline state instantaneously so Gemini Voice falls back to local model -->
+    <!-- Used to detect offline state instantaneously so voice dictation falls back to on-device ASR/LLM -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <!-- Used for built-in smart rambling voice dictation (on-device Google ASR + AICore Gemini Nano) -->
+    <!-- Used only when the user invokes voice dictation (period swipe-up) -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- Crisp low-latency key haptics (auto-muted in DND / Sleep Mode) -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
-    <!-- Required on Android 11+ to query the system SpeechRecognizer service -->
+    <!-- Required on Android 11+ to query the system SpeechRecognizer service for offline voice fallback -->
     <queries>
         <intent>
             <action android:name="android.speech.RecognitionService" />
@@ -18,21 +18,15 @@
     </queries>
 
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:roundIcon="@mipmap/ic_launcher"
         android:supportsRtl="true"
-        android:theme="@style/Theme.VoidInput"
-        android:usesCleartextTraffic="true">
-
-        <!-- Optional Google Tensor EdgeTPU vendor libraries (required="false" so non-Pixel devices install normally) -->
-        <uses-native-library
-            android:name="libedgetpu_tachyon.google.so"
-            android:required="false" />
-        <uses-native-library
-            android:name="libedgetpu_client.google.so"
-            android:required="false" />
+        android:theme="@style/Theme.VoidInput">
 
         <activity
             android:name=".MainActivity"

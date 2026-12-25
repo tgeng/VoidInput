@@ -1611,48 +1611,18 @@ class VoidInputImeService :
         }
     }
 
-    private fun buildNpuInitConfig(modelFile: File): NpuEngineInitConfig {
-        val cacheDir = File(applicationContext.cacheDir, "litertlm").apply {
-            if (!exists()) mkdirs()
-        }
-        return NpuEngineInitConfig(
-            modelPath = modelFile.absolutePath,
-            nativeLibraryDir = applicationInfo.nativeLibraryDir,
-            cacheDir = cacheDir.absolutePath,
-            maxNumTokens = 1024,
-        )
-    }
-
     private fun cancelActiveLocalOpenJev(liveOnly: Boolean) {
-        when (settings.openjevMode) {
-            VoidInputPrefs.OPENJEV_MODE_LOCAL -> {
-                if (liveOnly) OpenJevLocalEngine.cancelLiveInFlight()
-                else OpenJevLocalEngine.cancelInFlight()
-            }
-            VoidInputPrefs.OPENJEV_MODE_NPU -> {
-                if (liveOnly) OpenJevNpuEngine.cancelLiveInFlight()
-                else OpenJevNpuEngine.cancelInFlight()
-            }
+        if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
+            if (liveOnly) OpenJevLocalEngine.cancelLiveInFlight()
+            else OpenJevLocalEngine.cancelInFlight()
         }
     }
 
     private fun warmUpLocalModelIfReady() {
-        when (settings.openjevMode) {
-            VoidInputPrefs.OPENJEV_MODE_LOCAL -> {
-                if (OpenJevNative.isAvailable) {
-                    val modelFile = LocalModelManager.resolveActiveModelFile(this, settings)
-                    if (modelFile != null) {
-                        OpenJevLocalEngine.warmUp(modelFile.absolutePath)
-                    }
-                }
-            }
-            VoidInputPrefs.OPENJEV_MODE_NPU -> {
-                if (OpenJevNpuCapabilities.hasTensorEdgeTpuVendorLibs()) {
-                    val modelFile = LocalModelManager.resolveActiveNpuModelFile(this, settings)
-                    if (modelFile != null) {
-                        OpenJevNpuEngine.warmUp(buildNpuInitConfig(modelFile))
-                    }
-                }
+        if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL && OpenJevNative.isAvailable) {
+            val modelFile = LocalModelManager.resolveActiveModelFile(this, settings)
+            if (modelFile != null) {
+                OpenJevLocalEngine.warmUp(modelFile.absolutePath)
             }
         }
     }
@@ -1660,9 +1630,7 @@ class VoidInputImeService :
     private fun reloadSettingsIfChanged() {
         val latest = prefs.loadSettings()
         if (latest == settings) {
-            if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL ||
-                settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_NPU
-            ) {
+            if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL) {
                 refreshOpenJevHealth()
             }
             return
@@ -1680,20 +1648,6 @@ class VoidInputImeService :
         }
         if (oldModelPath != null && oldModelPath != newModelPath) {
             OpenJevLocalEngine.unload()
-        }
-
-        val oldNpuPath = if (settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_NPU) {
-            LocalModelManager.resolveActiveNpuModelFile(this, settings)?.absolutePath
-        } else {
-            null
-        }
-        val newNpuPath = if (latest.openjevMode == VoidInputPrefs.OPENJEV_MODE_NPU) {
-            LocalModelManager.resolveActiveNpuModelFile(this, latest)?.absolutePath
-        } else {
-            null
-        }
-        if (oldNpuPath != null && oldNpuPath != newNpuPath) {
-            OpenJevNpuEngine.unload()
         }
 
         val layoutChanged = latest.floatingKeyboard != settings.floatingKeyboard ||
@@ -1759,7 +1713,6 @@ class VoidInputImeService :
             level == TRIM_MEMORY_RUNNING_CRITICAL
         ) {
             OpenJevLocalEngine.unload()
-            OpenJevNpuEngine.unload()
         }
     }
 
@@ -1871,7 +1824,6 @@ class VoidInputImeService :
         pendingLetters.clear()
         clearSwipeSpacingState()
         OpenJevLocalEngine.unload()
-        OpenJevNpuEngine.unload()
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
@@ -2098,9 +2050,6 @@ class VoidInputImeService :
     private fun isOpenJevActive(): Boolean = when (settings.openjevMode) {
         VoidInputPrefs.OPENJEV_MODE_LOCAL ->
             OpenJevNative.isAvailable && LocalModelManager.resolveActiveModelFile(this, settings) != null
-        VoidInputPrefs.OPENJEV_MODE_NPU ->
-            OpenJevNpuCapabilities.hasTensorEdgeTpuVendorLibs() &&
-                LocalModelManager.resolveActiveNpuModelFile(this, settings) != null
         VoidInputPrefs.OPENJEV_MODE_REMOTE -> settings.openjevUrl.isNotBlank()
         else -> false
     }
@@ -2114,13 +2063,6 @@ class VoidInputImeService :
                     settings.localModelId
                 }
             }
-            VoidInputPrefs.OPENJEV_MODE_NPU -> {
-                if (settings.npuModelId == LocalModelManager.CUSTOM_MODEL_ID) {
-                    File(settings.npuModelPath).name.ifBlank { "tensor-npu" }
-                } else {
-                    settings.npuModelId
-                }
-            }
             else -> settings.openjevModel
         }
     }
@@ -2128,7 +2070,6 @@ class VoidInputImeService :
     private fun refreshOpenJevHealth() {
         when (settings.openjevMode) {
             VoidInputPrefs.OPENJEV_MODE_LOCAL -> {
-                OpenJevNpuEngine.unload()
                 val modelFile = LocalModelManager.resolveActiveModelFile(this, settings)
                 val localReady = OpenJevNative.isAvailable && modelFile != null
                 val wasReady = uiState.openjevConnected
@@ -2142,24 +2083,8 @@ class VoidInputImeService :
                     }
                 }
             }
-            VoidInputPrefs.OPENJEV_MODE_NPU -> {
-                OpenJevLocalEngine.unload()
-                val modelFile = LocalModelManager.resolveActiveNpuModelFile(this, settings)
-                val npuReady = OpenJevNpuCapabilities.hasTensorEdgeTpuVendorLibs() && modelFile != null
-                val wasReady = uiState.openjevConnected
-                uiState = uiState.copy(openjevConnected = npuReady)
-                if (npuReady) {
-                    OpenJevNpuEngine.warmUp(buildNpuInitConfig(modelFile))
-                    if (!wasReady && engine.isInitialized) {
-                        serviceScope.launch {
-                            engine.updateSettings(settings, currentPackageName ?: "Android")
-                        }
-                    }
-                }
-            }
             VoidInputPrefs.OPENJEV_MODE_REMOTE -> {
                 OpenJevLocalEngine.unload()
-                OpenJevNpuEngine.unload()
                 val url = settings.openjevUrl
                 if (url.isBlank()) {
                     uiState = uiState.copy(openjevConnected = false)
@@ -2172,7 +2097,6 @@ class VoidInputImeService :
             }
             else -> {
                 OpenJevLocalEngine.unload()
-                OpenJevNpuEngine.unload()
                 uiState = uiState.copy(openjevConnected = false)
             }
         }
@@ -2463,7 +2387,6 @@ class VoidInputImeService :
             val debounceMs = when {
                 immediate -> 30L
                 settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL && OpenJevLocalEngine.isModelLoaded() -> 380L
-                settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_NPU && OpenJevNpuEngine.isModelLoaded() -> 240L
                 else -> 380L
             }
             delay(debounceMs)
@@ -2694,14 +2617,6 @@ class VoidInputImeService :
             val modelFile = LocalModelManager.resolveActiveModelFile(this@VoidInputImeService, settings)
             if (modelFile != null && OpenJevNative.isAvailable) {
                 OpenJevLocalEngine.score(modelFile.absolutePath, bodyJson, isCommitted = isCommitted)
-            } else {
-                null
-            }
-        }
-        VoidInputPrefs.OPENJEV_MODE_NPU -> {
-            val modelFile = LocalModelManager.resolveActiveNpuModelFile(this@VoidInputImeService, settings)
-            if (modelFile != null && OpenJevNpuCapabilities.hasTensorEdgeTpuVendorLibs()) {
-                OpenJevNpuEngine.score(buildNpuInitConfig(modelFile), bodyJson, isCommitted = isCommitted)
             } else {
                 null
             }

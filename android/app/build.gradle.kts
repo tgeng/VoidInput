@@ -1,8 +1,31 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().apply {
+    if (keystorePropsFile.isFile) {
+        FileInputStream(keystorePropsFile).use { load(it) }
+    }
+}
+
+fun resolveSigningValue(propKey: String, envKey: String): String? =
+    keystoreProps.getProperty(propKey)?.trim()?.ifEmpty { null }
+        ?: System.getenv(envKey)?.trim()?.ifEmpty { null }
+
+val releaseStorePath = resolveSigningValue("storeFile", "VOIDINPUT_KEYSTORE_PATH")
+val releaseStorePassword = resolveSigningValue("storePassword", "VOIDINPUT_KEYSTORE_PASSWORD")
+val releaseKeyAlias = resolveSigningValue("keyAlias", "VOIDINPUT_KEY_ALIAS")
+val releaseKeyPassword = resolveSigningValue("keyPassword", "VOIDINPUT_KEY_PASSWORD")
+val hasReleaseSigning = !releaseStorePath.isNullOrBlank() &&
+    !releaseStorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank()
 
 android {
     namespace = "com.voidinput.android"
@@ -42,15 +65,32 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = rootProject.file(releaseStorePath!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Sign with debug key by default for seamless direct sideloading from GitHub Releases
-            signingConfig = signingConfigs.getByName("debug")
+            // Use official Play Store upload keystore when configured via android/keystore.properties
+            // or VOIDINPUT_KEYSTORE_* env vars; fall back to debug key for local/CI sideload builds.
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
@@ -71,11 +111,6 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
-        }
-        jniLibs {
-            // LiteRT-LM's NPU DispatchDelegate dlopens libLiteRtDispatch_GoogleTensor.so directly from
-            // context.applicationInfo.nativeLibraryDir (matching Google AI Edge Gallery's extractNativeLibs=true).
-            useLegacyPackaging = true
         }
     }
 }
@@ -104,12 +139,6 @@ dependencies {
     // In-process QuickJS runtime (16KB page-size aligned for Pixel 9/10/11 & Android 15/16)
     implementation("io.github.dokar3:quickjs-kt:1.0.15")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
-
-    // LiteRT-LM on-device LLM runtime + Google Tensor EdgeTPU NPU dispatch (16KB page-size aligned).
-    // litert-npu-runtime-google-tensor:2.4.1 matches litertlm-android:0.20.1's transitive litert:2.4.1 ABI
-    // and auto-merges <uses-native-library android:name="libedgetpu_litert.so" android:required="false"/>.
-    implementation("com.google.ai.edge.litertlm:litertlm-android:0.20.1")
-    implementation("com.google.ai.edge.litert:litert-npu-runtime-google-tensor:2.4.1")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")

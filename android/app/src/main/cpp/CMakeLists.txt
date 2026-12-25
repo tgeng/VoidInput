@@ -79,17 +79,3 @@ target_link_libraries(voidinput_lm PRIVATE
 )
 
 target_link_options(voidinput_lm PRIVATE "-Wl,-z,max-page-size=16384")
-
-# Thin C++17 LiteRT CompiledModel System-1 Direct-Logprob NPU engine (dlopens libLiteRt.so)
-add_library(voidinput_litert_npu SHARED
-    openjev_litert_npu_jni.cpp
-)
-
-target_compile_options(voidinput_litert_npu PRIVATE -Wall -Wextra -O3)
-
-target_link_libraries(voidinput_litert_npu PRIVATE
-    ${LOG_LIB}
-    dl
-)
-
-target_link_options(voidinput_litert_npu PRIVATE "-Wl,-z,max-page-size=16384")
