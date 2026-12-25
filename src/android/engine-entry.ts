@@ -264,6 +264,8 @@ interface ActiveAndroidClause {
   aiOverrides: AiSpanOverride[];
   userLockedOverrides: AiSpanOverride[];
   resolvedLastRaw?: string;
+  resolvedTokens?: ClauseToken[];
+  resolvedTokenTouchStreams?: (TouchKeyDistribution[] | null)[];
   preferEnglishAfterSpace?: boolean;
   shrunkFromEnglish?: boolean;
 }
@@ -349,6 +351,18 @@ const DEFAULT_ANDROID_SETTINGS: AndroidEngineSettings = {
 
 function isLetter(ch: string): boolean {
   return ch.length === 1 && /^[a-zA-Z]$/.test(ch);
+}
+
+function hasAmbiguousAlphaInBoundaryDist(touchDist?: TouchKeyDistribution | null): boolean {
+  if (!touchDist || touchDist.length < 2) return false;
+  const topLog = touchDist[0].logProb;
+  for (let i = 1; i < touchDist.length; i++) {
+    const c = touchDist[i];
+    if (/^[a-zA-Z]$/.test(c.key) && c.logProb - topLog >= -2.4) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isBoundaryPunct(ch: string): boolean {
@@ -618,8 +632,8 @@ export class AndroidVoidInputEngine {
       isPropagationTarget: false,
       segments: cloneSegments(clause.segments),
       spans: clause.spans.map((sp) => ({ ...sp })),
-      tokens: clause.tokens.map((t) => ({ ...t })),
-      tokenTouchStreams: clause.tokenTouchStreams.map((stream) =>
+      tokens: (clause.resolvedTokens ?? clause.tokens).map((t) => ({ ...t })),
+      tokenTouchStreams: (clause.resolvedTokenTouchStreams ?? clause.tokenTouchStreams).map((stream) =>
         stream ? stream.map((d) => d.map((c) => ({ ...c }))) : null
       ),
       ...(clause.aiOverrides.length > 0
@@ -749,7 +763,8 @@ export class AndroidVoidInputEngine {
   }
 
   private persistClauseUserLockedOverrides(c: ActiveAndroidClause): void {
-    const ranges = computeAndroidSegmentStreamRanges(c.tokens, c.segments);
+    const effTokens = c.resolvedTokens ?? c.tokens;
+    const ranges = computeAndroidSegmentStreamRanges(effTokens, c.segments);
     if (!ranges) return;
     const nextLocked: AiSpanOverride[] = [];
     for (let i = 0; i < c.segments.length; i++) {
@@ -798,7 +813,8 @@ export class AndroidVoidInputEngine {
   }
 
   private persistClauseAiOverrides(c: ActiveAndroidClause): void {
-    const ranges = computeAndroidSegmentStreamRanges(c.tokens, c.segments);
+    const effTokens = c.resolvedTokens ?? c.tokens;
+    const ranges = computeAndroidSegmentStreamRanges(effTokens, c.segments);
     if (!ranges) return;
     for (let i = 0; i < c.segments.length; i++) {
       const seg = c.segments[i];
@@ -830,6 +846,79 @@ export class AndroidVoidInputEngine {
     }
   }
 
+  private materializeResolvedTokens(c: ActiveAndroidClause): void {
+    if (c.resolvedTokens && c.resolvedTokens.length > 0) {
+      c.tokens = c.resolvedTokens.map((t) => ({ ...t }));
+      c.tokenTouchStreams =
+        c.resolvedTokenTouchStreams && c.resolvedTokenTouchStreams.length === c.tokens.length
+          ? c.resolvedTokenTouchStreams.map((stream) =>
+              stream ? stream.map((d) => d.map((x) => ({ ...x }))) : null
+            )
+          : c.tokens.map((t) =>
+              t.kind === 'word' ? Array.from(t.raw, (ch) => [{ key: ch, logProb: 0 }]) : null
+            );
+      const lastIdx = c.tokens.length - 1;
+      c.lastWordTouchStream =
+        lastIdx >= 0 && c.tokens[lastIdx].kind === 'word' && c.tokenTouchStreams[lastIdx]
+          ? c.tokenTouchStreams[lastIdx]!
+          : [];
+      c.resolvedTokens = undefined;
+      c.resolvedTokenTouchStreams = undefined;
+      c.resolvedLastRaw = undefined;
+      return;
+    }
+    const lastTok = c.tokens[c.tokens.length - 1];
+    if (lastTok && lastTok.kind === 'word' && c.resolvedLastRaw) {
+      lastTok.raw = c.resolvedLastRaw;
+    }
+  }
+
+  private shouldBypassGhostForAmbiguousBoundary(
+    c: ActiveAndroidClause,
+    ch: string,
+    adapter: ReturnType<JointDecoder['getShuangpinAdapter']>,
+    isQuanpin: boolean
+  ): boolean {
+    const lastIdx = c.tokens.length - 1;
+    if (lastIdx < 1) return false;
+    const lastTok = c.tokens[lastIdx];
+    const chLower = ch.toLowerCase();
+
+    if (
+      (lastTok.kind === 'space' || (lastTok.kind === 'punct' && lastTok.raw === '.')) &&
+      c.tokens[lastIdx - 1]?.kind === 'word'
+    ) {
+      const dist = c.tokenTouchStreams[lastIdx]?.[0];
+      if (!hasAmbiguousAlphaInBoundaryDist(dist)) return false;
+      if (isQuanpin || lastTok.kind === 'punct') return true;
+      const topLog = dist![0].logProb;
+      for (let i = 1; i < dist!.length; i++) {
+        const alt = dist![i];
+        if (!/^[a-zA-Z]$/.test(alt.key) || alt.logProb - topLog < -2.4) continue;
+        if (adapter.isValidPair(alt.key.toLowerCase() + chLower)) {
+          return true;
+        }
+      }
+      const prevRaw = c.tokens[lastIdx - 1].raw.toLowerCase();
+      if (prevRaw.length % 2 === 1 || adapter.hasIllegalPair(prevRaw)) {
+        return true;
+      }
+    }
+
+    // If a 1-char word immediately follows an ambiguous boundary (e.g. `bu + [space≈n] + g`),
+    // keep the next keystroke live so `g + o` immediately switches back to `不 go` without ghost lag!
+    if (lastTok.kind === 'word' && lastTok.raw.length === 1 && lastIdx >= 2) {
+      const prevTok = c.tokens[lastIdx - 1];
+      if (
+        (prevTok.kind === 'space' || (prevTok.kind === 'punct' && prevTok.raw === '.')) &&
+        hasAmbiguousAlphaInBoundaryDist(c.tokenTouchStreams[lastIdx - 1]?.[0])
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private redecodeClause(
     leftContext = this.lastLeftContext,
     trailingContext = this.lastTrailingContext
@@ -844,6 +933,8 @@ export class AndroidVoidInputEngine {
       c.renderedText = '';
       c.trailingSpace = false;
       c.resolvedLastRaw = undefined;
+      c.resolvedTokens = undefined;
+      c.resolvedTokenTouchStreams = undefined;
       c.aiOverrides = [];
       c.userLockedOverrides = [];
       c.revision += 1;
@@ -862,12 +953,15 @@ export class AndroidVoidInputEngine {
         autoSpaceCjkLatin: this.settings.autoSpaceCjkLatin,
         preferEnglishAfterSpace: Boolean(c.preferEnglishAfterSpace),
         leftContext,
+        tokenTouchStreams: c.tokenTouchStreams,
         ...(cleanTrailing ? { trailingContext: cleanTrailing } : {}),
         ...(spanPriors.length > 0 ? { spanPriors } : {}),
       }
     );
     const decoded = spatialRes.segments;
     c.resolvedLastRaw = spatialRes.resolvedLastRaw;
+    c.resolvedTokens = spatialRes.resolvedTokens;
+    c.resolvedTokenTouchStreams = spatialRes.resolvedTokenTouchStreams;
 
     // Once a post-Space clause naturally switches into a multi-char Chinese phrase (e.g. long
     // Shuangpin typed after Chinese + Space), drop `preferEnglishAfterSpace` so subsequent Chinese
@@ -890,8 +984,9 @@ export class AndroidVoidInputEngine {
       }
     }
 
+    const effectiveTokens = c.resolvedTokens ?? c.tokens;
     const trailingSpaceToken =
-      c.tokens.length > 0 && c.tokens[c.tokens.length - 1].kind === 'space';
+      effectiveTokens.length > 0 && effectiveTokens[effectiveTokens.length - 1].kind === 'space';
     if (this.settings.autoCapitalizeEnglish) {
       this.applyEnglishAutoCapitalization(decoded, leftContext, trailingSpaceToken);
     }
@@ -1469,7 +1564,8 @@ export class AndroidVoidInputEngine {
       if (
         isLower &&
         (!lastTok || lastTok.kind !== 'word' || hasPriorZh) &&
-        !(!hasPriorZh && bypassGhostNewWord)
+        !(!hasPriorZh && bypassGhostNewWord) &&
+        !this.shouldBypassGhostForAmbiguousBoundary(c, ch, adapter, true)
       ) {
         const { flushPrefix, nextGhostTail } = quanpin.analyzeGhostTail(
           ch,
@@ -1542,6 +1638,7 @@ export class AndroidVoidInputEngine {
       );
     const canHoldOddGhost =
       isLower &&
+      !this.shouldBypassGhostForAmbiguousBoundary(c, ch, adapter, false) &&
       (!lastTok || lastTok.kind === 'space' || lastTok.kind === 'punct'
         ? !bypassGhostNewWord
         : !/[A-Z]/.test(lastTok.raw) &&
@@ -1663,7 +1760,8 @@ export class AndroidVoidInputEngine {
         if (
           isLower &&
           (!lastTok || lastTok.kind !== 'word' || hasPriorZh) &&
-          !(!hasPriorZh && bypassGhostNewWord)
+          !(!hasPriorZh && bypassGhostNewWord) &&
+          !this.shouldBypassGhostForAmbiguousBoundary(c, ch, adapter, true)
         ) {
           const { flushPrefix, nextGhostTail } = quanpin.analyzeGhostTail(
             ch,
@@ -1733,6 +1831,7 @@ export class AndroidVoidInputEngine {
         );
       const canHoldOddGhost =
         isLower &&
+        !this.shouldBypassGhostForAmbiguousBoundary(c, ch, adapter, false) &&
         (!lastTok || lastTok.kind === 'space' || lastTok.kind === 'punct'
           ? !bypassGhostNewWord
           : !/[A-Z]/.test(lastTok.raw) &&
@@ -1775,7 +1874,11 @@ export class AndroidVoidInputEngine {
     return this.buildSnapshot(true);
   }
 
-  onSpace(leftContext = '', trailingContext = ''): AndroidEngineSnapshot {
+  onSpace(
+    leftContext = '',
+    trailingContext = '',
+    touchDist?: TouchKeyDistribution | null
+  ): AndroidEngineSnapshot {
     this.reselect = null;
     this.lastZhSyllableLandedAt = 0;
     this.lastLeftContext = leftContext;
@@ -1792,14 +1895,13 @@ export class AndroidVoidInputEngine {
       this.flushGhostKey(leftContext, trailingContext);
     }
 
-    // Lock in resolved spatial spelling on word boundary before starting next token!
+    // Lock in any previously resolved spatial spelling / split / merge before handling this Space!
     const c = this.clause;
+    this.materializeResolvedTokens(c);
     const lastTok = c.tokens[c.tokens.length - 1];
-    if (lastTok && lastTok.kind === 'word' && c.resolvedLastRaw) {
-      lastTok.raw = c.resolvedLastRaw;
-    }
+    const isAmbiguousSpace = hasAmbiguousAlphaInBoundaryDist(touchDist);
 
-    if (lastTok && lastTok.kind === 'space') {
+    if (lastTok && (lastTok.kind === 'space' || lastTok.kind === 'punct')) {
       const committed = `${c.renderedText.trimEnd()} `;
       const cleanTail = this.sanitizeTrailingContext(trailingContext);
       const trailingWithSpace = cleanTail
@@ -1842,10 +1944,11 @@ export class AndroidVoidInputEngine {
         this.decoder.isExactEnglishWord(lastTok.raw.toLowerCase())
     );
 
-    // Space after Chinese commits Chinese + literal Space and strongly signals English next!
-    // (Standalone exact-English homographs like "go" / "he" / "name" / "code" stay in-clause with trailing Space
-    // so Space immediately flips them to English.)
-    if (lastSeg?.lang === 'zh' && !isStandaloneBilingualHomograph) {
+    // Space after Chinese commits Chinese + literal Space and strongly signals English next —
+    // EXCEPT when the tap landed near the top edge of Spacebar adjacent to bottom-row letters
+    // (e.g. `bu + [space≈n] + g -> 不能` or `我m + [space≈n] -> 我们`), in which case keep it
+    // reversible inside the active clause so Bayesian decoding can heal it on the spot!
+    if (lastSeg?.lang === 'zh' && !isStandaloneBilingualHomograph && !isAmbiguousSpace) {
       const committed = `${c.renderedText.trimEnd()} `;
       const cleanTail = this.sanitizeTrailingContext(trailingContext);
       const trailingWithSpace = cleanTail
@@ -1867,13 +1970,18 @@ export class AndroidVoidInputEngine {
     }
 
     c.tokens.push({ kind: 'space', raw: ' ' });
-    c.tokenTouchStreams.push(null);
+    c.tokenTouchStreams.push(isAmbiguousSpace && touchDist ? [touchDist] : null);
     c.lastWordTouchStream = [];
     this.redecodeClause(leftContext, trailingContext);
     return this.buildSnapshot(true);
   }
 
-  onPunctuation(ch: string, leftContext = '', trailingContext = ''): AndroidEngineSnapshot {
+  onPunctuation(
+    ch: string,
+    leftContext = '',
+    trailingContext = '',
+    touchDist?: TouchKeyDistribution | null
+  ): AndroidEngineSnapshot {
     this.reselect = null;
     if (!this.decoder) {
       return this.buildSnapshot(false);
@@ -1971,6 +2079,9 @@ export class AndroidVoidInputEngine {
     if (this.clause?.ghostKey) {
       this.flushGhostKey(leftContext, trailingContext);
     }
+    if (this.clause) {
+      this.materializeResolvedTokens(this.clause);
+    }
 
     const isZh = this.isChineseContext(leftContext);
     const shouldLocalize =
@@ -1980,6 +2091,25 @@ export class AndroidVoidInputEngine {
     const beforeChar = (currentText || leftContext).slice(-1);
     const isNumericOrAsciiDot =
       (ch === '.' || ch === ':' || ch === ',') && /[0-9]/.test(beforeChar);
+
+    // If `.` was tapped right next to `m`/`l`/`n` during an active non-numeric clause, keep it
+    // reversible inside the clause so Bayesian decoding can heal `x[dot≈m] -> 现`,
+    // `so[dot≈m]ething -> something`, or `wo[dot≈m]n -> 我们` while still displaying `.`/`。`
+    // cleanly if the user truly ended the sentence!
+    if (
+      ch === '.' &&
+      !isNumericOrAsciiDot &&
+      this.clause &&
+      this.clause.tokens.length > 0 &&
+      this.clause.tokens[this.clause.tokens.length - 1].kind === 'word' &&
+      hasAmbiguousAlphaInBoundaryDist(touchDist)
+    ) {
+      this.clause.tokens.push({ kind: 'punct', raw: '.' });
+      this.clause.tokenTouchStreams.push([touchDist!]);
+      this.clause.lastWordTouchStream = [];
+      this.redecodeClause(leftContext, trailingContext);
+      return this.buildSnapshot(true);
+    }
 
     const outPunct =
       shouldLocalize && !isNumericOrAsciiDot
@@ -2197,6 +2327,7 @@ export class AndroidVoidInputEngine {
     if (this.clause.ghostKey) {
       this.flushGhostKey();
     }
+    this.materializeResolvedTokens(this.clause);
     if (this.settings.autoCapitalizeEnglish && this.clause.segments.length > 0) {
       const changed = this.applyEnglishAutoCapitalization(
         this.clause.segments,
@@ -3869,6 +4000,7 @@ export class AndroidVoidInputEngine {
     if (this.clause.ghostKey) {
       this.flushGhostKey();
     }
+    this.materializeResolvedTokens(this.clause);
     const c = this.clause;
     if (c.segments.length === 0) {
       this.reselect = null;
@@ -6798,11 +6930,18 @@ const rpc = {
     }>;
     return JSON.stringify(engine.onLettersBatch(rawItems, leftContext, trailingContext));
   },
-  onSpace(leftContext = '', trailingContext = ''): string {
-    return JSON.stringify(engine.onSpace(leftContext, trailingContext));
+  onSpace(leftContext = '', trailingContext = '', touchDistJson?: string): string {
+    const dist = touchDistJson ? (JSON.parse(touchDistJson) as TouchKeyDistribution) : null;
+    return JSON.stringify(engine.onSpace(leftContext, trailingContext, dist));
   },
-  onPunctuation(ch: string, leftContext = '', trailingContext = ''): string {
-    return JSON.stringify(engine.onPunctuation(ch, leftContext, trailingContext));
+  onPunctuation(
+    ch: string,
+    leftContext = '',
+    trailingContext = '',
+    touchDistJson?: string
+  ): string {
+    const dist = touchDistJson ? (JSON.parse(touchDistJson) as TouchKeyDistribution) : null;
+    return JSON.stringify(engine.onPunctuation(ch, leftContext, trailingContext, dist));
   },
   onBackspace(isRepeat = false, trailingContext: string | null = null): string {
     return JSON.stringify(engine.onBackspace(Boolean(isRepeat), Date.now(), trailingContext));

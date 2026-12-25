@@ -51,6 +51,12 @@ data class KeyGaussianStats(
  */
 class SpatialTouchModel {
     private val keyGeometries = HashMap<String, KeyGeometry>(32)
+    /**
+     * Separate geometry registry for bottom-row boundary keys (`" "` Spacebar(s) & `"."` Period)
+     * so `findNearestKey`, `findKeyAtPoint`, `getKeyGeometriesSnapshot` (SwipeDecoder), and
+     * personal letter calibration remain strictly alpha-only with zero side effects.
+     */
+    private val boundaryGeometries = HashMap<String, KeyGeometry>(4)
     private val compactStats = HashMap<String, KeyGaussianStats>(32)
     private val splitStats = HashMap<String, KeyGaussianStats>(32)
 
@@ -62,8 +68,21 @@ class SpatialTouchModel {
         keyGeometries.remove(key.lowercase())
     }
 
+    fun updateBoundaryGeometry(id: String, geometry: KeyGeometry) {
+        boundaryGeometries[id] = geometry
+    }
+
+    fun removeBoundaryGeometry(id: String) {
+        boundaryGeometries.remove(id)
+    }
+
+    fun clearBoundaryGeometries() {
+        boundaryGeometries.clear()
+    }
+
     fun clearGeometries() {
         keyGeometries.clear()
+        boundaryGeometries.clear()
     }
 
     /** Thread-safe snapshot of current key rectangles for swipe path decoding. */
@@ -144,6 +163,7 @@ class SpatialTouchModel {
         maxCandidates: Int = 4,
         prevKey: String? = null,
         nowMs: Long = System.currentTimeMillis(),
+        includeBoundaryKeys: Boolean = false,
     ): List<TouchKeyProb> {
         if (keyGeometries.isEmpty()) return emptyList()
         val statsMap = if (isSplit) splitStats else compactStats
@@ -153,6 +173,111 @@ class SpatialTouchModel {
             ?: if (lastTypedKey != null && (nowMs - lastTypedAtMs) in 0L..650L) lastTypedKey else null
         val prevGeom = effectivePrevKey?.let { keyGeometries[it] }
 
+        val scored = scoreAlphaKeysRaw(
+            x = x,
+            y = y,
+            isSplit = isSplit,
+            uppercase = uppercase,
+            statsMap = statsMap,
+            effectivePrevKey = effectivePrevKey,
+            prevGeom = prevGeom,
+        )
+
+        if (scored.isEmpty()) {
+            // Fallback to absolute nearest key even on far edge touches
+            val nearest = keyGeometries.values.minByOrNull { geom ->
+                val dx = x - geom.centerX
+                val dy = y - geom.centerY
+                dx * dx + dy * dy
+            } ?: return emptyList()
+            val outKey = if (uppercase) nearest.key.uppercase() else nearest.key
+            return listOf(TouchKeyProb(outKey, 0.0))
+        }
+
+        scored.sortByDescending { it.logProb }
+        val topAlpha = scored.take(maxCandidates)
+        val combined = ArrayList<TouchKeyProb>(topAlpha.size + 2)
+        combined.addAll(topAlpha)
+
+        if (includeBoundaryKeys && boundaryGeometries.isNotEmpty()) {
+            val topAlphaLp = topAlpha[0].logProb
+            val boundaryScored = scoreBoundaryKeysRaw(x, y)
+            for (b in boundaryScored) {
+                if (b.logProb - topAlphaLp >= BOUNDARY_FROM_ALPHA_MIN_REL_LP) {
+                    // Preserve alpha Top-1 at index 0 so alpha-pad key press primaryKey stays alphabetic
+                    // while passing true spatial boundary likelihood to Layer 1 Bayesian decoder.
+                    combined.add(b)
+                }
+            }
+        }
+
+        return normalizeLogProbsPreservingPrimary(combined)
+    }
+
+    /**
+     * Classify a quick tap landing on a bottom-row boundary key (`" "` Spacebar or `"."` Period)
+     * in alpha-pad coordinates `(x, y)`.
+     *
+     * Index 0 is ALWAYS the tapped [boundaryKey]. Any nearby bottom-row alpha keys (`c,v,b,n,m`, etc.)
+     * within [ALPHA_FROM_BOUNDARY_MIN_REL_LP] are appended sorted descending by likelihood so Layer 1
+     * can jointly decide whether the user meant Space/Period or grazed off an adjacent letter.
+     */
+    fun classifyBoundaryTap(
+        x: Float,
+        y: Float,
+        boundaryKey: String,
+        isSplit: Boolean,
+        uppercase: Boolean = false,
+        maxAlphaNeighbors: Int = 3,
+        prevKey: String? = null,
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<TouchKeyProb> {
+        if (keyGeometries.isEmpty() || boundaryGeometries.isEmpty()) {
+            return listOf(TouchKeyProb(boundaryKey, 0.0))
+        }
+        val boundaryRaw = scoreSingleBoundaryKeyRaw(x, y, boundaryKey)
+            ?: return listOf(TouchKeyProb(boundaryKey, 0.0))
+
+        val statsMap = if (isSplit) splitStats else compactStats
+        val effectivePrevKey = prevKey?.lowercase()
+            ?: if (lastTypedKey != null && (nowMs - lastTypedAtMs) in 0L..650L) lastTypedKey else null
+        val prevGeom = effectivePrevKey?.let { keyGeometries[it] }
+
+        val alphaScored = scoreAlphaKeysRaw(
+            x = x,
+            y = y,
+            isSplit = isSplit,
+            uppercase = uppercase,
+            statsMap = statsMap,
+            effectivePrevKey = effectivePrevKey,
+            prevGeom = prevGeom,
+        )
+        alphaScored.sortByDescending { it.logProb }
+
+        val neighbors = alphaScored
+            .filter { it.key.length == 1 && it.key[0].lowercaseChar() in 'a'..'z' }
+            .filter { it.logProb - boundaryRaw >= ALPHA_FROM_BOUNDARY_MIN_REL_LP }
+            .take(maxAlphaNeighbors)
+
+        if (neighbors.isEmpty()) {
+            return listOf(TouchKeyProb(boundaryKey, 0.0))
+        }
+
+        val combined = ArrayList<TouchKeyProb>(1 + neighbors.size)
+        combined.add(TouchKeyProb(boundaryKey, boundaryRaw))
+        combined.addAll(neighbors)
+        return normalizeLogProbsPreservingPrimary(combined)
+    }
+
+    private fun scoreAlphaKeysRaw(
+        x: Float,
+        y: Float,
+        isSplit: Boolean,
+        uppercase: Boolean,
+        statsMap: Map<String, KeyGaussianStats>,
+        effectivePrevKey: String?,
+        prevGeom: KeyGeometry?,
+    ): ArrayList<TouchKeyProb> {
         val scored = ArrayList<TouchKeyProb>(keyGeometries.size)
         for ((keyLower, geom) in keyGeometries) {
             if (geom.width <= 1f || geom.height <= 1f) continue
@@ -222,30 +347,87 @@ class SpatialTouchModel {
             val outKey = if (uppercase) keyLower.uppercase() else keyLower
             scored.add(TouchKeyProb(outKey, logLikelihood))
         }
+        return scored
+    }
 
-        if (scored.isEmpty()) {
-            // Fallback to absolute nearest key even on far edge touches
-            val nearest = keyGeometries.values.minByOrNull { geom ->
-                val dx = x - geom.centerX
-                val dy = y - geom.centerY
-                dx * dx + dy * dy
-            } ?: return emptyList()
-            val outKey = if (uppercase) nearest.key.uppercase() else nearest.key
-            return listOf(TouchKeyProb(outKey, 0.0))
+    /**
+     * Evaluate 2D spatial log-likelihoods for registered boundary keys (`" "` Spacebar capsule
+     * Gaussian + `"."` Period Gaussian). For wide Spacebars (and split left/right Spacebars),
+     * horizontal distance is measured to the bar's interior horizontal segment normalized by
+     * `avgKeyWidth` so tapping anywhere above Spacebar under `c/v/b/n/m` gets uniform horizontal
+     * density without distorting the determinant.
+     */
+    private fun scoreBoundaryKeysRaw(x: Float, y: Float): List<TouchKeyProb> {
+        val bestByKey = HashMap<String, Double>(2)
+        val avgKeyW = getAverageKeyWidth().coerceAtLeast(24f)
+        for (geom in boundaryGeometries.values) {
+            val lp = scoreBoundaryGeomRaw(x, y, geom, avgKeyW) ?: continue
+            val prev = bestByKey[geom.key]
+            if (prev == null || lp > prev) {
+                bestByKey[geom.key] = lp
+            }
         }
+        return bestByKey.entries
+            .map { (k, lp) -> TouchKeyProb(k, lp) }
+            .sortedByDescending { it.logProb }
+    }
 
-        scored.sortByDescending { it.logProb }
-        val top = scored.take(maxCandidates)
+    private fun scoreSingleBoundaryKeyRaw(x: Float, y: Float, boundaryKey: String): Double? {
+        val avgKeyW = getAverageKeyWidth().coerceAtLeast(24f)
+        var best: Double? = null
+        for (geom in boundaryGeometries.values) {
+            if (geom.key != boundaryKey) continue
+            val lp = scoreBoundaryGeomRaw(x, y, geom, avgKeyW) ?: continue
+            if (best == null || lp > best) {
+                best = lp
+            }
+        }
+        return best
+    }
 
-        // Log-sum-exp normalization so probabilities sum to 1 across Top-K
-        val maxLp = top[0].logProb
+    private fun scoreBoundaryGeomRaw(
+        x: Float,
+        y: Float,
+        geom: KeyGeometry,
+        avgKeyW: Float,
+    ): Double? {
+        if (geom.width <= 1f || geom.height <= 1f) return null
+        val varX = KeyGaussianStats.DEFAULT_VAR_X
+        val varY = KeyGaussianStats.DEFAULT_VAR_Y
+        val det = (varX * varY).coerceAtLeast(MIN_DET)
+        val u: Float
+        val v: Float
+        if (geom.key == " ") {
+            // Horizontal capsule Gaussian across the Spacebar's interior span
+            val halfW = geom.width * 0.5f
+            val inset = minOf(halfW * 0.35f, avgKeyW * 0.30f)
+            val minX = geom.centerX - halfW + inset
+            val maxX = geom.centerX + halfW - inset
+            val clampedX = if (maxX > minX) x.coerceIn(minX, maxX) else geom.centerX
+            u = (x - clampedX) / avgKeyW
+            // Slight upward thumb prior on Spacebar (users naturally tap upper-center of Spacebar)
+            v = (y - (geom.centerY - geom.height * 0.04f)) / geom.height
+        } else {
+            u = (x - geom.centerX) / geom.width
+            v = (y - geom.centerY) / geom.height
+        }
+        val mahalSq = (u * u) / varX + (v * v) / varY
+        if (mahalSq > 11.5f) return null
+        return -0.5 * mahalSq.toDouble() - 0.5 * ln(det.toDouble())
+    }
+
+    private fun normalizeLogProbsPreservingPrimary(items: List<TouchKeyProb>): List<TouchKeyProb> {
+        if (items.isEmpty()) return emptyList()
+        var maxLp = items[0].logProb
+        for (i in 1 until items.size) {
+            if (items[i].logProb > maxLp) maxLp = items[i].logProb
+        }
         var sumExp = 0.0
-        for (item in top) {
+        for (item in items) {
             sumExp += exp(item.logProb - maxLp)
         }
         val logNorm = maxLp + ln(sumExp.coerceAtLeast(1e-9))
-
-        return top.map { item ->
+        return items.map { item ->
             TouchKeyProb(
                 key = item.key,
                 logProb = (item.logProb - logNorm).coerceAtMost(0.0),
@@ -384,6 +566,10 @@ class SpatialTouchModel {
         private const val MIN_DET = 1e-4f
         private const val PRIOR_WEIGHT = 12f
         private const val MAX_EFFECTIVE_OBS = 60
+        /** Minimum relative log-likelihood for Space/Period to join a bottom-row alpha tap distribution */
+        private const val BOUNDARY_FROM_ALPHA_MIN_REL_LP = -3.2
+        /** Minimum relative log-likelihood for adjacent bottom-row letters to join a Space/Period tap */
+        private const val ALPHA_FROM_BOUNDARY_MIN_REL_LP = -2.4
         /**
          * Ergonomic thumb-arc prior cross-covariance in Android screen coordinates (+x right, +y down):
          *  - Left thumb pivots from bottom-left (`/` diagonal: +x correlates with -y) -> covXY < 0

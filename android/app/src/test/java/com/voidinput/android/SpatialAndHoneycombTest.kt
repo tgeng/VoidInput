@@ -3463,6 +3463,78 @@ class SpatialAndHoneycombTest {
             corrFile.delete()
         }
     }
+
+    @Test
+    fun spatialTouchModelJointlyScoresSpaceAndPeriodWithBottomRowKeys() {
+        val model = SpatialTouchModel()
+        val keyW = 100f
+        val keyH = 120f
+        val row1 = listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p")
+        val row2 = listOf("a", "s", "d", "f", "g", "h", "j", "k", "l")
+        val row3 = listOf("z", "x", "c", "v", "b", "n", "m")
+        row1.forEachIndexed { idx, k ->
+            model.updateKeyGeometry(KeyGeometry(k, 50f + idx * keyW, 60f, keyW, keyH))
+        }
+        row2.forEachIndexed { idx, k ->
+            model.updateKeyGeometry(KeyGeometry(k, 100f + idx * keyW, 185f, keyW, keyH))
+        }
+        row3.forEachIndexed { idx, k ->
+            model.updateKeyGeometry(KeyGeometry(k, 200f + idx * keyW, 310f, keyW, keyH))
+        }
+        // Spacebar spans under c..m (x = 350..850, center = 600, width = 500), Period sits under right of m (x = 890)
+        model.updateBoundaryGeometry("space_main", KeyGeometry(" ", 600f, 435f, 500f, keyH))
+        model.updateBoundaryGeometry("period", KeyGeometry(".", 890f, 435f, keyW, keyH))
+
+        // 1. Alpha snapshot & findNearestKey remain strictly alpha-only
+        assertFalse(model.getKeyGeometriesSnapshot().containsKey(" "))
+        assertFalse(model.getKeyGeometriesSnapshot().containsKey("."))
+        assertEquals("n", model.findNearestKey(700f, 360f, isSplit = false))
+
+        // 2. Low tap near bottom edge of `n` (centerX=700, bottom=370) includes Space with high likelihood
+        val lowNDist = model.classifyTouch(700f, 362f, isSplit = false, includeBoundaryKeys = true)
+        assertEquals("n", lowNDist.first().key)
+        val spaceCand = lowNDist.firstOrNull { it.key == " " }
+        assertNotNull("Expected Space candidate on bottom-edge tap of `n`", spaceCand)
+        assertTrue(
+            "Space logProb should be close to `n` on shared border: $lowNDist",
+            spaceCand!!.logProb - lowNDist.first().logProb >= -1.8,
+        )
+
+        // 3. Top-row tap on `q` must NOT include Space or Period
+        val qDist = model.classifyTouch(50f, 60f, isSplit = false, includeBoundaryKeys = true)
+        assertTrue(qDist.none { it.key == " " || it.key == "." })
+
+        // 4. Bottom-right tap on `m` (centerX=800, centerY=310) includes Period
+        val lowMDist = model.classifyTouch(840f, 365f, isSplit = false, includeBoundaryKeys = true)
+        assertEquals("m", lowMDist.first().key)
+        assertNotNull("Expected Period candidate on bottom-right tap of `m`", lowMDist.firstOrNull { it.key == "." })
+
+        // 5. Top-edge tap on Spacebar right below `n` includes `n` as top alpha neighbor; bottom-center Space does NOT
+        val topSpaceDist = model.classifyBoundaryTap(700f, 385f, boundaryKey = " ", isSplit = false)
+        assertEquals(" ", topSpaceDist.first().key)
+        assertEquals("n", topSpaceDist.getOrNull(1)?.key)
+
+        val centerSpaceDist = model.classifyBoundaryTap(600f, 465f, boundaryKey = " ", isSplit = false)
+        assertEquals(listOf(" "), centerSpaceDist.map { it.key })
+
+        // 6. Top-left tap on Period near `m` includes `m`; bottom-right tap on Period returns ONLY `.`
+        val topLeftDotDist = model.classifyBoundaryTap(850f, 385f, boundaryKey = ".", isSplit = false)
+        assertEquals(".", topLeftDotDist.first().key)
+        assertEquals("m", topLeftDotDist.getOrNull(1)?.key)
+
+        val farDotDist = model.classifyBoundaryTap(925f, 470f, boundaryKey = ".", isSplit = false)
+        assertEquals(listOf("."), farDotDist.map { it.key })
+
+        // 7. GeminiVoiceClient duplicate left-context prefix stripper
+        assertEquals(
+            "但是我觉得这样更好。",
+            GeminiVoiceClient.stripDuplicatePrefix("今天天气不错，", "今天天气不错，但是我觉得这样更好。"),
+        )
+        assertEquals(
+            "好的没问题。",
+            GeminiVoiceClient.stripDuplicatePrefix("完全无关的前文", "好的没问题。"),
+        )
+    }
 }
 
 

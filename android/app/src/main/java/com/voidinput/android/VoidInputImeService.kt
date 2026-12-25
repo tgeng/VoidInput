@@ -2928,7 +2928,7 @@ class VoidInputImeService :
             }
         }
 
-        override fun onSymbol(ch: String) {
+        override fun onSymbol(ch: String, touchDist: List<TouchKeyProb>?) {
             modifierHold.onSymbolCommitted()
             disarmTapCatchers(clearLastTap = true)
             dismissReselectUiIfNeeded()
@@ -2956,7 +2956,7 @@ class VoidInputImeService :
                 flushPendingLettersBeforeControl()
                 cachedClauseLeftContext = null
                 val trailingCtx = getSameLineAfterContext(currentInputConnection)
-                val snap = engine.onPunctuation(ch, getLeftContext(), trailingCtx)
+                val snap = engine.onPunctuation(ch, getLeftContext(), trailingCtx, touchDist)
                 if (snap.handled) {
                     applySnapshotToInputConnection(snap)
                 } else {
@@ -2970,7 +2970,7 @@ class VoidInputImeService :
             }
         }
 
-        override fun onSpace() {
+        override fun onSpace(touchDist: List<TouchKeyProb>?) {
             disarmTapCatchers(clearLastTap = true)
             dismissReselectUiIfNeeded()
             midSentenceReconcileJob?.cancel()
@@ -3001,7 +3001,7 @@ class VoidInputImeService :
                 flushPendingLettersBeforeControl()
                 cachedClauseLeftContext = null
                 val trailingCtx = getSameLineAfterContext(currentInputConnection)
-                val snap = engine.onSpace(getLeftContext(), trailingCtx)
+                val snap = engine.onSpace(getLeftContext(), trailingCtx, touchDist)
                 if (snap.handled) {
                     applySnapshotToInputConnection(snap)
                 } else {

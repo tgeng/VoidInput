@@ -2550,6 +2550,107 @@ describe('AndroidVoidInputEngine (headless QuickJS core bridge)', () => {
     expect(parsedReconv.edits[0].from).toBe('那么');
     expect(parsedReconv.edits[0].to).toBe('name');
   });
+
+  it('jointly disambiguates Space and Period vs adjacent bottom-row keys via Bayesian spatial decoding', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, undefined, { autoCapitalizeEnglish: true });
+
+    // 1. Direction B (Intended Space -> accidentally hit low edge of `n`): "i[n≈ ]do" -> "I do"
+    engine.onLetter('i', '', [{ key: 'i', logProb: 0 }]);
+    engine.onLetter('n', '', [
+      { key: 'n', logProb: -0.45 },
+      { key: ' ', logProb: -0.85 },
+      { key: 'b', logProb: -2.1 },
+    ]);
+    engine.onLetter('d', '', [{ key: 'd', logProb: 0 }]);
+    const indoSnap = engine.onLetter('o', '', [{ key: 'o', logProb: 0 }]);
+    expect(indoSnap.composingText).toBe('I do');
+    const indoCommit = engine.onSpace('');
+    expect(indoCommit.composingText).toBe('I do ');
+    engine.commit(false);
+
+    // 2. Clean tap on `n` for exact English word "into" must NEVER be falsely split into "I to"
+    engine.onLetter('i', '', [{ key: 'i', logProb: 0 }]);
+    engine.onLetter('n', '', [
+      { key: 'n', logProb: -0.1 },
+      { key: ' ', logProb: -2.5 },
+    ]);
+    engine.onLetter('t', '', [{ key: 't', logProb: 0 }]);
+    const intoSnap = engine.onLetter('o', '', [{ key: 'o', logProb: 0 }]);
+    expect(intoSnap.composingText.toLowerCase()).toBe('into');
+    engine.commit(false);
+
+    // 3. Direction A (Intended `n` -> accidentally hit top edge of Spacebar): "somethi[space≈n]g" -> "something"
+    for (const ch of 'somethi') engine.onLetter(ch, '');
+    engine.onSpace('', '', [
+      { key: ' ', logProb: -0.35 },
+      { key: 'n', logProb: -0.95 },
+      { key: 'b', logProb: -2.0 },
+    ]);
+    const somethingSnap = engine.onLetter('g', '', [{ key: 'g', logProb: 0 }]);
+    expect(somethingSnap.composingText.toLowerCase()).toBe('something');
+    engine.commit(false);
+
+    // 4. Direction A (Chinese Xiaohe): "bu" (不) + [space≈n] stays "不 " cleanly,
+    //    then + "g" heals immediately into "不能", and if followed by "it" flips back to "不 git"!
+    engine.onLetter('b', '');
+    engine.onLetter('u', '');
+    const buSpace = engine.onSpace('', '', [
+      { key: ' ', logProb: -0.3 },
+      { key: 'n', logProb: -0.9 },
+    ]);
+    expect(buSpace.composingText).toBe('不 ');
+    const buNg = engine.onLetter('g', '');
+    expect(buNg.composingText).toBe('不能');
+    engine.onLetter('i', '');
+    const buGit = engine.onLetter('t', '');
+    expect(buGit.composingText).toBe('不 git');
+    engine.commit(false);
+
+    // 5. Direction A (Chinese Xiaohe ghostKey + Period near `m`): "x" + [dot≈m] -> "先"/"现" (valid Chinese!)
+    engine.onLetter('x', '');
+    const xmSnap = engine.onPunctuation('.', '', '', [
+      { key: '.', logProb: -0.35 },
+      { key: 'm', logProb: -0.9 },
+    ]);
+    expect(/^[\u4e00-\u9fff]$/.test(xmSnap.composingText)).toBe(true);
+    engine.commit(false);
+
+    // 6. Direction A (English mid-word Period near `m`): "so" + [dot≈m] displays "所。" cleanly,
+    //    then continuing "ething" heals seamlessly into "something"!
+    engine.onLetter('s', '');
+    engine.onLetter('o', '');
+    const soDot = engine.onPunctuation('.', '', '', [
+      { key: '.', logProb: -0.35 },
+      { key: 'm', logProb: -0.95 },
+    ]);
+    expect(soDot.composingText).toBe('所。');
+    let midDotSnap = soDot;
+    for (const ch of 'ething') midDotSnap = engine.onLetter(ch, '');
+    expect(midDotSnap.composingText.toLowerCase()).toBe('something');
+    engine.commit(false);
+
+    // 7. Clean sentence-ending "I " with top-edge Space near `n` must NOT hijack into "in", and + "do" -> "I do"
+    engine.onLetter('i', '');
+    const iSpace = engine.onSpace('', '', [
+      { key: ' ', logProb: -0.35 },
+      { key: 'n', logProb: -0.95 },
+    ]);
+    expect(iSpace.composingText).toBe('I ');
+    engine.onLetter('d', '');
+    const iDo = engine.onLetter('o', '');
+    expect(iDo.composingText).toBe('I do');
+    engine.commit(false);
+
+    // 8. Direction B (Intended Period -> grazed low-right `m`): "something[m≈.]" -> "something."
+    for (const ch of 'something') engine.onLetter(ch, 'I do ');
+    const somethingDot = engine.onLetter('m', 'I do ', [
+      { key: 'm', logProb: -0.45 },
+      { key: '.', logProb: -0.85 },
+    ]);
+    expect(somethingDot.composingText.toLowerCase()).toBe('something.');
+    engine.commit(false);
+  });
 });
 
 

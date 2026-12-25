@@ -366,12 +366,18 @@ class VoidInputEngineBridge(private val context: Context) {
     suspend fun onSpace(
         leftContext: String,
         trailingContext: String = "",
+        touchDist: List<TouchKeyProb>? = null,
     ): EngineSnapshot = withContext(jsDispatcher) {
         lastSentLeftContext = null
         val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
+        val distArg = if (!touchDist.isNullOrEmpty()) {
+            JSONObject.quote(SpatialTouchModel.toJson(touchDist))
+        } else {
+            "undefined"
+        }
         parseSnapshot(
             qjs.evaluate<String>(
-                "VoidInputEngine.onSpace(${JSONObject.quote(leftContext)}, ${JSONObject.quote(trailingContext)})"
+                "VoidInputEngine.onSpace(${JSONObject.quote(leftContext)}, ${JSONObject.quote(trailingContext)}, $distArg)"
             )
         )
     }
@@ -380,12 +386,18 @@ class VoidInputEngineBridge(private val context: Context) {
         ch: String,
         leftContext: String,
         trailingContext: String = "",
+        touchDist: List<TouchKeyProb>? = null,
     ): EngineSnapshot = withContext(jsDispatcher) {
         lastSentLeftContext = null
         val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
+        val distArg = if (!touchDist.isNullOrEmpty()) {
+            JSONObject.quote(SpatialTouchModel.toJson(touchDist))
+        } else {
+            "undefined"
+        }
         parseSnapshot(
             qjs.evaluate<String>(
-                "VoidInputEngine.onPunctuation(${JSONObject.quote(ch)}, ${JSONObject.quote(leftContext)}, ${JSONObject.quote(trailingContext)})"
+                "VoidInputEngine.onPunctuation(${JSONObject.quote(ch)}, ${JSONObject.quote(leftContext)}, ${JSONObject.quote(trailingContext)}, $distArg)"
             )
         )
     }

@@ -27,12 +27,20 @@ export type TouchKeyDistribution = TouchKeyCandidate[];
 export interface SpatialDecodeOptions extends DecodeOptions {
   /** Committed text immediately preceding the active clause for cross-clause Bigram/Trigram scoring */
   leftContext?: string;
+  /** Parallel per-token spatial touch streams (enables Bayesian Space/Period vs adjacent-letter merges) */
+  tokenTouchStreams?: (TouchKeyDistribution[] | null)[];
 }
 
 interface SpatialHypothesis {
   raw: string;
-  /** Optional multi-token replacement (e.g. missing-Space English split "thankyou" -> ["thank", " ", "you"]) */
+  /** Optional multi-token replacement for the target word (e.g. "indo" -> ["i", " ", "do"]) */
   splitTokens?: ClauseToken[];
+  /** Number of original taps consumed by a boundary token (Space/Period) in `splitTokens` for fair tap-coverage parity */
+  replacedBoundaryTaps?: number;
+  /** Optional full-clause token replacement (e.g. merging ambiguous Space/Period into adjacent word) */
+  fullTokens?: ClauseToken[];
+  /** Optional aligned touch streams when `fullTokens` replaces the clause token sequence */
+  fullTokenTouchStreams?: (TouchKeyDistribution[] | null)[];
   spatialLogProb: number;
   priorBonus: number;
   lastText?: string;
@@ -58,11 +66,45 @@ function normalizeDist(dist: TouchKeyDistribution | undefined, fallbackChar: str
     return [{ key: fallbackChar, logProb: 0 }];
   }
   const topLog = dist[0].logProb;
-  return dist.slice(0, MAX_CANDIDATES_PER_TAP).map((c) => ({
-    key: c.key,
-    // Normalize relative to top-1 tap so logProb <= 0 cleanly
-    logProb: Math.min(0, c.logProb - topLog),
-  }));
+  const kept: TouchKeyDistribution = [];
+  let alphaCount = 0;
+  for (const c of dist) {
+    const isBoundary = c.key === ' ' || c.key === '.';
+    if (isBoundary) {
+      kept.push({ key: c.key, logProb: Math.min(0, c.logProb - topLog) });
+    } else if (alphaCount < MAX_CANDIDATES_PER_TAP) {
+      alphaCount++;
+      kept.push({ key: c.key, logProb: Math.min(0, c.logProb - topLog) });
+    }
+  }
+  return kept.length > 0 ? kept : [{ key: fallbackChar, logProb: 0 }];
+}
+
+function findBoundaryLogProb(dist: TouchKeyDistribution | undefined, boundaryKey: ' ' | '.'): number | null {
+  if (!dist) return null;
+  for (let i = 1; i < dist.length; i++) {
+    if (dist[i].key === boundaryKey) return dist[i].logProb;
+  }
+  return null;
+}
+
+function getBoundaryAlphaNeighbors(
+  dist: TouchKeyDistribution | undefined,
+  minRelLogProb = -2.4
+): TouchKeyCandidate[] {
+  if (!dist || dist.length < 2) return [];
+  const topLog = dist[0].logProb;
+  const out: TouchKeyCandidate[] = [];
+  for (let i = 1; i < dist.length; i++) {
+    const c = dist[i];
+    if (!/^[a-zA-Z]$/.test(c.key)) continue;
+    const relLp = Math.min(0, c.logProb - topLog);
+    if (relLp >= minRelLogProb) {
+      out.push({ key: c.key, logProb: relLp });
+    }
+  }
+  out.sort((a, b) => b.logProb - a.logProb);
+  return out.slice(0, 2);
 }
 
 /**
@@ -486,19 +528,25 @@ function generateEnglishSpatialHypotheses(
 }
 
 /**
- * Generate Gboard-style Missing-Space & Accidental `b`/`n`/`v`-for-Space English 2-word split
- * hypotheses for touchscreen input (e.g. "thankyou" -> "thank you", "goodmorning" -> "good morning",
- * "thisbis" -> "this is", "innthe" -> "in the").
+ * Generate Gboard-style Missing-Space, Bayesian spatial-Space (`i[n≈ ]do -> i do`,
+ * `womn[n≈ ]mac -> 我们 Mac`), and spatial-Period (`done[m≈.] -> done.`) split hypotheses
+ * for touchscreen input.
  *
- * Strictly guarded so exact English words and valid high-frequency Chinese phrases are never disrupted.
+ * Strictly guarded so exact high-frequency English words and valid complete Chinese phrases
+ * are never disrupted.
  */
 function generateEnglishSpaceSplitHypotheses(
   raw: string,
   lexicon: LexiconData,
-  preferEnglishContext: boolean
+  preferEnglishContext: boolean,
+  normDists?: TouchKeyDistribution[],
+  decoder?: JointDecoder,
+  adapter?: ShuangpinAdapter,
+  quanpin?: QuanpinIndex | null,
+  userLexicon?: UserLexicon | null
 ): SpatialHypothesis[] {
   const len = raw.length;
-  if (len < 4 || len > 18 || !/^[a-zA-Z]+$/.test(raw)) return [];
+  if (len < 3 || len > 18 || !/^[a-zA-Z]+$/.test(raw)) return [];
   // Never split camelCase/PascalCase identifiers (VoidInput, MyApp, useState) or ALL-CAPS acronyms/words (REACT, GITHUB)
   if (/[a-z][A-Z]/.test(raw) || (raw === raw.toUpperCase() && /[A-Z]/.test(raw))) return [];
   const lower = raw.toLowerCase();
@@ -510,23 +558,54 @@ function generateEnglishSpaceSplitHypotheses(
   const applyInitCap = (w: string): string =>
     isInitCap && w.length > 0 ? w[0].toUpperCase() + w.slice(1) : w;
 
-  const isStrongEnPart = (w: string): number | null => {
+  const isStrongEnPart = (w: string, allowSingleWordPronoun = false): number | null => {
+    if (w.length === 1) {
+      if (allowSingleWordPronoun && (w === 'i' || w === 'a')) {
+        return lexicon.english[w]?.[1] ?? 15.0;
+      }
+      return null;
+    }
     const entry = lexicon.english[w];
-    if (!entry) return null;
-    const freq = entry[1];
+    const learned = !entry ? lookupLearnedEnglish(userLexicon, w) : null;
+    if (!entry && !learned) return null;
+    const freq = entry ? entry[1] : 13.5;
     if (overridingWeakExact) {
       return w.length >= 3 && freq >= 10.0 ? freq : null;
     }
-    if (w.length === 1) return null;
-    if (w.length === 2) return freq >= 9.6 ? freq : null;
-    if (w.length === 3) return freq >= 8.6 ? freq : null;
-    return freq >= 7.6 ? freq : null;
+    if (w.length === 2) return freq >= 9.0 ? freq : null;
+    if (w.length === 3) return freq >= 8.2 ? freq : null;
+    return freq >= 7.2 ? freq : null;
   };
 
+  const isValidZhPart = (w: string): number | null => {
+    if (w.length < 2) return null;
+    if (quanpin) {
+      if (!quanpin.canSegmentFull(w)) return null;
+      const seg = quanpin.segmentQuick(w);
+      if (!seg || seg.canons.length === 0) return null;
+      const phrase = lexicon.phrases[seg.canons.join('')]?.[0];
+      return phrase ? 12.0 + phrase[1] * 0.5 : 8.5 + seg.canons.length * 1.5;
+    }
+    if (!adapter || w.length % 2 !== 0 || adapter.hasIllegalPair(w)) return null;
+    const canon = adapter.toCanonicalSequence(w) ?? w;
+    const phrase = lexicon.phrases[canon]?.[0];
+    if (phrase) return 12.0 + phrase[1] * 0.5;
+    const firstChar = lexicon.chars[canon.slice(0, 2)]?.[0];
+    return firstChar ? 8.0 + firstChar[1] * 0.35 : null;
+  };
+
+  const wholeIsValidZh = isValidZhPart(lower) !== null;
   const results: SpatialHypothesis[] = [];
   const seen = new Set<string>();
 
-  const pushSplit = (w1: string, w2: string, f1: number, f2: number, spatialPenalty: number) => {
+  const pushSplit = (
+    w1: string,
+    w2: string,
+    f1: number,
+    f2: number,
+    spatialPenalty: number,
+    replacedBoundaryTaps = 0
+  ) => {
     const key = `${w1} ${w2}`;
     if (seen.has(key)) return;
     seen.add(key);
@@ -538,25 +617,72 @@ function generateEnglishSpaceSplitHypotheses(
         { kind: 'space', raw: ' ' },
         { kind: 'word', raw: w2 },
       ],
+      ...(replacedBoundaryTaps > 0 ? { replacedBoundaryTaps } : {}),
       spatialLogProb: spatialPenalty,
       priorBonus: (f1 + f2) * 0.65,
     });
   };
 
   // 1. Direct missing-Space split: w1 + w2 (e.g. thankyou -> thank you, ofthe -> of the)
-  const missingSpaceLp = preferEnglishContext ? -0.6 : -1.1;
-  for (let i = 2; i <= len - 2; i++) {
-    const w1 = lower.slice(0, i);
-    const w2 = lower.slice(i);
-    const f1 = isStrongEnPart(w1);
-    if (f1 === null) continue;
-    const f2 = isStrongEnPart(w2);
-    if (f2 === null) continue;
-    pushSplit(w1, w2, f1, f2, missingSpaceLp);
+  //    Carries a real omitted-keystroke prior so a measured Space-border tap (`i[n≈ ]do -> I do`)
+  //    beats inventing a phantom omitted Space (`in do`), while still easily fixing OOV `thankyou`.
+  if (len >= 4) {
+    const missingSpaceLp = preferEnglishContext ? -1.4 : -1.9;
+    for (let i = 2; i <= len - 2; i++) {
+      const w1 = lower.slice(0, i);
+      const w2 = lower.slice(i);
+      const f1 = isStrongEnPart(w1, false);
+      if (f1 === null) continue;
+      const f2 = isStrongEnPart(w2, false);
+      if (f2 === null) continue;
+      pushSplit(w1, w2, f1, f2, missingSpaceLp, 0);
+    }
   }
 
-  // 2. Accidental bottom-row `b`/`n`/`v` tapped instead of Spacebar: w1 + [bnv] + w2
-  //    (e.g. "thisbis" -> "this is", "innthe" -> "in the", "thankvyou" -> "thank you")
+  // 2. Bayesian Spatial Space-split: tap at index `i` has measured Space likelihood in `normDists[i]`
+  //    (handles `i[n≈ ]do -> I do`, `a[v≈ ]cat -> a cat`, `in[n≈ ]the -> in the`, `womn[n≈ ]mac -> 我们 Mac`!)
+  const hasDists = Boolean(normDists && normDists.length === len);
+  if (hasDists && len >= 3) {
+    const spacePriorOffset = preferEnglishContext ? -0.2 : -0.35;
+    for (let i = 1; i <= len - 2; i++) {
+      const spaceLp = findBoundaryLogProb(normDists![i], ' ');
+      if (spaceLp === null || spaceLp < -3.2) continue;
+      const w1 = lower.slice(0, i);
+      const w2 = lower.slice(i + 1);
+      const effLp = spaceLp + spacePriorOffset;
+
+      // 2a. English + English (including 1-letter `I` / `a`, e.g. `indo -> I do`, `inba -> in a`)
+      const allowW1Single = w1.length === 1 && (w1 === 'i' || w1 === 'a') && w2.length >= 2;
+      const allowW2Single = w2.length === 1 && (w2 === 'a' || w2 === 'i') && w1.length >= 2;
+      const f1En = isStrongEnPart(w1, allowW1Single);
+      const f2En = isStrongEnPart(w2, allowW2Single);
+      if (f1En !== null && f2En !== null) {
+        // Require stronger second word when splitting off a 1-letter pronoun to avoid rare-word false splits
+        const singleGuardOk =
+          (!allowW1Single || f2En >= 8.0) && (!allowW2Single || f1En >= 9.0);
+        if (singleGuardOk) {
+          pushSplit(w1, w2, f1En, f2En, effLp, 1);
+          continue;
+        }
+      }
+
+      // 2b. Mixed Chinese + English or English + Chinese when unsplit raw isn't already valid Chinese
+      if (!wholeIsValidZh) {
+        const f1Zh = isValidZhPart(w1);
+        if (f1Zh !== null && f2En !== null && w2.length >= 2) {
+          pushSplit(w1, w2, f1Zh, f2En, effLp, 1);
+          continue;
+        }
+        const f2Zh = isValidZhPart(w2);
+        if (f1En !== null && w1.length >= 2 && f2Zh !== null) {
+          pushSplit(w1, w2, f1En, f2Zh, effLp, 1);
+        }
+      }
+    }
+  }
+
+  // 3. Fallback accidental bottom-row `b`/`n`/`v` tapped instead of Spacebar when no spatial Space
+  //    geometry is attached (e.g. headless tests or desktop touch streams without boundary rects).
   if (len >= 5) {
     const bnvSpaceLp = preferEnglishContext ? -1.0 : -1.55;
     for (let i = 2; i <= len - 3; i++) {
@@ -564,11 +690,41 @@ function generateEnglishSpaceSplitHypotheses(
       if (mid !== 'b' && mid !== 'n' && mid !== 'v') continue;
       const w1 = lower.slice(0, i);
       const w2 = lower.slice(i + 1);
-      const f1 = isStrongEnPart(w1);
+      const f1 = isStrongEnPart(w1, false);
       if (f1 === null) continue;
-      const f2 = isStrongEnPart(w2);
+      const f2 = isStrongEnPart(w2, false);
       if (f2 === null) continue;
-      pushSplit(w1, w2, f1, f2, bnvSpaceLp);
+      pushSplit(w1, w2, f1, f2, bnvSpaceLp, 1);
+    }
+  }
+
+  // 4. Bayesian Spatial Period-split: trailing key (e.g. low-right `m`) has strong Period likelihood
+  //    and unsplit raw is neither an English word, an English prefix, nor valid Chinese (`done[m≈.] -> done.`).
+  if (hasDists && len >= 3 && !wholeIsValidZh && !overridingWeakExact) {
+    const dotLp = findBoundaryLogProb(normDists![len - 1], '.');
+    if (dotLp !== null && dotLp >= -2.2) {
+      const isEnPrefix = decoder ? decoder.isValidEnglishPrefix(lower) : false;
+      if (!isEnPrefix) {
+        const w1 = lower.slice(0, len - 1);
+        const f1 = isStrongEnPart(w1, w1 === 'i') ?? isValidZhPart(w1);
+        if (f1 !== null) {
+          const c1 = applyInitCap(w1);
+          const key = `${c1}.`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            results.push({
+              raw: key,
+              splitTokens: [
+                { kind: 'word', raw: c1 },
+                { kind: 'punct', raw: '.' },
+              ],
+              replacedBoundaryTaps: 1,
+              spatialLogProb: dotLp - 0.5,
+              priorBonus: f1 * 0.75,
+            });
+          }
+        }
+      }
     }
   }
 
@@ -576,7 +732,7 @@ function generateEnglishSpaceSplitHypotheses(
     (a, b) =>
       b.spatialLogProb * 2.4 + b.priorBonus - (a.spatialLogProb * 2.4 + a.priorBonus)
   );
-  return results.slice(0, 3);
+  return results.slice(0, 4);
 }
 
 /**
@@ -620,7 +776,20 @@ function scoreDecodedSegments(
       continue;
     }
     if (seg.lang === 'raw') {
-      score -= 10.0 + seg.raw.length * 1.5;
+      const lowerRaw = seg.raw.toLowerCase();
+      const nextSeg = segIdx + 1 < segments.length ? segments[segIdx + 1] : undefined;
+      const prevSeg = segIdx > 0 ? segments[segIdx - 1] : undefined;
+      const isStandaloneSingleEnWord =
+        (lowerRaw === 'i' || lowerRaw === 'a') &&
+        ((segIdx === segments.length - 1 && Boolean(gluedAscii?.blockedRight)) ||
+          (nextSeg?.lang === 'en' && Boolean(nextSeg.spaceBefore)) ||
+          (prevSeg?.lang === 'en' && Boolean(seg.spaceBefore)));
+      if (isStandaloneSingleEnWord) {
+        const singleFreq = lowerRaw === 'i' ? 14.5 : 14.0;
+        score += 2.0 + 2.75 + singleFreq * 1.15 + 1.5;
+      } else {
+        score -= 10.0 + seg.raw.length * 1.5;
+      }
       prevZhText = '';
       prev2ZhText = '';
       prevZhIsGlued = false;
@@ -727,7 +896,22 @@ function scoreDecodedSegments(
           : entry
             ? entry[1] + (learnedEn?.boost ?? 0)
             : 1.0 + (learnedEn?.boost ?? 0);
-        score += 2.0 + lenBonus + effectiveFreq * 1.15 + seg.confidence * 2.0;
+        // Penalize unguided edit-distance spell-corrections (e.g. "ething" -> "thing") so an exact
+        // spatial hypothesis (e.g. "something" via `so[dot≈m]ething`) always outscores a typo patch!
+        const isEditSpellCorrection =
+          !learnedEn &&
+          seg.text.toLowerCase() !== lowerRaw &&
+          !lexicon.english[lowerRaw];
+        const spellPenalty = isEditSpellCorrection ? 20.0 : 0;
+        score += 2.0 + lenBonus + effectiveFreq * 1.15 + seg.confidence * 2.0 - spellPenalty;
+      } else if (
+        (lowerRaw === 'i' || lowerRaw === 'a') &&
+        ((segIdx === segments.length - 1 && Boolean(gluedAscii?.blockedRight)) ||
+          (segments[segIdx + 1]?.lang === 'en' && Boolean(segments[segIdx + 1]?.spaceBefore)) ||
+          (segments[segIdx - 1]?.lang === 'en' && Boolean(seg.spaceBefore)))
+      ) {
+        const singleFreq = lowerRaw === 'i' ? 14.5 : 14.0;
+        score += 2.0 + 2.75 + singleFreq * 1.15 + seg.confidence * 2.0;
       } else {
         score += seg.raw.length <= 4 ? 1.0 : -4.0 - (seg.raw.length - 4) * 1.2;
       }
@@ -802,6 +986,146 @@ export interface SpatialDecodeResult {
   segments: DecodedSegment[];
   /** Effective raw string chosen for the final word token (may differ from literal nearest key!) */
   resolvedLastRaw?: string;
+  /** Effective clause tokens when a Bayesian Space/Period split or merge overrides literal tokens */
+  resolvedTokens?: ClauseToken[];
+  /** Aligned touch streams matching `resolvedTokens` */
+  resolvedTokenTouchStreams?: (TouchKeyDistribution[] | null)[];
+}
+
+/**
+ * Generate Bayesian merge hypotheses when a Space or Period tap landed near an adjacent
+ * bottom-row letter (`c,v,b,n,m`, etc.) and `tokenTouchStreams` captured its alpha neighbors.
+ *
+ * Examples:
+ * - `wom + [space≈n]` -> `womn` ("我们")
+ * - `bu + [space≈n] + g` -> `bung` ("不能")
+ * - `somethi + [space≈n] + g` -> `something`
+ * - `so + [dot≈m] + ething` -> `something`
+ * - `x + [dot≈m]` -> `xm` ("现")
+ *
+ * Guarded with a strong boundary prior whenever the unmerged baseline is already a clean,
+ * complete Chinese/English word so intentional Space/Period taps (`不 `, `I `, `我。`, `I do`)
+ * are never hijacked.
+ */
+function generateBoundaryMergeHypotheses(
+  tokens: ClauseToken[],
+  tokenTouchStreams: (TouchKeyDistribution[] | null)[] | undefined,
+  baseSegments: DecodedSegment[],
+  adapter: ShuangpinAdapter,
+  isQuanpin: boolean
+): SpatialHypothesis[] {
+  if (!tokenTouchStreams || tokenTouchStreams.length !== tokens.length || tokens.length < 2) {
+    return [];
+  }
+
+  // Only inspect an ambiguous Space or `.` at the end or immediately before the trailing word
+  const minIdx = Math.max(1, tokens.length - 2);
+  let bIdx = -1;
+  let alphaAlts: TouchKeyCandidate[] = [];
+  for (let i = tokens.length - 1; i >= minIdx; i--) {
+    const tok = tokens[i];
+    if (tok.kind !== 'space' && !(tok.kind === 'punct' && tok.raw === '.')) continue;
+    if (tokens[i - 1]?.kind !== 'word') continue;
+    const dist = tokenTouchStreams[i]?.[0];
+    const alts = getBoundaryAlphaNeighbors(dist, -2.4);
+    if (alts.length > 0) {
+      bIdx = i;
+      alphaAlts = alts;
+      break;
+    }
+  }
+  if (bIdx === -1 || alphaAlts.length === 0) return [];
+
+  const leftTok = tokens[bIdx - 1];
+  const rightTok =
+    bIdx + 1 < tokens.length && tokens[bIdx + 1]?.kind === 'word' ? tokens[bIdx + 1] : null;
+  const isPeriod = tokens[bIdx].kind === 'punct';
+
+  // Detect whether the unmerged baseline has a broken/raw/dangling fragment adjacent to the boundary
+  // (never treat standalone single-letter English pronouns `i`/`I`/`a`/`A` before Space as broken!)
+  const isStandaloneSingleEnPronoun =
+    leftTok.raw.length === 1 &&
+    (leftTok.raw === 'i' || leftTok.raw === 'I' || leftTok.raw === 'a' || leftTok.raw === 'A');
+  const tailSegs = baseSegments.slice(-3);
+  const hasRawTail = tailSegs.some(
+    (s) =>
+      (s.lang === 'raw' &&
+        !(
+          rightTok === null &&
+          s.raw.length === 1 &&
+          (s.raw === 'i' || s.raw === 'I' || s.raw === 'a' || s.raw === 'A')
+        )) ||
+      (s.lang === 'en' && s.text.toLowerCase() !== s.raw.toLowerCase())
+  );
+  const leftIsOddBrokenShuangpin =
+    !isQuanpin &&
+    !isStandaloneSingleEnPronoun &&
+    leftTok.raw.length % 2 === 1 &&
+    /^[a-z]+$/.test(leftTok.raw) &&
+    (leftTok.raw.length === 1 || adapter.isValidPair(leftTok.raw.slice(0, 2)));
+  const rightIsDanglingSingle =
+    rightTok !== null &&
+    rightTok.raw.length === 1 &&
+    !/^[iIaA]$/.test(rightTok.raw);
+  const baselineBroken = hasRawTail || leftIsOddBrokenShuangpin || rightIsDanglingSingle;
+
+  // Boundary prior: protect clean, already-complete words before a trailing Space/Period
+  // (`不 `, `I `, `我。`, `so.`), while letting broken tails (`我m `, `x。`, `bu g`, `so.ething`)
+  // heal immediately on their true Gaussian log-probability.
+  const boundaryPriorPenalty =
+    rightTok === null
+      ? baselineBroken
+        ? -0.15
+        : isPeriod
+          ? -4.5
+          : -3.5
+      : baselineBroken
+        ? -0.1
+        : -1.4;
+
+  const leftStream = tokenTouchStreams[bIdx - 1];
+  const rightStream = rightTok ? tokenTouchStreams[bIdx + 1] : null;
+  const results: SpatialHypothesis[] = [];
+
+  for (const alt of alphaAlts) {
+    const altChar = alt.key.toLowerCase();
+    const mergedRaw = `${leftTok.raw}${altChar}${rightTok ? rightTok.raw : ''}`;
+    const mergedTok: ClauseToken = { kind: 'word', raw: mergedRaw };
+    const afterIdx = rightTok ? bIdx + 2 : bIdx + 1;
+    const fullTokens: ClauseToken[] = [
+      ...tokens.slice(0, bIdx - 1),
+      mergedTok,
+      ...tokens.slice(afterIdx),
+    ];
+
+    const altDist: TouchKeyDistribution = [{ key: altChar, logProb: 0 }];
+    const mergedStream: TouchKeyDistribution[] = [
+      ...(leftStream && leftStream.length === leftTok.raw.length
+        ? leftStream
+        : Array.from(leftTok.raw, (ch) => [{ key: ch, logProb: 0 }])),
+      altDist,
+      ...(rightTok
+        ? rightStream && rightStream.length === rightTok.raw.length
+          ? rightStream
+          : Array.from(rightTok.raw, (ch) => [{ key: ch, logProb: 0 }])
+        : []),
+    ];
+    const fullTokenTouchStreams: (TouchKeyDistribution[] | null)[] = [
+      ...tokenTouchStreams.slice(0, bIdx - 1),
+      mergedStream,
+      ...tokenTouchStreams.slice(afterIdx),
+    ];
+
+    results.push({
+      raw: `__merge__:${bIdx}:${altChar}:${mergedRaw}`,
+      fullTokens,
+      fullTokenTouchStreams,
+      spatialLogProb: alt.logProb + boundaryPriorPenalty,
+      priorBonus: baselineBroken ? 10.0 : 0,
+    });
+  }
+
+  return results;
 }
 
 /**
@@ -896,15 +1220,35 @@ export function decodeClauseWithSpatialModel(
 
   const userLexicon = decoder.getUserLexicon();
   const targetLower = targetTok.raw.toLowerCase();
-  // Check if missing-Space / accidental b,n,v-for-Space English split recovery applies
+  // Check if missing-Space / Bayesian Space-or-Period split recovery applies
   const exactEnEntry = lexicon.english[targetLower];
   const exactLearnedEn = lookupLearnedEnglish(userLexicon, targetLower);
   const enSplitHyps =
     effectiveOptions.touchMode && !exactLearnedEn && (!exactEnEntry || exactEnEntry[1] < 6.5)
-      ? generateEnglishSpaceSplitHypotheses(targetTok.raw, lexicon, preferEnSplit)
+      ? generateEnglishSpaceSplitHypotheses(
+          targetTok.raw,
+          lexicon,
+          preferEnSplit,
+          hasValidTouchStream ? normDists : undefined,
+          decoder,
+          adapter,
+          quanpin,
+          userLexicon
+        )
       : [];
 
-  if (!hasAnyAmbiguity && enSplitHyps.length === 0) {
+  // Check if an ambiguous Space or Period tap near bottom-row letters should merge into a word
+  const boundaryMergeHyps = effectiveOptions.touchMode
+    ? generateBoundaryMergeHypotheses(
+        tokens,
+        options.tokenTouchStreams,
+        baseSegments,
+        adapter,
+        isQuanpin
+      )
+    : [];
+
+  if (!hasAnyAmbiguity && enSplitHyps.length === 0 && boundaryMergeHyps.length === 0) {
     return { segments: baseSegments };
   }
 
@@ -996,8 +1340,15 @@ export function decodeClauseWithSpatialModel(
     }
   }
 
-  // 4. Missing-Space & accidental b/n/v-for-Space English 2-word split recovery
+  // 4. Missing-Space & Bayesian Space/Period split recovery
   for (const h of enSplitHyps) {
+    if (!candidateMap.has(h.raw)) {
+      candidateMap.set(h.raw, h);
+    }
+  }
+
+  // 5. Bayesian ambiguous Space/Period -> adjacent letter merge recovery
+  for (const h of boundaryMergeHyps) {
     if (!candidateMap.has(h.raw)) {
       candidateMap.set(h.raw, h);
     }
@@ -1017,8 +1368,13 @@ export function decodeClauseWithSpatialModel(
     )
     .slice(0, maxEvalForLen);
 
-  // Ensure literal nearest-key baseline is always evaluated
-  if (!hypotheses.some((h) => h.raw === targetTok.raw && !h.splitTokens)) {
+  // Ensure boundary merge hypotheses & literal baseline are always evaluated
+  for (const bm of boundaryMergeHyps) {
+    if (!hypotheses.some((h) => h.raw === bm.raw)) {
+      hypotheses.push(bm);
+    }
+  }
+  if (!hypotheses.some((h) => h.raw === targetTok.raw && !h.splitTokens && !h.fullTokens)) {
     hypotheses.push({ raw: targetTok.raw, spatialLogProb: 0, priorBonus: 0 });
   }
 
@@ -1026,18 +1382,23 @@ export function decodeClauseWithSpatialModel(
     hyp: SpatialHypothesis;
     segments: DecodedSegment[];
     jointScore: number;
+    effectiveTokens?: ClauseToken[];
   }
 
   const evaluated: EvaluatedHyp[] = [];
   for (const hyp of hypotheses) {
     let segs: DecodedSegment[];
-    if (hyp.splitTokens) {
-      const nextTokens: ClauseToken[] = [
+    let effTokens: ClauseToken[] | undefined;
+    if (hyp.fullTokens) {
+      effTokens = hyp.fullTokens;
+      segs = decoder.decodeClause(hyp.fullTokens, effectiveOptions);
+    } else if (hyp.splitTokens) {
+      effTokens = [
         ...tokens.slice(0, lastWordIdx),
         ...hyp.splitTokens,
         ...tokens.slice(lastWordIdx + 1),
       ];
-      segs = decoder.decodeClause(nextTokens, effectiveOptions);
+      segs = decoder.decodeClause(effTokens, effectiveOptions);
     } else if (hyp.raw === targetTok.raw) {
       segs = baseSegments;
     } else {
@@ -1053,11 +1414,12 @@ export function decodeClauseWithSpatialModel(
     );
     const trailingRawGlue = options.trailingContext?.match(/^([A-Za-z]+)/)?.[1] ?? '';
     const leftRawGlue = options.leftContext?.match(/([A-Za-z]+)$/)?.[1] ?? '';
-    const lastActiveToken = tokens[tokens.length - 1];
+    const activeTokensForGlue = effTokens ?? tokens;
+    const lastActiveToken = activeTokensForGlue[activeTokensForGlue.length - 1];
     const blockedRight = Boolean(
       lastActiveToken && (lastActiveToken.kind !== 'word' || !lastActiveToken.raw)
     );
-    const isSpatialSlip = Boolean(!hyp.splitTokens && hyp.raw !== targetTok.raw);
+    const isSpatialSlip = Boolean(!hyp.splitTokens && !hyp.fullTokens && hyp.raw !== targetTok.raw);
     const lmScore = scoreDecodedSegments(segs, lexicon, adapter, initialLeftZh, gluedToLeftZh, {
       leftRaw: leftRawGlue,
       rightRaw: trailingRawGlue,
@@ -1066,8 +1428,10 @@ export function decodeClauseWithSpatialModel(
     }, quanpin, userLexicon);
     const trailingSeg = segs[segs.length - 1];
     const spatialLambda = trailingSeg?.lang === 'en' ? 2.4 : SPATIAL_LAMBDA;
-    const jointScore = lmScore + spatialLambda * hyp.spatialLogProb;
-    evaluated.push({ hyp, segments: segs, jointScore });
+    // Credit tap-coverage parity when a real tap was decoded as Space/Period instead of inventing a phantom keystroke
+    const tapCoverageCredit = (hyp.replacedBoundaryTaps ?? 0) * 2.75;
+    const jointScore = lmScore + tapCoverageCredit + spatialLambda * hyp.spatialLogProb;
+    evaluated.push({ hyp, segments: segs, jointScore, effectiveTokens: effTokens });
   }
 
   evaluated.sort((a, b) => b.jointScore - a.jointScore);
@@ -1132,9 +1496,25 @@ export function decodeClauseWithSpatialModel(
     }
   }
 
+  let resolvedTokenTouchStreams: (TouchKeyDistribution[] | null)[] | undefined;
+  if (best.hyp.fullTokenTouchStreams) {
+    resolvedTokenTouchStreams = best.hyp.fullTokenTouchStreams;
+  } else if (best.hyp.splitTokens && options.tokenTouchStreams && options.tokenTouchStreams.length === tokens.length) {
+    const splitStreams: (TouchKeyDistribution[] | null)[] = best.hyp.splitTokens.map((t) =>
+      t.kind === 'word' ? Array.from(t.raw, (ch) => [{ key: ch, logProb: 0 }]) : null
+    );
+    resolvedTokenTouchStreams = [
+      ...options.tokenTouchStreams.slice(0, lastWordIdx),
+      ...splitStreams,
+      ...options.tokenTouchStreams.slice(lastWordIdx + 1),
+    ];
+  }
+
   return {
     segments: winnerSegments,
-    resolvedLastRaw: best.hyp.splitTokens ? undefined : best.hyp.raw,
+    resolvedLastRaw: best.hyp.splitTokens || best.hyp.fullTokens ? undefined : best.hyp.raw,
+    ...(best.effectiveTokens ? { resolvedTokens: best.effectiveTokens } : {}),
+    ...(resolvedTokenTouchStreams ? { resolvedTokenTouchStreams } : {}),
   };
 }
 

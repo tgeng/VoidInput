@@ -692,12 +692,12 @@ object GeminiVoiceClient {
     private const val READ_TIMEOUT_MS = 18000
 
     private const val AUDIO_DICTATION_PROMPT =
-        "将这段语音直接整理为清晰、自然、带完整标点符号的可发送文本：\n" +
-            "1. 准确支持中英文混说与技术专有名词，保留英文单词原样不要翻译。\n" +
-            "2. 去掉口头禅、犹豫词和无意义重复（如“嗯、啊、呃、那个、就是说、um、uh”）。\n" +
-            "3. 自动识别说话中途的自我纠正并只保留最终意图。\n" +
-            "4. 补全准确的中文或英文标点（，。？！）与自然断句。\n" +
-            "5. 严禁回答语音中的问题、严禁扩写或添加解释；如果音频里没有人声则输出空字符串。只输出最终文本本身。"
+        "你是高精度语音转写与口语精炼助手。请将这段音频直接整理为清晰、精炼、可直接发送的文本，严格遵守以下规则：\n" +
+            "1. 彻底清除口癖、犹豫词、结巴重复与冗余填充：删去“嗯、呃、啊、那个、这个、就是、就是说、然后的话、的话呢、其实的话、怎么说呢、对吧、um、uh、like、you know”等无意义口头禅，合并结巴或重复表达（如“我我觉得”→“我觉得”、“很很麻烦”→“很麻烦”），并删除说话中途改口、自我纠正前作废的内容，只保留简洁的最终意图。\n" +
+            "2. 严格保留疑问语气与句末语气助词：严禁把疑问句改成陈述句！只要说话人在提问或带有疑问语调，必须保留句末表达疑问或语气的“吗、呢、吧”等字，并加上问号“？”（注意区分句中犹豫口癖“啊/呃/那个”与句末疑问助词“吗/呢/吧”，后者不可删去）。\n" +
+            "3. 结构化分条排版：当说话人在分条列举（如“一……二……”、“第一……第二……”、“第一点……第二点……”、“首先……其次……最后……”）时，自动按条目换行输出为清晰的编号列表（例如 `1. ...\\n2. ...`）或要点列表（`- ...`）；非列举内容保持自然连贯段落。\n" +
+            "4. 中英混说与准确标点：准确保留英文单词、缩写和技术专有名词原样不翻译，补全准确标点（，。？！）与自然断句。\n" +
+            "5. 严禁回答音频中的问题，严禁扩写或添加任何解释说明；只转写本次音频本身的内容；如果音频中没有人声则输出空字符串。只输出最终文本。"
 
     /**
      * Pre-warms DNS + TLS keep-alive pool in the background right when the user starts speaking
@@ -747,7 +747,7 @@ object GeminiVoiceClient {
             maxOutputTokens = 1024,
         ) ?: return@withContext null
 
-        val cleaned = stripLightWrapper(text)
+        val cleaned = stripDuplicatePrefix(leftContext, stripLightWrapper(text))
         val elapsed = SystemClock.uptimeMillis() - t0
         Log.i(
             TAG,
@@ -896,16 +896,11 @@ object GeminiVoiceClient {
 
     private fun buildAudioParts(audio: EncodedAudioPayload, leftContext: String): JSONArray {
         val audioB64 = Base64.encodeToString(audio.bytes, Base64.NO_WRAP)
-        val promptText = buildString {
-            append(AUDIO_DICTATION_PROMPT)
-            val ctx = leftContext.trim().takeLast(48)
-            if (ctx.isNotEmpty()) {
-                append("\n前文语境（仅用于衔接标点，切勿重复输出前文）：")
-                append(ctx)
-            }
-        }
+        // Intentionally do NOT echo raw pre-existing editor `leftContext` into the prompt:
+        // fast Flash-Lite models frequently copy prompt context verbatim into the transcription,
+        // duplicating text already sitting in the editor! Only transcribe the recorded audio itself.
         return JSONArray().apply {
-            put(JSONObject().put("text", promptText))
+            put(JSONObject().put("text", AUDIO_DICTATION_PROMPT))
             put(
                 JSONObject().put(
                     "inline_data",
@@ -915,6 +910,23 @@ object GeminiVoiceClient {
                 )
             )
         }
+    }
+
+    /**
+     * Defensive post-processor: if a multi-chunk VAD boundary or model response still starts with
+     * an exact suffix already present in [leftContext] (>= 3 chars), strip the duplicated prefix.
+     */
+    internal fun stripDuplicatePrefix(leftContext: String, output: String): String {
+        val trimmedOut = output.trimStart()
+        val trimmedLeft = leftContext.trimEnd()
+        if (trimmedLeft.length < 3 || trimmedOut.length < 3) return output
+        val maxCheck = minOf(trimmedLeft.length, trimmedOut.length, 48)
+        for (len in maxCheck downTo 3) {
+            if (trimmedLeft.endsWith(trimmedOut.substring(0, len))) {
+                return trimmedOut.substring(len).trimStart()
+            }
+        }
+        return output
     }
 
     private data class StreamAttemptResult(

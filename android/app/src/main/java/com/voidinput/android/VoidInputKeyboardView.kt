@@ -125,8 +125,8 @@ interface KeyboardCallbacks {
         isSplit: Boolean,
         uppercase: Boolean,
     )
-    fun onSymbol(ch: String)
-    fun onSpace()
+    fun onSymbol(ch: String, touchDist: List<TouchKeyProb>? = null)
+    fun onSpace(touchDist: List<TouchKeyProb>? = null)
     fun onBackspace(isRepeat: Boolean = false)
     fun onEnter()
     fun onShiftTap()
@@ -1529,6 +1529,14 @@ fun VoidInputKeyboardView(
             spatialModel.removeKeyGeometry(";")
         }
     }
+    LaunchedEffect(isSplit) {
+        if (isSplit) {
+            spatialModel.removeBoundaryGeometry("space_main")
+        } else {
+            spatialModel.removeBoundaryGeometry("space_left")
+            spatialModel.removeBoundaryGeometry("space_right")
+        }
+    }
 
     fun tapHaptic() {
         if (hapticEnabled) {
@@ -1723,6 +1731,7 @@ fun VoidInputKeyboardView(
                                                             y = localPos.y,
                                                             isSplit = isSplit,
                                                             uppercase = latestShiftOnce,
+                                                            includeBoundaryKeys = true,
                                                         )
                                                         val primary = dist.firstOrNull()?.key
                                                         if (primary != null) {
@@ -2232,12 +2241,28 @@ fun VoidInputKeyboardView(
                     state.mode == ActivationMode.BYPASSED -> "🔒 EN"
                     else -> "Space"
                 }
-                val renderSpaceSlider: @Composable (String, Modifier) -> Unit = { lbl, mod ->
+                val renderSpaceSlider: @Composable (String, String, Modifier) -> Unit = { boundaryId, lbl, mod ->
                     SpaceCursorSliderKey(
                         label = lbl,
                         height = keyHeight,
                         palette = palette,
-                        modifier = mod,
+                        modifier = mod.onGloballyPositioned { coords ->
+                            if (state.layer == KeyboardLayer.ALPHA && coords.size.width > 0 && coords.size.height > 0) {
+                                val pos = coords.positionInRoot()
+                                val w = coords.size.width.toFloat()
+                                val h = coords.size.height.toFloat()
+                                spatialModel.updateBoundaryGeometry(
+                                    id = boundaryId,
+                                    geometry = KeyGeometry(
+                                        key = " ",
+                                        centerX = (pos.x - alphaPadRootPos.x) + w * 0.5f,
+                                        centerY = (pos.y - alphaPadRootPos.y) + h * 0.5f,
+                                        width = w,
+                                        height = h,
+                                    ),
+                                )
+                            }
+                        },
                         rootWidthPx = rootWidthPx,
                         rootHeightPx = rootHeightPx,
                         reselectActive = state.reselectActive,
@@ -2288,9 +2313,20 @@ fun VoidInputKeyboardView(
                                 edgeScrollOwnedOffset = true,
                             )
                         },
-                        onTap = {
+                        onTap = { tapRoot ->
                             tapHaptic()
-                            callbacks.onSpace()
+                            val dist = if (state.layer == KeyboardLayer.ALPHA && latestMode == ActivationMode.ACTIVE) {
+                                spatialModel.classifyBoundaryTap(
+                                    x = tapRoot.x - alphaPadRootPos.x,
+                                    y = tapRoot.y - alphaPadRootPos.y,
+                                    boundaryKey = " ",
+                                    isSplit = isSplit,
+                                    uppercase = latestShiftOnce,
+                                )
+                            } else {
+                                null
+                            }
+                            callbacks.onSpace(dist)
                         },
                         onTrackpadActivateHaptic = {
                             if (state.trackpadHapticEnabled) {
@@ -2313,11 +2349,11 @@ fun VoidInputKeyboardView(
 
                 if (isSplit) {
                     val splitSpaceLabel = if (effectiveCenterGapDp >= 120f) compactSpaceLabel else spaceLabel
-                    renderSpaceSlider(splitSpaceLabel, Modifier.weight(2.4f))
+                    renderSpaceSlider("space_left", splitSpaceLabel, Modifier.weight(2.4f))
                     Spacer(modifier = Modifier.width(centerGap))
-                    renderSpaceSlider(compactSpaceLabel, Modifier.weight(2.4f))
+                    renderSpaceSlider("space_right", compactSpaceLabel, Modifier.weight(2.4f))
                 } else {
-                    renderSpaceSlider(spaceLabel, Modifier.weight(4.2f))
+                    renderSpaceSlider("space_main", spaceLabel, Modifier.weight(4.2f))
                 }
 
                 val periodSym = if (isExtSymbols) ">" else "."
@@ -2340,14 +2376,39 @@ fun VoidInputKeyboardView(
                     cancelZoneBoundsRoot = voiceCancelZoneBoundsRoot,
                     modifier = Modifier
                         .weight(0.95f)
-                        .onGloballyPositioned {
+                        .onGloballyPositioned { coords ->
                             if (state.layer != KeyboardLayer.ALPHA) {
-                                symbolKeyBoundsRoot[state.layer to periodSym] = it.boundsInRoot()
+                                symbolKeyBoundsRoot[state.layer to periodSym] = coords.boundsInRoot()
+                            } else if (coords.size.width > 0 && coords.size.height > 0) {
+                                val pos = coords.positionInRoot()
+                                val w = coords.size.width.toFloat()
+                                val h = coords.size.height.toFloat()
+                                spatialModel.updateBoundaryGeometry(
+                                    id = "period",
+                                    geometry = KeyGeometry(
+                                        key = ".",
+                                        centerX = (pos.x - alphaPadRootPos.x) + w * 0.5f,
+                                        centerY = (pos.y - alphaPadRootPos.y) + h * 0.5f,
+                                        width = w,
+                                        height = h,
+                                    ),
+                                )
                             }
                         },
-                    onTap = {
+                    onTap = { tapRoot ->
                         tapHaptic()
-                        callbacks.onSymbol(periodSym)
+                        val dist = if (state.layer == KeyboardLayer.ALPHA && periodSym == "." && latestMode == ActivationMode.ACTIVE) {
+                            spatialModel.classifyBoundaryTap(
+                                x = tapRoot.x - alphaPadRootPos.x,
+                                y = tapRoot.y - alphaPadRootPos.y,
+                                boundaryKey = ".",
+                                isSplit = isSplit,
+                                uppercase = latestShiftOnce,
+                            )
+                        } else {
+                            null
+                        }
+                        callbacks.onSymbol(periodSym, dist)
                     },
                     onVoiceStart = {
                         callbacks.onVoiceGestureStart()
@@ -2378,12 +2439,16 @@ fun VoidInputKeyboardView(
                 Spacer(modifier = Modifier.height(2.dp))
             } else {
                 // Docked bottom footer strip cleanly clearing Android's system `⌄` (left ~0..74dp)
-                // and system `🌐` IME switcher (right ~0..74dp) icons with ZERO overlap!
-                val footerHeight = if (navBarBottomDp > 38.dp) navBarBottomDp else 38.dp
+                // and system `🌐` IME switcher (right ~0..74dp) icons, lifted by 1/4 key height so
+                // the comma key never collides with the system dismiss-keyboard button!
+                val baseFooterHeight = if (navBarBottomDp > 38.dp) navBarBottomDp else 38.dp
+                val bottomLiftDp = keyHeight * 0.25f
+                val footerHeight = baseFooterHeight + bottomLiftDp
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(footerHeight),
+                        .height(footerHeight)
+                        .padding(top = bottomLiftDp),
                 ) {
                     Row(
                         modifier = Modifier
@@ -3470,7 +3535,7 @@ private fun SwipeUpVoiceKey(
     height: Dp,
     hapticEnabled: Boolean,
     cancelZoneBoundsRoot: androidx.compose.ui.geometry.Rect?,
-    onTap: () -> Unit,
+    onTap: (tapRootPos: Offset) -> Unit,
     onVoiceStart: () -> Unit,
     onVoiceCancelHoverChanged: (Boolean) -> Unit,
     onVoiceRelease: (heldDurationMs: Long, inCancelZone: Boolean) -> Unit,
@@ -3550,7 +3615,7 @@ private fun SwipeUpVoiceKey(
                                     VoidKeyHaptics.emit(view, latestHaptic, VoidKeyHaptics.Kind.KEY_TAP)
                                     latestOnVoiceRelease(heldMs, inCancelZone)
                                 } else {
-                                    latestOnTap()
+                                    latestOnTap(latestKeyRootOrigin + change.position)
                                 }
                                 break
                             }
@@ -5127,7 +5192,7 @@ private fun SpaceCursorSliderKey(
     onDirectForceSelectToggle: (Boolean) -> Unit = {},
     onDirectForceSelectStep: (dx: Int, dy: Int) -> Unit = { _, _ -> },
     onDirectForceSelectCommit: () -> Unit = {},
-    onTap: () -> Unit,
+    onTap: (tapRootPos: Offset) -> Unit,
     onTrackpadActivateHaptic: () -> Unit,
     onHoverTickHaptic: () -> Unit = {},
     onCursorMove2D: (dx: Int, dy: Int) -> Unit = { _, _ -> },
@@ -5418,7 +5483,7 @@ private fun SpaceCursorSliderKey(
                                         spaceBoundsRoot.top + change.position.y,
                                     )
                                     if (!inDirectSlide) {
-                                        latestOnTap()
+                                        latestOnTap(curFingerRoot)
                                     } else if (inDirectForceSelect) {
                                         latestOnDirectForceSelectCommit()
                                     } else {
@@ -5567,7 +5632,7 @@ private fun SpaceCursorSliderKey(
                                     spaceBoundsRoot.top + change.position.y,
                                 )
                                 if (!inTrackpad) {
-                                    latestOnTap()
+                                    latestOnTap(curFingerRoot)
                                 } else {
                                     releasedCleanly = true
                                     latestOnTrackpadPointer(false, curFingerRoot, Offset.Zero, TrackpadInteractionMode.CURSOR)
@@ -6386,6 +6451,7 @@ private fun SplitHalfKeyboardContent(
                                                         y = rootY,
                                                         isSplit = true,
                                                         uppercase = latestShiftOnce,
+                                                        includeBoundaryKeys = true,
                                                     )
                                                     val primary = dist.firstOrNull()?.key
                                                     if (primary != null) {
@@ -6893,7 +6959,25 @@ private fun SplitHalfKeyboardContent(
                     label = spaceLabel,
                     height = keyHeight,
                     palette = palette,
-                    modifier = Modifier.weight(2.75f),
+                    modifier = Modifier
+                        .weight(2.75f)
+                        .onGloballyPositioned { coords ->
+                            if (state.layer == KeyboardLayer.ALPHA && coords.size.width > 0 && coords.size.height > 0) {
+                                val pos = coords.positionInRoot()
+                                val w = coords.size.width.toFloat()
+                                val h = coords.size.height.toFloat()
+                                spatialModel.updateBoundaryGeometry(
+                                    id = "space_left",
+                                    geometry = KeyGeometry(
+                                        key = " ",
+                                        centerX = pos.x + w * 0.5f,
+                                        centerY = pos.y + h * 0.5f,
+                                        width = w,
+                                        height = h,
+                                    ),
+                                )
+                            }
+                        },
                     rootWidthPx = rootWidthPx,
                     rootHeightPx = rootHeightPx,
                     reselectActive = state.reselectActive,
@@ -6944,9 +7028,20 @@ private fun SplitHalfKeyboardContent(
                             edgeScrollOwnedOffset = true,
                         )
                     },
-                    onTap = {
+                    onTap = { tapRoot ->
                         tapHaptic()
-                        callbacks.onSpace()
+                        val dist = if (state.layer == KeyboardLayer.ALPHA && latestMode == ActivationMode.ACTIVE) {
+                            spatialModel.classifyBoundaryTap(
+                                x = tapRoot.x,
+                                y = tapRoot.y,
+                                boundaryKey = " ",
+                                isSplit = true,
+                                uppercase = latestShiftOnce,
+                            )
+                        } else {
+                            null
+                        }
+                        callbacks.onSpace(dist)
                     },
                     onTrackpadActivateHaptic = {
                         if (state.trackpadHapticEnabled) {
@@ -6970,7 +7065,25 @@ private fun SplitHalfKeyboardContent(
                     label = spaceLabel,
                     height = keyHeight,
                     palette = palette,
-                    modifier = Modifier.weight(2.35f),
+                    modifier = Modifier
+                        .weight(2.35f)
+                        .onGloballyPositioned { coords ->
+                            if (state.layer == KeyboardLayer.ALPHA && coords.size.width > 0 && coords.size.height > 0) {
+                                val pos = coords.positionInRoot()
+                                val w = coords.size.width.toFloat()
+                                val h = coords.size.height.toFloat()
+                                spatialModel.updateBoundaryGeometry(
+                                    id = "space_right",
+                                    geometry = KeyGeometry(
+                                        key = " ",
+                                        centerX = pos.x + w * 0.5f,
+                                        centerY = pos.y + h * 0.5f,
+                                        width = w,
+                                        height = h,
+                                    ),
+                                )
+                            }
+                        },
                     rootWidthPx = rootWidthPx,
                     rootHeightPx = rootHeightPx,
                     reselectActive = state.reselectActive,
@@ -7021,9 +7134,20 @@ private fun SplitHalfKeyboardContent(
                             edgeScrollOwnedOffset = true,
                         )
                     },
-                    onTap = {
+                    onTap = { tapRoot ->
                         tapHaptic()
-                        callbacks.onSpace()
+                        val dist = if (state.layer == KeyboardLayer.ALPHA && latestMode == ActivationMode.ACTIVE) {
+                            spatialModel.classifyBoundaryTap(
+                                x = tapRoot.x,
+                                y = tapRoot.y,
+                                boundaryKey = " ",
+                                isSplit = true,
+                                uppercase = latestShiftOnce,
+                            )
+                        } else {
+                            null
+                        }
+                        callbacks.onSpace(dist)
                     },
                     onTrackpadActivateHaptic = {
                         if (state.trackpadHapticEnabled) {
@@ -7062,14 +7186,39 @@ private fun SplitHalfKeyboardContent(
                     cancelZoneBoundsRoot = splitVoiceCancelZoneBoundsRoot,
                     modifier = Modifier
                         .weight(0.95f)
-                        .onGloballyPositioned {
+                        .onGloballyPositioned { coords ->
                             if (state.layer != KeyboardLayer.ALPHA) {
-                                symbolKeyBoundsRoot[state.layer to splitPeriodSym] = it.boundsInRoot()
+                                symbolKeyBoundsRoot[state.layer to splitPeriodSym] = coords.boundsInRoot()
+                            } else if (coords.size.width > 0 && coords.size.height > 0) {
+                                val pos = coords.positionInRoot()
+                                val w = coords.size.width.toFloat()
+                                val h = coords.size.height.toFloat()
+                                spatialModel.updateBoundaryGeometry(
+                                    id = "period",
+                                    geometry = KeyGeometry(
+                                        key = ".",
+                                        centerX = pos.x + w * 0.5f,
+                                        centerY = pos.y + h * 0.5f,
+                                        width = w,
+                                        height = h,
+                                    ),
+                                )
                             }
                         },
-                    onTap = {
+                    onTap = { tapRoot ->
                         tapHaptic()
-                        callbacks.onSymbol(splitPeriodSym)
+                        val dist = if (state.layer == KeyboardLayer.ALPHA && splitPeriodSym == "." && latestMode == ActivationMode.ACTIVE) {
+                            spatialModel.classifyBoundaryTap(
+                                x = tapRoot.x,
+                                y = tapRoot.y,
+                                boundaryKey = ".",
+                                isSplit = true,
+                                uppercase = latestShiftOnce,
+                            )
+                        } else {
+                            null
+                        }
+                        callbacks.onSymbol(splitPeriodSym, dist)
                     },
                     onVoiceStart = {
                         callbacks.onVoiceGestureStart()
