@@ -15,6 +15,7 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Region
+import android.graphics.Typeface
 import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.SystemClock
@@ -178,6 +179,11 @@ class VoidInputImeService :
     private var cursorLineHeightPx: Float = 0f
     private var cursorMeasuredLinePitchPx: Float = 0f
     private var cursorEditorTextSizePx: Float = 0f
+    private var cursorEditorLetterSpacing: Float = 0f
+    private var cursorEditorTextScaleX: Float = 1f
+    private var cursorEditorTextStyle: Int = Typeface.NORMAL
+    private var cursorEditorFontWeight: Int = -1
+    private var cursorEditorFontFamily: String? = null
     private var cursorCharWidthScale: Float = 0f
     private var cursorEditorBoundsScreen: LineBoundsF? = null
     private var cursorVisibleLineBounds: List<LineBoundsF> = emptyList()
@@ -768,9 +774,23 @@ class VoidInputImeService :
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val textSize = cursorAnchorInfo.textAppearanceInfo?.textSize ?: 0f
+            val appearance = cursorAnchorInfo.textAppearanceInfo
+            val textSize = appearance?.textSize ?: 0f
             if (textSize > 6f) {
                 cursorEditorTextSizePx = textSize
+            }
+            if (appearance != null) {
+                val ls = appearance.letterSpacing
+                if (ls.isFinite() && ls in -0.2f..0.6f) {
+                    cursorEditorLetterSpacing = ls
+                }
+                val sx = appearance.textScaleX
+                if (sx.isFinite() && sx in 0.5f..2.0f) {
+                    cursorEditorTextScaleX = sx
+                }
+                cursorEditorTextStyle = appearance.textStyle
+                cursorEditorFontWeight = appearance.textFontWeight
+                cursorEditorFontFamily = appearance.systemFontFamilyName
             }
             val rawEditorBounds = cursorAnchorInfo.editorBoundsInfo?.editorBounds
             if (rawEditorBounds != null && !rawEditorBounds.isEmpty) {
@@ -846,7 +866,7 @@ class VoidInputImeService :
                 else -> 16f * resources.displayMetrics.density
             }
             val effectiveLineH = if (cursorLineHeightPx > 4f) cursorLineHeightPx else baseTextSize * 1.45f
-            trackpadMeasurePaint.textSize = baseTextSize
+            configureTrackpadMeasurePaint(baseTextSize)
 
             val compText = cursorAnchorInfo.composingText?.toString()
             val compStart = cursorAnchorInfo.composingTextStart
@@ -1347,6 +1367,11 @@ class VoidInputImeService :
         cursorVisibleLineBounds = emptyList()
         cursorEditorBoundsScreen = null
         cursorEditorTextSizePx = 0f
+        cursorEditorLetterSpacing = 0f
+        cursorEditorTextScaleX = 1f
+        cursorEditorTextStyle = Typeface.NORMAL
+        cursorEditorFontWeight = -1
+        cursorEditorFontFamily = null
         cursorMeasuredLinePitchPx = 0f
         cursorCharWidthScale = 0f
         lastCursorAnchorSelStart = -1
@@ -1717,6 +1742,11 @@ class VoidInputImeService :
         cursorVisibleLineBounds = emptyList()
         cursorEditorBoundsScreen = null
         cursorEditorTextSizePx = 0f
+        cursorEditorLetterSpacing = 0f
+        cursorEditorTextScaleX = 1f
+        cursorEditorTextStyle = Typeface.NORMAL
+        cursorEditorFontWeight = -1
+        cursorEditorFontFamily = null
         cursorMeasuredLinePitchPx = 0f
         cursorCharWidthScale = 0f
         lastCursorAnchorSelStart = -1
@@ -4124,7 +4154,33 @@ class VoidInputImeService :
                     }
                     requestRichCursorUpdates()
                     val (cx1, cy1) = resolveCursorAnchorInImeWindow()
-                    val freshLayout = buildLiveTrackpadTextLayout()
+                    if (mode != TrackpadInteractionMode.CURSOR && trackpadSelectionAnchorAbs == null) {
+                        val icFresh = currentInputConnection
+                        val winFresh = if (icFresh != null) readLiveTextWindow(icFresh) else null
+                        val lateAnchor = when {
+                            winFresh != null && winFresh.hasAbsoluteOffsets ->
+                                (winFresh.baseOffset + winFresh.caretOffset).coerceAtLeast(0)
+                            latestKnownSelStart >= 0 -> latestKnownSelStart
+                            else -> null
+                        }
+                        if (lateAnchor != null) {
+                            trackpadSelectionAnchorAbs = lateAnchor
+                            trackpadSelectionFocusAbs = lateAnchor
+                        }
+                    }
+                    val rangeDragAlreadyActive1 = mode != TrackpadInteractionMode.CURSOR && (
+                        lastTrackpadLiveSelectFocusAbs != -1 ||
+                            (trackpadSelectionAnchorAbs != null &&
+                                trackpadSelectionFocusAbs != null &&
+                                trackpadSelectionFocusAbs != trackpadSelectionAnchorAbs)
+                        )
+                    val freshLayout = if (uiState.trackpadTextLayout == null || !rangeDragAlreadyActive1) {
+                        buildLiveTrackpadTextLayout(
+                            overrideCaretAbs = if (mode != TrackpadInteractionMode.CURSOR) trackpadSelectionAnchorAbs else null,
+                        )
+                    } else {
+                        null
+                    }
                     if (mode == TrackpadInteractionMode.CURSOR &&
                         freshLayout != null &&
                         freshLayout.hasAbsoluteOffsets &&
@@ -4134,24 +4190,8 @@ class VoidInputImeService :
                     ) {
                         trackpadServo.recordHostAnchor(freshLayout.caretOffset, cx1, cy1)
                     }
-                    if (mode != TrackpadInteractionMode.CURSOR && trackpadSelectionAnchorAbs == null) {
-                        val icFresh = currentInputConnection
-                        val winFresh = if (icFresh != null) readLiveTextWindow(icFresh) else null
-                        val lateAnchor = when {
-                            winFresh != null && winFresh.hasAbsoluteOffsets ->
-                                (winFresh.baseOffset + winFresh.caretOffset).coerceAtLeast(0)
-                            freshLayout != null && freshLayout.hasAbsoluteOffsets ->
-                                (freshLayout.baseOffset + freshLayout.caretOffset).coerceAtLeast(0)
-                            latestKnownSelStart >= 0 -> latestKnownSelStart
-                            else -> null
-                        }
-                        if (lateAnchor != null) {
-                            trackpadSelectionAnchorAbs = lateAnchor
-                            trackpadSelectionFocusAbs = lateAnchor
-                        }
-                    }
                     val freshEdgePt = if (mode.isSelectionEdgeAdjust && trackpadSelectionFocusAbs != null) {
-                        freshLayout?.resolveCaretPointForAbsoluteOffset(trackpadSelectionFocusAbs!!)
+                        (freshLayout ?: uiState.trackpadTextLayout)?.resolveCaretPointForAbsoluteOffset(trackpadSelectionFocusAbs!!)
                     } else {
                         null
                     }
@@ -4168,7 +4208,22 @@ class VoidInputImeService :
                     }
                     if (awaitNextCursorAnchor(48L) && uiState.trackpadActive) {
                         val (cx2, cy2) = resolveCursorAnchorInImeWindow()
-                        val updated = buildLiveTrackpadTextLayout()
+                        // CRITICAL: In DELETE_SELECT / SELECT, once the user has started dragging
+                        // and triggered `ic.setSelection(anchor, focus)`, NEVER rebuild the layout
+                        // against a moved `selectionStart` + stale anchor `(cx2, cy2)`!
+                        val rangeDragAlreadyActive2 = mode != TrackpadInteractionMode.CURSOR && (
+                            lastTrackpadLiveSelectFocusAbs != -1 ||
+                                (trackpadSelectionAnchorAbs != null &&
+                                    trackpadSelectionFocusAbs != null &&
+                                    trackpadSelectionFocusAbs != trackpadSelectionAnchorAbs)
+                            )
+                        val updated = if (uiState.trackpadTextLayout == null || !rangeDragAlreadyActive2) {
+                            buildLiveTrackpadTextLayout(
+                                overrideCaretAbs = if (mode != TrackpadInteractionMode.CURSOR) trackpadSelectionAnchorAbs else null,
+                            )
+                        } else {
+                            null
+                        }
                         if (mode == TrackpadInteractionMode.CURSOR &&
                             updated != null &&
                             updated.hasAbsoluteOffsets &&
@@ -4865,9 +4920,29 @@ class VoidInputImeService :
     private data class LiveTextWindow(
         val fullText: String,
         val caretOffset: Int,
+        val selectionEnd: Int = caretOffset,
         val baseOffset: Int,
         val hasAbsoluteOffsets: Boolean,
     )
+
+    private fun configureTrackpadMeasurePaint(textSizePx: Float) {
+        trackpadMeasurePaint.textSize = textSizePx
+        trackpadMeasurePaint.letterSpacing = cursorEditorLetterSpacing
+        trackpadMeasurePaint.textScaleX = cursorEditorTextScaleX
+        val baseFamily = cursorEditorFontFamily?.takeIf { it.isNotBlank() }
+        val baseTypeface = if (baseFamily != null) {
+            Typeface.create(baseFamily, cursorEditorTextStyle)
+        } else {
+            Typeface.defaultFromStyle(cursorEditorTextStyle)
+        }
+        val effectiveTypeface = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && cursorEditorFontWeight in 100..1000) {
+            val isItalic = (cursorEditorTextStyle and Typeface.ITALIC) != 0
+            Typeface.create(baseTypeface, cursorEditorFontWeight, isItalic)
+        } else {
+            baseTypeface
+        }
+        trackpadMeasurePaint.typeface = effectiveTypeface
+    }
 
     private fun readLiveTextWindow(ic: InputConnection): LiveTextWindow? {
         val extracted = try {
@@ -4877,9 +4952,16 @@ class VoidInputImeService :
         }
         if (extracted?.text != null && extracted.selectionStart >= 0) {
             val text = extracted.text.toString()
+            val selStart = extracted.selectionStart.coerceIn(0, text.length)
+            val selEnd = if (extracted.selectionEnd >= 0) {
+                extracted.selectionEnd.coerceIn(0, text.length)
+            } else {
+                selStart
+            }
             return LiveTextWindow(
                 fullText = text,
-                caretOffset = extracted.selectionStart.coerceIn(0, text.length),
+                caretOffset = selStart,
+                selectionEnd = selEnd,
                 baseOffset = extracted.startOffset.coerceAtLeast(0),
                 hasAbsoluteOffsets = true,
             )
@@ -4899,6 +4981,11 @@ class VoidInputImeService :
                 val sel = surrounding.selectionStart
                 if (sel >= 0) {
                     val safeSel = sel.coerceIn(0, text.length)
+                    val safeEnd = if (surrounding.selectionEnd >= 0) {
+                        surrounding.selectionEnd.coerceIn(0, text.length)
+                    } else {
+                        safeSel
+                    }
                     val resolvedBase = CursorMoveGuard.resolveLiveWindowBaseOffset(
                         reportedOffset = surrounding.offset,
                         caretInWindow = safeSel,
@@ -4908,6 +4995,7 @@ class VoidInputImeService :
                     return LiveTextWindow(
                         fullText = text,
                         caretOffset = safeSel,
+                        selectionEnd = safeEnd,
                         baseOffset = resolvedBase ?: 0,
                         hasAbsoluteOffsets = resolvedBase != null,
                     )
@@ -4919,12 +5007,17 @@ class VoidInputImeService :
         } catch (_: Throwable) {
             ""
         }
+        val selected = try {
+            ic.getSelectedText(0)?.toString().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
         val after = try {
             ic.getTextAfterCursor(1000, 0)?.toString().orEmpty()
         } catch (_: Throwable) {
             ""
         }
-        val combined = before + after
+        val combined = before + selected + after
         if (combined.isEmpty()) return null
         val resolvedBase = CursorMoveGuard.resolveLiveWindowBaseOffset(
             reportedOffset = -1,
@@ -4935,6 +5028,7 @@ class VoidInputImeService :
         return LiveTextWindow(
             fullText = combined,
             caretOffset = before.length,
+            selectionEnd = before.length + selected.length,
             baseOffset = resolvedBase ?: 0,
             hasAbsoluteOffsets = resolvedBase != null,
         )
@@ -4943,6 +5037,7 @@ class VoidInputImeService :
     private fun buildLiveTrackpadTextLayout(
         overrideFocusAbs: Int? = null,
         edgeScrollDirY: Int = 0,
+        overrideCaretAbs: Int? = null,
     ): TrackpadTextLayout? {
         val ic = currentInputConnection ?: return null
         val (liveCx, liveCy) = resolveCursorAnchorInImeWindow()
@@ -4979,7 +5074,11 @@ class VoidInputImeService :
             if (liveCx == null || liveCy == null) return null
             cx = liveCx
             cy = liveCy
-            effectiveCaretOffset = win.caretOffset
+            effectiveCaretOffset = if (overrideCaretAbs != null && win.hasAbsoluteOffsets) {
+                (overrideCaretAbs - win.baseOffset).coerceIn(0, win.fullText.length)
+            } else {
+                win.caretOffset
+            }
         }
 
         val density = resources.displayMetrics.density
@@ -4989,7 +5088,7 @@ class VoidInputImeService :
             cursorLineHeightPx > 8f -> cursorLineHeightPx * 0.67f
             else -> 16f * density
         }
-        trackpadMeasurePaint.textSize = textSizePx
+        configureTrackpadMeasurePaint(textSizePx)
 
         val decorW = (decorView?.width ?: resources.displayMetrics.widthPixels).toFloat()
         val editorWin = cursorEditorBoundsScreen

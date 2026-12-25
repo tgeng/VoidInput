@@ -995,10 +995,49 @@ internal object TrackpadTextLayoutBuilder {
             if (rawLeft > 2f) {
                 val cand = leftTargetW / rawLeft
                 val likelySingleLine = (caretLineIdx == 0 && prevNlStart == 0) ||
-                    (prevNlStart > winStart && fullText[prevNlStart - 1] == '\n' && rawLeft <= maxLineW * 1.32f) ||
-                    (prevNlStart == 0 && leftTargetW < maxLineW * 0.90f && rawLeft <= maxLineW * 1.25f)
+                    (prevNlStart > winStart && fullText[prevNlStart - 1] == '\n' && rawLeft <= maxLineW * 0.94f && cand in 0.68f..1.55f) ||
+                    (prevNlStart == 0 && leftTargetW < maxLineW * 0.90f && rawLeft <= maxLineW * 0.96f && cand in 0.68f..1.55f)
                 if (likelySingleLine && cand in 0.50f..1.80f) {
                     caretSegScale = cand
+                }
+            }
+        }
+        // Signal 1B: Scrolled multi-line caret paragraph conservation!
+        // When scrolled down (winStart > 0) and the caret's paragraph [prevNlStart..safeCaret)
+        // soft-wrapped across 2..4 tight visible lines (e.g. "(cd android && ./gradlew\nassembleD"),
+        // sum the wrapped lines' exact tight widths (refusing to absorb short hard-'\n' lines like
+        // "•" or "测)。" whose width < 52% of maxLineW) to calibrate bold/custom fonts accurately!
+        if (caretSegScale == null &&
+            safeCaret > prevNlStart &&
+            prevNlStart > winStart &&
+            fullText[prevNlStart - 1] == '\n' &&
+            caretLineIdx >= 1
+        ) {
+            val minLineW = visibleLines.minOfOrNull { it.width } ?: maxLineW
+            val hasTightLineBounds = minLineW < maxLineW * 0.85f
+            val rawLeft = sumWidths(fullText, prevNlStart, safeCaret, ::rawWidth)
+            if (hasTightLineBounds && rawLeft > maxLineW * 0.68f) {
+                var bestMultiScale: Float? = null
+                var bestMultiErr = Float.MAX_VALUE
+                var visAccum = leftTargetW
+                val maxSpan = minOf(4, caretLineIdx + 1)
+                for (spanLines in 2..maxSpan) {
+                    val aboveW = visibleLines[caretLineIdx - spanLines + 1].width
+                    // An interior soft-wrapped line must be substantially filled; stop immediately
+                    // before short hard-'\n' lines (like "•" or "测)。") so they are never absorbed!
+                    if (aboveW < maxLineW * 0.52f) break
+                    visAccum += aboveW
+                    val cand = visAccum / rawLeft
+                    if (cand in 0.72f..1.48f) {
+                        val err = abs(cand - 1f)
+                        if (err < bestMultiErr) {
+                            bestMultiErr = err
+                            bestMultiScale = cand
+                        }
+                    }
+                }
+                if (bestMultiScale != null) {
+                    caretSegScale = bestMultiScale
                 }
             }
         }
@@ -1009,8 +1048,8 @@ internal object TrackpadTextLayoutBuilder {
                 if (rawRight > 2f) {
                     val cand = rightTargetW / rawRight
                     val likelySingleLine = (nextNlEnd == fullText.length || fullText[nextNlEnd] == '\n') &&
-                        (caretLineIdx == visibleLines.lastIndex || rawRight <= maxLineW * 1.25f)
-                    if (likelySingleLine && cand in 0.50f..1.80f) {
+                        (caretLineIdx == visibleLines.lastIndex || rawRight <= maxLineW * 0.94f)
+                    if (likelySingleLine && cand in 0.68f..1.55f) {
                         caretSegScale = cand
                     }
                 }
@@ -2981,6 +3020,19 @@ data class TrackpadSelectionVisual(
 )
 
 internal object TrackpadSelectionHighlightBuilder {
+    /**
+     * When the host editor supports absolute offsets (`hasAbsoluteOffsets == true`), VoidInput
+     * drives Android's native system selection live via `ic.setSelection(anchor, focus)`.
+     * Suppressing our estimated red/blue selection rects and beams in that case guarantees
+     * 100% single-source-of-truth agreement with the system selection (zero double-highlight
+     * disagreement on bold/rich-text/scrolled editors), while keeping the estimated overlay as
+     * a fallback for coordinate-only hosts where native selection cannot be driven.
+     */
+    fun shouldRenderEstimatedOverlay(
+        mode: TrackpadInteractionMode,
+        hasLiveHostSelection: Boolean,
+    ): Boolean = mode != TrackpadInteractionMode.CURSOR && !hasLiveHostSelection
+
     fun build(
         layout: TrackpadTextLayout?,
         anchorAbs: Int?,

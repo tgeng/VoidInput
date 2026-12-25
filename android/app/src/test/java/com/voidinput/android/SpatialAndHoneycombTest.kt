@@ -3599,6 +3599,108 @@ class SpatialAndHoneycombTest {
             ),
         )
     }
+
+    @Test
+    fun deleteSelectSuppressesConflictingEstimatedOverlayAndCalibratesScrolledBoldParagraph() {
+        // 1. Estimated red/blue selection rects must NEVER be drawn on top of live native host selection
+        assertFalse(
+            TrackpadSelectionHighlightBuilder.shouldRenderEstimatedOverlay(
+                mode = TrackpadInteractionMode.DELETE_SELECT,
+                hasLiveHostSelection = true,
+            ),
+        )
+        assertFalse(
+            TrackpadSelectionHighlightBuilder.shouldRenderEstimatedOverlay(
+                mode = TrackpadInteractionMode.SELECT,
+                hasLiveHostSelection = true,
+            ),
+        )
+        assertFalse(
+            TrackpadSelectionHighlightBuilder.shouldRenderEstimatedOverlay(
+                mode = TrackpadInteractionMode.CURSOR,
+                hasLiveHostSelection = false,
+            ),
+        )
+        // Fallback coordinate-only host without absolute offsets still renders estimated overlay
+        assertTrue(
+            TrackpadSelectionHighlightBuilder.shouldRenderEstimatedOverlay(
+                mode = TrackpadInteractionMode.DELETE_SELECT,
+                hasLiveHostSelection = false,
+            ),
+        )
+
+        // 2. Scrolled bold/wider-font bulleted multiline document (winStart > 0):
+        // Host renders 1.18x wider than uncalibrated Paint across soft-wrapped lines separated by '•'.
+        // Signal 1B must calibrate using the 2-line caret paragraph "(cd android && ./gradlew\nassembleD"
+        // without absorbing the short '•' line, eliminating multi-line offset drift onto "-schemes"!
+        val offscreenPrefix = "这是一段滚出屏幕顶部的很长很长的历史记录文本，用来确保文档已经向下滚动超过窗口上限。\n".repeat(16)
+        val line0Text = "shuangpin-schemes.test.ts: 69/69"
+        val line1Text = "passed （含小鹤 + 全拼模糊音单"
+        val line2Text = "测）。"
+        val line3Text = "•"
+        val line4Text = "(cd android && ./gradlew"
+        val line5Text = "assembleD"
+        val visibleText = "$line0Text $line1Text$line2Text\n$line3Text\n$line4Text $line5Text"
+        val fullText = offscreenPrefix + visibleText
+
+        fun paintW(ch: String): Float {
+            val c = ch[0]
+            return when {
+                c == '\n' -> 0f
+                c.code > 0x7F -> 36f
+                c == ' ' -> 10f
+                else -> 20f
+            }
+        }
+        val boldFactor = 1.18f
+        fun hostLineWidth(s: String): Float = s.sumOf { paintW(it.toString()).toDouble() }.toFloat() * boldFactor
+
+        val leftX = 32f
+        val lineH = 52f
+        val visibleBounds = listOf(line0Text, line1Text, line2Text, line3Text, line4Text, line5Text).mapIndexed { idx, s ->
+            val top = 200f + idx * lineH
+            LineBoundsF(leftX, top, leftX + hostLineWidth(s), top + lineH - 4f)
+        }
+        val caretX = visibleBounds.last().right
+        val caretY = visibleBounds.last().centerY
+
+        val layout = TrackpadTextLayoutBuilder.build(
+            fullText = fullText,
+            caretOffset = fullText.length,
+            hasAbsoluteOffsets = true,
+            caretWindowX = caretX,
+            caretWindowY = caretY,
+            lineHeightPx = lineH,
+            visibleLineBoundsWindow = visibleBounds,
+            viewportLeft = leftX,
+            viewportRight = 1040f,
+            measureCharWidth = ::paintW,
+        )
+        assertNotNull(layout)
+        val built = layout!!
+        assertEquals(6, built.lines.size)
+
+        // Line 5 must be exactly "assembleD", Line 3 must be exactly "•", Line 2 must be "测）。"
+        assertEquals(line5Text, fullText.substring(built.lines[5].startOffset, built.lines[5].endOffset))
+        assertEquals(line3Text, fullText.substring(built.lines[3].startOffset, built.lines[3].endOffset))
+        assertEquals(line2Text, fullText.substring(built.lines[2].startOffset, built.lines[2].endOffset))
+
+        // Hovering over 'h' in "shuangpin-schemes.test.ts: 69/69" must resolve right onto 'h' (<= 1 char tol),
+        // NOT 3+ chars earlier on "-schemes"!
+        val hLocalIdx = offscreenPrefix.length + line0Text.indexOf("hemes")
+        val hTargetX = leftX + hostLineWidth("shuangpin-sc")
+        val hover = TrackpadHoverResolver.resolve(
+            ptrX = hTargetX,
+            ptrY = visibleBounds[0].centerY,
+            layout = built,
+            density = 3f,
+            boundaryOnly = true,
+        )
+        assertTrue(
+            "Expected hover offset near 'h' ($hLocalIdx), got ${hover.targetOffset}",
+            kotlin.math.abs(hover.targetOffset - hLocalIdx) <= 1,
+        )
+    }
 }
 
 

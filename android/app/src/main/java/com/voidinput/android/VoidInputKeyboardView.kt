@@ -1470,6 +1470,7 @@ fun VoidInputImeRootView(
                     accentColor = palette.accentBg,
                     mode = activeTrackpadMode,
                     selectionVisual = liveTrackpadSelectionVisual,
+                    hasLiveHostSelection = state.trackpadTextLayout?.hasAbsoluteOffsets == true,
                     deleteColor = deleteHighlightColor,
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -4804,6 +4805,7 @@ private fun TrackpadPointerOverlay(
     accentColor: Color,
     mode: TrackpadInteractionMode = TrackpadInteractionMode.CURSOR,
     selectionVisual: TrackpadSelectionVisual? = null,
+    hasLiveHostSelection: Boolean = false,
     deleteColor: Color = Color(0xFFEF4444),
     modifier: Modifier = Modifier,
 ) {
@@ -4829,8 +4831,15 @@ private fun TrackpadPointerOverlay(
     Canvas(modifier = modifier) {
         val target = hoverTarget
 
-        // Pass 0: Multi-line live selection / pending-delete range highlight + anchor bar
-        if (mode != TrackpadInteractionMode.CURSOR && selectionVisual != null) {
+        // Pass 0: Multi-line live selection / pending-delete range highlight + anchor bar.
+        // ONLY drawn as a fallback when the host editor does NOT expose absolute offsets for live
+        // native selection (`!hasLiveHostSelection`), so VoidInput NEVER paints an estimated red/blue
+        // selection overlay that contradicts Android's exact native system selection!
+        val renderEstimatedRangeOverlay = TrackpadSelectionHighlightBuilder.shouldRenderEstimatedOverlay(
+            mode = mode,
+            hasLiveHostSelection = hasLiveHostSelection,
+        )
+        if (renderEstimatedRangeOverlay && selectionVisual != null) {
             val fillAlpha = if (mode == TrackpadInteractionMode.DELETE_SELECT) 0.28f else 0.24f
             val borderAlpha = if (mode == TrackpadInteractionMode.DELETE_SELECT) 0.55f else 0.42f
             for (r in selectionVisual.rects) {
@@ -4924,7 +4933,8 @@ private fun TrackpadPointerOverlay(
                 )
             }
 
-            target?.mode == TrackpadHoverMode.BETWEEN_CHARS -> {
+            target?.mode == TrackpadHoverMode.BETWEEN_CHARS &&
+                (mode == TrackpadInteractionMode.CURSOR || renderEstimatedRangeOverlay) -> {
                 // STATE B: Hovering BETWEEN two characters (or line start/end / sentence end) ->
                 // crisp luminous vertical I-beam line (竖线)
                 val bx = target.beamX.coerceIn(
