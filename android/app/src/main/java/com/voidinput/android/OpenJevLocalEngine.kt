@@ -456,10 +456,16 @@ object OpenJevLocalEngine {
                                 sharedHeader = parsed.sharedHeader,
                                 question = question,
                             )
+                            val keepIndex = if (question.current.isNotEmpty()) {
+                                question.options.indexOf(question.current)
+                            } else {
+                                -1
+                            }
                             val rawScores = OpenJevNative.nativeScoreCandidates(
                                 handle = handle,
                                 prefix = prefix,
                                 tails = tails,
+                                keepIndex = keepIndex,
                                 expectedGen = expectedGen,
                             ) ?: return@withContext null
 
@@ -544,7 +550,7 @@ object OpenJevLocalEngine {
                     suffixHadSpace = false,
                 )
                 val (p1Prefix, p1Tails) = OpenJevPromptFormatter.buildPromptCandidates("用户输入：", q1)
-                val scores1 = OpenJevNative.nativeScoreCandidates(handle, p1Prefix, p1Tails, expectedGen)
+                val scores1 = OpenJevNative.nativeScoreCandidates(handle, p1Prefix, p1Tails, -1, expectedGen)
                     ?: return@withContext OpenJevSelfTestResult(ok = false, summary = "推理被取消或失败")
                 val res1 = OpenJevPromptFormatter.scoresToChoiceResult(probe1Options, scores1)
 
@@ -559,7 +565,7 @@ object OpenJevLocalEngine {
                     suffixHadSpace = false,
                 )
                 val (p2Prefix, p2Tails) = OpenJevPromptFormatter.buildPromptCandidates("用户输入：", q2)
-                val scores2 = OpenJevNative.nativeScoreCandidates(handle, p2Prefix, p2Tails, expectedGen)
+                val scores2 = OpenJevNative.nativeScoreCandidates(handle, p2Prefix, p2Tails, -1, expectedGen)
                     ?: return@withContext OpenJevSelfTestResult(ok = false, summary = "推理被取消或失败")
                 val res2 = OpenJevPromptFormatter.scoresToChoiceResult(probe2Options, scores2)
 

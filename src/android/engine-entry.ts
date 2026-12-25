@@ -5960,8 +5960,18 @@ export class AndroidVoidInputEngine {
 
       const slotBody =
         neighborSlots.length > 0 ? buildOpenJevRequestForSlots(req, model, neighborSlots) : null;
+      const scopedSpanCandidates =
+        changedIndices.length > 0 && (req.spanCandidates?.length ?? 0) > 0
+          ? req.spanCandidates!.filter((sp) =>
+              changedIndices.some(
+                (ci) => sp.endSegIndex >= ci - 1 && sp.startSegIndex <= ci + 1
+              )
+            )
+          : req.spanCandidates;
       const spanBody =
-        (req.spanCandidates?.length ?? 0) > 0 ? buildOpenJevSpanRequest(req, model) : null;
+        (scopedSpanCandidates?.length ?? 0) > 0
+          ? buildOpenJevSpanRequest({ ...req, spanCandidates: scopedSpanCandidates }, model)
+          : null;
 
       if (slotBody || spanBody) {
         const base = (slotBody ?? spanBody)!;

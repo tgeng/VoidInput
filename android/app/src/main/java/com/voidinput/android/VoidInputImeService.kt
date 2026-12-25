@@ -2428,8 +2428,8 @@ class VoidInputImeService :
         rescoreJob = serviceScope.launch {
             val debounceMs = when {
                 immediate -> 30L
-                settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL && OpenJevLocalEngine.isModelLoaded() -> 380L
-                else -> 380L
+                settings.openjevMode == VoidInputPrefs.OPENJEV_MODE_LOCAL && OpenJevLocalEngine.isModelLoaded() -> 190L
+                else -> 320L
             }
             delay(debounceMs)
             if (!isActive || !engine.isInitialized || uiState.reselectActive || pendingLetters.isNotEmpty()) return@launch

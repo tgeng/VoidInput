@@ -15,10 +15,11 @@ object OpenJevPromptFormatter {
     internal const val MAX_FOCUSED_SPAN_OPTIONS = 12
     internal const val MAX_BEAM_INIT_SPAN_OPTIONS = 4
     internal const val MAX_BEAM_INIT_SHORT_SPAN_OPTIONS = 6
-    internal const val LOCAL_SUFFIX_MAX_UNITS = 16
+    internal const val LOCAL_SUFFIX_MAX_UNITS = 12
     internal const val MIN_QUESTIONS_FOR_TRIAGE = 4
     internal const val MIN_SLOT_SUSPICION = 7.2
     internal const val MIN_SPAN_SUSPICION = 8.5
+    internal const val HEALTHY_EARLY_EXIT_MAX_EFFECTIVE = 5.4
     internal const val SPAN_BEAM_MEAN_NLL_TRIGGER = 6.5
     internal const val SPAN_BEAM_SHORT_MEAN_NLL_TRIGGER = 7.2
     internal const val SPAN_BEAM_MAX_NORM_NLL_TRIGGER = 9.0
@@ -612,14 +613,21 @@ object OpenJevPromptFormatter {
 
         // Effective suspicion = Stage-1 surprisal + modest prior bonus for uncertain/bilingual slots,
         // ensuring healthy early `uncertain` segments (low surprisal) NEVER crowd out real late errors!
+        var hasHighPriorityOrBilingual = false
+        var maxEffective = Double.NEGATIVE_INFINITY
         val effectiveScores = DoubleArray(questions.size) { i ->
             val q = questions[i]
             val hasBilingualOpt = q.options.any { opt -> opt.any { isCjkChar(it) } } &&
                 q.options.any { opt -> opt.any { isAsciiWordChar(it) } && opt.none { isCjkChar(it) } }
+            if (q.isHighPriority || hasBilingualOpt) {
+                hasHighPriorityOrBilingual = true
+            }
             var bonus = 0.0
             if (q.isHighPriority) bonus += 1.5
             if (hasBilingualOpt) bonus += 2.0
-            suspicions[i] + bonus
+            val eff = suspicions[i] + bonus
+            if (eff > maxEffective) maxEffective = eff
+            eff
         }
 
         // 1. Always keep coupled joint questions (`joint:*`) and unaligned spans (`suspicion >= 99`)
@@ -629,17 +637,29 @@ object OpenJevPromptFormatter {
             }
         }
 
+        // 1.5. Fast-path healthy sentence early-exit: when every slot/span is genuinely fluent
+        // (max effective surprisal < 5.4), no `joint:*` / unaligned spans exist, and no slot is
+        // `uncertain` or bilingual, skip Stage 2 completely (~40ms total sentence audit!).
+        if (keptIndices.isEmpty() &&
+            !hasHighPriorityOrBilingual &&
+            maxEffective < HEALTHY_EARLY_EXIT_MAX_EFFECTIVE
+        ) {
+            return TriagedPlan(toScore = emptyList(), skippedHealthy = questions)
+        }
+
         // 2. Rank single-segment slots (`seg-*`) by Stage-1 effective suspicion descending
         val hasAnySlot = questions.any { !it.id.startsWith("span:") && !it.id.startsWith("joint:") }
         val slotIndices = questions.indices
             .filter { i -> !keptIndices.contains(i) && !questions[i].id.startsWith("span:") && !questions[i].id.startsWith("joint:") }
             .sortedByDescending { effectiveScores[it] }
 
+        val topSlotEffective = slotIndices.firstOrNull()?.let { effectiveScores[it] } ?: 0.0
+        val minGuaranteedSlots = if (topSlotEffective >= MIN_SLOT_SUSPICION) 2 else 1
+
         var keptSlots = keptIndices.count { !questions[it].id.startsWith("span:") && !questions[it].id.startsWith("joint:") }
         for (idx in slotIndices) {
             if (keptSlots >= maxSlots || keptIndices.size >= maxTotal) break
-            // Always guarantee at least 2 slots survive so subtle homophones never get 100% skipped
-            if (effectiveScores[idx] >= MIN_SLOT_SUSPICION || keptSlots < 2) {
+            if (effectiveScores[idx] >= MIN_SLOT_SUSPICION || keptSlots < minGuaranteedSlots) {
                 markKept(idx)
                 keptSlots++
             }

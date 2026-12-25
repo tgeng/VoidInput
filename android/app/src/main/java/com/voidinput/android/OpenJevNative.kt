@@ -26,6 +26,7 @@ object OpenJevNative {
         handle: Long,
         prefix: String,
         tails: Array<String>,
+        keepIndex: Int,
         expectedGen: Long,
     ): DoubleArray?
 

@@ -449,14 +449,14 @@ class OpenJevLocalTest {
         // Local fast profile caps options to 8 while guaranteeing `current` is preserved
         assertEquals(OpenJevPromptFormatter.MAX_LOCAL_OPTIONS, q.options.size)
         assertTrue("current must always be preserved inside capped local options", "选项十" in q.options)
-        assertEquals("这个输入法的推理", q.suffix)
+        assertEquals("这个输入法的", q.suffix)
 
-        // Prompt candidates cap suffix at LOCAL_SUFFIX_MAX_UNITS (16 units = 8 CJK chars)
+        // Prompt candidates cap suffix at LOCAL_SUFFIX_MAX_UNITS (12 units = 6 CJK chars)
         val (_, tails) = OpenJevPromptFormatter.buildPromptCandidates(parsed.sharedHeader, q)
         assertEquals(OpenJevPromptFormatter.MAX_LOCAL_OPTIONS, tails.size)
         assertTrue(
-            "Suffix in prompt candidates should be capped at 8 CJK chars",
-            tails.all { it.endsWith("这个输入法的推理") },
+            "Suffix in prompt candidates should be capped at 6 CJK chars",
+            tails.all { it.endsWith("这个输入法的") },
         )
     }
 
@@ -983,6 +983,36 @@ class OpenJevLocalTest {
         assertFalse("High-suspicion overflow slot `seg-4` must NOT emit 0.92 settled confirmation", skippedIds.contains("seg-4"))
         assertFalse("High-suspicion overflow slot `seg-5` must NOT emit 0.92 settled confirmation", skippedIds.contains("seg-5"))
         assertFalse("High-suspicion overflow span `span:4..5` must NOT emit 0.92 settled confirmation", skippedIds.contains("span:4..5"))
+    }
+
+    @Test
+    fun healthyLowSurprisalSentenceEarlyExitsStage2Completely() {
+        val reqJson = """
+            {
+              "model": "qwen3-0.6b-q4",
+              "state": "Page(generic): Android\n",
+              "questions": {
+                "seg-0": {"type":"choice","prefix":"","suffix":"天气真不错","current":"今天","options":["今天","金天"]},
+                "seg-1": {"type":"choice","prefix":"今天","suffix":"真不错","current":"天气","options":["天气","天启"]},
+                "seg-2": {"type":"choice","prefix":"今天天气","suffix":"不错","current":"真","options":["真","针"]},
+                "seg-3": {"type":"choice","prefix":"今天天气真","suffix":"","current":"不错","options":["不错","不措"]}
+              }
+            }
+        """.trimIndent()
+        val parsed = OpenJevPromptFormatter.parseSystemOneRequest(reqJson)!!
+        val healthySuspicions = doubleArrayOf(2.1, 3.0, 2.8, 4.1)
+        val plan = OpenJevPromptFormatter.selectTriagedQuestions(parsed, healthySuspicions, isCommitted = false)
+        assertTrue("Fluent low-surprisal sentence should skip Stage 2 completely", plan.toScore.isEmpty())
+        assertEquals(4, plan.skippedHealthy.size)
+
+        // If any slot is marked `uncertain`, never early-exit Stage 2 even at low surprisal
+        val reqWithUncertain = reqJson.replace(
+            """"current":"天气"""",
+            """"current":"天气","uncertain":true""",
+        )
+        val parsedUncertain = OpenJevPromptFormatter.parseSystemOneRequest(reqWithUncertain)!!
+        val planUncertain = OpenJevPromptFormatter.selectTriagedQuestions(parsedUncertain, healthySuspicions, isCommitted = false)
+        assertEquals(1, planUncertain.toScore.size)
     }
 
     @Test
