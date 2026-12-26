@@ -168,4 +168,149 @@ describe('AndroidVoidInputEngine English Swipe Typing + Whole-Word Honeycomb + O
     );
     expect(reqAfterLock).toBeNull();
   });
+
+  it('skips OpenJev for geometrically unambiguous swipes while keeping all Honeycomb alternatives', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, undefined, { openjevEnabled: true });
+
+    const allAlts = ['eyes', 'uses', 'else', 'even', 'yes', 'ever'];
+    const committed = engine.commitSwipedEnglishWord(
+      'eyes',
+      allAlts,
+      '比如刚才我要输入 ',
+      '',
+      ['eyes'] // SwipeDecoder.selectRescoreCandidates found no close geometric competitor
+    );
+    expect(committed.handled).toBe(true);
+    expect(committed.committedRescoreId).toBeUndefined();
+
+    // Honeycomb still exposes all 6 decoded alternatives for manual tap-to-fix
+    const opened = engine.openReselectForCommittedText('比如刚才我要输入 ey', 'es');
+    expect(opened.reselectActive).toBe(true);
+    expect(opened.reselectCenterText).toBe('eyes');
+    expect(opened.reselectOptions.some((o) => o.text === 'uses')).toBe(true);
+    expect(opened.reselectOptions.some((o) => o.text === 'else')).toBe(true);
+  });
+
+  it('restricts OpenJev options to swipeRescoreAlternatives and rejects moderate-confidence swipe rewrites', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, undefined, { openjevEnabled: true });
+
+    const committed = engine.commitSwipedEnglishWord(
+      'eyes',
+      ['eyes', 'uses', 'else', 'even', 'yes'],
+      '比如刚才我要输入 ',
+      '',
+      ['eyes', 'uses'] // Only 'uses' survived geometric margin filter
+    );
+    const historyId = committed.committedRescoreId!;
+    expect(historyId).toBeGreaterThan(0);
+
+    const req = engine.buildOpenJevScoreRequestForCommitted(
+      historyId,
+      'Android',
+      'qwen3-0.6b-q4',
+      '比如刚才我要输入 eyes',
+      ''
+    );
+    expect(req).not.toBeNull();
+    const qMap = (req!.body as { questions: Record<string, { options: string[] }> }).questions;
+    const [[qId, qDef]] = Object.entries(qMap);
+    // Geometrically distant Honeycomb alternatives ('else', 'even', 'yes') MUST NOT be scored
+    expect(qDef.options).toEqual(['eyes', 'uses']);
+
+    // Moderate LLM preference without right context (0.76 vs 0.24) MUST NOT overwrite a swiped word
+    const weakRewrite = engine.applyOpenJevResponseForCommitted(
+      historyId,
+      {
+        model: 'qwen3-0.6b-q4',
+        mode: 'logprob',
+        latency_ms: 25,
+        answers: {
+          [qId]: {
+            type: 'choice',
+            answer: 'uses',
+            confidence: 0.76,
+            probabilities: { uses: 0.76, eyes: 0.24 },
+          },
+        },
+      },
+      '比如刚才我要输入 eyes',
+      ''
+    );
+    expect(weakRewrite?.committedEdit).toBeUndefined();
+
+    // Distant option outside swipeRescoreAlternatives MUST be rejected even at 0.99 confidence
+    const distantRewrite = engine.applyOpenJevResponseForCommitted(
+      historyId,
+      {
+        model: 'qwen3-0.6b-q4',
+        mode: 'logprob',
+        latency_ms: 25,
+        answers: {
+          [qId]: {
+            type: 'choice',
+            answer: 'else',
+            confidence: 0.99,
+            probabilities: { else: 0.99, eyes: 0.01 },
+          },
+        },
+      },
+      '比如刚才我要输入 eyes',
+      ''
+    );
+    expect(distantRewrite?.committedEdit).toBeUndefined();
+  });
+
+  it('deletes the exact Honeycomb target word or character in one tap via deleteReselectTarget', () => {
+    const engine = new AndroidVoidInputEngine();
+    engine.init(lexicon, undefined, { openjevEnabled: false });
+
+    // 1. Committed swiped English word: caret inside "eyes" -> deletes entire "eyes" cleanly
+    engine.commitSwipedEnglishWord('eyes', ['eyes', 'uses', 'else'], '比如刚才我要输入 ', '');
+    const openedEn = engine.openReselectForCommittedText('比如刚才我要输入 ey', 'es on me');
+    expect(openedEn.reselectActive).toBe(true);
+    expect(openedEn.reselectCenterText).toBe('eyes');
+
+    const deletedEn = engine.deleteReselectTarget();
+    expect(deletedEn.handled).toBe(true);
+    expect(deletedEn.reselectActive).toBe(false);
+    expect(deletedEn.committedEdit).toBeDefined();
+    const enEdit = deletedEn.committedEdit!;
+    const beforeEn = '比如刚才我要输入 ey';
+    const afterEn = 'es on me';
+    const nextEnBefore = beforeEn.slice(0, beforeEn.length - enEdit.deleteBefore) + enEdit.insertText;
+    const nextEnAfter = (enEdit.insertAfterText ?? '') + afterEn.slice(enEdit.deleteAfter);
+    expect(nextEnBefore).toBe('比如刚才我要输入 ');
+    expect(nextEnAfter).toBe(' on me');
+
+    // 2. Committed Chinese single character inside a clause -> deletes only that char & keeps caret in place
+    const openedZh = engine.openReselectForCommittedText('今天天', '汽真好');
+    expect(openedZh.reselectActive).toBe(true);
+    expect(openedZh.reselectCenterText).toBe('汽');
+    const deletedZh = engine.deleteReselectTarget();
+    expect(deletedZh.handled).toBe(true);
+    expect(deletedZh.reselectActive).toBe(false);
+    expect(deletedZh.committedEdit).toBeDefined();
+    const zhEdit = deletedZh.committedEdit!;
+    const beforeZh = '今天天';
+    const afterZh = '汽真好';
+    const nextZhBefore = beforeZh.slice(0, beforeZh.length - zhEdit.deleteBefore) + zhEdit.insertText;
+    const nextZhAfter = (zhEdit.insertAfterText ?? '') + afterZh.slice(zhEdit.deleteAfter);
+    expect(nextZhBefore).toBe('今天天');
+    expect(nextZhAfter).toBe('真好');
+
+    // 3. Active composing clause -> deletes only the targeted char in composingText
+    for (const ch of 'jmtmtq') {
+      engine.onLetter(ch, '');
+    }
+    const openedComp = engine.openReselect(2, true, false);
+    expect(openedComp.reselectActive).toBe(true);
+    const targetChar = openedComp.reselectCenterText;
+    const fullBefore = openedComp.composingText;
+    const deletedComp = engine.deleteReselectTarget();
+    expect(deletedComp.handled).toBe(true);
+    expect(deletedComp.reselectActive).toBe(false);
+    expect(deletedComp.composingText.length).toBe(fullBefore.length - targetChar.length);
+  });
 });

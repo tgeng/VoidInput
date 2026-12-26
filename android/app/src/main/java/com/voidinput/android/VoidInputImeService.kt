@@ -2911,6 +2911,7 @@ class VoidInputImeService :
             if (candidates.isEmpty()) return
             val rawTopWord = candidates[0].word
             val rawAltWords = candidates.map { it.word }
+            val rawRescoreWords = SwipeDecoder.selectRescoreCandidates(candidates).map { it.word }
 
             // Serialize consecutive swipes so rapid word-by-word gliding NEVER races on
             // `getTextBeforeCursor` or loses automatic inter-word spaces!
@@ -2961,6 +2962,14 @@ class VoidInputImeService :
                         autoCapEnabled = autoCapOn,
                     )
                 }.distinct()
+                val rescoreWords = rawRescoreWords.map { w ->
+                    EnglishAutoCap.formatEnglishWord(
+                        word = w,
+                        atSentenceStart = atSentenceStart,
+                        explicitShift = uppercase,
+                        autoCapEnabled = autoCapOn,
+                    )
+                }.distinct()
 
                 val commitStr = if (prependSpace) " $topWord" else topWord
 
@@ -3000,6 +3009,7 @@ class VoidInputImeService :
                         alternatives = altWords,
                         leftContext = stableLeft,
                         trailingContext = trailingCtx,
+                        rescoreAlternatives = rescoreWords,
                     )
                     if (isOpenJevActive()) {
                         enqueueCommittedRescore(
@@ -3186,6 +3196,10 @@ class VoidInputImeService :
         }
 
         override fun onBackspace(isRepeat: Boolean) {
+            if (!isRepeat && uiState.reselectActive && engine.isInitialized) {
+                onDeleteReselectTarget()
+                return
+            }
             disarmTapCatchers(clearLastTap = true)
             dismissReselectUiIfNeeded()
             rescoreJob?.cancel()
@@ -3895,6 +3909,31 @@ class VoidInputImeService :
 
         override fun onCloseReselect() {
             onCancelPreview()
+        }
+
+        override fun onDeleteReselectTarget() {
+            disarmTapCatchers(clearLastTap = true)
+            midSentenceReconcileJob?.cancel()
+            midSentencePreBefore = null
+            rescoreJob?.cancel()
+            quanpinGhostSettleJob?.cancel()
+            cancelActiveLocalOpenJev(liveOnly = true)
+            lastInternalEditAtMs = SystemClock.uptimeMillis()
+            clearSwipeSpacingState()
+            cachedClauseLeftContext = null
+            if (!engine.isInitialized) {
+                dismissReselectUiIfNeeded()
+                return
+            }
+            serviceScope.launch {
+                val snap = engine.deleteReselectTarget()
+                uiState = uiState.copy(hoveredCandidateIndex = null)
+                if (snap.handled) {
+                    applySnapshotToInputConnection(snap, allowRescore = false)
+                } else {
+                    dismissReselectUiIfNeeded()
+                }
+            }
         }
 
         override fun onMoveCursor(delta: Int) {
@@ -5085,8 +5124,8 @@ class VoidInputImeService :
                 // - ON_CHAR: Highlighted character box -> immediately open Honeycomb for THAT char!
                 // - BETWEEN_CHARS: Vertical I-beam line -> move cursor ONLY (and allow immediate re-press to select text!)
                 if (openHoneycomb && hoverTarget != null) {
-                    val anchorX = hoverTarget.charBox?.centerX ?: targetWindowX
-                    val anchorY = hoverTarget.charBox?.centerY ?: targetWindowY
+                    val anchorX = hoverTarget.wordBox?.centerX ?: hoverTarget.charBox?.centerX ?: targetWindowX
+                    val anchorY = hoverTarget.wordBox?.centerY ?: hoverTarget.charBox?.centerY ?: targetWindowY
                     openHoneycombAtCurrentCursor(
                         allowEndFallback = false,
                         knownSelStart = landedOffset,

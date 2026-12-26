@@ -4022,6 +4022,125 @@ class SpatialAndHoneycombTest {
             ),
         )
     }
+
+    @Test
+    fun englishWordVerticalSplitZoneSeparatesUpperIBeamAndLowerWholeWordSelection() {
+        val density = 3f
+        // Line 0: "测试 eyes on me" (y = 100..150, height = 50px, split at y = 131px)
+        // Line 1: "I don't"       (y = 150..200, height = 50px, split at y = 181px)
+        fun buildLine(lineIdx: Int, startOff: Int, text: String, top: Float, bottom: Float): TrackedLine {
+            val boxes = ArrayList<TrackedCharBox>(text.length)
+            var x = 40f
+            for (i in text.indices) {
+                val ch = text[i]
+                val w = when {
+                    ch.code > 0x7F -> 50f // CJK Hanzi (~16.7dp)
+                    ch == 'i' || ch == 'I' || ch == '\'' -> 12f // narrow Latin (~4dp < 7dp!)
+                    ch == ' ' -> 14f
+                    else -> 22f // typical narrow Latin (~7.3dp)
+                }
+                boxes.add(
+                    TrackedCharBox(
+                        offset = startOff + i,
+                        char = ch,
+                        left = x,
+                        top = top,
+                        right = x + w,
+                        bottom = bottom,
+                        lineIndex = lineIdx,
+                        selectableForHoneycomb = TrackpadTextLayoutBuilder.isSelectableForHoneycomb(ch),
+                    )
+                )
+                x += w
+            }
+            return TrackedLine(
+                lineIndex = lineIdx,
+                startOffset = startOff,
+                endOffset = startOff + text.length,
+                left = boxes.first().left,
+                top = top,
+                right = boxes.last().right,
+                bottom = bottom,
+                chars = boxes,
+            )
+        }
+
+        val line0Text = "测试 eyes on me"
+        val line1Text = "I don't"
+        val line0 = buildLine(0, 0, line0Text, 100f, 150f)
+        val line1 = buildLine(1, line0Text.length + 1, line1Text, 150f, 200f)
+        val totalLen = line0Text.length + 1 + line1Text.length
+        val layout = TrackpadTextLayout(
+            lines = listOf(line0, line1),
+            caretOffset = totalLen,
+            totalTextLength = totalLen,
+            hasAbsoluteOffsets = true,
+            lineHeightPx = 50f,
+            baseOffset = 0,
+            editorBoundsWindow = LineBoundsF(32f, 96f, 600f, 210f),
+        )
+
+        // 1. CJK Hanzi '测' (offset 0, center x=65, y=120) keeps single-char ON_CHAR with wordBox == null
+        val onCjk = TrackpadHoverResolver.resolve(65f, 120f, layout, density)
+        assertEquals(TrackpadHoverMode.ON_CHAR, onCjk.mode)
+        assertEquals(0, onCjk.targetOffset)
+        assertEquals('测', onCjk.charBox?.char)
+        assertNull(onCjk.wordBox)
+
+        // 2. Upper ~62% of narrow English word "eyes" (offsets 3..6) -> precise BETWEEN_CHARS I-beam + hintWordBox
+        val yChar = line0.chars[4] // 'y' in "eyes"
+        val upperEyes = TrackpadHoverResolver.resolve(yChar.left + 3f, 118f, layout, density)
+        assertEquals(TrackpadHoverMode.BETWEEN_CHARS, upperEyes.mode)
+        assertEquals(4, upperEyes.targetOffset) // snapped cleanly between 'e' and 'y'
+        assertEquals(yChar.left, upperEyes.beamX, 0.01f)
+        assertEquals("eyes", upperEyes.hintWordBox?.text)
+        assertEquals(3, upperEyes.hintWordBox?.startOffset)
+        assertEquals(7, upperEyes.hintWordBox?.endOffset)
+        assertNull(upperEyes.wordBox)
+
+        // 3. Lower ~38% (bottom edit bar) of "eyes" -> whole-word ON_CHAR targeting start of "eyes"!
+        val lowerEyes = TrackpadHoverResolver.resolve(yChar.centerX, 142f, layout, density, previous = upperEyes)
+        assertEquals(TrackpadHoverMode.ON_CHAR, lowerEyes.mode)
+        assertEquals(3, lowerEyes.targetOffset)
+        assertEquals("eyes", lowerEyes.wordBox?.text)
+        assertEquals(line0.chars[3].left, lowerEyes.wordBox!!.left, 0.01f)
+        assertEquals(line0.chars[6].right, lowerEyes.wordBox!!.right, 0.01f)
+
+        // 4. Right edge of final narrow word "me" (offsets 11..12) on lower bar STILL selects whole word "me"
+        val lastE = line0.chars[12] // 'e' in "me"
+        val lowerMeEnd = TrackpadHoverResolver.resolve(lastE.right - 2f, 143f, layout, density)
+        assertEquals(TrackpadHoverMode.ON_CHAR, lowerMeEnd.mode)
+        assertEquals("me", lowerMeEnd.wordBox?.text)
+        assertEquals(11, lowerMeEnd.targetOffset)
+
+        // 5. Same X on upper zone of "me" snaps cleanly to right edge of 'e' (line end I-beam)
+        val upperMeEnd = TrackpadHoverResolver.resolve(lastE.right - 2f, 118f, layout, density)
+        assertEquals(TrackpadHoverMode.BETWEEN_CHARS, upperMeEnd.mode)
+        assertEquals(13, upperMeEnd.targetOffset)
+        assertEquals(lastE.right, upperMeEnd.beamX, 0.01f)
+
+        // 6. Multi-line isolation: just below Line 0's bottom (y=156) is Line 1's upper I-beam, NOT Line 0's word
+        val line1First = line1.chars[0] // narrow 4dp 'I'
+        val line1Upper = TrackpadHoverResolver.resolve(line1First.centerX, 158f, layout, density, previous = lowerEyes)
+        assertEquals(TrackpadHoverMode.BETWEEN_CHARS, line1Upper.mode)
+        assertEquals("I", line1Upper.hintWordBox?.text)
+
+        // 7. Narrow 4dp 'I' and contraction "don't" are BOTH selectable via their lower bar
+        val line1LowerI = TrackpadHoverResolver.resolve(line1First.centerX, 190f, layout, density)
+        assertEquals(TrackpadHoverMode.ON_CHAR, line1LowerI.mode)
+        assertEquals("I", line1LowerI.wordBox?.text)
+
+        val apostrophe = line1.chars[5] // '\'' in "don't"
+        val line1LowerDont = TrackpadHoverResolver.resolve(apostrophe.centerX, 192f, layout, density)
+        assertEquals(TrackpadHoverMode.ON_CHAR, line1LowerDont.mode)
+        assertEquals("don't", line1LowerDont.wordBox?.text)
+        assertEquals(line1.chars[2].offset, line1LowerDont.targetOffset)
+
+        // 8. SELECT / DELETE_SELECT boundaryOnly mode MUST ignore bottom bar and stay pure BETWEEN_CHARS
+        val rangeMode = TrackpadHoverResolver.resolve(yChar.centerX, 142f, layout, density, boundaryOnly = true)
+        assertEquals(TrackpadHoverMode.BETWEEN_CHARS, rangeMode.mode)
+        assertNull(rangeMode.wordBox)
+    }
 }
 
 

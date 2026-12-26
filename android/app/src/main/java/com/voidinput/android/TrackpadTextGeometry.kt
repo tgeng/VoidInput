@@ -144,8 +144,23 @@ data class TrackpadTextLayout(
     }
 }
 
+data class TrackedWordBox(
+    val startOffset: Int,
+    val endOffset: Int,
+    val text: String,
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+    val lineIndex: Int,
+) {
+    val width: Float get() = (right - left).coerceAtLeast(1f)
+    val centerX: Float get() = (left + right) * 0.5f
+    val centerY: Float get() = (top + bottom) * 0.5f
+}
+
 enum class TrackpadHoverMode {
-    /** Hovering directly on a character body -> frame highlight box; release moves caret & opens Honeycomb! */
+    /** Hovering directly on a character body (or English word bottom edit zone) -> highlight box; release moves caret & opens Honeycomb! */
     ON_CHAR,
     /** Hovering between two chars, at line start/end, or past sentence end -> vertical I-beam line; release moves caret only! */
     BETWEEN_CHARS,
@@ -157,6 +172,10 @@ data class TrackpadHoverTarget(
     val mode: TrackpadHoverMode,
     val targetOffset: Int,
     val charBox: TrackedCharBox? = null,
+    /** Whole English word box when hovering on an English word's bottom edit zone (`ON_CHAR`) */
+    val wordBox: TrackedWordBox? = null,
+    /** Active English word box when hovering in its upper I-beam zone (`BETWEEN_CHARS`), used to render the bottom edit-bar cue */
+    val hintWordBox: TrackedWordBox? = null,
     val beamX: Float = 0f,
     val beamTop: Float = 0f,
     val beamBottom: Float = 0f,
@@ -1907,11 +1926,8 @@ internal object TrackpadHoverResolver {
             }
         }
 
-        val firstGap = gapZoneFor(firstChar, previous?.charBox?.offset == firstChar.offset)
-        val lastGap = gapZoneFor(lastChar, previous?.charBox?.offset == lastChar.offset)
-
-        // Left of first char -> snap vertical I-beam to line start
-        if (ptrX <= firstChar.left + firstGap) {
+        // Strictly left of first char -> snap vertical I-beam to line start
+        if (ptrX < firstChar.left) {
             return TrackpadHoverTarget(
                 mode = TrackpadHoverMode.BETWEEN_CHARS,
                 targetOffset = targetLine.startOffset,
@@ -1922,8 +1938,8 @@ internal object TrackpadHoverResolver {
             )
         }
 
-        // At or past right edge of last char -> snap vertical I-beam cleanly to line end / sentence end!
-        if (ptrX >= lastChar.right - lastGap) {
+        // Strictly right of last char -> snap vertical I-beam cleanly to line end / sentence end
+        if (ptrX > lastChar.right) {
             val isSentenceEnd = targetLine.endOffset >= layout.totalTextLength
             return TrackpadHoverTarget(
                 mode = TrackpadHoverMode.BETWEEN_CHARS,
@@ -1936,9 +1952,11 @@ internal object TrackpadHoverResolver {
         }
 
         // Find the character containing ptrX (or nearest horizontally)
+        var matchedIdx = 0
         var matched = firstChar
         var bestXDist = Float.MAX_VALUE
-        for (c in targetLine.chars) {
+        for (i in targetLine.chars.indices) {
+            val c = targetLine.chars[i]
             val d = when {
                 ptrX < c.left -> c.left - ptrX
                 ptrX > c.right -> ptrX - c.right
@@ -1947,8 +1965,86 @@ internal object TrackpadHoverResolver {
             if (d < bestXDist) {
                 bestXDist = d
                 matched = c
+                matchedIdx = i
                 if (d == 0f) break
             }
+        }
+
+        // English word vertical split-zone (Option A):
+        // Narrow Latin glyphs (4..9dp) cannot share horizontal gap + center hitboxes like wide CJK Hanzi.
+        // Instead, split English words vertically within the line:
+        //   - Upper ~62% of line height: pure letter-boundary I-beam insertion + subtle bottom underline hint
+        //   - Lower ~38% of line height (bottom edit bar): whole-word ON_CHAR highlight -> release opens Honeycomb for the entire word
+        val englishWordBox = findEnglishWordBox(targetLine, matchedIdx)
+        if (englishWordBox != null && ptrX >= englishWordBox.left && ptrX <= englishWordBox.right) {
+            val lineSpanY = (targetLine.bottom - targetLine.top).coerceAtLeast(16f)
+            val baseSplitY = targetLine.top + lineSpanY * ENGLISH_WORD_SPLIT_RATIO
+            val isPrevSameWord = previous?.wordBox?.startOffset == englishWordBox.startOffset &&
+                previous.wordBox.lineIndex == englishWordBox.lineIndex
+            val splitY = when {
+                isPrevSameWord && previous?.mode == TrackpadHoverMode.ON_CHAR ->
+                    (baseSplitY - hystPx).coerceAtLeast(targetLine.top + lineSpanY * 0.48f)
+                previous?.mode == TrackpadHoverMode.BETWEEN_CHARS ->
+                    (baseSplitY + hystPx).coerceAtMost(targetLine.top + lineSpanY * 0.74f)
+                else -> baseSplitY
+            }
+            if (ptrY >= splitY) {
+                val wordStartChar = targetLine.chars.firstOrNull { it.offset == englishWordBox.startOffset } ?: matched
+                return TrackpadHoverTarget(
+                    mode = TrackpadHoverMode.ON_CHAR,
+                    targetOffset = englishWordBox.startOffset,
+                    charBox = wordStartChar,
+                    wordBox = englishWordBox,
+                    beamX = englishWordBox.left,
+                    beamTop = englishWordBox.top,
+                    beamBottom = englishWordBox.bottom,
+                    isAtSentenceEnd = false,
+                )
+            }
+            val snapRight = ptrX >= matched.centerX
+            val insertOffset = if (snapRight) {
+                (matched.offset + 1).coerceAtMost(layout.totalTextLength)
+            } else {
+                matched.offset
+            }
+            val beamX = if (snapRight) matched.right else matched.left
+            return TrackpadHoverTarget(
+                mode = TrackpadHoverMode.BETWEEN_CHARS,
+                targetOffset = insertOffset,
+                hintWordBox = englishWordBox,
+                beamX = beamX,
+                beamTop = targetLine.top,
+                beamBottom = targetLine.bottom,
+                isAtSentenceEnd = insertOffset >= layout.totalTextLength,
+            )
+        }
+
+        val firstGap = gapZoneFor(firstChar, previous?.charBox?.offset == firstChar.offset)
+        val lastGap = gapZoneFor(lastChar, previous?.charBox?.offset == lastChar.offset)
+
+        // Near left edge of first non-Latin char -> snap vertical I-beam to line start
+        if (ptrX <= firstChar.left + firstGap) {
+            return TrackpadHoverTarget(
+                mode = TrackpadHoverMode.BETWEEN_CHARS,
+                targetOffset = targetLine.startOffset,
+                beamX = firstChar.left,
+                beamTop = targetLine.top,
+                beamBottom = targetLine.bottom,
+                isAtSentenceEnd = false,
+            )
+        }
+
+        // Near right edge of last non-Latin char -> snap vertical I-beam cleanly to line end / sentence end
+        if (ptrX >= lastChar.right - lastGap) {
+            val isSentenceEnd = targetLine.endOffset >= layout.totalTextLength
+            return TrackpadHoverTarget(
+                mode = TrackpadHoverMode.BETWEEN_CHARS,
+                targetOffset = if (isSentenceEnd) layout.totalTextLength else targetLine.endOffset,
+                beamX = lastChar.right,
+                beamTop = targetLine.top,
+                beamBottom = targetLine.bottom,
+                isAtSentenceEnd = isSentenceEnd,
+            )
         }
 
         val minSelectableWidth = 7f * density
@@ -1984,6 +2080,64 @@ internal object TrackpadHoverResolver {
             beamTop = targetLine.top,
             beamBottom = targetLine.bottom,
             isAtSentenceEnd = insertOffset >= layout.totalTextLength,
+        )
+    }
+
+    private const val ENGLISH_WORD_SPLIT_RATIO = 0.62f
+
+    private fun isAsciiLetter(ch: Char): Boolean = ch in 'a'..'z' || ch in 'A'..'Z'
+
+    private fun isEnglishWordBodyChar(chars: List<TrackedCharBox>, idx: Int): Boolean {
+        val ch = chars[idx].char
+        if (isAsciiLetter(ch) || ch in '0'..'9') return true
+        if (ch == '\'' || ch == '\u2019') {
+            val prevOk = idx > 0 && isAsciiLetter(chars[idx - 1].char)
+            val nextOk = idx + 1 < chars.size && isAsciiLetter(chars[idx + 1].char)
+            return prevOk && nextOk
+        }
+        return false
+    }
+
+    private fun findEnglishWordBox(line: TrackedLine, charIdx: Int): TrackedWordBox? {
+        val chars = line.chars
+        if (charIdx !in chars.indices) return null
+        if (!isEnglishWordBodyChar(chars, charIdx)) return null
+
+        var startIdx = charIdx
+        while (startIdx > 0 && isEnglishWordBodyChar(chars, startIdx - 1)) {
+            startIdx--
+        }
+        var endIdx = charIdx
+        while (endIdx + 1 < chars.size && isEnglishWordBodyChar(chars, endIdx + 1)) {
+            endIdx++
+        }
+
+        var hasLetter = false
+        val sb = StringBuilder(endIdx - startIdx + 1)
+        var left = Float.POSITIVE_INFINITY
+        var top = Float.POSITIVE_INFINITY
+        var right = Float.NEGATIVE_INFINITY
+        var bottom = Float.NEGATIVE_INFINITY
+        for (i in startIdx..endIdx) {
+            val c = chars[i]
+            if (isAsciiLetter(c.char)) hasLetter = true
+            sb.append(c.char)
+            if (c.left < left) left = c.left
+            if (c.top < top) top = c.top
+            if (c.right > right) right = c.right
+            if (c.bottom > bottom) bottom = c.bottom
+        }
+        if (!hasLetter) return null
+
+        return TrackedWordBox(
+            startOffset = chars[startIdx].offset,
+            endOffset = chars[endIdx].offset + 1,
+            text = sb.toString(),
+            left = left,
+            top = top,
+            right = right,
+            bottom = bottom,
+            lineIndex = line.lineIndex,
         )
     }
 }

@@ -376,6 +376,9 @@ function cloneSegments(segs: DecodedSegment[]): DecodedSegment[] {
   return segs.map((s) => ({
     ...s,
     alternatives: [...s.alternatives],
+    ...(s.swipeRescoreAlternatives
+      ? { swipeRescoreAlternatives: [...s.swipeRescoreAlternatives] }
+      : {}),
     pinnedChars: s.pinnedChars ? { ...s.pinnedChars } : undefined,
   }));
 }
@@ -2377,13 +2380,15 @@ export class AndroidVoidInputEngine {
    * Record an Android glide/swipe-decoded English word into `committedHistory` so:
    * 1. Double-tapping or spacebar-trackpad framing ANY letter of the word opens Honeycomb
    *    with all ranked swipe alternatives for whole-word replacement (`userLocked`).
-   * 2. Layer 2 OpenJev can asynchronously rescore the Top-K swipe candidates using surrounding context.
+   * 2. Layer 2 OpenJev can asynchronously rescore ONLY the geometrically close `rescoreAlternatives`
+   *    (skipping OpenJev completely when the swipe trajectory is unambiguous).
    */
   commitSwipedEnglishWord(
     word: string,
     alternatives: string[],
     leftContext = '',
-    trailingContext = ''
+    trailingContext = '',
+    rescoreAlternatives?: string[]
   ): AndroidEngineSnapshot {
     this.lastZhSyllableLandedAt = 0;
     this.reselect = null;
@@ -2407,6 +2412,23 @@ export class AndroidVoidInputEngine {
       if (dedupAlts.length >= 12) break;
     }
 
+    let swipeRescoreAlts: string[] | undefined;
+    if (rescoreAlternatives !== undefined) {
+      const allowedSet = new Set(dedupAlts);
+      const dedupRescore: string[] = [cleanWord];
+      const seenRescore = new Set<string>([cleanWord]);
+      for (const alt of rescoreAlternatives) {
+        const a = (alt ?? '').trim();
+        if (!a || seenRescore.has(a) || !allowedSet.has(a)) continue;
+        seenRescore.add(a);
+        dedupRescore.push(a);
+        if (dedupRescore.length >= 4) break;
+      }
+      swipeRescoreAlts = dedupRescore;
+    }
+
+    const canRescore = swipeRescoreAlts ? swipeRescoreAlts.length > 1 : dedupAlts.length > 1;
+
     const seg: DecodedSegment = {
       id: 'seg-0',
       raw: cleanWord.toLowerCase(),
@@ -2414,11 +2436,12 @@ export class AndroidVoidInputEngine {
       lang: 'en',
       alternatives: dedupAlts,
       selectedIndex: 0,
-      confidence: dedupAlts.length > 1 ? 0.62 : 0.99,
-      uncertain: dedupAlts.length > 1,
+      confidence: canRescore ? 0.68 : 0.96,
+      uncertain: canRescore,
       userLocked: false,
       spaceBefore: false,
       isSwiped: true,
+      ...(swipeRescoreAlts ? { swipeRescoreAlternatives: swipeRescoreAlts } : {}),
     };
 
     const synthClause: ActiveAndroidClause = {
@@ -2445,7 +2468,7 @@ export class AndroidVoidInputEngine {
     const rescoreId =
       rec &&
       this.settings.openjevEnabled &&
-      dedupAlts.length > 1 &&
+      canRescore &&
       this.hasOpenJevTargetsForSegments(rec.segments, true, trailingContext)
         ? rec.id
         : undefined;
@@ -5264,6 +5287,219 @@ export class AndroidVoidInputEngine {
     return this.cancelPreview();
   }
 
+  /**
+   * Remove the exact UTF-16 range `[delStart, delEnd)` inside `baseRenderedText` from
+   * `baseSegments`, preserving all surrounding segments and surviving `userLocked` pins.
+   * Works cleanly whether Honeycomb's center option covers one segment, multiple segments,
+   * or a single highlighted character inside a multi-char phrase.
+   */
+  private removeRangeFromSegments(
+    baseSegments: DecodedSegment[],
+    baseSpans: RenderedSpan[],
+    delStart: number,
+    delEnd: number
+  ): DecodedSegment[] {
+    const next: DecodedSegment[] = [];
+    let carrySpaceBefore = false;
+
+    for (let i = 0; i < baseSegments.length; i++) {
+      const seg = baseSegments[i];
+      const span = baseSpans[i];
+      if (!span || span.end <= delStart || span.start >= delEnd) {
+        if (carrySpaceBefore && next.length > 0 && !seg.spaceBefore) {
+          next.push({ ...seg, spaceBefore: true });
+        } else {
+          next.push(seg);
+        }
+        carrySpaceBefore = false;
+        continue;
+      }
+
+      if (span.start >= delStart && span.end <= delEnd) {
+        if (seg.spaceBefore) carrySpaceBefore = true;
+        continue;
+      }
+
+      const localStart = Math.max(0, delStart - span.start);
+      const localEnd = Math.min(seg.text.length, delEnd - span.start);
+      const remainingText = seg.text.slice(0, localStart) + seg.text.slice(localEnd);
+      if (!remainingText) {
+        if (seg.spaceBefore) carrySpaceBefore = true;
+        continue;
+      }
+
+      const origChars = [...seg.text];
+      const delCharStart = [...seg.text.slice(0, localStart)].length;
+      const delCharCount = [...seg.text.slice(localStart, localEnd)].length;
+      let nextRaw = seg.raw;
+      if (seg.lang === 'zh' && seg.syllables && seg.syllables.length === origChars.length) {
+        const nextSyllables = [
+          ...seg.syllables.slice(0, delCharStart),
+          ...seg.syllables.slice(delCharStart + delCharCount),
+        ];
+        nextRaw = nextSyllables.join('');
+      } else if (seg.lang === 'zh' && seg.raw.length === origChars.length * 2) {
+        nextRaw =
+          seg.raw.slice(0, delCharStart * 2) +
+          seg.raw.slice((delCharStart + delCharCount) * 2);
+      }
+
+      let nextPinned: Record<number, string> | undefined;
+      if (seg.pinnedChars) {
+        const shifted: Record<number, string> = {};
+        for (const [kStr, ch] of Object.entries(seg.pinnedChars)) {
+          const idx = Number(kStr);
+          if (!Number.isFinite(idx)) continue;
+          if (idx < delCharStart) {
+            shifted[idx] = ch;
+          } else if (idx >= delCharStart + delCharCount) {
+            shifted[idx - delCharCount] = ch;
+          }
+        }
+        if (Object.keys(shifted).length > 0) {
+          nextPinned = shifted;
+        }
+      }
+
+      next.push({
+        ...seg,
+        spaceBefore: seg.spaceBefore || (carrySpaceBefore && next.length > 0),
+        raw: nextRaw || remainingText,
+        text: remainingText,
+        alternatives: [remainingText],
+        selectedIndex: 0,
+        ...(nextPinned ? { pinnedChars: nextPinned } : { pinnedChars: undefined }),
+        ...(seg.syllables && seg.syllables.length === origChars.length
+          ? {
+              syllables: [
+                ...seg.syllables.slice(0, delCharStart),
+                ...seg.syllables.slice(delCharStart + delCharCount),
+              ],
+            }
+          : {}),
+      });
+      carrySpaceBefore = false;
+    }
+
+    return next;
+  }
+
+  /**
+   * Immediately delete the exact character or whole word currently targeted by Honeycomb
+   * (used when the user taps Backspace while Honeycomb is open because none of the
+   * candidates match). Works cleanly for both committed text (including swiped English words)
+   * and active composing clauses, placing the caret at the exact deletion point.
+   */
+  deleteReselectTarget(): AndroidEngineSnapshot {
+    this.lastZhSyllableLandedAt = 0;
+    if (!this.reselect) {
+      return this.buildSnapshot(false);
+    }
+    const target = this.reselect.committedTarget;
+    if (!target && !this.clause) {
+      this.reselect = null;
+      return this.buildSnapshot(false);
+    }
+
+    const { baseSegments, baseSpans, baseRenderedText, options, centerIndex } = this.reselect;
+    const centerOpt = options[centerIndex] ?? options[0];
+    if (!centerOpt) {
+      this.reselect = null;
+      return this.buildSnapshot(false);
+    }
+
+    const startSpan = baseSpans[centerOpt.startSegIndex];
+    const endSpan = baseSpans[centerOpt.endSegIndex] ?? startSpan;
+    if (!startSpan || !endSpan) {
+      this.reselect = null;
+      return this.buildSnapshot(false);
+    }
+
+    const hl = centerOpt.highlightRangeInReplacement;
+    const spanLen = endSpan.end - startSpan.start;
+    const hasSubRange =
+      hl !== undefined && hl.end > hl.start && hl.start >= 0 && hl.end <= spanLen;
+    const delStart = hasSubRange ? startSpan.start + hl!.start : startSpan.start;
+    const delEnd = hasSubRange ? startSpan.start + hl!.end : endSpan.end;
+
+    const nextSegments = this.removeRangeFromSegments(baseSegments, baseSpans, delStart, delEnd);
+
+    if (target) {
+      const nextFullText = baseRenderedText.slice(0, delStart) + baseRenderedText.slice(delEnd);
+      const nextWindowText = this.extractCommittedWindowText(target, nextFullText);
+      const nextBefore = Math.max(
+        0,
+        Math.min(delStart - target.prefixBeforeWindow.length, nextWindowText.length)
+      );
+      const edit = this.buildCommittedWindowDiffEdit(
+        target.curWindowText,
+        target.curBefore,
+        nextWindowText,
+        nextBefore
+      );
+      if (target.historyRef) {
+        const oldRecText = target.historyRef.renderedText;
+        if (nextSegments.length === 0 || !nextFullText) {
+          const histIdx = this.committedHistory.indexOf(target.historyRef);
+          if (histIdx >= 0) {
+            this.committedHistory.splice(histIdx, 1);
+          }
+        } else {
+          const rendered = renderSegmentsWithSpans(nextSegments, this.settings.autoSpaceCjkLatin);
+          target.historyRef.segments = nextSegments;
+          target.historyRef.spans = rendered.spans;
+          target.historyRef.renderedText = nextFullText;
+          target.historyRef.tokens = rebuildTokensFromSegments(nextSegments);
+          target.historyRef.fixpointSession = null;
+          target.historyRef.lastOpenJevReq = null;
+          target.historyRef.isPropagationTarget = false;
+          if (nextFullText !== oldRecText && oldRecText.length >= 2) {
+            const recIdx = this.committedHistory.indexOf(target.historyRef);
+            if (recIdx >= 0) {
+              for (let j = recIdx + 1; j < this.committedHistory.length; j++) {
+                const later = this.committedHistory[j];
+                const lpos = later.leftContext.lastIndexOf(oldRecText);
+                if (lpos >= 0) {
+                  later.leftContext =
+                    later.leftContext.slice(0, lpos) +
+                    nextFullText +
+                    later.leftContext.slice(lpos + oldRecText.length);
+                }
+              }
+            }
+          }
+        }
+      }
+      this.reselect = null;
+      return this.buildSnapshot(true, undefined, edit);
+    }
+
+    // Active composing clause path
+    if (nextSegments.length === 0) {
+      this.clause = null;
+      this.lastRescoreReq = null;
+      this.liveFixpointSession = null;
+      this.reselect = null;
+      return this.buildSnapshot(true);
+    }
+
+    const rendered = renderSegmentsWithSpans(nextSegments, this.settings.autoSpaceCjkLatin);
+    this.clause!.segments = nextSegments;
+    this.clause!.spans = rendered.spans;
+    this.clause!.renderedText = rendered.text;
+    this.clause!.tokens = rebuildTokensFromSegments(nextSegments);
+    this.clause!.tokenTouchStreams = this.clause!.tokens.map(() => null);
+    this.clause!.lastWordTouchStream = [];
+    this.clause!.ghostKey = '';
+    this.clause!.ghostTouchDists = [];
+    this.clause!.aiOverrides = [];
+    this.clause!.revision += 1;
+    this.lastRescoreReq = null;
+    this.liveFixpointSession = null;
+    this.reselect = null;
+    return this.buildSnapshot(true);
+  }
+
   private buildRescoreRequestFromSegments(
     segments: DecodedSegment[],
     leftContext = this.lastLeftContext,
@@ -5294,6 +5530,9 @@ export class AndroidVoidInputEngine {
       canonicalRaw: s.canonicalRaw,
       syllables: s.syllables,
       ...(s.isSwiped ? { isSwiped: true } : {}),
+      ...(s.swipeRescoreAlternatives
+        ? { swipeRescoreAlternatives: [...s.swipeRescoreAlternatives] }
+        : {}),
     }));
 
     const spanCandidates = this.decoder
@@ -7092,7 +7331,8 @@ const rpc = {
     word: string,
     alternativesJson?: string | null,
     leftContext = '',
-    trailingContext = ''
+    trailingContext = '',
+    rescoreAlternativesJson?: string | null
   ): string {
     let alts: string[] = [];
     if (alternativesJson && alternativesJson !== 'null') {
@@ -7105,8 +7345,25 @@ const rpc = {
         alts = [];
       }
     }
+    let rescoreAlts: string[] | undefined;
+    if (rescoreAlternativesJson !== undefined && rescoreAlternativesJson !== null && rescoreAlternativesJson !== 'null') {
+      try {
+        const parsed = JSON.parse(rescoreAlternativesJson);
+        if (Array.isArray(parsed)) {
+          rescoreAlts = parsed.filter((x): x is string => typeof x === 'string');
+        }
+      } catch {
+        rescoreAlts = undefined;
+      }
+    }
     return JSON.stringify(
-      engine.commitSwipedEnglishWord(word, alts, leftContext ?? '', trailingContext ?? '')
+      engine.commitSwipedEnglishWord(
+        word,
+        alts,
+        leftContext ?? '',
+        trailingContext ?? '',
+        rescoreAlts
+      )
     );
   },
   clearComposingKeepHistory(trailingContext = ''): string {
@@ -7150,6 +7407,9 @@ const rpc = {
   },
   closeReselect(): string {
     return JSON.stringify(engine.closeReselect());
+  },
+  deleteReselectTarget(): string {
+    return JSON.stringify(engine.deleteReselectTarget());
   },
   peekFallbackCandidates(textBefore = '', textAfter = '', caretOffset?: number): string {
     return JSON.stringify(engine.peekFallbackCandidates(textBefore, textAfter, caretOffset));

@@ -423,24 +423,38 @@ class VoidInputEngineBridge(private val context: Context) {
      * Register a committed English swipe word and its ranked Top-K alternatives into
      * `committedHistory` so both whole-word Honeycomb reselect and Layer 2 OpenJev
      * asynchronous contextual rescoring operate on the swiped word identically to typed clauses.
+     *
+     * When [rescoreAlternatives] is provided, Layer 2 OpenJev is strictly restricted to that
+     * geometrically close subset (and skipped completely if only Top-1 survives), while all
+     * [alternatives] remain available in Honeycomb.
      */
     suspend fun commitSwipedEnglishWord(
         word: String,
         alternatives: List<String>,
         leftContext: String,
         trailingContext: String = "",
+        rescoreAlternatives: List<String>? = null,
     ): EngineSnapshot = withContext(jsDispatcher) {
         lastSentLeftContext = null
         val qjs = quickJs ?: return@withContext EngineSnapshot(handled = false)
         val altsJson = JSONArray().apply {
             for (alt in alternatives) put(alt)
         }.toString()
+        val rescoreAltsArg = if (rescoreAlternatives != null) {
+            val json = JSONArray().apply {
+                for (alt in rescoreAlternatives) put(alt)
+            }.toString()
+            JSONObject.quote(json)
+        } else {
+            "undefined"
+        }
         val raw = qjs.evaluate<String>(
             "VoidInputEngine.commitSwipedEnglishWord(" +
                 "${JSONObject.quote(word)}, " +
                 "${JSONObject.quote(altsJson)}, " +
                 "${JSONObject.quote(leftContext)}, " +
-                "${JSONObject.quote(trailingContext)})"
+                "${JSONObject.quote(trailingContext)}, " +
+                "$rescoreAltsArg)"
         )
         parseSnapshot(raw)
     }
@@ -509,6 +523,9 @@ class VoidInputEngineBridge(private val context: Context) {
 
     suspend fun closeReselect(): EngineSnapshot =
         callSnapshot("VoidInputEngine.closeReselect()")
+
+    suspend fun deleteReselectTarget(): EngineSnapshot =
+        callSnapshot("VoidInputEngine.deleteReselectTarget()")
 
     suspend fun peekFallbackCandidates(
         textBefore: String,

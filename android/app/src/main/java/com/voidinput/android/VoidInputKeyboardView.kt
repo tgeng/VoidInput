@@ -172,6 +172,7 @@ interface KeyboardCallbacks {
     fun onSelectCandidate(index: Int)
     fun onSelectFallbackCandidate(index: Int) {}
     fun onCloseReselect()
+    fun onDeleteReselectTarget() {}
     fun onMoveCursor(delta: Int)
     fun onMoveCursor2D(dx: Int, dy: Int)
     fun onOpenSettings()
@@ -464,7 +465,8 @@ fun VoidInputImeRootView(
         val targetChanged = prev != null && (
             prev.mode != next.mode ||
                 prev.targetOffset != next.targetOffset ||
-                prev.charBox?.offset != next.charBox?.offset
+                prev.charBox?.offset != next.charBox?.offset ||
+                prev.wordBox?.startOffset != next.wordBox?.startOffset
             )
         trackpadHoverTarget = next
         if (emitHaptic && targetChanged && !trackpadEdgeScrollActive) {
@@ -2325,7 +2327,9 @@ fun VoidInputKeyboardView(
                                 VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.LONG_PRESS)
                             }
                         },
-                        modifier = Modifier.weight(1.45f),
+                        modifier = Modifier
+                            .weight(1.45f)
+                            .onGloballyPositioned { backspaceBoundsRoot = it.boundsInRoot() },
                         onStep = { isRepeat ->
                             tapHaptic()
                             callbacks.onBackspace(isRepeat)
@@ -2836,6 +2840,11 @@ fun VoidInputKeyboardView(
             rootHeightPx = rootHeightPx,
             palette = palette,
             compactLabel = isFloating,
+            backspaceBoundsRoot = backspaceBoundsRoot,
+            onDeleteReselectTarget = {
+                tapHaptic()
+                callbacks.onDeleteReselectTarget()
+            },
             onSteerPointerChanged = onSteerPointerChanged,
             onHoneycombHoverCandidate = { idx -> callbacks.onPreviewCandidate(idx) },
             onHoneycombSelectCandidate = { idx ->
@@ -5069,21 +5078,26 @@ private fun TrackpadPointerOverlay(
         when {
             mode == TrackpadInteractionMode.CURSOR &&
                 target?.mode == TrackpadHoverMode.ON_CHAR &&
-                target.charBox != null -> {
-                // STATE A: Hovering ON TOP of a character -> crisp glowing highlight box framing it!
-                // Releasing immediately opens Honeycomb to modify this exact highlighted character!
-                val box = target.charBox
+                (target.wordBox != null || target.charBox != null) -> {
+                // STATE A: Hovering ON TOP of a CJK character OR on an English word's bottom edit zone ->
+                // crisp glowing highlight box framing the character or the entire English word!
+                // Releasing immediately opens Honeycomb to modify this exact character / word!
+                val wordBox = target.wordBox
+                val rawLeft = wordBox?.left ?: target.charBox!!.left
+                val rawTop = wordBox?.top ?: target.charBox!!.top
+                val rawRight = wordBox?.right ?: target.charBox!!.right
+                val rawBottom = wordBox?.bottom ?: target.charBox!!.bottom
                 val maxLeft = (size.width - 6f).coerceAtLeast(2f)
                 val maxTop = (size.height - 6f).coerceAtLeast(2f)
-                val left = (box.left - boxPadXPx).coerceIn(2f, maxLeft)
-                val top = (box.top - boxPadYPx).coerceIn(2f, maxTop)
-                val right = (box.right + boxPadXPx).coerceIn(left + 4f, (size.width - 2f).coerceAtLeast(left + 4f))
-                val bottom = (box.bottom + boxPadYPx).coerceIn(top + 4f, (size.height - 2f).coerceAtLeast(top + 4f))
+                val left = (rawLeft - boxPadXPx).coerceIn(2f, maxLeft)
+                val top = (rawTop - boxPadYPx).coerceIn(2f, maxTop)
+                val right = (rawRight + boxPadXPx).coerceIn(left + 4f, (size.width - 2f).coerceAtLeast(left + 4f))
+                val bottom = (rawBottom + boxPadYPx).coerceIn(top + 4f, (size.height - 2f).coerceAtLeast(top + 4f))
                 val rectW = (right - left).coerceAtLeast(4f)
                 val rectH = (bottom - top).coerceAtLeast(4f)
                 val corner = CornerRadius(boxCornerPx, boxCornerPx)
 
-                // Soft outer glow halo around the selected character box
+                // Soft outer glow halo around the selected character/word box
                 val glowPad = with(density) { 2.dp.toPx() }
                 drawRoundRect(
                     color = activeColor.copy(alpha = if (nearEdge) 0.22f else 0.13f),
@@ -5091,14 +5105,14 @@ private fun TrackpadPointerOverlay(
                     size = Size(rectW + glowPad * 2f, rectH + glowPad * 2f),
                     cornerRadius = CornerRadius(boxCornerPx + glowPad, boxCornerPx + glowPad),
                 )
-                // Translucent highlight fill keeping the character 100% crisp & readable
+                // Translucent highlight fill keeping the text 100% crisp & readable
                 drawRoundRect(
                     color = activeColor.copy(alpha = 0.20f),
                     topLeft = Offset(left, top),
                     size = Size(rectW, rectH),
                     cornerRadius = corner,
                 )
-                // Crisp glowing border framing the character
+                // Crisp glowing border framing the character or whole English word
                 drawRoundRect(
                     color = activeColor.copy(alpha = 0.92f),
                     topLeft = Offset(left, top),
@@ -5106,10 +5120,49 @@ private fun TrackpadPointerOverlay(
                     cornerRadius = corner,
                     style = Stroke(width = boxStrokePx),
                 )
+                // Active solid bottom rail accentuating the English whole-word edit bar
+                if (wordBox != null) {
+                    val railH = with(density) { 2.8.dp.toPx() }
+                    val railInset = with(density) { 2.5.dp.toPx() }
+                    val railLeft = (left + railInset).coerceAtMost(right - 2f)
+                    val railW = (right - railInset - railLeft).coerceAtLeast(4f)
+                    val railTop = (bottom - railH * 0.5f).coerceIn(2f, (size.height - railH).coerceAtLeast(2f))
+                    drawRoundRect(
+                        color = activeColor.copy(alpha = 0.96f),
+                        topLeft = Offset(railLeft, railTop),
+                        size = Size(railW, railH),
+                        cornerRadius = CornerRadius(railH * 0.5f, railH * 0.5f),
+                    )
+                }
             }
 
             target?.mode == TrackpadHoverMode.BETWEEN_CHARS &&
                 (mode == TrackpadInteractionMode.CURSOR || renderEstimatedRangeOverlay) -> {
+                // When hovering in the upper I-beam zone of an English word, render a sleek subtle
+                // bottom underline bar hinting that nudging down selects the entire word for Honeycomb.
+                val hintWord = if (mode == TrackpadInteractionMode.CURSOR) target.hintWordBox else null
+                if (hintWord != null) {
+                    val railH = with(density) { 2.2.dp.toPx() }
+                    val railGlowH = with(density) { 5.dp.toPx() }
+                    val railY = (hintWord.bottom - railH * 0.5f)
+                        .coerceIn(2f, (size.height - railH - 1f).coerceAtLeast(2f))
+                    val railLeft = hintWord.left.coerceIn(2f, (size.width - 6f).coerceAtLeast(2f))
+                    val railRight = hintWord.right.coerceIn(railLeft + 4f, (size.width - 2f).coerceAtLeast(railLeft + 4f))
+                    val railW = railRight - railLeft
+                    drawRoundRect(
+                        color = activeColor.copy(alpha = 0.18f),
+                        topLeft = Offset(railLeft, (railY - (railGlowH - railH) * 0.5f).coerceAtLeast(0f)),
+                        size = Size(railW, railGlowH),
+                        cornerRadius = CornerRadius(railGlowH * 0.5f, railGlowH * 0.5f),
+                    )
+                    drawRoundRect(
+                        color = activeColor.copy(alpha = 0.62f),
+                        topLeft = Offset(railLeft, railY),
+                        size = Size(railW, railH),
+                        cornerRadius = CornerRadius(railH * 0.5f, railH * 0.5f),
+                    )
+                }
+
                 // STATE B: Hovering BETWEEN two characters (or line start/end / sentence end) ->
                 // crisp luminous vertical I-beam line (竖线)
                 val bx = target.beamX.coerceIn(
@@ -5244,6 +5297,8 @@ private fun HoneycombFullKeyboardTrackpadOverlay(
     rootHeightPx: Float,
     palette: KeyboardPalette,
     compactLabel: Boolean = false,
+    backspaceBoundsRoot: androidx.compose.ui.geometry.Rect? = null,
+    onDeleteReselectTarget: (() -> Unit)? = null,
     onSteerPointerChanged: (Offset?) -> Unit,
     onHoneycombHoverCandidate: (Int?) -> Unit,
     onHoneycombSelectCandidate: (Int) -> Unit,
@@ -5272,22 +5327,25 @@ private fun HoneycombFullKeyboardTrackpadOverlay(
     val latestOnHoneycombCancel by rememberUpdatedState(onHoneycombCancel)
     val latestOnActivateHaptic by rememberUpdatedState(onActivateHaptic)
     val latestOnHoverTickHaptic by rememberUpdatedState(onHoverTickHaptic)
+    val latestOnDeleteTarget by rememberUpdatedState(onDeleteReselectTarget)
 
     var padBoundsRoot by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
     var steeringActive by remember { mutableStateOf(false) }
 
-    Box(
-        modifier = modifier
-            .onGloballyPositioned { coords ->
-                padBoundsRoot = coords.boundsInRoot()
-            }
-            .background(palette.bg.copy(alpha = if (steeringActive) 0.56f else 0.36f))
-            .border(
-                width = 1.dp,
-                color = palette.accentBg.copy(alpha = if (steeringActive) 0.55f else 0.30f),
-                shape = RoundedCornerShape(10.dp),
-            )
-            .pointerInput(Unit) {
+    Box(modifier = modifier) {
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .onGloballyPositioned { coords ->
+                    padBoundsRoot = coords.boundsInRoot()
+                }
+                .background(palette.bg.copy(alpha = if (steeringActive) 0.56f else 0.36f))
+                .border(
+                    width = 1.dp,
+                    color = palette.accentBg.copy(alpha = if (steeringActive) 0.55f else 0.30f),
+                    shape = RoundedCornerShape(10.dp),
+                )
+                .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitPointerEvent().changes.firstOrNull { it.changedToDownIgnoreConsumed() }
                         ?: return@awaitEachGesture
@@ -5442,21 +5500,96 @@ private fun HoneycombFullKeyboardTrackpadOverlay(
                     }
                 }
             },
-        contentAlignment = Alignment.Center,
-    ) {
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(14.dp))
-                .background(palette.barBg.copy(alpha = 0.88f))
-                .border(1.dp, palette.accentBg.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
-                .padding(horizontal = 12.dp, vertical = 5.dp),
+            contentAlignment = Alignment.Center,
         ) {
-            Text(
-                text = if (compactLabel) "⊹ 滑动选词 · 松手确认" else "⊹ 全键盘触控板 · 滑动选词 · 松手确认",
-                color = palette.accentBg,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
+            val hasQuickDelete = onDeleteReselectTarget != null &&
+                backspaceBoundsRoot != null &&
+                !backspaceBoundsRoot.isEmpty
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(palette.barBg.copy(alpha = 0.88f))
+                    .border(1.dp, palette.accentBg.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
+            ) {
+                Text(
+                    text = when {
+                        compactLabel && hasQuickDelete -> "⊹ 滑动选词 · ⌫ 删词"
+                        compactLabel -> "⊹ 滑动选词 · 松手确认"
+                        hasQuickDelete -> "⊹ 全键盘触控板 · 滑动选词 · ⌫ 删词"
+                        else -> "⊹ 全键盘触控板 · 滑动选词 · 松手确认"
+                    },
+                    color = palette.accentBg,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+
+        // Keep the physical Backspace key directly clickable right on top of the Honeycomb trackpad
+        // veil (exact same muscle-memory position!) so the user can delete the target char/word in
+        // one tap whenever none of the Honeycomb candidates match.
+        if (onDeleteReselectTarget != null &&
+            backspaceBoundsRoot != null &&
+            !backspaceBoundsRoot.isEmpty &&
+            !padBoundsRoot.isEmpty
+        ) {
+            val localLeftPx = (backspaceBoundsRoot.left - padBoundsRoot.left).roundToInt()
+            val localTopPx = (backspaceBoundsRoot.top - padBoundsRoot.top).roundToInt()
+            val btnW = with(density) { backspaceBoundsRoot.width.toDp() }
+            val btnH = with(density) { backspaceBoundsRoot.height.toDp() }
+            var bsPressed by remember { mutableStateOf(false) }
+            val deleteTint = Color(0xFFEF4444)
+            val visAlpha = if (steeringActive) 0.28f else 1f
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(localLeftPx, localTopPx) }
+                    .size(width = btnW, height = btnH)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(
+                        (if (bsPressed) deleteTint else palette.barBg)
+                            .copy(alpha = (if (bsPressed) 0.36f else 0.94f) * visAlpha)
+                    )
+                    .border(
+                        width = 1.2.dp,
+                        color = deleteTint.copy(alpha = (if (bsPressed) 0.95f else 0.72f) * visAlpha),
+                        shape = RoundedCornerShape(8.dp),
+                    )
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitPointerEvent().changes.firstOrNull { it.changedToDownIgnoreConsumed() }
+                                ?: return@awaitEachGesture
+                            down.consume()
+                            bsPressed = true
+                            var inside = true
+                            try {
+                                while (true) {
+                                    val ev = awaitPointerEvent()
+                                    val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                    inside = ch.position.x in -16f..(size.width + 16f) &&
+                                        ch.position.y in -16f..(size.height + 16f)
+                                    ch.consume()
+                                    if (ch.changedToUpIgnoreConsumed() || !ch.pressed) {
+                                        if (inside) {
+                                            latestOnDeleteTarget?.invoke()
+                                        }
+                                        break
+                                    }
+                                }
+                            } finally {
+                                bsPressed = false
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "⌫",
+                    color = deleteTint.copy(alpha = 0.96f * visAlpha),
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
         }
     }
 }
@@ -7186,7 +7319,9 @@ private fun SplitHalfKeyboardContent(
                                 VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.LONG_PRESS)
                             }
                         },
-                        modifier = Modifier.weight(1.45f),
+                        modifier = Modifier
+                            .weight(1.45f)
+                            .onGloballyPositioned { edgeButtonBoundsRoot = it.boundsInRoot() },
                         onStep = { isRepeat ->
                             tapHaptic()
                             callbacks.onBackspace(isRepeat)
@@ -7591,6 +7726,15 @@ private fun SplitHalfKeyboardContent(
         rootHeightPx = rootHeightPx,
         palette = palette,
         compactLabel = true,
+        backspaceBoundsRoot = if (!isLeftHalf) edgeButtonBoundsRoot else null,
+        onDeleteReselectTarget = if (!isLeftHalf) {
+            {
+                tapHaptic()
+                callbacks.onDeleteReselectTarget()
+            }
+        } else {
+            null
+        },
         onSteerPointerChanged = onSteerPointerChanged,
         onHoneycombHoverCandidate = { idx -> callbacks.onPreviewCandidate(idx) },
         onHoneycombSelectCandidate = { idx ->

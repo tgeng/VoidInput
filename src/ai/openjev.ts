@@ -218,9 +218,28 @@ export function cleanOptionsForSlot(
 ): string[] {
   const allowRawAscii = Boolean(options?.allowRawAscii);
   // Explicit user uppercase locks typed English segments to exact capitalization;
-  // swiped English words (even Shift-capitalized ones) still allow Layer 2 to compare all swipe candidates.
+  // swiped English words (even Shift-capitalized ones) still allow Layer 2 to compare
+  // strictly within the geometrically close `swipeRescoreAlternatives` subset when provided.
   if (seg.lang === 'en' && !seg.isSwiped && /[A-Z]/.test(seg.raw)) {
     return seg.text ? [seg.text] : [];
+  }
+  if (seg.isSwiped && seg.swipeRescoreAlternatives !== undefined) {
+    const allowed: string[] = [];
+    const seenAllowed = new Set<string>();
+    const pushAllowed = (cand: string | undefined) => {
+      if (!cand || seenAllowed.has(cand)) return;
+      if (seg.alternatives.length > 0 && !seg.alternatives.includes(cand) && cand !== seg.text) {
+        return;
+      }
+      seenAllowed.add(cand);
+      allowed.push(cand);
+    };
+    pushAllowed(seg.text);
+    for (const alt of seg.swipeRescoreAlternatives) {
+      pushAllowed(alt);
+      if (allowed.length >= MAX_OPENJEV_OPTIONS) break;
+    }
+    return allowed;
   }
   const seen = new Set<string>();
   const rawLower = seg.raw.toLowerCase();
@@ -803,6 +822,14 @@ export function parseOpenJevResponseDetailed(
     if (!chosen) continue;
     if (seg.userLocked) continue; // NEVER overwrite user-locked words
     if (!seg.alternatives.includes(chosen)) continue; // 0% hallucination guard
+    if (
+      seg.isSwiped &&
+      seg.swipeRescoreAlternatives !== undefined &&
+      chosen !== seg.text &&
+      !seg.swipeRescoreAlternatives.includes(chosen)
+    ) {
+      continue;
+    }
 
     const cleanProbs = sanitizeCandidateProbs(probabilities, seg.alternatives);
 
@@ -906,9 +933,24 @@ export function parseOpenJevResponseDetailed(
       !chosenIsAscii;
     const effectiveMinConfidence = isConfidentDictPhraseReplacement
       ? Math.max(minConfidence, 0.72)
-      : hasRightContext
-        ? minConfidence
-        : Math.max(minConfidence, 0.62);
+      : seg.isSwiped
+        ? Math.max(minConfidence, hasRightContext ? 0.84 : 0.90)
+        : hasRightContext
+          ? minConfidence
+          : Math.max(minConfidence, 0.62);
+
+    // Respect user's physical swipe trajectory: only allow OpenJev to rewrite a swiped word when
+    // the alternative has overwhelming contextual probability AND a decisive margin over Top-1.
+    if (seg.isSwiped) {
+      const requiredSwipeMargin = hasRightContext ? 0.45 : 0.55;
+      if (
+        confidence === undefined ||
+        confidence < effectiveMinConfidence ||
+        (currentProb !== undefined && confidence - currentProb < requiredSwipeMargin)
+      ) {
+        continue;
+      }
+    }
 
     // Guard against unanchored drift on full-width sentence punctuation when preceding text is Chinese
     // and no right-hand text exists yet (while still allowing halfwidth recovery after pure-English reversions).
@@ -956,6 +998,7 @@ export function parseOpenJevResponseDetailed(
     // among multiple options the winner beats current text by >= 2.5x (>= 0.40 with right context,
     // >= 0.50 without right context).
     const strongRelativeWin =
+      !seg.isSwiped &&
       !isFullwidthPunctToHalfwidthWithoutRight &&
       !isZhHomographToEnWithoutRight &&
       !isConfidentDictPhraseReplacement &&

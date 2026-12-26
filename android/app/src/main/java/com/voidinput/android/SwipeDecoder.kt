@@ -26,6 +26,7 @@ data class SwipeCandidate(
     val word: String,
     val lower: String,
     val score: Float,
+    val geoScore: Float = score,
 )
 
 /**
@@ -273,22 +274,30 @@ class SwipeDecoder {
                     val lenRatioPenalty = abs(ln(((idealLen + 0.6f) / (userPathLen + 0.6f)).toDouble())).toFloat()
 
                     // Short-word (2-3 letter) endpoint precision bonus & length guard
-                    val endpointWeight = if (m <= 3) 3.4f else 2.6f
+                    val endpointWeight = if (m <= 3) 3.8f else 3.0f
                     val doubleLetterNudge = if (rec.lower.length > m && userPathLen < 1.6f) -0.15f else 0f
 
-                    val score =
+                    val geoScore =
                         (-endpointWeight * endpointCost) +
-                            (-3.3f * locDist) +
-                            (-3.6f * shapeDist) +
-                            (-3.8f * vertexOrderDist) +
-                            (-2.6f * cornerMiss) +
-                            (-1.5f * lenRatioPenalty) +
-                            (0.46f * rec.logFreq) +
+                            (-3.4f * locDist) +
+                            (-3.7f * shapeDist) +
+                            (-4.1f * vertexOrderDist) +
+                            (-2.9f * cornerMiss) +
+                            (-1.6f * lenRatioPenalty) +
                             doubleLetterNudge
+
+                    val score = geoScore + (0.30f * rec.logFreq)
 
                     if (topHeap.size < maxCandidates * 2 || score > minTopScore) {
                         val displayWord = formatCandidateDisplay(rec.display, uppercase)
-                        topHeap.add(SwipeCandidate(word = displayWord, lower = rec.lower, score = score))
+                        topHeap.add(
+                            SwipeCandidate(
+                                word = displayWord,
+                                lower = rec.lower,
+                                score = score,
+                                geoScore = geoScore,
+                            )
+                        )
                         if (topHeap.size > maxCandidates * 3) {
                             topHeap.sortByDescending { it.score }
                             while (topHeap.size > maxCandidates * 2) {
@@ -723,6 +732,39 @@ class SwipeDecoder {
                 }
             }
             return indices.copyOf(take)
+        }
+
+        /**
+         * Select the narrow subset of swipe candidates that are genuinely geometrically close to
+         * Top-1 and therefore eligible for asynchronous Layer 2 OpenJev contextual disambiguation.
+         *
+         * All decoded candidates remain available in Honeycomb for manual tap-to-fix, while
+         * geometrically distant candidates are excluded from OpenJev so the LLM cannot rewrite
+         * a clear user swipe path.
+         */
+        fun selectRescoreCandidates(
+            candidates: List<SwipeCandidate>,
+            maxRescoreCandidates: Int = 4,
+            maxTotalScoreGap: Float = 1.35f,
+            maxGeoScoreGap: Float = 1.60f,
+        ): List<SwipeCandidate> {
+            if (candidates.isEmpty()) return emptyList()
+            val top = candidates[0]
+            if (candidates.size == 1 || maxRescoreCandidates <= 1) return listOf(top)
+            val selected = ArrayList<SwipeCandidate>(min(candidates.size, maxRescoreCandidates))
+            selected.add(top)
+            for (i in 1 until candidates.size) {
+                val cand = candidates[i]
+                val totalGap = top.score - cand.score
+                val geoGap = top.geoScore - cand.geoScore
+                val closeByBoth = totalGap <= maxTotalScoreGap && geoGap <= maxGeoScoreGap
+                val closeByGeo = geoGap <= 0.25f && totalGap <= (maxTotalScoreGap + 0.65f)
+                if (closeByBoth || closeByGeo) {
+                    selected.add(cand)
+                    if (selected.size >= maxRescoreCandidates) break
+                }
+            }
+            return selected
         }
     }
 }

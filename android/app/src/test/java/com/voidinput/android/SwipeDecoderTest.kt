@@ -307,4 +307,58 @@ class SwipeDecoderTest {
         assertFalse(EnglishAutoCap.shouldAutoCapStandaloneI("arr[i", "]"))
         assertFalse(EnglishAutoCap.shouldAutoCapStandaloneI("for(i", "="))
     }
+
+    @Test
+    fun respectsGeometryForEyesOnMeAndFiltersDistantCandidatesFromOpenJev() {
+        val decoder = loadRealOrFallbackDecoder()
+        val compactGeoms = buildCompactGeometries()
+        val splitGeoms = buildSplitGeometries()
+
+        // Clean swipes for "eyes", "on", "me" must rank Top-1 on both compact and split layouts
+        for ((idx, word) in listOf("eyes", "on", "me").withIndex()) {
+            val cRes = decoder.decode(
+                synthesizeSwipePath(word, compactGeoms, jitterFraction = 0.10f, seed = 300 + idx),
+                compactGeoms,
+                isSplit = false,
+                maxCandidates = 12,
+            )
+            assertTrue("Expected candidates for compact '$word'", cRes.isNotEmpty())
+            assertEquals("Compact Top-1 mismatch for '$word': ${cRes.take(5)}", word, cRes[0].lower)
+
+            val sRes = decoder.decode(
+                synthesizeSwipePath(word, splitGeoms, jitterFraction = 0.10f, seed = 400 + idx),
+                splitGeoms,
+                isSplit = true,
+                maxCandidates = 12,
+            )
+            assertTrue("Expected candidates for split '$word'", sRes.isNotEmpty())
+            assertEquals("Split Top-1 mismatch for '$word': ${sRes.take(5)}", word, sRes[0].lower)
+        }
+
+        // Clean "eyes" swipe must exclude geometrically distant words from OpenJev rescore subset
+        val eyesRes = decoder.decode(
+            synthesizeSwipePath("eyes", compactGeoms, jitterFraction = 0.08f, seed = 501),
+            compactGeoms,
+            isSplit = false,
+            maxCandidates = 12,
+        )
+        assertEquals("eyes", eyesRes.firstOrNull()?.lower)
+        val eyesRescore = SwipeDecoder.selectRescoreCandidates(eyesRes)
+        assertTrue(
+            "Clean 'eyes' swipe should send at most 2 tight candidates to OpenJev, got: ${eyesRescore.map { it.lower }}",
+            eyesRescore.size <= 2,
+        )
+        assertEquals("eyes", eyesRescore[0].lower)
+
+        // Margin filter unit check: retains close geometric competitors (including better geoScore)
+        // while dropping geometrically distant tail candidates
+        val synthetic = listOf(
+            SwipeCandidate(word = "eyes", lower = "eyes", score = -1.2f, geoScore = -3.0f),
+            SwipeCandidate(word = "eyre", lower = "eyre", score = -2.1f, geoScore = -2.9f),
+            SwipeCandidate(word = "uses", lower = "uses", score = -2.8f, geoScore = -5.2f),
+            SwipeCandidate(word = "else", lower = "else", score = -3.4f, geoScore = -5.9f),
+        )
+        val filtered = SwipeDecoder.selectRescoreCandidates(synthetic)
+        assertEquals(listOf("eyes", "eyre"), filtered.map { it.lower })
+    }
 }

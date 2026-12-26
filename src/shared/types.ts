@@ -227,6 +227,8 @@ export interface DecodedSegment {
   oneDropWindow?: OneDropWindowInfo;
   /** True when this English word was committed via Android glide/swipe typing */
   isSwiped?: boolean;
+  /** Geometrically close subset of swipe alternatives eligible for Layer 2 OpenJev rescoring */
+  swipeRescoreAlternatives?: string[];
   /** Posterior candidate probability distribution from latest Layer 2 OpenJev evaluation */
   aiCandidateProbs?: Record<string, number>;
 }
@@ -251,6 +253,7 @@ export interface RescoreSegmentInput {
   canonicalRaw?: string;
   syllables?: string[];
   isSwiped?: boolean;
+  swipeRescoreAlternatives?: string[];
 }
 
 export interface SpanSegmentBreakdownItem {
