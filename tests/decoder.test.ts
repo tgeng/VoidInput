@@ -464,7 +464,7 @@ describe('EnglishSpellChecker, JointDecoder & renderSegmentsWithSpans', () => {
       },
     ];
     const res1 = localDecoder.extractLearnedWordsFromEditedClause(finalDict, initDict);
-    expect(res1.toLearn).toEqual([{ raw: 'tsybzi', text: '同音字', prevText: '测试' }]);
+    expect(res1.toLearn).toEqual([{ raw: 'tsybzi', text: '同音字', prevText: '测试', replacedText: '同因子' }]);
     expect(res1.rejected).toEqual([{ raw: 'tsybzi', text: '同因子', prevText: '测试' }]);
 
     // Case 2: OOV user-coined 2-char term ("忘筌") between dictionary words ("测试" & "输入法")
@@ -490,7 +490,7 @@ describe('EnglishSpellChecker, JointDecoder & renderSegmentsWithSpans', () => {
       },
     ];
     const res2 = localDecoder.extractLearnedWordsFromEditedClause(finalOov2, initOov2);
-    expect(res2.toLearn).toEqual([{ raw: 'whqr', text: '忘筌', prevText: '测试' }]);
+    expect(res2.toLearn).toEqual([{ raw: 'whqr', text: '忘筌', prevText: '测试', replacedText: '忘全' }]);
     expect(res2.rejected).toEqual([{ raw: 'whqr', text: '忘全', prevText: '测试' }]);
 
     // Case 3: OOV 3-char person name ("张小明") stops cleanly at glue verb "叫" and dict word "今天"
@@ -518,7 +518,7 @@ describe('EnglishSpellChecker, JointDecoder & renderSegmentsWithSpans', () => {
       },
     ];
     const res3 = localDecoder.extractLearnedWordsFromEditedClause(finalName, initName);
-    expect(res3.toLearn).toEqual([{ raw: 'vhxnmk', text: '张小明', prevText: '叫' }]);
+    expect(res3.toLearn).toEqual([{ raw: 'vhxnmk', text: '张小明', prevText: '叫', replacedText: '张晓明' }]);
     expect(res3.rejected).toEqual([{ raw: 'vhxnmk', text: '张晓明', prevText: '叫' }]);
 
     // Case 4: User edited back to original text -> ZERO learnings

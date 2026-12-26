@@ -310,7 +310,9 @@ describe('Single Dropped-Key (1-Drop) Xiaohe Recovery — Unit & Lattice', () =>
       editedEn,
       jSegs.map((s) => ({ raw: s.raw, text: s.text, lang: s.lang }))
     );
-    expect(learnedEn.toLearn).toContainEqual({ raw: 'jujutsu', text: 'jujutsu', prevText: undefined });
+    expect(learnedEn.toLearn).toContainEqual(
+      expect.objectContaining({ raw: 'jujutsu', text: 'jujutsu', prevText: undefined })
+    );
     ulex.recordSelection('jujutsu', 'jujutsu');
 
     const afterLearn = decoder.decodeClause(tokenizeWord('jujutsu'), { finalizeTrailing: true });

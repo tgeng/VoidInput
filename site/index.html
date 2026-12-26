@@ -1,0 +1,478 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark light" />
+    <title>忘筌 · VoidInput — 零选词框中英混输输入法（Android &amp; Chrome）</title>
+    <meta
+      name="description"
+      content="忘筌（VoidInput）是一款面向后 LLM 时代的零选词框中英混输输入法：Android 原生系统键盘（蜂巢改字、空格全屏触控板、英文滑行、端侧 AI 自愈与自由语音听写）+ Chrome Manifest V3 扩展。"
+    />
+    <link rel="icon" type="image/png" href="./icons/icon128.png" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">跳到正文</a>
+
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="brand" href="./index.html" aria-current="page">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 108 108" xmlns="http://www.w3.org/2000/svg">
+              <path
+                fill="#2F81F7"
+                d="M54,20C35.2,20 20,35.2 20,54s15.2,34 34,34 34,-15.2 34,-34S72.8,20 54,20zM54,79.5c-14.1,0 -25.5,-11.4 -25.5,-25.5S39.9,28.5 54,28.5 79.5,39.9 79.5,54 68.1,79.5 54,79.5z"
+              />
+              <path fill="#FFFFFF" d="M42.2,39L54,68L65.8,39L59.5,39L54,54.6L48.5,39Z" />
+            </svg>
+          </span>
+          <span>忘筌 <span class="brand-sub">VoidInput</span></span>
+        </a>
+
+        <nav class="site-nav" aria-label="主导航">
+          <a href="#android">Android 手机端</a>
+          <a href="#chrome">Chrome 扩展</a>
+          <a href="#privacy">隐私与架构</a>
+          <a href="./privacy.html">隐私政策</a>
+          <a href="https://github.com/tgeng/VoidInput" target="_blank" rel="noopener">GitHub</a>
+          <a class="nav-cta" href="./demo/">在线试打</a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main">
+      <!-- HERO -->
+      <section class="hero">
+        <div class="container hero-grid">
+          <div>
+            <span class="eyebrow">得鱼而忘筌 · 后 LLM 时代零选词框输入法</span>
+            <h1>打完即上屏，<span class="accent">忘了选词框</span></h1>
+            <p class="hero-lead">
+              忘筌（VoidInput）面向高频中英混输用户，以 <strong>Android 原生键盘</strong>
+              为主力，同时提供 <strong>Chrome 扩展</strong> 与离线 Web Demo。平时零候选栏遮挡，端侧 AI
+              后台静默纠错，只在 1% 需要修改时原地一滑即换。
+            </p>
+            <p class="hero-quote">
+              「筌者所以在鱼，得鱼而忘筌。」——《庄子·外物》
+            </p>
+
+            <div class="cta-row">
+              <a
+                class="btn btn-primary"
+                href="https://github.com/tgeng/VoidInput/releases"
+                target="_blank"
+                rel="noopener"
+              >
+                下载 Android APK
+              </a>
+              <a class="btn btn-secondary" href="./demo/">在线试打 Web Demo</a>
+              <a class="btn btn-secondary" href="#chrome">Chrome 扩展</a>
+            </div>
+
+            <div class="platform-switcher" aria-label="支持平台">
+              <a class="platform-chip" href="#android">
+                <span class="dot" aria-hidden="true"></span>Android 原生 IME（主力）
+              </a>
+              <a class="platform-chip" href="#chrome">Chrome MV3 扩展（桌面补充）</a>
+            </div>
+          </div>
+
+          <!-- Interactive Honeycomb Preview -->
+          <div class="showcase-card" aria-label="六边形蜂巢改字交互演示">
+            <div class="showcase-header">
+              <span>原地改字交互预览 · 点击下方六边形体验</span>
+              <span class="status-pill">● On-Device AI</span>
+            </div>
+
+            <div class="demo-editor">
+              <div class="demo-sentence">
+                <span>今天天</span>
+                <span id="demo-target-char" class="demo-target">汽</span>
+                <span class="demo-caret" aria-hidden="true"></span>
+                <span>真好</span>
+                <span class="demo-en-word" title="英文底线区：轻蹭即高亮整词">eyes on me</span>
+              </div>
+              <div class="demo-subhint">
+                <span id="demo-status-hint">点击六边形替换「汽」，或点 ⌫ 一键删除</span>
+                <span>0% 幻觉 · 手动永久锁定</span>
+              </div>
+            </div>
+
+            <div class="honeycomb-stage">
+              <svg
+                class="honeycomb-svg"
+                viewBox="0 0 320 266"
+                role="group"
+                aria-label="六边形蜂巢候选演示"
+                xmlns="http://www.w3.org/2000/svg"
+              >
+                <g class="hex-btn" data-char="气" data-active="true" tabindex="0" role="button" aria-label="替换为 气">
+                  <polygon points="194,54 177,83.4 143,83.4 126,54 143,24.6 177,24.6" fill="#2F81F7" stroke="#93C5FD" stroke-width="2" />
+                  <text x="160" y="55" text-anchor="middle" dominant-baseline="central" font-size="22" font-weight="700" fill="#FFFFFF">气</text>
+                </g>
+                <g class="hex-btn" data-char="汽" tabindex="0" role="button" aria-label="保持 汽">
+                  <polygon points="194,122 177,151.4 143,151.4 126,122 143,92.6 177,92.6" fill="rgba(47,129,247,0.22)" stroke="rgba(121,192,255,0.75)" stroke-width="1.6" />
+                  <text x="160" y="123" text-anchor="middle" dominant-baseline="central" font-size="22" font-weight="600" fill="#DCEBFF">汽</text>
+                </g>
+                <g class="hex-btn" data-char="器" tabindex="0" role="button" aria-label="替换为 器">
+                  <polygon points="253,88 236,117.4 202,117.4 185,88 202,58.6 236,58.6" fill="rgba(28,35,48,0.92)" stroke="rgba(148,163,184,0.34)" stroke-width="1.3" />
+                  <text x="219" y="89" text-anchor="middle" dominant-baseline="central" font-size="21" font-weight="500" fill="#CBD5E1">器</text>
+                </g>
+                <g class="hex-btn" data-char="企" tabindex="0" role="button" aria-label="替换为 企">
+                  <polygon points="253,156 236,185.4 202,185.4 185,156 202,126.6 236,126.6" fill="rgba(28,35,48,0.92)" stroke="rgba(148,163,184,0.34)" stroke-width="1.3" />
+                  <text x="219" y="157" text-anchor="middle" dominant-baseline="central" font-size="21" font-weight="500" fill="#CBD5E1">企</text>
+                </g>
+                <g class="hex-btn" data-char="弃" tabindex="0" role="button" aria-label="替换为 弃">
+                  <polygon points="194,190 177,219.4 143,219.4 126,190 143,160.6 177,160.6" fill="rgba(28,35,48,0.92)" stroke="rgba(148,163,184,0.34)" stroke-width="1.3" />
+                  <text x="160" y="191" text-anchor="middle" dominant-baseline="central" font-size="21" font-weight="500" fill="#CBD5E1">弃</text>
+                </g>
+                <g class="hex-btn" data-char="起" tabindex="0" role="button" aria-label="替换为 起">
+                  <polygon points="135,156 118,185.4 84,185.4 67,156 84,126.6 118,126.6" fill="rgba(28,35,48,0.92)" stroke="rgba(148,163,184,0.34)" stroke-width="1.3" />
+                  <text x="101" y="157" text-anchor="middle" dominant-baseline="central" font-size="21" font-weight="500" fill="#CBD5E1">起</text>
+                </g>
+                <g class="hex-btn" data-char="契" tabindex="0" role="button" aria-label="替换为 契">
+                  <polygon points="135,88 118,117.4 84,117.4 67,88 84,58.6 118,58.6" fill="rgba(28,35,48,0.92)" stroke="rgba(148,163,184,0.34)" stroke-width="1.3" />
+                  <text x="101" y="89" text-anchor="middle" dominant-baseline="central" font-size="21" font-weight="500" fill="#CBD5E1">契</text>
+                </g>
+              </svg>
+              <div class="honeycomb-bar">
+                <span class="honeycomb-caption">⊹ 全键盘 2D 触控板 · 一滑选词</span>
+                <button id="demo-del-btn" type="button" class="mini-del-btn">⌫ 一键删词</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 1: ANDROID (PRIMARY) -->
+      <section id="android" class="section">
+        <div class="container">
+          <div class="section-head">
+            <div>
+              <span class="section-badge primary">PART 01 · 主力平台</span>
+              <h2>Android 原生系统输入法</h2>
+              <p class="section-desc">
+                基于 Kotlin、Jetpack Compose、QuickJS 与 C++17 JNI 打造，100% 遵循 Android 官方
+                <code>InputConnection</code> + <code>CursorAnchorInfo</code> API（零无障碍服务 Hack），同时支持标准手机、悬浮键盘与折叠屏分体布局。
+              </p>
+            </div>
+            <a
+              class="btn btn-primary"
+              href="https://github.com/tgeng/VoidInput/releases"
+              target="_blank"
+              rel="noopener"
+            >
+              获取最新 Android APK
+            </a>
+          </div>
+
+          <div class="cards-grid">
+            <article class="card">
+              <div class="card-icon" aria-hidden="true">拼</div>
+              <h3>零选词框直出 · 全方案双拼与全拼</h3>
+              <p>
+                取消顶部候选栏，打字直接流式落字。内置小鹤、自然码、微软、搜狗、智能 ABC、紫光、拼音加加 7 种双拼及全拼，支持自定义模糊音、本地用户词库自学习与 C++17 <code>mmap</code> 零拷贝 N-gram 语言模型。
+              </p>
+              <div class="tag-list">
+                <span class="tag">7 种双拼 + 全拼</span>
+                <span class="tag">模糊音</span>
+                <span class="tag">mmap LM</span>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-icon" aria-hidden="true">⬡</div>
+              <h3>六边形蜂巢改字 &amp; 退格一键删词</h3>
+              <p>
+                点字即弹左右双字胶囊，或用空格触控板松手原地展开无间隙六边形蜂巢；全键盘同步变身 2D 触控板一滑即选。若候选都不对，原位置 <strong>⌫ 退格键</strong> 仍可直接轻点一键删除当前字/整词。
+              </p>
+              <div class="tag-list">
+                <span class="tag">双字胶囊点字</span>
+                <span class="tag">全键盘触控选词</span>
+                <span class="tag">⌫ 快捷删词</span>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-icon" aria-hidden="true">⊹</div>
+              <h3>空格全屏触控板 · 英文底线改整词</h3>
+              <p>
+                按住空格像 Mac 触控板一样全屏定位光标。中文指字改字、指缝插光标；英文首创<strong>纵向双区</strong>——上半区精准字母间插光标，顺手往下轻蹭底线即高亮整个单词改词。滑动中轻压即可框选复制/括号包裹。
+              </p>
+              <div class="tag-list">
+                <span class="tag">闭环光标伺服</span>
+                <span class="tag">压感框选</span>
+                <span class="tag">退格左滑预删</span>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-icon" aria-hidden="true">AI</div>
+              <h3>端侧 llama.cpp 异步自愈</h3>
+              <p>
+                内置可选开源端侧模型（Qwen3-0.6B），ARM64 NEON + KV Prefix Cache 加速，在后台静默修正同音字与混输边界，绝不阻塞按键；任何改写严格受限于合法候选集（0% 幻觉），手动改过的字永久锁定。
+              </p>
+              <div class="tag-list">
+                <span class="tag">Qwen3-0.6B</span>
+                <span class="tag">0% 幻觉</span>
+                <span class="tag">永久 userLocked</span>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-icon" aria-hidden="true">∿</div>
+              <h3>SHARK² 英文滑行 &amp; 中英混输</h3>
+              <p>
+                无需切换键盘即可直接滑行输入英文单词，适配紧凑、悬浮与折叠屏分体键盘；自动处理词间空格、句首大写与独立 <code>I</code> 大写，并以几何余量门控防止 AI 误改清晰滑行路径。
+              </p>
+              <div class="tag-list">
+                <span class="tag">几何保真</span>
+                <span class="tag">智能大小写</span>
+                <span class="tag">自动空格</span>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-icon" aria-hidden="true">🎙</div>
+              <h3>句号上划自由听写（中英混说）</h3>
+              <p>
+                按住句号上划即说即停，快滑松手进入持续听写。可选填入自己的 Google Gemini API Key 实现类 Gboard 级口语整理、去口癖与自动标点，断网自动回退本地离线语音识别。
+              </p>
+              <div class="tag-list">
+                <span class="tag">中英混说</span>
+                <span class="tag">BYOK Gemini</span>
+                <span class="tag">离线回退</span>
+              </div>
+            </article>
+          </div>
+
+          <div class="install-box">
+            <div>
+              <h3>Android 安装与源码构建</h3>
+              <p>
+                直接在手机上下载 GitHub Releases 中的 <code>VoidInput-android.apk</code> 安装，打开后跟随内置 5 步新手向导启用即可；或从源码本地构建：
+              </p>
+              <pre class="code-snippet"><code>npm install &amp;&amp; npm run build:android-core
+(cd android &amp;&amp; ./gradlew testDebugUnitTest assembleRelease --no-daemon)</code></pre>
+            </div>
+            <div class="cta-row" style="margin: 0">
+              <a
+                class="btn btn-primary"
+                href="https://github.com/tgeng/VoidInput/releases"
+                target="_blank"
+                rel="noopener"
+              >
+                下载 APK
+              </a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 2: CHROME EXTENSION & WEB DEMO (SECONDARY) -->
+      <section id="chrome" class="section">
+        <div class="container">
+          <div class="section-head">
+            <div>
+              <span class="section-badge secondary">PART 02 · 桌面补充</span>
+              <h2>Chrome 扩展 &amp; 在线 Web Demo</h2>
+              <p class="section-desc">
+                与 Android 端共享同一套 TypeScript 联合解码与 OpenJev 重排核心，把同样的「零选词框中英混输」体验带进桌面浏览器与 PWA。
+              </p>
+            </div>
+            <div class="cta-row" style="margin: 0">
+              <a class="btn btn-primary" href="./demo/">立即在线试打</a>
+              <a
+                class="btn btn-secondary"
+                href="https://github.com/tgeng/VoidInput/releases"
+                target="_blank"
+                rel="noopener"
+              >
+                下载 Chrome 扩展 Zip
+              </a>
+            </div>
+          </div>
+
+          <div class="cards-grid two-col">
+            <article class="card">
+              <div class="card-icon" aria-hidden="true">L0</div>
+              <h3>网页 DOM 感知热词（Layer 0）</h3>
+              <p>
+                本地自动扫描当前页面标题、正文与代码标签（如 GitHub PR、Slack、Notion、Gmail），实时提取中英文专有名词并注入当前会话词表，无需云端上传。
+              </p>
+              <div class="tag-list">
+                <span class="tag">领域热词</span>
+                <span class="tag">纯本地解析</span>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-icon" aria-hidden="true">CSS</div>
+              <h3>CSS.highlights 零 DOM 污染</h3>
+              <p>
+                使用原生 CSS Custom Highlight API 标注待定分词，绝不向宿主编辑器插入自定义 <code>&lt;span&gt;</code>，彻底兼容 React、Lexical、ProseMirror 与各类富文本编辑器。
+              </p>
+              <div class="tag-list">
+                <span class="tag">Zero DOM Pollution</span>
+                <span class="tag">原生光标不拦截</span>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-icon" aria-hidden="true">PWA</div>
+              <h3>单网页 / 独立 PWA 状态隔离</h3>
+              <p>
+                按 <code>origin</code> 与 <code>pwa://</code> 独立持久化开关状态（默认轻按 <code>Shift</code> 切换，<code>Ctrl+Space</code> 呼出原地选词滚轮），密码框与终端容器自动 <code>🔒 EN</code> 旁路。
+              </p>
+              <div class="tag-list">
+                <span class="tag">AppScopeKey 隔离</span>
+                <span class="tag">光标呼吸微提示</span>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-icon" aria-hidden="true">L2</div>
+              <h3>三层本地 AI 异步重排</h3>
+              <p>
+                依次支持 Chrome 内置 AI（Gemini Nano）、本地 OpenJev（<code>npm run openjev:serve</code> 概率直读）、本地 Ollama 与纯本地启发式重排，离线同样可用。
+              </p>
+              <div class="tag-list">
+                <span class="tag">Gemini Nano</span>
+                <span class="tag">OpenJev</span>
+                <span class="tag">Ollama</span>
+              </div>
+            </article>
+          </div>
+
+          <div class="install-box">
+            <div>
+              <h3>Chrome 扩展本地加载步骤</h3>
+              <p>
+                下载 Releases 中的 <code>VoidInput-chrome-dist.zip</code> 解压（或执行下方命令构建至 <code>dist/</code>），在 <code>chrome://extensions</code> 打开开发者模式并点击「加载已解压的扩展程序」。
+              </p>
+              <pre class="code-snippet"><code>npm install &amp;&amp; npm run build
+# 可选：启动本地 OpenJev 概率直读服务
+npm run openjev:serve</code></pre>
+            </div>
+            <div class="cta-row" style="margin: 0">
+              <a class="btn btn-secondary" href="./demo/">打开 Web Demo</a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 3: PRIVACY & SHARED ARCHITECTURE -->
+      <section id="privacy" class="section">
+        <div class="container">
+          <div class="section-head">
+            <div>
+              <span class="section-badge primary">LOCAL-FIRST · 隐私红线</span>
+              <h2>无自建后端，数据始终留在你的设备</h2>
+              <p class="section-desc">
+                忘筌没有账号体系，不运营数据收集服务器，不做行为追踪。所有拼音解码、词库自学习与端侧小模型推理均在本地完成。
+              </p>
+            </div>
+            <a class="btn btn-secondary" href="./privacy.html">阅读完整隐私政策</a>
+          </div>
+
+          <div class="privacy-grid">
+            <div class="privacy-stat">
+              <div class="num">100%</div>
+              <h3>默认纯本地离线运行</h3>
+              <p>
+                双拼/全拼解码、英文滑行、用户自学习与 Qwen3 端侧模型均在本机执行，禁用云端自动备份（<code>allowBackup=false</code>）。
+              </p>
+            </div>
+            <div class="privacy-stat">
+              <div class="num">0%</div>
+              <h3>AI 幻觉与暗箱上传</h3>
+              <p>
+                任何异步重排必须严格落在合法候选集合内；可选 Gemini 语音仅在你主动填写个人 API Key 时经硬件加密直连 Google 官方接口。
+              </p>
+            </div>
+            <div class="privacy-stat">
+              <div class="num">1 Core</div>
+              <h3>双端共享解码核心</h3>
+              <p>
+                Android（QuickJS + C++17）与 Chrome 共用同一套 TypeScript 核心与 520+ 自动化测试集，持续同步演进。
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div>忘筌 · VoidInput — 开源跨平台零选词框输入法</div>
+        <div class="footer-links">
+          <a href="#android">Android</a>
+          <a href="#chrome">Chrome 扩展</a>
+          <a href="./demo/">在线试打</a>
+          <a href="./privacy.html">隐私政策</a>
+          <a
+            href="https://github.com/tgeng/VoidInput/blob/main/docs/DESIGN_AND_MOTIVATION.md"
+            target="_blank"
+            rel="noopener"
+          >
+            设计动机
+          </a>
+          <a href="https://github.com/tgeng/VoidInput" target="_blank" rel="noopener">GitHub</a>
+        </div>
+      </div>
+    </footer>
+
+    <script>
+      (() => {
+        const targetEl = document.getElementById('demo-target-char');
+        const hintEl = document.getElementById('demo-status-hint');
+        const delBtn = document.getElementById('demo-del-btn');
+        const hexButtons = Array.from(document.querySelectorAll('.hex-btn'));
+        if (!targetEl || !hintEl || !delBtn) return;
+
+        let deleted = false;
+
+        function selectHex(btn) {
+          const ch = btn.getAttribute('data-char');
+          if (!ch) return;
+          deleted = false;
+          targetEl.textContent = ch;
+          targetEl.style.display = 'inline-block';
+          hexButtons.forEach((b) => {
+            const active = b === btn;
+            b.setAttribute('data-active', active ? 'true' : 'false');
+            const textNode = b.querySelector('text');
+            if (textNode) {
+              textNode.setAttribute('fill', active ? '#FFFFFF' : '#CBD5E1');
+              textNode.setAttribute('font-weight', active ? '700' : '500');
+            }
+          });
+          hintEl.textContent = `已原地替换为「${ch}」并永久锁定（AI 不会改回）`;
+        }
+
+        hexButtons.forEach((btn) => {
+          btn.addEventListener('click', () => selectHex(btn));
+          btn.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              selectHex(btn);
+            }
+          });
+        });
+
+        delBtn.addEventListener('click', () => {
+          if (!deleted) {
+            deleted = true;
+            targetEl.style.display = 'none';
+            hexButtons.forEach((b) => b.setAttribute('data-active', 'false'));
+            hintEl.textContent = '已一键删除目标字，光标停在原位直接重打（点任意六边形可恢复）';
+          } else {
+            const first = hexButtons[0];
+            if (first) selectHex(first);
+          }
+        });
+      })();
+    </script>
+  </body>
+</html>

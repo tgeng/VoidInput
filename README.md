@@ -2,207 +2,168 @@
 
 > 「筌者所以在鱼，得鱼而忘筌。」——《庄子·外物》
 
-**忘筌（VoidInput）** 是一款面向后 LLM 时代的 Chrome Manifest V3 扩展原型：在浏览器内实现**零选词框（Zero-UI）的小鹤双拼与英文语义直接混输**，结合网页上下文热词感知与端侧小模型异步自愈，让输入法在思想流淌时彻底隐形。
+**忘筌（VoidInput）** 是一款面向后 LLM 时代的跨平台零选词框中英混输输入法：以 **Android 原生系统输入法（IME）** 为核心主力，同时提供 **Chrome Manifest V3 扩展** 与 **独立离线 Web Demo**，多端共享同一套 TypeScript 联合解码引擎。
+
+核心理念：**把「选词」彻底移出日常打字路径**——平时没有候选框，像打英文一样直接上屏；中英无缝混输、端侧 AI 后台静默自愈；仅在极少数需要修改时，通过六边形蜂巢或触控板原地一滑即改。
+
+- 🌐 **项目主页 & 在线试打**：https://tgeng.github.io/VoidInput/ （在线 Demo：https://tgeng.github.io/VoidInput/demo/）
+- 📱 **主力平台**：Android 原生输入法（Kotlin + Jetpack Compose + QuickJS + C++17 `llama.cpp` & `mmap` LM，100% 官方 API，零无障碍服务 Hack）
+- 🧩 **桌面补充**：Chrome Manifest V3 扩展 + 单文件离线 Web Demo
+- 🔒 **隐私与文档**：[`docs/PRIVACY_POLICY.md`](docs/PRIVACY_POLICY.md) · [`docs/DESIGN_AND_MOTIVATION.md`](docs/DESIGN_AND_MOTIVATION.md) · [`docs/PLAY_STORE_RELEASE_GUIDE.md`](docs/PLAY_STORE_RELEASE_GUIDE.md) · [`AGENTS.md`](AGENTS.md)
 
 ---
 
 ## 为什么叫「忘筌」？
 
-传统中文输入法始终把一块悬浮候选框强行摆在你的视线焦点正下方——每敲几个字母，眼睛就要在「写作内容」与「1-9 数字选词栏」之间反复折返，思考不断被打断；遇到中英混输时，还要频繁切来切去、甚至事后删除误判的拼音。
+传统中文输入法始终把一条候选栏硬塞在视线焦点正下方——每敲几个字母，眼睛就要在「写作内容」与「候选条」之间反复折返；中英混输时更要频繁切换语言、反复退格。
 
-在《庄子·外物》中，「筌」是捕鱼的竹器，真正重要的是「鱼」（你脑海中的文字与意图），而不是工具本身。「忘筌」的设计目标正是如此：
+在《庄子·外物》中，「筌」是捕鱼的竹器，真正重要的是「鱼」（你脑海里的思想与表达），而不是工具本身。「忘筌」的设计红线正是如此：
 
-- **平时没有候选框**：击键即直接落入输入框，像母语为英文一样顺滑盲打；
-- **中英文不用手动切换**：同一段键盘流内连续写出中文双拼与英文单词，系统按音系规则、词频与上下文自动切分；
-- **只在极少数歧义处轻声提醒**：用 1% 的「光标驻留微调 + 无污染下划线」取代 100% 的弹窗选词。
-
-> 📖 完整的原始痛点、信息论分析、架构不变量与后续迭代交接说明，请参阅 [`docs/DESIGN_AND_MOTIVATION.md`](docs/DESIGN_AND_MOTIVATION.md)（以及面向 AI Agent / 贡献者的 [`AGENTS.md`](AGENTS.md)）。
+- **零选词框默认体验**：取消顶部候选条，击键即直接流式落字，视野零遮挡；
+- **中英无缝混输**：中文双拼/全拼、英文滑行与英文点按在同一条输入流中自由混排，自动处理中英空格与大小写；
+- **静默自愈 + 1% 原地精修**：高置信词零打扰；偶发同音错字交由端侧小模型在后台静默修正，或用蜂巢 / 触控板原地精准改字，手动选定的字永久锁定，AI 绝不改回。
 
 ---
 
-## 核心理念与特性
+## 📱 Android 原生输入法（主力端）
 
-### 1. 零选词框小鹤双拼 + 英文语义混输（Layer 1）
-- 基于官方**小鹤双拼**键位表与标准音节集，利用确定性音节合法性剪枝（如 `in`/`it`/`st`/`be`/`on` 等英文双字母组合在双拼中天然非法）结合联合动态规划（Joint DP），在毫秒级内同时切分中文词组与英文单词。
-- 支持英文保留专有大小写（如 `React`、`UI`、`VoidInput`、`TypeScript`）、中英文自动空格，以及中文标点自动映射。
+### 1. 零选词框直出 · 全方案双拼 / 全拼 / 模糊音
+- 支持 **小鹤、自然码、微软、搜狗、智能 ABC、紫光、拼音加加** 7 种双拼方案以及 **全拼**，支持按需开启各类 **模糊音**（`zh/z`、`ch/c`、`sh/s`、`n/l`、`in/ing`、`en/eng` 等）。
+- 内置 11.5 万中文词组、10 万英文词表与 **C++17 `mmap` 零拷贝二元/三元语言模型**，搭配本地用户自学习词库与实时纠偏，单键解码毫秒级响应。
+- 英文支持 **SHARK² 几何滑行输入（Swipe Typing）**，自动处理词间空格、首句大写与独立 `I` 大写，并具备几何置信门控防止 AI 过度改写清晰的滑动轨迹。
 
-### 2. 网页 DOM 感知热词（Layer 0）
-- 输入瞬间自动感知当前页面正文、标题、代码标签与会话卡片，提取中英文领域热词（例如 GitHub PR 中的 `ServiceWorker`、`WebGPU`、`增量解码`，法务邮件中的 `NDA`、`保密协议`），实时注入当前会话词表。
-- 无需云端上传，所有网页内容解析均在本地完成。
+### 2. 端侧 AI 异步语义自愈（默认完全离线）
+- 内置可选开源端侧小模型（默认 `Qwen3-0.6B-Q4_K_M`），通过 C++17 `llama.cpp` JNI（ARM64 NEON + KV Prefix Cache + Stage-1/2 Logprobs 缓存复用）在后台异步对已输出句段做概率直读重排：
+  - **绝不阻塞按键**，连打多句也不丢重排；
+  - **0% 幻觉红线**：任何静默回写严格限制在合法音节/滑行候选集合内，并永久尊重用户手动锁定（`userLocked`）的字词；
+  - 也支持在设置页连接自建本地/远端 OpenJev 服务，离线无模型时自动无缝运行本地统计解码。
 
-### 3. 端侧小模型异步双向自愈（Layer 2）
-- 针对同音词及高频中英双语同形词（如 `name` ↔「那么 / name」、`code` ↔「错的 / code」、`ui` ↔「是 / UI」），在用户输入短暂停顿（默认 150ms）后，由后台 Service Worker 异步执行上下文重排并静默回写修正：
-  - `namewomfkduiba` → **那么我们开始吧**
-  - `bauserdenamegdyixx` → **把 user 的 name 改一下**
-  - `vegecodeyzbug` → **这个 code 有 bug**
-  - `daanuicode` → **答案是错的**
-- 后端支持三层自动降级：
-  1. **Chrome 内置 AI（Gemini Nano / Prompt API）**
-  2. **本地 Ollama**（如 `qwen2.5:0.5b`）
-  3. **纯本地语义启发式**（无任何外部依赖也可稳定工作）
+### 3. 六边形蜂巢选词（Honeycomb）& 退格一键删词
+- **直接点字改字**：点击任意错字附近，光标上方立即浮现左右双字胶囊（如 `[⬡ 汽 | 真 ⬡]`），点哪边就改哪边，不怕点偏改到隔壁字。
+- **全键盘 2D 触控板选词**：六边形蜂巢展开后，整个键盘区域（停靠、悬浮、折叠屏分体左右半区）同步变身 2D 触控板，单手任意滑动即可操控虚拟指针选中候选，松手即确认（带 45ms 防松手漂移稳定）。
+- **一键快捷删词**：若蜂巢候选中没有想要的字/词，原物理位置的 **`⌫` 退格键** 仍保持亮起可点，轻点一下即可直接删除当前选中的中文单字或整个英文单词，光标留在原位立刻重打或重滑。
 
-### 4. 1% 光标驻留微调与零逃生门槛
-- 发现某分词需要更换候选时，无需鼠标点选，直接在文本中按 `←` / `→` 移动光标定位到该分词，再按 `↑` / `↓` 循环切换备选词（一旦手动锁定，Layer 2 不会覆盖你的选择）。
-- 随时按 `Esc` 可将当前歧义词一键退回原始键位字母，确保极端专有名词 100% 可控。
+### 4. 空格全屏 2D 触控板 & 压感框选 & 英文底线改词
+- **自由定位光标**：按住空格键滑动，像 Mac 触控板一样在全屏无遮挡移动光标，结合 `CursorAnchorInfo` 闭环实时伺服，精准适配原生 EditText、Compose 与 Chrome/WebView。
+- **中英文双模式智能命中**：
+  - **中文**：指针停在字身亮框 → 松手直接弹蜂巢改字；停在字缝显竖线 → 松手仅移动光标；
+  - **英文**：针对窄字母优化**纵向双区**——指针在单词上半区为精准字母间 I-beam 竖线（`i/l/t` 左右也可精确插入），顺手往下轻蹭单词底部的发光提示线即亮起**整词高亮框**，松手直接替换整个英文单词。
+- **压感框选与快捷操作**：滑动光标途中稍微加重按压（内置交互式压感校准）即进入框选模式，支持复制、剪切、一键括号/引号包裹及强制中英重译；**退格键向左滑**支持红框实时预览整段删除（滑回起点取消）。
 
-### 5. `CSS.highlights` 零 DOM 污染
-- 在 `contenteditable` 富文本编辑器（如 Notion、Gmail、Slack 等）中，优先使用原生 CSS Custom Highlight API（`CSS.highlights`）绘制极细虚线标注待定分词或自愈动画，**绝不向宿主页插入额外 `<span>` 包裹节点**，彻底避免破坏 React / ProseMirror / Lexical 等富文本框架的选区与状态树。
+### 5. 句号上划自由听写（中英混说）
+- **按住句号键上划**立即开口说话，松手即结束转写（滑入取消区松手即取消）；**快速上划后松手**进入免按住持续听写模式。
+- 默认支持本地离线语音识别；也可在设置页填入你自己的 **Google Gemini API Key**（经 Android Keystore 硬件加密仅存本机，无中间服务器），获得类 Gboard 级的自由口语整理、中英混说、去口癖与自动标点体验，断网自动回退本地 ASR。
 
-### 6. 单网页 / 独立 PWA 独立状态记忆
-- 为每个网页域（`https://...`）与独立安装的桌面 PWA 窗口（`pwa://...`）维护各自独立的状态记忆（`SiteStateMap`）：在 Slack 窗口切为英文，完全不影响旁边的飞书/Notion 窗口保持中文混输。
+### 6. 精致形态与隐私红线
+- **多形态与个性化**：支持标准停靠、单手悬浮、折叠屏左右分体键盘；默认跟随系统明暗切换，并支持自定义主题强调色；按住 `Shift` / `?123` 滑按符号时上方悬浮按键预览气泡；括号/引号智能成对输入；系统免打扰或睡眠模式下自动关闭按键震动（保留触控板反馈）。
+- **内置新手向导**：首次打开自动展示 5 步交互式上手向导（带动画演示与即时试打框），随时可在设置页重新开启。
+- **零后端隐私设计**：无账号、无遥测、无开发者服务器，禁用云端自动备份（`allowBackup="false"`），密码框与终端区域自动切换 `🔒 EN` 旁路。
 
-### 7. 光标伴随呼吸微提示 & 密码框自动绕过（Layer 3）
-- 切换状态或聚焦输入框时，仅在光标附近浮现一枚 1.2 秒后淡出的极简微胶囊（`中` / `EN` / `🔒 EN`），支持「微胶囊+底脚微点」「微胶囊+光标着色」「仅瞬态微胶囊」三种风格。
-- 聚焦 `input[type="password"]` 等敏感输入框时自动进入 `🔒 EN` 绕过模式，不拦截任何击键。
+### Android 安装与构建
 
----
-
-## 快速开始
-
-### 1. 安装依赖与构建
+- **直接安装体验**：前往 [GitHub Releases](https://github.com/tgeng/VoidInput/releases) 下载最新 `VoidInput-android.apk` 安装，打开「忘筌输入法」按引导启用即可。
+- **从源码构建**：
 
 ```bash
 npm install
-npm run build
+npm run build:android-core
+(cd android && ./gradlew testDebugUnitTest assembleRelease --no-daemon)
+# 产物：android/app/build/outputs/apk/release/app-release.apk
+# Play Store 包：(cd android && ./gradlew bundleRelease --no-daemon)
 ```
 
-构建脚本会依次生成小鹤双拼与英文基础词库（`src/data/lexicon.generated.json`）、四套 PNG 图标（`public/icons/*.png`），并打包出完整的 Chrome 扩展目录 `dist/`。
-
-常用开发脚本：
-
-```bash
-npm run typecheck   # TypeScript 严格类型检查 (tsc --noEmit)
-npm test            # 运行 Vitest 单元测试
-npm run build:icons # 仅重新生成 PNG 图标
-```
-
-### 2. 在 Chrome 中加载未打包扩展
-
-1. 打开 Chrome 地址栏输入 `chrome://extensions`。
-2. 打开右上角 **「开发者模式」**。
-3. 点击 **「加载已解压的扩展程序」**，选择本仓库下的 `dist/` 目录。
-4. （可选）如需直接打开本地 `file://` 测试页，请在扩展详情中开启 **「允许访问文件网址」**。
-
-### 3. 打开本地综合测试场试用
-
-用 Chrome 打开仓库内的 [`playground/index.html`](playground/index.html)（或通过静态文件服务打开）：
-
-- 页面上方内置 **GitHub PR / Slack 群聊 / 法务邮件** 三张语境卡片，Layer 0 会自动从中提取热词；
-- 下方提供 **标准单行框、多行文本域、模拟 React 受控组件、富文本编辑器、密码框** 五类输入框，并附带可直接对照盲打的测试用例。
-
-### 4. 可选：启用端侧小模型（Chrome Built-in AI / 本地 OpenJev / Ollama）
-
-- **方式 A：Chrome 内置 AI（Gemini Nano）**
-  1. 使用支持 Prompt API 的 Chrome（128+ Canary/Dev 或已开启对应实验标志）。
-  2. 在 `chrome://flags` 中启用 `#optimization-guide-on-device-model`（设为 Enabled BypassPerfRequirement）和 `#prompt-api-for-gemini-nano`。
-  3. 重启浏览器待模型就绪后，在忘筌设置页点击 **「检测后端连通性」** 即可。
-
-- **方式 B：本地 OpenJev（推荐 · System One 概率直读，零生成幻觉）**
-  1. 安装本地轻量 Python 依赖（支持 Apple Silicon Metal / CUDA / CPU）：
-     ```bash
-     pip install fastapi uvicorn llama-cpp-python huggingface-hub
-     ```
-  2. 一键启动本地 OpenJev 概率直读服务（首次自动下载 `Qwen2.5-0.5B-Instruct` Q4_K_M ~390MB，也可指定 `--preset qwen2.5-1.5b`）：
-     ```bash
-     npm run openjev:serve
-     # 或：python3 scripts/openjev-server.py --preset qwen2.5-0.5b --port 8765
-     ```
-  3. 在忘筌设置页将 AI 后端选为 **「本地 OpenJev (System One 直读概率)」**（默认地址 `http://127.0.0.1:8765`，默认置信度阈值 `0.55`），点击 **「检测后端连通性」** 验证绿色「已连接」。
-  4. 可运行 60 句完全未见 Holdout 集消融评估实测效果：
-     ```bash
-     OPENJEV_URL=http://127.0.0.1:8765 npm run eval:openjev
-     ```
-
-- **方式 C：本地 Ollama（推荐 `qwen2.5:0.5b`）**
-  1. 安装 [Ollama](https://ollama.com/) 并拉取轻量模型：
-     ```bash
-     ollama pull qwen2.5:0.5b
-     ```
-  2. 由于扩展 Service Worker 发起本地 HTTP 请求可能需要放行扩展 Origin，启动 Ollama 时建议配置 `OLLAMA_ORIGINS`（或全部本地放行）：
-     ```bash
-     OLLAMA_ORIGINS="chrome-extension://*" ollama serve
-     ```
-  3. 在忘筌设置页将 AI 后端保持「自动」或选择「本地 Ollama」，点击 **「检测后端连通性」** 验证绿色「已连接」。
+> 正式上架签名与 Play Store 商店素材清单详见 [`docs/PLAY_STORE_RELEASE_GUIDE.md`](docs/PLAY_STORE_RELEASE_GUIDE.md)。
 
 ---
 
-## 架构设计
+## 🧩 Chrome 扩展 & 独立 Web Demo（桌面补充）
 
-忘筌采用四层解耦流水线，全部输入解析、热词缓存与端侧推理均在浏览器本地完成：
+忘筌同样提供 **Chrome Manifest V3 扩展** 与 **零依赖单文件 Web Demo**，与 Android 端共享同一套 Layer 1 联合解码、模糊音、用户自学习与 Layer 2 异步重排核心：
+
+- **网页 DOM 感知热词（Layer 0）**：自动提取当前页面的标题、正文与代码标签热词（如 GitHub PR、Slack、Gmail、Notion 中的领域专有名词），本地实时注入词表。
+- **`CSS.highlights` 零 DOM 污染**：使用原生 CSS Custom Highlight API 标注待定分词，绝不向富文本编辑器插入自定义 `<span>`，不破坏 React / ProseMirror / Lexical 状态树。
+- **单网页 / 独立 PWA 状态隔离**：按 `origin` 与 `pwa://` 独立记忆中英文开关，聚焦密码框与终端容器自动 `🔒 EN` 旁路，仅在光标附近浮现极简微胶囊提示。
+- **1% 原地微调**：原生 `←`/`→` 绝不拦截；点击不确定词组或按快捷键（默认轻按 `Shift` 切换开关，`Ctrl+Space` 呼出选词）展开原地滚轮微调。
+- **三层 AI 异步重排**：支持 **Chrome 内置 AI（Gemini Nano）**、**本地 OpenJev（`npm run openjev:serve`）**、**本地 Ollama** 与纯本地启发式自动降级。
+
+### Chrome 扩展快速开始
+
+```bash
+npm install
+npm run build        # 生成词典、图标并打包 Chrome 扩展至 dist/
+npm run build:demo   # 生成单文件离线演示页 demo-dist/VoidInput-demo.html
+```
+
+1. 打开 Chrome 地址栏进入 `chrome://extensions`，开启右上角 **「开发者模式」**。
+2. 点击 **「加载已解压的扩展程序」**，选择本仓库下的 `dist/` 目录。
+3. 可直接打开仓库内 [`playground/index.html`](playground/index.html) 或构建出的 `demo-dist/VoidInput-demo.html` 进行测试。
+4. （可选）启动本地 OpenJev 概率直读服务：
+   ```bash
+   pip install fastapi uvicorn llama-cpp-python huggingface-hub
+   npm run openjev:serve
+   ```
+
+---
+
+## 架构概览
+
+Android 端与 Chrome 端共用同一套解码与重排核心，避免多端逻辑分叉：
 
 ```text
-击键输入 (keydown / beforeinput)
-   │
-   ▼
-[Layer 3 · DOM & 交互层]  (src/content/)
-   ├─ 识别独立作用域 (https://origin 或 pwa://...)，密码框自动 🔒 EN 绕过
-   ├─ 适配标准 input / textarea / React 受控组件 / contenteditable
-   └─ 光标伴随微胶囊提示 + CSS.highlights 零 DOM 污染下划线
-   │
-   ▼
-[Layer 0 · 网页热词感知]  (src/context/)
-   └─ 扫描当前视口标题/正文/代码标签，提取中英文热词与紧凑页面摘要
-   │
-   ▼
-[Layer 1 · 联机双拼+英文联合解码器]  (src/core/)
-   └─ 小鹤音节合法性剪枝 + Joint DP 实时切分，0~2ms 直接落字上屏
-   │
-   ▼ (停顿防抖 150ms 后，若存在歧义或双语同形词)
-[Layer 2 · 异步自愈重排]  (src/background/ & src/context/)
-   └─ Chrome Gemini Nano -> 本地 Ollama (qwen2.5:0.5b) -> 本地启发式
-      返回语义补丁 (RescorePatch) 并静默替换未锁定分词
+                ┌────────────────────────────────────────────────────┐
+                │          共享 TypeScript 解码与重排核心              │
+                │  src/core/ (7种双拼+全拼+模糊音+空间解码+Joint DP)   │
+                │  src/ai/   (OpenJev 槽位构建+0%幻觉校验+启发式重排)   │
+                └──────────────┬────────────────────────┬────────────┘
+                               │                        │
+            esbuild → voidinput-core.js          esbuild → dist/
+                               │                        │
+                               ▼                        ▼
+ ┌──────────────────────────────────────────┐  ┌────────────────────────────────┐
+ │     Android 原生 IME (android/app/)      │  │   Chrome MV3 扩展 (src/)        │
+ │  • Jetpack Compose 键盘/蜂巢/触控板/向导   │  │  • Layer 0 DOM 热词提取         │
+ │  • QuickJS 嵌入式运行时 + 字节码缓存      │  │  • Layer 3 CSS.highlights 适配  │
+ │  • C++17 mmap 零拷贝 N-gram LM           │  │  • Chrome Built-in AI /        │
+ │  • C++17 llama.cpp 端侧 OpenJev (NEON)   │  │    OpenJev / Ollama 异步重排    │
+ │  • 纯 Kotlin SHARK² 英文滑行 & 语音听写   │  └────────────────────────────────┘
+ └──────────────────────────────────────────┘
 ```
 
 ### 目录结构
 
 ```text
 VoidInput/
-├── public/
-│   ├── manifest.json            # Chrome Extension Manifest V3 清单
-│   └── icons/                   # 由 scripts/generate-icons.mjs 生成的图标
-├── scripts/
-│   ├── build-lexicon.mjs        # 离线构建双拼汉字/词组与英文词频词典
-│   ├── generate-icons.mjs       # 零依赖 Node (zlib) PNG 图标生成器
-│   └── build.mjs                # esbuild 打包脚本，产物输出至 dist/
+├── android/                           # Android 原生 IME（主力端）
+│   └── app/src/main/
+│       ├── java/com/voidinput/android/ # IME 服务、Compose 键盘、蜂巢、触控板、滑行解码、语音听写、新手向导
+│       └── cpp/                       # C++17 JNI：openjev_jni.cpp (llama.cpp) + voidinput_lm_jni.cpp (mmap LM)
 ├── src/
-│   ├── shared/                  # 类型契约、消息协议、常量与 chrome.storage 封装
-│   ├── core/                    # 小鹤双拼映射、SymSpell 拼写纠错与 Layer 1 联合解码器
-│   ├── context/                 # Layer 0 网页 DOM 语义与中英文热词提取器
-│   ├── ai/                      # Layer 2 端侧推理提示词、幻觉校验与本地启发式重排器
-│   ├── content/                 # Layer 3 内容脚本：状态机、DOM 适配、光标微提示与微调条
-│   ├── background/              # MV3 Service Worker：推理调度与健康检查
-│   └── ui/                      # 扩展弹窗 (popup) 与设置页 (options)
-├── playground/
-│   └── index.html               # 零依赖本地综合测试场
-└── tests/                       # Vitest 自动化测试集（含端到端集成测试）
+│   ├── android/                       # QuickJS 桥接入口 (engine-entry.ts)
+│   ├── core/                          # 多方案双拼/全拼、模糊音、Bigram/Trigram、用户自学习、空间与联合解码
+│   ├── ai/                            # Layer 2 OpenJev 协议、提示词、0% 幻觉校验与启发式重排
+│   ├── context/                       # Chrome Layer 0 网页 DOM 语义与热词提取
+│   ├── content/                       # Chrome Layer 3 编辑器适配、状态机、光标微提示与原地微调
+│   ├── background/                    # Chrome MV3 Service Worker
+│   ├── ui/                            # Chrome 扩展弹窗、设置页与独立 Web Demo
+│   └── shared/                        # 跨端共享类型契约、消息协议与存储封装
+├── scripts/                           # 词典构建、Android 核心与二进制 LM 打包、热词更新、OpenJev 服务与商店素材生成
+├── docs/                              # 设计动机、隐私政策与 Google Play 发版手册
+├── playground/                        # Chrome 本地综合测试场
+└── tests/                             # Vitest 单元测试与 E2E 基准评估（520+ 项测试）
 ```
 
 ---
 
-## 快捷键与交互速查表
+## 开发与验证命令
 
-| 操作 / 按键 | 作用说明 | 备注 |
-| :--- | :--- | :--- |
-| 轻按 `Shift`（默认） | 切换当前网页 / PWA 的中文混输与 EN 直通状态 | 仅记忆当前作用域，不影响其他网站或 PWA |
-| `Alt+Shift+V` / `Ctrl+Space` | 备用 / 扩展命令切换状态 | 可在设置页自定义主/备热键 |
-| `Space` | 分隔词元并衔接混排间隔 | 连续中英混输也可无需空格直出 |
-| `←` / `→` | 原生自由移动光标（绝不拦截） | 移入歧义词后自动浮现微调提示条 |
-| `↑` / `↓`（单行）<br>`Alt+↑` / `Alt+↓`（多行） | 轮换当前光标所在分词的备选词并锁定该词 | 多行编辑器保留裸 `↑`/`↓` 原生上下换行；锁定后 Layer 2 不再覆盖 |
-| `Esc` | 隐藏微调条或将待定首键直接落字 | 备选列表末尾始终保留原始英文键位串作为逃生门 |
-| `Backspace` | 逐字/逐音节回退，兼容受控组件与富文本 | 未落 DOM 的奇数首键直接无痕清除 |
+```bash
+npm run build:android-core # 生成词典 + Android voidinput-core.js + lexicon.json + voidinput-lm.bin
+npm run build              # 构建 Chrome 扩展至 dist/
+npm run build:demo         # 生成独立单文件 Web Demo HTML
+npm run typecheck          # TypeScript 严格类型检查 (tsc --noEmit)
+npm test                   # 全量 Vitest 测试（21 个测试文件，520+ 项测试）
+npm run eval:all           # 英文、中英混输与 Coding 场景 E2E 击键评估
+(cd android && ./gradlew testDebugUnitTest --no-daemon) # Android JVM 单元测试
+```
 
----
-
-## 当前原型已知限制与 Roadmap
-
-### 当前原型已知限制
-- **仅支持小鹤双拼**：目前核心解码器基于小鹤双拼键位设计，暂未内置全拼或其他双拼方案（如自然码、微软双拼）。
-- **Canvas / 跨源 iframe 编辑器**：Google Docs、Figma 等使用自绘 Canvas 的应用，以及受同源策略隔离的跨源 `iframe`，受浏览器安全模型限制暂无法直接挂载内容脚本。
-- **内置词库规模控制**：为保证扩展包体与毫秒级冷启动，内置词库精选高频单字、常用双拼词组与英文常见词；生僻专业词建议通过页面上下文（Layer 0）或设置页「个人常驻热词表」补充。
-- **Chrome 内置 AI 依赖浏览器通道**：Prompt API 仍处于 Chrome 渐进开放阶段，若当前浏览器未开启，会自动回退至本地 Ollama 或本地启发式策略。
-
-### Roadmap
-- [ ] 支持更多双拼方案（自然码、微软双拼、智能 ABC）及模糊音配置
-- [ ] 支持用户本地自学习词频（常用混输词组与纠偏记忆持久化）
-- [ ] 引入更丰富的领域启发式规则与可选本地 WebGPU / ONNX 小模型推理
-- [ ] 针对主流富文本编辑器（Notion、Slack、GitHub、Gmail）的深度选区回归测试集
+> 建议串行执行 Vitest 与 Gradle 单测，避免多核 CPU 争抢导致性能耗时断言抖动。

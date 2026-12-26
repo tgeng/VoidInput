@@ -9,6 +9,7 @@
     "build:icons": "node scripts/generate-icons.mjs",
     "build": "npm run build:dict && npm run build:icons && node scripts/build.mjs",
     "build:demo": "node scripts/build-demo.mjs --prod",
+    "build:pages": "node scripts/build-pages.mjs",
     "build:android-core": "npm run build:dict && node scripts/build-android-core.mjs",
     "update:hotwords": "node scripts/update-hotwords.mjs",
     "typecheck": "tsc --noEmit",

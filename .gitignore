@@ -1,6 +1,7 @@
 node_modules/
 dist/
 demo-dist/
+pages-dist/
 src/data/lexicon.generated.json
 public/icons/*.png
 *.log
@@ -20,6 +21,7 @@ android/app/src/main/assets/voidinput-core.js
 android/app/src/main/assets/lexicon.json
 android/app/src/main/assets/voidinput-lm.bin
 artifacts/
+play-store-assets/
 *.tflite
 *.litertlm
 
