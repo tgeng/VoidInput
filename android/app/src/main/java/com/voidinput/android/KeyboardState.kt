@@ -104,6 +104,8 @@ data class KeyboardUiState(
     val cursorCatcherX: Float? = null,
     val cursorCatcherY: Float? = null,
     val cursorCatcherLabel: String = "",
+    val cursorCatcherLeftLabel: String = "",
+    val cursorCatcherRightLabel: String = "",
     val cursorCatcherLineHeightPx: Float = 0f,
     /** True when the host editor does not supply valid CursorAnchorInfo caret coordinates (e.g. Antigravity WebView/PWA). */
     val fallbackCandidateMode: Boolean = false,
@@ -220,20 +222,34 @@ class ModifierHoldStateMachine {
     private var shiftPreState: Boolean = false
     private var shiftUsedChord: Boolean = false
 
-    var isLayerHeld: Boolean = false
+    var isMainLayerHeld: Boolean = false
         private set
-    private var layerHoldReturnTo: KeyboardLayer = KeyboardLayer.ALPHA
-    private var layerHoldTarget: KeyboardLayer = KeyboardLayer.SYMBOLS
-    private var layerUsedChord: Boolean = false
+    private var mainLayerReturnTo: KeyboardLayer = KeyboardLayer.ALPHA
+    private var mainLayerTarget: KeyboardLayer = KeyboardLayer.SYMBOLS
+    private var mainLayerUsedChord: Boolean = false
+
+    var isPageLayerHeld: Boolean = false
+        private set
+    private var pageLayerReturnTo: KeyboardLayer = KeyboardLayer.SYMBOLS
+    private var pageLayerTarget: KeyboardLayer = KeyboardLayer.SYMBOLS_EXT
+    private var pageLayerUsedChord: Boolean = false
+
+    /** True while EITHER the main `?123` key OR the secondary `=\<` page key is physically held. */
+    val isLayerHeld: Boolean
+        get() = isMainLayerHeld || isPageLayerHeld
 
     fun reset() {
         isShiftHeld = false
         shiftPreState = false
         shiftUsedChord = false
-        isLayerHeld = false
-        layerHoldReturnTo = KeyboardLayer.ALPHA
-        layerHoldTarget = KeyboardLayer.SYMBOLS
-        layerUsedChord = false
+        isMainLayerHeld = false
+        mainLayerReturnTo = KeyboardLayer.ALPHA
+        mainLayerTarget = KeyboardLayer.SYMBOLS
+        mainLayerUsedChord = false
+        isPageLayerHeld = false
+        pageLayerReturnTo = KeyboardLayer.SYMBOLS
+        pageLayerTarget = KeyboardLayer.SYMBOLS_EXT
+        pageLayerUsedChord = false
     }
 
     /** Called immediately on finger DOWN on Shift. Returns the next `shiftOnce` value (`true`). */
@@ -276,26 +292,40 @@ class ModifierHoldStateMachine {
     }
 
     /**
-     * Called immediately on finger DOWN on `?123` (from ALPHA) or `=\<` (from SYMBOLS).
+     * Called immediately on finger DOWN on `?123` (from ALPHA).
      * Returns the layer to display immediately while held.
      */
     fun onLayerHoldStart(currentLayer: KeyboardLayer, targetLayer: KeyboardLayer): KeyboardLayer {
-        isLayerHeld = true
-        layerHoldReturnTo = currentLayer
-        layerHoldTarget = targetLayer
-        layerUsedChord = false
+        isMainLayerHeld = true
+        mainLayerReturnTo = currentLayer
+        mainLayerTarget = targetLayer
+        mainLayerUsedChord = false
+        return targetLayer
+    }
+
+    /**
+     * Called immediately on finger DOWN on `=\<` (from SYMBOLS -> SYMBOLS_EXT).
+     * Never clobbers an active `?123` main-layer hold: if `?123` is already held by another finger,
+     * switches pages while keeping `isMainLayerHeld = true` intact until `?123` itself is released!
+     */
+    fun onPageHoldStart(currentLayer: KeyboardLayer, targetLayer: KeyboardLayer): KeyboardLayer {
+        isPageLayerHeld = true
+        pageLayerReturnTo = currentLayer
+        pageLayerTarget = targetLayer
+        pageLayerUsedChord = false
         return targetLayer
     }
 
     /** Called when any symbol/digit/punctuation is committed while a symbol layer key is held. */
     fun onSymbolCommitted(): Boolean {
         if (!isLayerHeld) return false
-        layerUsedChord = true
+        if (isMainLayerHeld) mainLayerUsedChord = true
+        if (isPageLayerHeld) pageLayerUsedChord = true
         return true
     }
 
     /**
-     * Called when the `?123` / `=\<` pointer lifts UP (or is cancelled).
+     * Called when the `?123` pointer lifts UP (or is cancelled).
      * Returns the resulting `KeyboardLayer`.
      *
      * When [stayedOnPageToggle] is true (user held `?123`, slid onto `=\<` to switch to Page 2,
@@ -307,15 +337,37 @@ class ModifierHoldStateMachine {
         slidOutside: Boolean,
         stayedOnPageToggle: Boolean = false,
     ): KeyboardLayer {
-        if (!isLayerHeld) return currentLayer
-        val wasChord = layerUsedChord
-        val returnTo = layerHoldReturnTo
-        val target = layerHoldTarget
-        isLayerHeld = false
-        layerUsedChord = false
+        if (!isMainLayerHeld) return currentLayer
+        val wasChord = mainLayerUsedChord
+        val returnTo = mainLayerReturnTo
+        val target = mainLayerTarget
+        isMainLayerHeld = false
+        mainLayerUsedChord = false
         return when {
             committedByGlide || wasChord -> returnTo
             stayedOnPageToggle -> currentLayer
+            slidOutside -> returnTo
+            else -> target
+        }
+    }
+
+    /**
+     * Called when the `=\<` page-toggle pointer lifts UP (or is cancelled).
+     * If `?123` is still physically held by the other hand, NEVER clears `isMainLayerHeld`!
+     */
+    fun onPageHoldEnd(
+        currentLayer: KeyboardLayer,
+        committedByGlide: Boolean,
+        slidOutside: Boolean,
+    ): KeyboardLayer {
+        if (!isPageLayerHeld) return currentLayer
+        val wasChord = pageLayerUsedChord
+        val returnTo = pageLayerReturnTo
+        val target = pageLayerTarget
+        isPageLayerHeld = false
+        pageLayerUsedChord = false
+        return when {
+            committedByGlide || wasChord -> returnTo
             slidOutside -> returnTo
             else -> target
         }

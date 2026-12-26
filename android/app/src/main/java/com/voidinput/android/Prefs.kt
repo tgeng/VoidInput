@@ -328,6 +328,13 @@ class VoidInputPrefs(context: Context) {
             .apply()
     }
 
+    fun isOnboardingCompleted(): Boolean =
+        prefs.getBoolean(KEY_ONBOARDING_COMPLETED, false)
+
+    fun setOnboardingCompleted(completed: Boolean) {
+        prefs.edit().putBoolean(KEY_ONBOARDING_COMPLETED, completed).apply()
+    }
+
     fun setFloatingKeyboard(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_FLOATING_KEYBOARD, enabled).apply()
     }
@@ -465,6 +472,7 @@ class VoidInputPrefs(context: Context) {
         private const val KEY_THEME_ACCENT_ARGB = "theme_accent_argb"
         private const val KEY_THEME_CUSTOM_BG_ARGB = "theme_custom_bg_argb"
         private const val KEY_THEME_CUSTOM_KEY_ARGB = "theme_custom_key_argb"
+        private const val KEY_ONBOARDING_COMPLETED = "onboarding_completed_v1"
         private const val APP_STATE_PREFIX = "app_active_"
     }
 }

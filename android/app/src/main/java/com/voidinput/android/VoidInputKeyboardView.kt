@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -47,6 +48,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -229,6 +231,7 @@ interface KeyboardCallbacks {
         tapY: Float? = null,
         caretAnchorX: Float? = null,
         caretAnchorY: Float? = null,
+        preferLeftChar: Boolean = false,
     )
 }
 
@@ -414,6 +417,7 @@ fun VoidInputImeRootView(
     var forceReleaseAnchorThumbPos by remember { mutableStateOf<Offset?>(null) }
 
     var steerPointerPos by remember { mutableStateOf<Offset?>(null) }
+    var glideKeyPreview by remember { mutableStateOf<GlideKeyPreview?>(null) }
     var trackpadActiveLocal by remember { mutableStateOf(false) }
     var trackpadModeLocal by remember { mutableStateOf(TrackpadInteractionMode.CURSOR) }
     var trackpadThumbPos by remember { mutableStateOf<Offset?>(null) }
@@ -874,6 +878,7 @@ fun VoidInputImeRootView(
                     onTrackpadPointerChanged = onTrackpadPointerChanged,
                     onDirectSlideFinished = onDirectSlideFinished,
                     onSteerPointerChanged = { steerPointerPos = it },
+                    onGlidePreviewChanged = { glideKeyPreview = it },
                     callbacks = routedCallbacks,
                     onTopChanged = { topPx ->
                         if (topPx > 0f) floatingCardTopPx = topPx
@@ -951,6 +956,7 @@ fun VoidInputImeRootView(
                             onTrackpadPointerChanged = onTrackpadPointerChanged,
                             onDirectSlideFinished = onDirectSlideFinished,
                             onSteerPointerChanged = { steerPointerPos = it },
+                            onGlidePreviewChanged = { glideKeyPreview = it },
                         )
 
                         // Bottom Move + Dual-Corner Resize Control Strip
@@ -1234,6 +1240,7 @@ fun VoidInputImeRootView(
                         onTrackpadPointerChanged = onTrackpadPointerChanged,
                         onDirectSlideFinished = onDirectSlideFinished,
                         onSteerPointerChanged = { steerPointerPos = it },
+                        onGlidePreviewChanged = { glideKeyPreview = it },
                     )
                 }
 
@@ -1265,6 +1272,8 @@ fun VoidInputImeRootView(
             val latestCatcherX by rememberUpdatedState(state.cursorCatcherX)
             val latestCatcherY by rememberUpdatedState(state.cursorCatcherY)
             val latestCatcherLabel by rememberUpdatedState(state.cursorCatcherLabel)
+            val latestCatcherLeftLabel by rememberUpdatedState(state.cursorCatcherLeftLabel)
+            val latestCatcherRightLabel by rememberUpdatedState(state.cursorCatcherRightLabel)
             val latestCatcherLineH by rememberUpdatedState(state.cursorCatcherLineHeightPx)
             val catcherDragPx = with(density) { 14.dp.toPx() }
             val isDarkPill = palette.isDark
@@ -1332,16 +1341,19 @@ fun VoidInputImeRootView(
                                 catcherHeightPx = lockedBounds?.height ?: pillH
                                 catcherGestureActive = true
 
+                                val isSplitPill = latestCatcherLeftLabel.isNotBlank() && latestCatcherRightLabel.isNotBlank()
+                                val tappedLeftHalf = isSplitPill && down.position.x < (catcherWidthPx * 0.5f)
                                 if (hapticEnabled) {
                                     VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.KEY_TAP)
                                 }
                                 // Pass tapX/tapY = null so Honeycomb always targets the exact caret
-                                // character previewed on the pill rather than the elevated pill Y!
+                                // character previewed on the tapped side of the pill!
                                 callbacks.onOpenHoneycombFromCatcher(
                                     tapX = null,
                                     tapY = null,
                                     caretAnchorX = anchorX,
                                     caretAnchorY = anchorY,
+                                    preferLeftChar = tappedLeftHalf,
                                 )
 
                                 val downAtMs = SystemClock.uptimeMillis()
@@ -1401,6 +1413,8 @@ fun VoidInputImeRootView(
                         val pillShape = RoundedCornerShape(15.dp)
                         val pillBg = if (isDarkPill) Color(0xEB1B2332) else Color(0xF5FFFFFF)
                         val pillBorder = palette.accentBg.copy(alpha = if (isDarkPill) 0.62f else 0.52f)
+                        val isSplitDisplay = state.cursorCatcherLeftLabel.isNotBlank() &&
+                            state.cursorCatcherRightLabel.isNotBlank()
                         Surface(
                             modifier = Modifier.fillMaxSize(),
                             shape = pillShape,
@@ -1408,28 +1422,90 @@ fun VoidInputImeRootView(
                             border = BorderStroke(1.dp, pillBorder),
                             shadowElevation = 6.dp,
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(horizontal = 8.dp),
-                                horizontalArrangement = Arrangement.Center,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = "⬡",
-                                    color = palette.accentBg,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = pillLabel,
-                                    color = palette.keyText,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                            if (isSplitDisplay) {
+                                Row(
+                                    modifier = Modifier.fillMaxSize(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                            .padding(horizontal = 4.dp),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = "⬡",
+                                            color = palette.accentBg,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                        Spacer(modifier = Modifier.width(3.dp))
+                                        Text(
+                                            text = state.cursorCatcherLeftLabel,
+                                            color = palette.keyText,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .width(1.dp)
+                                            .height(16.dp)
+                                            .background(pillBorder),
+                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                            .padding(horizontal = 4.dp),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = state.cursorCatcherRightLabel,
+                                            color = palette.keyText,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Spacer(modifier = Modifier.width(3.dp))
+                                        Text(
+                                            text = "⬡",
+                                            color = palette.accentBg,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                    }
+                                }
+                            } else {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(horizontal = 8.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "⬡",
+                                        color = palette.accentBg,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = pillLabel,
+                                        color = palette.keyText,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                     }
@@ -1466,6 +1542,79 @@ fun VoidInputImeRootView(
                     modifier = Modifier.fillMaxSize(),
                 )
             }
+
+            // Elevated Floating Key Preview Bubble during Symbol / Shift Hold-and-Glide:
+            // Floats cleanly above the hovered key (even unclipped above Row 1!) so the thumb
+            // never obscures which symbol or uppercase letter will be committed on finger lift.
+            val activeGlidePreview = glideKeyPreview
+            if (activeGlidePreview != null && !isTrackpadActive && rootWidthPx > 0f) {
+                GlideKeyPreviewBubble(
+                    preview = activeGlidePreview,
+                    rootWidthPx = rootWidthPx,
+                    palette = palette,
+                )
+            }
+        }
+    }
+}
+
+data class GlideKeyPreview(
+    val label: String,
+    val keyBoundsRoot: androidx.compose.ui.geometry.Rect,
+)
+
+@Composable
+private fun GlideKeyPreviewBubble(
+    preview: GlideKeyPreview,
+    rootWidthPx: Float,
+    palette: KeyboardPalette,
+) {
+    val density = LocalDensity.current
+    val label = preview.label
+    val bubbleWDp = when {
+        label.length <= 1 -> 54.dp
+        label.length == 2 -> 64.dp
+        else -> 82.dp
+    }
+    val bubbleHDp = 56.dp
+    val bubbleWPx = with(density) { bubbleWDp.toPx() }
+    val bubbleHPx = with(density) { bubbleHDp.toPx() }
+    val edgeMarginPx = with(density) { 6.dp.toPx() }
+    val gapAboveKeyPx = with(density) { 14.dp.toPx() }
+
+    val leftPx = (preview.keyBoundsRoot.center.x - bubbleWPx * 0.5f)
+        .coerceIn(edgeMarginPx, (rootWidthPx - bubbleWPx - edgeMarginPx).coerceAtLeast(edgeMarginPx))
+    val topPx = (preview.keyBoundsRoot.top - bubbleHPx - gapAboveKeyPx)
+        .coerceAtLeast(edgeMarginPx)
+
+    val bubbleBg = if (palette.isDark) Color(0xF5202836) else Color(0xFAFFFFFF)
+    val fontSizeSp = when {
+        label.length <= 1 -> 26.sp
+        label.length == 2 -> 21.sp
+        else -> 15.sp
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = bubbleBg,
+        border = BorderStroke(1.5.dp, palette.accentBg),
+        shadowElevation = 10.dp,
+        modifier = Modifier
+            .offset { IntOffset(leftPx.roundToInt(), topPx.roundToInt()) }
+            .width(bubbleWDp)
+            .height(bubbleHDp),
+    ) {
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                color = palette.keyText,
+                fontSize = fontSizeSp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+            )
         }
     }
 }
@@ -1489,6 +1638,7 @@ fun VoidInputKeyboardView(
     onTrackpadPointerChanged: (Boolean, Offset?, Offset, TrackpadInteractionMode) -> Unit = { _, _, _, _ -> },
     onDirectSlideFinished: (Offset) -> Unit = {},
     onSteerPointerChanged: (Offset?) -> Unit = {},
+    onGlidePreviewChanged: (GlideKeyPreview?) -> Unit = {},
 ) {
     val palette = rememberKeyboardPalette(state.themeConfig, state.systemDarkTheme)
     val config = LocalConfiguration.current
@@ -1557,6 +1707,34 @@ fun VoidInputKeyboardView(
     var voiceCancelZoneBoundsRoot by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
     val latestShiftOnce by rememberUpdatedState(state.shiftOnce)
     val latestMode by rememberUpdatedState(state.mode)
+
+    LaunchedEffect(glideHoveredSymbol, symbolPageToggleGlideHovered, shiftGlideHoveredKey, state.layer) {
+        val sym = glideHoveredSymbol
+        val shiftKey = shiftGlideHoveredKey
+        val preview = when {
+            sym != null -> symbolKeyBoundsRoot[state.layer to sym]?.let { rect ->
+                GlideKeyPreview(label = sym, keyBoundsRoot = rect)
+            }
+            symbolPageToggleGlideHovered -> symbolPageToggleBoundsRoot?.let { rect ->
+                val lbl = if (state.layer == KeyboardLayer.SYMBOLS_EXT) "2/2" else "1/2"
+                GlideKeyPreview(label = lbl, keyBoundsRoot = rect)
+            }
+            shiftKey != null -> spatialModel.getKeyGeometriesSnapshot()[shiftKey]?.let { g ->
+                val rect = androidx.compose.ui.geometry.Rect(
+                    left = alphaPadRootPos.x + g.centerX - g.width * 0.5f,
+                    top = alphaPadRootPos.y + g.centerY - g.height * 0.5f,
+                    right = alphaPadRootPos.x + g.centerX + g.width * 0.5f,
+                    bottom = alphaPadRootPos.y + g.centerY + g.height * 0.5f,
+                )
+                GlideKeyPreview(label = shiftKey.uppercase(), keyBoundsRoot = rect)
+            }
+            else -> null
+        }
+        onGlidePreviewChanged(preview)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onGlidePreviewChanged(null) }
+    }
 
     val navBarBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val columnModifier = if (isFloating) {
@@ -3187,7 +3365,10 @@ private fun HoldGlideShiftKey(
                     try {
                         while (true) {
                             val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            val change = event.changes.firstOrNull { it.id == pointerId }
+                            if (change == null) {
+                                if (event.changes.none { it.pressed }) break else continue
+                            }
                             val rootPos = selfBoundsRoot.topLeft + change.position
                             val insideSelf = selfBoundsRoot.contains(rootPos)
                             if (!insideSelf) {
@@ -3340,7 +3521,10 @@ private fun HoldGlideSymbolToggleKey(
                     try {
                         while (true) {
                             val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            val change = event.changes.firstOrNull { it.id == pointerId }
+                            if (change == null) {
+                                if (event.changes.none { it.pressed }) break else continue
+                            }
                             val rootPos = selfBoundsRoot.topLeft + change.position
                             val insideSelf = selfBoundsRoot.contains(rootPos)
                             if (!insideSelf) {
@@ -5897,6 +6081,7 @@ private fun IpadSplitFloatingKeyboard(
     onTrackpadPointerChanged: (Boolean, Offset?, Offset, TrackpadInteractionMode) -> Unit,
     onDirectSlideFinished: (Offset) -> Unit = {},
     onSteerPointerChanged: (Offset?) -> Unit,
+    onGlidePreviewChanged: (GlideKeyPreview?) -> Unit = {},
     callbacks: KeyboardCallbacks,
     onTopChanged: (Float) -> Unit,
 ) {
@@ -5987,6 +6172,21 @@ private fun IpadSplitFloatingKeyboard(
     var splitGlideHoveredSymbol by remember { mutableStateOf<String?>(null) }
     val splitSymbolKeyBoundsRoot = remember {
         mutableStateMapOf<Pair<KeyboardLayer, String>, androidx.compose.ui.geometry.Rect>()
+    }
+
+    LaunchedEffect(splitGlideHoveredSymbol, state.layer) {
+        val sym = splitGlideHoveredSymbol
+        val preview = if (sym != null) {
+            splitSymbolKeyBoundsRoot[state.layer to sym]?.let { rect ->
+                GlideKeyPreview(label = sym, keyBoundsRoot = rect)
+            }
+        } else {
+            null
+        }
+        onGlidePreviewChanged(preview)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onGlidePreviewChanged(null) }
     }
 
     if (showSplitFallbackStrip) {

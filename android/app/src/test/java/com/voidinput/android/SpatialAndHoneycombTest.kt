@@ -2178,6 +2178,30 @@ class SpatialAndHoneycombTest {
         assertNull(CursorReselectPillLayout.resolveTarget("", ""))
         assertNull(CursorReselectPillLayout.resolveTarget("你好。", " "))
 
+        // 1.5. Straddling dual-char pill when caret sits between TWO distinct editable tokens (`天|气` / `好|world`)
+        val cjkSplit = CursorReselectPillLayout.resolveTarget("今天", "气真好")
+        assertEquals(
+            CursorPillTarget(label = "天|气", shiftLeftByOne = false, leftLabel = "天", rightLabel = "气"),
+            cjkSplit,
+        )
+        assertTrue(cjkSplit!!.isSplit)
+        val bilingualSplit = CursorReselectPillLayout.resolveTarget("你好", "world")
+        assertEquals(
+            CursorPillTarget(label = "好|world", shiftLeftByOne = false, leftLabel = "好", rightLabel = "world"),
+            bilingualSplit,
+        )
+        val splitBounds = CursorReselectPillLayout.compute(
+            caretX = 500f,
+            caretY = 600f,
+            lineHeightPx = 66f,
+            label = cjkSplit.label,
+            rootWidthPx = 1080f,
+            maxBottomPx = 1600f,
+            density = 3.0f,
+        )
+        assertNotNull(splitBounds)
+        assertTrue("Split dual-char pill should be wider than single-char pill", splitBounds!!.width >= 90f * 3.0f)
+
         // 2. Normal mid-screen caret -> pill floats ABOVE text line without overlapping text line
         val density = 3.0f
         val lineH = 66f
@@ -2733,10 +2757,31 @@ class SpatialAndHoneycombTest {
         assertEquals(KeyboardLayer.SYMBOLS, sm.onLayerHoldStart(KeyboardLayer.ALPHA, KeyboardLayer.SYMBOLS))
         assertTrue(sm.onSymbolCommitted())
         assertTrue(sm.onSymbolCommitted())
+        assertTrue(sm.isLayerHeld)
+        assertFalse(SymbolInputPolicy.shouldAutoReturnToAlpha(KeyboardLayer.SYMBOLS, "@", isLayerHeld = sm.isLayerHeld))
         assertEquals(
             KeyboardLayer.ALPHA,
             sm.onLayerHoldEnd(KeyboardLayer.SYMBOLS, committedByGlide = false, slidOutside = false),
         )
+        assertFalse(sm.isLayerHeld)
+
+        // 7.5. Hold ?123 with Finger 1 + tap =\< (Page 2) + tap Page 2 symbols with Finger 2 ->
+        //      isLayerHeld MUST remain true until Finger 1 lifts off ?123!
+        assertEquals(KeyboardLayer.SYMBOLS, sm.onLayerHoldStart(KeyboardLayer.ALPHA, KeyboardLayer.SYMBOLS))
+        assertEquals(KeyboardLayer.SYMBOLS_EXT, sm.onPageHoldStart(KeyboardLayer.SYMBOLS, KeyboardLayer.SYMBOLS_EXT))
+        assertEquals(
+            KeyboardLayer.SYMBOLS_EXT,
+            sm.onPageHoldEnd(KeyboardLayer.SYMBOLS_EXT, committedByGlide = false, slidOutside = false),
+        )
+        assertTrue("Main ?123 hold must survive tapping =\\< with the other finger", sm.isLayerHeld)
+        assertFalse(SymbolInputPolicy.shouldAutoReturnToAlpha(KeyboardLayer.SYMBOLS_EXT, "[", isLayerHeld = sm.isLayerHeld))
+        assertTrue(sm.onSymbolCommitted())
+        assertTrue(sm.isLayerHeld)
+        assertEquals(
+            KeyboardLayer.ALPHA,
+            sm.onLayerHoldEnd(KeyboardLayer.SYMBOLS_EXT, committedByGlide = false, slidOutside = false),
+        )
+        assertFalse(sm.isLayerHeld)
 
         // 8. Symbol (?123) hold-and-glide onto '@' -> commits & snaps immediately back to ALPHA!
         assertEquals(KeyboardLayer.SYMBOLS, sm.onLayerHoldStart(KeyboardLayer.ALPHA, KeyboardLayer.SYMBOLS))

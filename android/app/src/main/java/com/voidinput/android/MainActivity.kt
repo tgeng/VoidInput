@@ -44,7 +44,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -188,6 +187,7 @@ private fun VoidInputSetupScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     var settings by remember { mutableStateOf(prefs.loadSettings()) }
+    var showOnboarding by rememberSaveable { mutableStateOf(!prefs.isOnboardingCompleted()) }
     var selectedTab by rememberSaveable { mutableStateOf(SettingsTab.INPUT) }
     var sandboxExpanded by rememberSaveable { mutableStateOf(false) }
     var sandboxText by rememberSaveable { mutableStateOf("") }
@@ -260,6 +260,27 @@ private fun VoidInputSetupScreen(
         downloadState.status == DownloadStatus.DOWNLOADING ||
             downloadState.status == DownloadStatus.VERIFYING ||
             importState.status == ImportStatus.IMPORTING
+
+    if (showOnboarding) {
+        VoidInputOnboardingWizard(
+            settings = settings,
+            onSelectInputScheme = { schemeId ->
+                updateSettings(settings.copy(inputScheme = schemeId))
+            },
+            onEnableIme = onEnableIme,
+            onSwitchIme = onSwitchIme,
+            onOpenAiSettings = {
+                prefs.setOnboardingCompleted(true)
+                showOnboarding = false
+                selectedTab = SettingsTab.AI_VOICE
+            },
+            onFinish = {
+                prefs.setOnboardingCompleted(true)
+                showOnboarding = false
+            },
+        )
+        return
+    }
 
     Scaffold(
         topBar = {
@@ -391,11 +412,23 @@ private fun VoidInputSetupScreen(
                                 modifier = Modifier.padding(16.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Text(
-                                    "快速启用与切换",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        "快速启用与切换",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    TextButton(
+                                        onClick = { showOnboarding = true },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    ) {
+                                        Text("使用向导")
+                                    }
+                                }
                                 Text(
                                     "零选词框全拼 / 双拼 + 英文滑行混输 · 空格触控板光标与蜂巢选字",
                                     style = MaterialTheme.typography.bodySmall,
@@ -1311,6 +1344,12 @@ private fun VoidInputSetupScreen(
                                     ) {
                                         Text("开源许可")
                                     }
+                                }
+                                FilledTonalButton(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    onClick = { showOnboarding = true },
+                                ) {
+                                    Text("重新开启启动向导")
                                 }
                             }
                         }

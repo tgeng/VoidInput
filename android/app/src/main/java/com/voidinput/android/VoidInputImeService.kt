@@ -539,6 +539,8 @@ class VoidInputImeService :
                 cursorCatcherX = null,
                 cursorCatcherY = null,
                 cursorCatcherLabel = "",
+                cursorCatcherLeftLabel = "",
+                cursorCatcherRightLabel = "",
                 cursorCatcherLineHeightPx = 0f,
             )
             window?.window?.decorView?.requestLayout()
@@ -666,6 +668,8 @@ class VoidInputImeService :
                     cursorCatcherX = null,
                     cursorCatcherY = null,
                     cursorCatcherLabel = "",
+                    cursorCatcherLeftLabel = "",
+                    cursorCatcherRightLabel = "",
                     cursorCatcherLineHeightPx = 0f,
                 )
                 window?.window?.decorView?.requestLayout()
@@ -681,12 +685,19 @@ class VoidInputImeService :
                 cursorCatcherX = cx,
                 cursorCatcherY = cy,
                 cursorCatcherLabel = target.label,
+                cursorCatcherLeftLabel = target.leftLabel,
+                cursorCatcherRightLabel = target.rightLabel,
                 cursorCatcherLineHeightPx = lineH,
             )
             window?.window?.decorView?.requestLayout()
-        } else if (uiState.cursorCatcherLabel != target.label) {
+        } else if (uiState.cursorCatcherLabel != target.label ||
+            uiState.cursorCatcherLeftLabel != target.leftLabel ||
+            uiState.cursorCatcherRightLabel != target.rightLabel
+        ) {
             uiState = uiState.copy(
                 cursorCatcherLabel = target.label,
+                cursorCatcherLeftLabel = target.leftLabel,
+                cursorCatcherRightLabel = target.rightLabel,
                 cursorCatcherLineHeightPx = lineH,
             )
         }
@@ -698,6 +709,8 @@ class VoidInputImeService :
                     cursorCatcherX = null,
                     cursorCatcherY = null,
                     cursorCatcherLabel = "",
+                    cursorCatcherLeftLabel = "",
+                    cursorCatcherRightLabel = "",
                     cursorCatcherLineHeightPx = 0f,
                 )
                 window?.window?.decorView?.requestLayout()
@@ -1067,17 +1080,24 @@ class VoidInputImeService :
                     (uiState.cursorCatcherX != cx || uiState.cursorCatcherY != cy || uiState.cursorCatcherLineHeightPx != lineH)
                 ) {
                     val existingLabel = uiState.cursorCatcherLabel
-                    val resolvedLabel = existingLabel.ifBlank {
+                    val freshTarget = if (existingLabel.isBlank()) {
                         val ic = currentInputConnection
                         val b = try { ic?.getTextBeforeCursor(32, 0)?.toString().orEmpty() } catch (_: Throwable) { "" }
                         val a = try { ic?.getTextAfterCursor(32, 0)?.toString().orEmpty() } catch (_: Throwable) { "" }
-                        CursorReselectPillLayout.resolveTarget(b, a)?.label.orEmpty()
+                        CursorReselectPillLayout.resolveTarget(b, a)
+                    } else {
+                        null
                     }
+                    val resolvedLabel = existingLabel.ifBlank { freshTarget?.label.orEmpty() }
+                    val resolvedLeft = if (existingLabel.isNotBlank()) uiState.cursorCatcherLeftLabel else freshTarget?.leftLabel.orEmpty()
+                    val resolvedRight = if (existingLabel.isNotBlank()) uiState.cursorCatcherRightLabel else freshTarget?.rightLabel.orEmpty()
                     if (resolvedLabel.isNotEmpty()) {
                         uiState = uiState.copy(
                             cursorCatcherX = cx,
                             cursorCatcherY = cy,
                             cursorCatcherLabel = resolvedLabel,
+                            cursorCatcherLeftLabel = resolvedLeft,
+                            cursorCatcherRightLabel = resolvedRight,
                             cursorCatcherLineHeightPx = lineH,
                         )
                         window?.window?.decorView?.requestLayout()
@@ -1300,15 +1320,42 @@ class VoidInputImeService :
             }
             SelectionTapAction.DOUBLE_TAP_COLLAPSED -> {
                 // Fallback when Tap 2 landed outside the catcher (or no CursorAnchorInfo):
-                // if the caret sits right before whitespace/punctuation/end (common when tapping the right
-                // half of a word/sentence's last character), allow falling back to the char on the left.
+                // 1) If caret sits right before whitespace/punctuation/end -> fall back to char on left.
+                // 2) If active composing has an `uncertain` char immediately on the LEFT of caret
+                //    while the RIGHT char is NOT uncertain (classic "tapped right half of wrong char"),
+                //    shift left by 1 so double-tap edits the uncertain char instead of the next char!
                 val afterCh = currentInputConnection?.getTextAfterCursor(1, 0)?.toString()?.firstOrNull()
                 val boundaryFallback = afterCh == null ||
                     afterCh.isWhitespace() ||
                     !afterCh.isLetterOrDigit()
+                var doubleTapSelStart = newSelStart
+                if (!boundaryFallback &&
+                    candidatesStart >= 0 &&
+                    candidatesEnd > candidatesStart &&
+                    newSelStart in (candidatesStart + 1)..candidatesEnd &&
+                    lastAppliedUncertainRanges.isNotEmpty()
+                ) {
+                    val localPos = newSelStart - candidatesStart
+                    val leftIsUncertain = lastAppliedUncertainRanges.any { range -> (localPos - 1) in range }
+                    val rightIsUncertain = lastAppliedUncertainRanges.any { range -> localPos in range }
+                    if (leftIsUncertain && !rightIsUncertain) {
+                        val ic = currentInputConnection
+                        if (ic != null) {
+                            isApplyingEngineEdit = true
+                            lastInternalEditAtMs = SystemClock.uptimeMillis()
+                            try {
+                                ic.setSelection(newSelStart - 1, newSelStart - 1)
+                                doubleTapSelStart = newSelStart - 1
+                            } finally {
+                                lastInternalEditAtMs = SystemClock.uptimeMillis()
+                                isApplyingEngineEdit = false
+                            }
+                        }
+                    }
+                }
                 openHoneycombAtCurrentCursor(
                     allowEndFallback = boundaryFallback,
-                    knownSelStart = newSelStart,
+                    knownSelStart = doubleTapSelStart,
                     knownCandidatesStart = candidatesStart,
                     knownCandidatesEnd = candidatesEnd,
                 )
@@ -1401,7 +1448,13 @@ class VoidInputImeService :
         latestKnownSelEnd = attribute?.initialSelEnd ?: -1
         latestKnownCandidatesStart = -1
         latestKnownCandidatesEnd = -1
-        modifierHold.reset()
+        val fieldKey = "${attribute?.packageName}:${attribute?.fieldId}:${attribute?.inputType}"
+        val sameFieldRestart = restarting && fieldKey == lastInputFieldKey
+        val preserveActiveModifierHold = sameFieldRestart &&
+            (modifierHold.isLayerHeld || modifierHold.isShiftHeld)
+        if (!preserveActiveModifierHold) {
+            modifierHold.reset()
+        }
         selectionReselectJob?.cancel()
         midSentenceReconcileJob?.cancel()
         midSentencePreBefore = null
@@ -1421,8 +1474,7 @@ class VoidInputImeService :
         lastInputPackageName = pkgName
         currentEditorInfo = attribute
         currentPackageName = pkgName
-        val fieldKey = "${attribute?.packageName}:${attribute?.fieldId}:${attribute?.inputType}"
-        if (!restarting || fieldKey != lastInputFieldKey) {
+        if (!sameFieldRestart) {
             hostTextMetrics.reset()
             kvPrefixTracker.reset()
             lastInputFieldKey = fieldKey
@@ -1475,8 +1527,8 @@ class VoidInputImeService :
         configureNavigationBarAppearance(resources.configuration, configureEdgeToEdge = false)
         uiState = uiState.copy(
             mode = mode,
-            layer = KeyboardLayer.ALPHA,
-            shiftOnce = false,
+            layer = if (preserveActiveModifierHold && modifierHold.isLayerHeld) uiState.layer else KeyboardLayer.ALPHA,
+            shiftOnce = if (preserveActiveModifierHold && modifierHold.isShiftHeld) uiState.shiftOnce else false,
             ghostKey = "",
             composingText = "",
             hasActiveClause = false,
@@ -1831,6 +1883,8 @@ class VoidInputImeService :
             cursorCatcherX = null,
             cursorCatcherY = null,
             cursorCatcherLabel = "",
+            cursorCatcherLeftLabel = "",
+            cursorCatcherRightLabel = "",
             cursorCatcherLineHeightPx = 0f,
             fallbackCandidateMode = false,
             fallbackStripActive = false,
@@ -3427,7 +3481,7 @@ class VoidInputImeService :
             } else {
                 KeyboardLayer.SYMBOLS
             }
-            val next = modifierHold.onLayerHoldStart(
+            val next = modifierHold.onPageHoldStart(
                 currentLayer = uiState.layer,
                 targetLayer = target,
             )
@@ -3435,7 +3489,7 @@ class VoidInputImeService :
         }
 
         override fun onSymbolPageHoldEnd(committedByGlide: Boolean, slidOutside: Boolean) {
-            val next = modifierHold.onLayerHoldEnd(
+            val next = modifierHold.onPageHoldEnd(
                 currentLayer = uiState.layer,
                 committedByGlide = committedByGlide,
                 slidOutside = slidOutside,
@@ -5048,6 +5102,7 @@ class VoidInputImeService :
             tapY: Float?,
             caretAnchorX: Float?,
             caretAnchorY: Float?,
+            preferLeftChar: Boolean,
         ) {
             var resolvedSelStart = when {
                 lastTextTapSelStart >= 0 -> lastTextTapSelStart
@@ -5061,7 +5116,39 @@ class VoidInputImeService :
             var resolvedAnchorX = caretAnchorX ?: tapX
             var resolvedAnchorY = caretAnchorY ?: tapY
 
-            if (tapX != null && tapY != null) {
+            if (preferLeftChar) {
+                val ic = currentInputConnection
+                if (ic != null) {
+                    isApplyingEngineEdit = true
+                    lastInternalEditAtMs = SystemClock.uptimeMillis()
+                    try {
+                        val ext = try {
+                            ic.getExtractedText(ExtractedTextRequest(), 0)
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        when {
+                            ext != null && ext.selectionStart > 0 -> {
+                                val target = ext.selectionStart - 1
+                                ic.setSelection(target, target)
+                                resolvedSelStart = target
+                            }
+                            resolvedSelStart > 0 -> {
+                                val target = resolvedSelStart - 1
+                                ic.setSelection(target, target)
+                                resolvedSelStart = target
+                            }
+                            else -> sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_LEFT)
+                        }
+                    } finally {
+                        lastInternalEditAtMs = SystemClock.uptimeMillis()
+                        isApplyingEngineEdit = false
+                    }
+                    if (resolvedSelStart >= 0) {
+                        lastTextTapSelStart = resolvedSelStart
+                    }
+                }
+            } else if (tapX != null && tapY != null) {
                 val ic = currentInputConnection
                 val layout = buildLiveTrackpadTextLayout()
                 val beforeCh = ic?.getTextBeforeCursor(1, 0)?.toString()?.firstOrNull()

@@ -2518,7 +2518,13 @@ internal object RelativeTrackpadStepResolver {
 internal data class CursorPillTarget(
     val label: String,
     val shiftLeftByOne: Boolean,
-)
+    val leftLabel: String = "",
+    val rightLabel: String = "",
+) {
+    /** True when the caret sits between two distinct editable tokens (e.g. `天|气` or `好|world`). */
+    val isSplit: Boolean
+        get() = leftLabel.isNotEmpty() && rightLabel.isNotEmpty()
+}
 
 /**
  * Exact window-coordinate bounds for the cursor-anchored floating `⬡` micro-pill.
@@ -2553,17 +2559,22 @@ internal object CursorReselectPillLayout {
         if (word.length <= 7) word else "${word.take(6)}…"
 
     /**
-     * Resolve which character/word Honeycomb will open on if the user taps the cursor pill,
-     * strictly matching Look-Right-First + end-of-word left fallback semantics.
-     * Returns `null` when there is no editable CJK/English character around the caret (e.g. empty box).
+     * Resolve which character/word(s) Honeycomb will open on if the user taps the cursor pill.
+     *
+     * When the caret sits between TWO distinct editable tokens (e.g. `今天|气` after tapping the
+     * right half of `天`, or `你好|world`), returns a straddling split target (`leftLabel="天"`,
+     * `rightLabel="气"`) so the left half of the floating pill sits above `天` and the right half
+     * sits above `气` — eliminating the classic "tapped right half of char -> edited next char" miss!
+     * Returns `null` when there is no editable CJK/English character around the caret.
      */
     fun resolveTarget(textBefore: String, textAfter: String): CursorPillTarget? {
+        val leftCh = textBefore.lastOrNull()
         val rightCh = textAfter.firstOrNull()
-        if (rightCh != null && isEditableWordChar(rightCh)) {
-            if (rightCh in '\u4e00'..'\u9fff') {
-                return CursorPillTarget(label = rightCh.toString(), shiftLeftByOne = false)
-            }
-            // Extract whole English word spanning across the caret (e.g. `wo|rld` -> `world`)
+        val leftEditable = leftCh != null && isEditableWordChar(leftCh)
+        val rightEditable = rightCh != null && isEditableWordChar(rightCh)
+
+        // Caret inside the middle of a single English word (`wo|rld`) -> single unified word pill
+        if (leftEditable && rightEditable && isAsciiLetter(leftCh) && isAsciiLetter(rightCh)) {
             var start = textBefore.length
             while (start > 0 && isAsciiLetter(textBefore[start - 1])) start--
             var end = 0
@@ -2572,8 +2583,41 @@ internal object CursorReselectPillLayout {
             return CursorPillTarget(label = formatEnWordLabel(word), shiftLeftByOne = false)
         }
 
-        val leftCh = textBefore.lastOrNull()
-        if (leftCh != null && isEditableWordChar(leftCh)) {
+        // Caret straddles two distinct editable characters/words (`天|气`, `好|world`, `hello|世`)
+        if (leftEditable && rightEditable) {
+            val lLabel = if (leftCh in '\u4e00'..'\u9fff') {
+                leftCh.toString()
+            } else {
+                var start = textBefore.length
+                while (start > 0 && isAsciiLetter(textBefore[start - 1])) start--
+                formatEnWordLabel(textBefore.substring(start))
+            }
+            val rLabel = if (rightCh in '\u4e00'..'\u9fff') {
+                rightCh.toString()
+            } else {
+                var end = 0
+                while (end < textAfter.length && isAsciiLetter(textAfter[end])) end++
+                formatEnWordLabel(textAfter.substring(0, end))
+            }
+            return CursorPillTarget(
+                label = "$lLabel|$rLabel",
+                shiftLeftByOne = false,
+                leftLabel = lLabel,
+                rightLabel = rLabel,
+            )
+        }
+
+        if (rightEditable) {
+            if (rightCh in '\u4e00'..'\u9fff') {
+                return CursorPillTarget(label = rightCh.toString(), shiftLeftByOne = false)
+            }
+            var end = 0
+            while (end < textAfter.length && isAsciiLetter(textAfter[end])) end++
+            val word = textAfter.substring(0, end)
+            return CursorPillTarget(label = formatEnWordLabel(word), shiftLeftByOne = false)
+        }
+
+        if (leftEditable) {
             if (leftCh in '\u4e00'..'\u9fff') {
                 return CursorPillTarget(label = leftCh.toString(), shiftLeftByOne = true)
             }
@@ -2605,8 +2649,17 @@ internal object CursorReselectPillLayout {
     ): CursorPillBounds? {
         if (rootWidthPx <= 0f || maxBottomPx <= 0f || density <= 0f) return null
         val safeLabel = label.ifBlank { "改字" }
+        val isSplitLabel = '|' in safeLabel
         val isCjk = safeLabel.any { it in '\u4e00'..'\u9fff' }
         val widthDp = when {
+            isSplitLabel -> {
+                val parts = safeLabel.split('|', limit = 2)
+                val lPart = parts.getOrNull(0).orEmpty()
+                val rPart = parts.getOrNull(1).orEmpty()
+                val lW = if (lPart.any { it in '\u4e00'..'\u9fff' }) 44f else (26f + lPart.length * 7.2f).coerceIn(44f, 72f)
+                val rW = if (rPart.any { it in '\u4e00'..'\u9fff' }) 44f else (26f + rPart.length * 7.2f).coerceIn(44f, 72f)
+                (lW + rW + 8f).coerceIn(92f, 154f)
+            }
             isCjk && safeLabel.length <= 1 -> 58f
             isCjk -> (44f + safeLabel.length * 13f).coerceIn(58f, 92f)
             else -> (40f + safeLabel.length * 7.2f).coerceIn(58f, 102f)
