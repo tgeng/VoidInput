@@ -231,6 +231,94 @@ internal data class KeyboardPalette(
     val hintText: Color,
     val barBg: Color,
     val chipBg: Color,
+    val honeycomb: HoneycombPalette = KeyboardThemeResolver.deriveHoneycombArgb(
+        KeyboardPaletteArgb(
+            isDark = isDark,
+            bg = bg.toArgb(),
+            keyBg = keyBg.toArgb(),
+            keyPressedBg = keyPressedBg.toArgb(),
+            funcKeyBg = funcKeyBg.toArgb(),
+            accentBg = accentBg.toArgb(),
+            accentText = accentText.toArgb(),
+            keyText = keyText.toArgb(),
+            hintText = hintText.toArgb(),
+            barBg = barBg.toArgb(),
+            chipBg = chipBg.toArgb(),
+        )
+    ).toComposePalette(),
+)
+
+/**
+ * Pure-Kotlin ARGB palette for the Honeycomb radial selector, derived directly from [KeyboardPaletteArgb]
+ * so Honeycomb tiles, strokes, hover states, and EN conversion pills always match the active theme.
+ */
+data class HoneycombPaletteArgb(
+    val centerFill: Int,
+    val primaryFill: Int,
+    val primaryOuterFill: Int,
+    val altZhFill: Int,
+    val altZhStroke: Int,
+    val enFill: Int,
+    val enStroke: Int,
+    val alt2Fill: Int,
+    val alt2Stroke: Int,
+    val hoverFill: Int,
+    val hoverText: Int,
+    val hoverBorder: Int,
+    val gridLine: Int,
+    val accentBorder: Int,
+    val centerText: Int,
+    val textPrimary: Int,
+    val textSecondary: Int,
+    val pillSurface: Int,
+    val pillAltSurface: Int,
+)
+
+/**
+ * Runtime Compose palette consumed by `HoneycombRadialOverlay`.
+ */
+data class HoneycombPalette(
+    val centerFill: Color,
+    val primaryFill: Color,
+    val primaryOuterFill: Color,
+    val altZhFill: Color,
+    val altZhStroke: Color,
+    val enFill: Color,
+    val enStroke: Color,
+    val alt2Fill: Color,
+    val alt2Stroke: Color,
+    val hoverFill: Color,
+    val hoverText: Color,
+    val hoverBorder: Color,
+    val gridLine: Color,
+    val accentBorder: Color,
+    val centerText: Color,
+    val textPrimary: Color,
+    val textSecondary: Color,
+    val pillSurface: Color,
+    val pillAltSurface: Color,
+)
+
+fun HoneycombPaletteArgb.toComposePalette(): HoneycombPalette = HoneycombPalette(
+    centerFill = Color(centerFill),
+    primaryFill = Color(primaryFill),
+    primaryOuterFill = Color(primaryOuterFill),
+    altZhFill = Color(altZhFill),
+    altZhStroke = Color(altZhStroke),
+    enFill = Color(enFill),
+    enStroke = Color(enStroke),
+    alt2Fill = Color(alt2Fill),
+    alt2Stroke = Color(alt2Stroke),
+    hoverFill = Color(hoverFill),
+    hoverText = Color(hoverText),
+    hoverBorder = Color(hoverBorder),
+    gridLine = Color(gridLine),
+    accentBorder = Color(accentBorder),
+    centerText = Color(centerText),
+    textPrimary = Color(textPrimary),
+    textSecondary = Color(textSecondary),
+    pillSurface = Color(pillSurface),
+    pillAltSurface = Color(pillAltSurface),
 )
 
 internal fun KeyboardPaletteArgb.toComposePalette(): KeyboardPalette = KeyboardPalette(
@@ -245,6 +333,7 @@ internal fun KeyboardPaletteArgb.toComposePalette(): KeyboardPalette = KeyboardP
     hintText = Color(hintText),
     barBg = Color(barBg),
     chipBg = Color(chipBg),
+    honeycomb = KeyboardThemeResolver.deriveHoneycombArgb(this).toComposePalette(),
 )
 
 /**
@@ -304,6 +393,64 @@ object KeyboardThemeResolver {
         val g = (((from ushr 8) and 0xFF) * inv + ((to ushr 8) and 0xFF) * t).roundToInt().coerceIn(0, 255)
         val b = ((from and 0xFF) * inv + (to and 0xFF) * t).roundToInt().coerceIn(0, 255)
         return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    }
+
+    fun withAlphaArgb(argb: Int, alpha: Int): Int =
+        ((alpha.coerceIn(0, 255) shl 24) or (argb and 0x00FFFFFF))
+
+    /**
+     * Derive a complete, WCAG contrast-safe [HoneycombPaletteArgb] directly from the active
+     * [KeyboardPaletteArgb] so Honeycomb hex cells, sector tints, hover states, and EN conversion
+     * pills always stay visually unified with the keyboard's active theme preset & accent color.
+     */
+    fun deriveHoneycombArgb(palette: KeyboardPaletteArgb): HoneycombPaletteArgb {
+        val dark = palette.isDark
+        val primaryOpaque = palette.keyBg
+        val outerOpaque = blendArgb(palette.keyBg, palette.bg, if (dark) 0.42f else 0.38f)
+        val centerOpaque = blendArgb(palette.keyBg, palette.accentBg, if (dark) 0.24f else 0.16f)
+        val enOpaque = blendArgb(palette.keyBg, palette.accentBg, if (dark) 0.28f else 0.18f)
+
+        // Subtle secondary reading-group sector tints grounded in the active theme's key surface
+        val altZhSeed = if (dark) 0xFF2DD4BF.toInt() else 0xFF0F766E.toInt()
+        val alt2Seed = if (dark) 0xFFF59E0B.toInt() else 0xFFB45309.toInt()
+        val altZhOpaque = blendArgb(palette.keyBg, altZhSeed, if (dark) 0.18f else 0.13f)
+        val alt2Opaque = blendArgb(palette.keyBg, alt2Seed, if (dark) 0.18f else 0.13f)
+
+        val pillOpaque = blendArgb(palette.barBg, palette.accentBg, if (dark) 0.18f else 0.12f)
+        val pillAltOpaque = palette.keyBg
+
+        // Ensure center/nav label color has readable contrast against centerFill even for deep accents
+        val accentTextOnCenter = if (contrastRatio(centerOpaque, palette.accentBg) >= 3.2) {
+            palette.accentBg
+        } else {
+            val lifted = blendArgb(palette.accentBg, palette.keyText, 0.55f)
+            if (contrastRatio(centerOpaque, lifted) >= 4.0) lifted else palette.keyText
+        }
+
+        val secondaryText = blendArgb(palette.keyText, palette.hintText, 0.28f)
+        val hoverBorderRgb = if (relativeLuminance(palette.accentBg) > 0.55) palette.accentText else 0xFFFFFFFF.toInt()
+
+        return HoneycombPaletteArgb(
+            centerFill = withAlphaArgb(centerOpaque, if (dark) 0xF8 else 0xFA),
+            primaryFill = withAlphaArgb(primaryOpaque, if (dark) 0xF6 else 0xFA),
+            primaryOuterFill = withAlphaArgb(outerOpaque, if (dark) 0xF3 else 0xF8),
+            altZhFill = withAlphaArgb(altZhOpaque, if (dark) 0xF5 else 0xFA),
+            altZhStroke = withAlphaArgb(altZhSeed, if (dark) 0x88 else 0x66),
+            enFill = withAlphaArgb(enOpaque, if (dark) 0xF5 else 0xFA),
+            enStroke = withAlphaArgb(palette.accentBg, if (dark) 0x99 else 0x70),
+            alt2Fill = withAlphaArgb(alt2Opaque, if (dark) 0xF5 else 0xFA),
+            alt2Stroke = withAlphaArgb(alt2Seed, if (dark) 0x88 else 0x66),
+            hoverFill = palette.accentBg,
+            hoverText = palette.accentText,
+            hoverBorder = withAlphaArgb(hoverBorderRgb, 0xEA),
+            gridLine = withAlphaArgb(palette.hintText, if (dark) 0x5A else 0x42),
+            accentBorder = withAlphaArgb(palette.accentBg, 0xEB),
+            centerText = accentTextOnCenter,
+            textPrimary = palette.keyText,
+            textSecondary = secondaryText,
+            pillSurface = withAlphaArgb(pillOpaque, if (dark) 0xF5 else 0xFA),
+            pillAltSurface = withAlphaArgb(pillAltOpaque, if (dark) 0xF3 else 0xFA),
+        )
     }
 
     /**

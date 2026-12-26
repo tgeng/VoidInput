@@ -1022,29 +1022,48 @@ fun HoneycombRadialOverlay(
     onPillTargetsChanged: (List<HoneycombPillTarget>) -> Unit = {},
     isDark: Boolean? = null,
     accentColor: Color? = null,
+    honeycombPalette: HoneycombPalette? = null,
     modifier: Modifier = Modifier,
 ) {
     val dark = isDark ?: isSystemInDarkTheme()
     val density = LocalDensity.current
 
-    // Crisp, clearly distinguishable per-reading palette in BOTH dark & light mode
-    val centerFill = if (dark) Color(0xF81B2C42) else Color(0xFAE3EEFD)
-    val primaryFill = if (dark) Color(0xF5252B36) else Color(0xFAFFFFFF)
-    val primaryOuterFill = if (dark) Color(0xF2202630) else Color(0xF8F5F7FA)
-    val altZhFill = if (dark) Color(0xF5183E3A) else Color(0xFADDF5EE)
-    val altZhStroke = if (dark) Color(0x8838B2AC) else Color(0x662B8A7E)
-    val enFill = if (dark) Color(0xF51D3152) else Color(0xFAE0ECFF)
-    val enStroke = if (dark) Color(0x8858A6FF) else Color(0x662563EB)
-    val alt2Fill = if (dark) Color(0xF542301C) else Color(0xFAFCECD9)
-    val alt2Stroke = if (dark) Color(0x88E3A052) else Color(0x66C27803)
+    // Theme-aware Honeycomb palette derived from the active keyboard theme (fallback preserves default look)
+    val hc = honeycombPalette ?: remember(dark, accentColor) {
+        val base = KeyboardThemeResolver.resolveArgb(
+            config = KeyboardThemeConfig(
+                mode = if (dark) ThemeMode.DARK else ThemeMode.LIGHT,
+                accentOverrideArgb = accentColor?.let {
+                    (0xFF shl 24) or
+                        ((it.red * 255f).roundToInt().coerceIn(0, 255) shl 16) or
+                        ((it.green * 255f).roundToInt().coerceIn(0, 255) shl 8) or
+                        (it.blue * 255f).roundToInt().coerceIn(0, 255)
+                } ?: 0,
+            ),
+            systemDark = dark,
+        )
+        KeyboardThemeResolver.deriveHoneycombArgb(base).toComposePalette()
+    }
+    val centerFill = hc.centerFill
+    val primaryFill = hc.primaryFill
+    val primaryOuterFill = hc.primaryOuterFill
+    val altZhFill = hc.altZhFill
+    val altZhStroke = hc.altZhStroke
+    val enFill = hc.enFill
+    val enStroke = hc.enStroke
+    val alt2Fill = hc.alt2Fill
+    val alt2Stroke = hc.alt2Stroke
 
-    val hoverFill = accentColor ?: if (dark) Color(0xFF2F81F7) else Color(0xFF1A73E8)
-    val gridLineColor = if (dark) Color(0x558B949E) else Color(0x3857606A)
-    val accentBorder = accentColor?.copy(alpha = 0.92f) ?: if (dark) Color(0xFF58A6FF) else Color(0xFF1A73E8)
-    val textPrimary = if (dark) Color(0xFFF0F6FC) else Color(0xFF1F2328)
-    val textSecondary = if (dark) Color(0xFFD0D7DE) else Color(0xFF32383F)
-    val pillSurface = if (dark) Color(0xF51C2536) else Color(0xFAEDF4FF)
-    val pillAltSurface = if (dark) Color(0xF2252B36) else Color(0xFAFFFFFF)
+    val hoverFill = hc.hoverFill
+    val hoverText = hc.hoverText
+    val hoverBorder = hc.hoverBorder
+    val gridLineColor = hc.gridLine
+    val accentBorder = hc.accentBorder
+    val centerTextColor = hc.centerText
+    val textPrimary = hc.textPrimary
+    val textSecondary = hc.textSecondary
+    val pillSurface = hc.pillSurface
+    val pillAltSurface = hc.pillAltSurface
 
     val currentCells by rememberUpdatedState(cells)
     val currentOnHover by rememberUpdatedState(onHoverCandidate)
@@ -1210,7 +1229,7 @@ fun HoneycombRadialOverlay(
                 drawPath(path = hexPath, color = fill, style = Fill)
 
                 val strokeCol = when {
-                    isHovered -> Color.White.copy(alpha = 0.9f)
+                    isHovered -> hoverBorder
                     cell.isCenter -> accentBorder
                     isNavCell -> accentBorder.copy(alpha = 0.78f)
                     hasMultipleSectors && isEnCell -> enStroke
@@ -1248,8 +1267,8 @@ fun HoneycombRadialOverlay(
                 else -> 18.sp
             }
             val labelColor = when {
-                isHovered -> Color.White
-                cell.isCenter || isNavCell -> accentBorder
+                isHovered -> hoverText
+                cell.isCenter || isNavCell -> centerTextColor
                 cell.ring <= 1 -> textPrimary
                 else -> textSecondary
             }
@@ -1337,7 +1356,7 @@ fun HoneycombRadialOverlay(
                         .background(if (isPrimaryHovered) hoverFill else pillSurface)
                         .border(
                             width = if (isPrimaryHovered) 1.8.dp else 1.2.dp,
-                            color = if (isPrimaryHovered) Color.White.copy(alpha = 0.92f) else accentBorder.copy(alpha = 0.85f),
+                            color = if (isPrimaryHovered) hoverBorder else accentBorder.copy(alpha = 0.85f),
                             shape = pillShape,
                         )
                         .clickable { currentOnTap(wholeSpanEnIndex) }
@@ -1347,14 +1366,14 @@ fun HoneycombRadialOverlay(
                 ) {
                     Text(
                         text = "整词 EN",
-                        color = if (isPrimaryHovered) Color.White else accentBorder,
+                        color = if (isPrimaryHovered) hoverText else centerTextColor,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                     )
                     Text(
                         text = "→ $wholeSpanEnText",
-                        color = if (isPrimaryHovered) Color.White else textPrimary,
+                        color = if (isPrimaryHovered) hoverText else textPrimary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -1382,7 +1401,7 @@ fun HoneycombRadialOverlay(
                             .background(if (isAltHovered) hoverFill else pillAltSurface)
                             .border(
                                 width = if (isAltHovered) 1.8.dp else 1.dp,
-                                color = if (isAltHovered) Color.White.copy(alpha = 0.92f) else gridLineColor,
+                                color = if (isAltHovered) hoverBorder else gridLineColor,
                                 shape = pillShape,
                             )
                             .clickable { currentOnTap(wholeSpanAltEnIndex) }
@@ -1391,7 +1410,7 @@ fun HoneycombRadialOverlay(
                     ) {
                         Text(
                             text = wholeSpanAltEnText,
-                            color = if (isAltHovered) Color.White else textSecondary,
+                            color = if (isAltHovered) hoverText else textSecondary,
                             fontSize = 12.5.sp,
                             fontWeight = if (isAltHovered) FontWeight.SemiBold else FontWeight.Medium,
                             maxLines = 1,

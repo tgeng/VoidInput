@@ -17,7 +17,7 @@ data class CorrectionLogSummary(
  * Local-only newline-delimited JSON (`corrections.jsonl`) persistence for Android user corrections.
  *
  * Every line conforms to the shared `CorrectionLogEntry` schema so files pulled via
- * `adb pull /sdcard/Android/data/com.voidinput.android/files/corrections.jsonl` can be fed
+ * `adb pull /sdcard/Android/data/io.github.tgeng.voidinput/files/corrections.jsonl` can be fed
  * directly into `npm run analyze:corrections -- --file <path>` AND also includes Android-specific
  * touch-stream / OpenJev posterior diagnostics for full-pipeline error attribution.
  */

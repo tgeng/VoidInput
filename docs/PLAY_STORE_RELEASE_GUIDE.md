@@ -1,6 +1,6 @@
 # 忘筌输入法（VoidInput）Google Play & GitHub 发版操作手册
 
-> **Package ID（首次上传后永久锁定）：** `com.voidinput.android`  
+> **Package ID（首次上传后永久锁定）：** `io.github.tgeng.voidinput`  
 > **Privacy Policy（GitHub Pages 托管页，推荐填入 Play Console）：** `https://tgeng.github.io/VoidInput/privacy.html`  
 > **GitHub 源码版隐私政策：** `https://github.com/tgeng/VoidInput/blob/main/docs/PRIVACY_POLICY.md`
 

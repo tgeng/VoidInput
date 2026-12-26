@@ -4141,6 +4141,59 @@ class SpatialAndHoneycombTest {
         assertEquals(TrackpadHoverMode.BETWEEN_CHARS, rangeMode.mode)
         assertNull(rangeMode.wordBox)
     }
+
+    @Test
+    fun honeycombPaletteDerivesDirectlyFromActiveKeyboardThemeWithSafeContrast() {
+        val amoledDark = KeyboardThemeResolver.resolveArgb(
+            KeyboardThemeConfig(mode = ThemeMode.DARK, preset = KeyboardThemePreset.AMOLED),
+            systemDark = true,
+        )
+        val forestDark = KeyboardThemeResolver.resolveArgb(
+            KeyboardThemeConfig(mode = ThemeMode.DARK, preset = KeyboardThemePreset.FOREST),
+            systemDark = true,
+        )
+        val sakuraDark = KeyboardThemeResolver.resolveArgb(
+            KeyboardThemeConfig(mode = ThemeMode.DARK, preset = KeyboardThemePreset.SAKURA),
+            systemDark = true,
+        )
+        val hcAmoled = KeyboardThemeResolver.deriveHoneycombArgb(amoledDark)
+        val hcForest = KeyboardThemeResolver.deriveHoneycombArgb(forestDark)
+        val hcSakura = KeyboardThemeResolver.deriveHoneycombArgb(sakuraDark)
+
+        // Distinct themes MUST produce distinct Honeycomb tile surfaces & hover colors
+        assertTrue(hcAmoled.primaryFill != hcForest.primaryFill)
+        assertTrue(hcForest.primaryFill != hcSakura.primaryFill)
+        assertEquals(forestDark.accentBg, hcForest.hoverFill)
+        assertEquals(sakuraDark.accentBg, hcSakura.hoverFill)
+        // Bright Sakura pink hover fill MUST receive dark contrasting hoverText (not hardcoded white)
+        assertEquals(sakuraDark.accentText, hcSakura.hoverText)
+        assertTrue(KeyboardThemeResolver.contrastRatio(hcSakura.hoverFill, hcSakura.hoverText) >= 4.5)
+
+        // Verify ALL presets in both Dark and Light modes preserve legible contrast
+        for (preset in KeyboardThemePreset.entries) {
+            for (dark in listOf(true, false)) {
+                val kb = KeyboardThemeResolver.resolveArgb(
+                    KeyboardThemeConfig(mode = if (dark) ThemeMode.DARK else ThemeMode.LIGHT, preset = preset),
+                    systemDark = dark,
+                )
+                val hc = KeyboardThemeResolver.deriveHoneycombArgb(kb)
+                val opaquePrimary = (0xFF shl 24) or (hc.primaryFill and 0x00FFFFFF)
+                val opaqueCenter = (0xFF shl 24) or (hc.centerFill and 0x00FFFFFF)
+                assertTrue(
+                    "Low primary contrast for $preset dark=$dark",
+                    KeyboardThemeResolver.contrastRatio(opaquePrimary, hc.textPrimary) >= 4.5,
+                )
+                assertTrue(
+                    "Low center contrast for $preset dark=$dark",
+                    KeyboardThemeResolver.contrastRatio(opaqueCenter, hc.centerText) >= 3.2,
+                )
+                assertTrue(
+                    "Low hover contrast for $preset dark=$dark",
+                    KeyboardThemeResolver.contrastRatio(hc.hoverFill, hc.hoverText) >= 4.5,
+                )
+            }
+        }
+    }
 }
 
 

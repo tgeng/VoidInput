@@ -33,7 +33,7 @@ android {
     ndkVersion = "27.3.13750724"
 
     defaultConfig {
-        applicationId = "com.voidinput.android"
+        applicationId = "io.github.tgeng.voidinput"
         minSdk = 26
         targetSdk = 35
         versionCode = 52

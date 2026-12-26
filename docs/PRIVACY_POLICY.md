@@ -1,7 +1,7 @@
 # Privacy Policy — 忘筌输入法 (VoidInput)
 
 **Effective Date / 生效日期:** 2026-12-24  
-**Package Name / 应用包名:** `com.voidinput.android`  
+**Package Name / 应用包名:** `io.github.tgeng.voidinput`  
 **Contact / 联系方式:** https://github.com/tgeng/VoidInput/issues
 
 ---

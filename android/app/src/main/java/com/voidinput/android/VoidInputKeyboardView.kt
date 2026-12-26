@@ -758,6 +758,7 @@ fun VoidInputImeRootView(
                 },
                 isDark = palette.isDark,
                 accentColor = palette.accentBg,
+                honeycombPalette = palette.honeycomb,
                 modifier = overlayModifier,
             )
         }
@@ -1413,7 +1414,7 @@ fun VoidInputImeRootView(
                 ) {
                     if (!catcherGestureActive && livePillBounds != null) {
                         val pillShape = RoundedCornerShape(15.dp)
-                        val pillBg = if (isDarkPill) Color(0xEB1B2332) else Color(0xF5FFFFFF)
+                        val pillBg = palette.barBg.copy(alpha = if (isDarkPill) 0.94f else 0.97f)
                         val pillBorder = palette.accentBg.copy(alpha = if (isDarkPill) 0.62f else 0.52f)
                         val isSplitDisplay = state.cursorCatcherLeftLabel.isNotBlank() &&
                             state.cursorCatcherRightLabel.isNotBlank()
@@ -1589,7 +1590,7 @@ private fun GlideKeyPreviewBubble(
     val topPx = (preview.keyBoundsRoot.top - bubbleHPx - gapAboveKeyPx)
         .coerceAtLeast(edgeMarginPx)
 
-    val bubbleBg = if (palette.isDark) Color(0xF5202836) else Color(0xFAFFFFFF)
+    val bubbleBg = palette.keyBg.copy(alpha = if (palette.isDark) 0.96f else 0.98f)
     val fontSizeSp = when {
         label.length <= 1 -> 26.sp
         label.length == 2 -> 21.sp
