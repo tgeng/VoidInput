@@ -125,6 +125,8 @@ data class KeyboardUiState(
     val splitMode: SplitKeyboardMode = SplitKeyboardMode.AUTO,
     val floatingKeyboard: Boolean = false,
     val splitFloatingKeyboard: Boolean = true,
+    val splitFloatingAsSingle: Boolean = false,
+    val compactFloatingAsSplit: Boolean = false,
     val floatingCompactLayout: FloatingKeyboardLayout = FloatingKeyboardLayout.DEFAULT_COMPACT,
     val floatingSplitLayout: FloatingKeyboardLayout = FloatingKeyboardLayout.DEFAULT_SPLIT,
     val dockedSplitLayout: DockedSplitLayout = DockedSplitLayout.DEFAULT,

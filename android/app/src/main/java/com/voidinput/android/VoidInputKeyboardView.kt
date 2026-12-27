@@ -72,6 +72,7 @@ import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
@@ -178,6 +179,7 @@ interface KeyboardCallbacks {
     fun onOpenSettings()
     fun onKeyboardHeightChanged(heightPx: Int)
     fun onToggleFloatingKeyboard(isSplit: Boolean)
+    fun onToggleFloatingSplitStyle(postureIsSplit: Boolean) {}
     fun onFloatingBoundsChanged(rects: List<AndroidRect>)
     fun onFloatingLayoutChanged(isSplit: Boolean, layout: FloatingKeyboardLayout, commitToPrefs: Boolean)
     fun onDockedSplitLayoutChanged(layout: DockedSplitLayout, commitToPrefs: Boolean) {}
@@ -236,6 +238,13 @@ interface KeyboardCallbacks {
     )
 }
 
+private class LiveCoordsRef {
+    var coords: LayoutCoordinates? = null
+
+    fun localToRootOrNull(local: Offset): Offset? =
+        coords?.takeIf { it.isAttached }?.localToRoot(local)
+}
+
 internal fun resolveIsSplitKeyboard(splitMode: SplitKeyboardMode, config: Configuration): Boolean =
     when (splitMode) {
         SplitKeyboardMode.ALWAYS -> true
@@ -264,11 +273,15 @@ fun VoidInputImeRootView(
     val config = LocalConfiguration.current
     val palette = rememberKeyboardPalette(state.themeConfig, state.systemDarkTheme)
 
-    val isSplit = resolveIsSplitKeyboard(state.splitMode, config)
-    val isSplitFloating = isSplit && state.splitFloatingKeyboard
-    val isCompactFloating = !isSplit && state.floatingKeyboard
-    val isFloatingActive = isSplitFloating || isCompactFloating
-    val activeFloatingLayout = if (isSplit) state.floatingSplitLayout else state.floatingCompactLayout
+    val postureIsSplit = resolveIsSplitKeyboard(state.splitMode, config)
+    val isFloatingActive = if (postureIsSplit) state.splitFloatingKeyboard else state.floatingKeyboard
+    val isSplitFloating = isFloatingActive && if (postureIsSplit) {
+        !state.splitFloatingAsSingle
+    } else {
+        state.compactFloatingAsSplit
+    }
+    val isCompactFloating = isFloatingActive && !isSplitFloating
+    val activeFloatingLayout = if (isSplitFloating) state.floatingSplitLayout else state.floatingCompactLayout
 
     var rootWidthPx by remember { mutableFloatStateOf(0f) }
     var rootHeightPx by remember { mutableFloatStateOf(0f) }
@@ -280,9 +293,8 @@ fun VoidInputImeRootView(
     val navBarBottomPx = with(density) { WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding().toPx() }
     val hexRadiusPx = with(density) { 27.dp.toPx() }
 
-    // Compact floating geometry in root px
-    val minCardW = minOf(rootWidthPx * FloatingKeyboardLayout.MIN_WIDTH_FRACTION, with(density) { 270.dp.toPx() })
-        .coerceAtLeast(with(density) { 220.dp.toPx() })
+    // Compact / standalone floating geometry in root px (allows compact narrow width on both phone & unfolded Fold)
+    val minCardW = with(density) { 196.dp.toPx() }.coerceAtMost(rootWidthPx * 0.85f)
     val maxCardW = (rootWidthPx - with(density) { 12.dp.toPx() }).coerceAtLeast(minCardW)
     val floatingCardWidthPx = if (rootWidthPx > 0f) {
         (rootWidthPx * activeFloatingLayout.widthFraction).coerceIn(minCardW, maxCardW)
@@ -866,6 +878,7 @@ fun VoidInputImeRootView(
                 IpadSplitFloatingKeyboard(
                     state = state,
                     layout = state.floatingSplitLayout,
+                    postureIsSplit = postureIsSplit,
                     spatialModel = spatialModel,
                     hapticEnabled = hapticEnabled,
                     palette = palette,
@@ -898,13 +911,24 @@ fun VoidInputImeRootView(
                 }
                 renderHoneycombOverlay(splitOverlayModifier)
             } else if (isCompactFloating && rootWidthPx > 0f) {
-                // Single Compact Floating Card (phone/cover screen)
+                // Single Standalone Floating Card (phone/cover screen OR unfolded single-card floating)
                 val latestLayout by rememberUpdatedState(activeFloatingLayout)
-                val latestIsSplit by rememberUpdatedState(isSplit)
-                val latestFreeX by rememberUpdatedState(freeX)
-                val latestFreeY by rememberUpdatedState(freeY)
+                val latestPostureIsSplit by rememberUpdatedState(postureIsSplit)
+                val latestScreenWidthDp by rememberUpdatedState(config.screenWidthDp)
                 val latestRootW by rememberUpdatedState(rootWidthPx)
+                val latestCardW by rememberUpdatedState(floatingCardWidthPx)
                 val latestCardH by rememberUpdatedState(floatingCardHeightPx)
+                val latestPosX by rememberUpdatedState(floatingPosX)
+                val latestPosY by rememberUpdatedState(floatingPosY)
+                val latestMinCardW by rememberUpdatedState(minCardW)
+                val latestMaxCardW by rememberUpdatedState(maxCardW)
+                val latestTopSafePx by rememberUpdatedState(topSafePx)
+                val latestBottomSafePx by rememberUpdatedState(bottomSafePx)
+                val fixedChromeHeightPx = with(density) { 54.dp.toPx() }
+
+                val leftGripCoords = remember { LiveCoordsRef() }
+                val rightGripCoords = remember { LiveCoordsRef() }
+                val moveGripCoords = remember { LiveCoordsRef() }
 
                 Surface(
                     shape = RoundedCornerShape(18.dp),
@@ -972,37 +996,64 @@ fun VoidInputImeRootView(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            // Bottom-Left Resize Grip (drag left = wider, drag down = taller)
+                            // Bottom-Left Resize Grip: pins TOP-RIGHT opposite corner
                             Box(
                                 modifier = Modifier
-                                    .width(38.dp)
+                                    .width(34.dp)
                                     .height(26.dp)
                                     .clip(RoundedCornerShape(8.dp))
+                                    .onGloballyPositioned { leftGripCoords.coords = it }
                                     .pointerInput(Unit) {
+                                        var startLayout = latestLayout
+                                        var startW = latestCardW
+                                        var startH = latestCardH
+                                        var anchorLeft = latestPosX
+                                        var anchorRight = latestPosX + latestCardW
+                                        var anchorTop = latestPosY
+                                        var startFingerRoot: Offset? = null
                                         var draft = latestLayout
                                         detectDragGestures(
-                                            onDragStart = {
+                                            onDragStart = { startOffset ->
+                                                startLayout = latestLayout
+                                                startW = latestCardW
+                                                startH = latestCardH.coerceAtLeast(160f)
+                                                anchorLeft = latestPosX
+                                                anchorRight = latestPosX + latestCardW
+                                                anchorTop = latestPosY
+                                                startFingerRoot = leftGripCoords.localToRootOrNull(startOffset)
                                                 draft = latestLayout
                                                 callbacks.onFloatingManipulationChanged(true)
                                             },
-                                            onDrag = { change, dragAmount ->
+                                            onDrag = { change, _ ->
                                                 change.consume()
-                                                val rw = latestRootW.coerceAtLeast(300f)
-                                                val ch = latestCardH.coerceAtLeast(180f)
-                                                val dW = -dragAmount.x / rw * 1.15f
-                                                val dH = dragAmount.y / ch * 0.9f
-                                                draft = draft.copy(
-                                                    widthFraction = draft.widthFraction + dW,
-                                                    heightScale = draft.heightScale + dH,
-                                                ).clamped()
-                                                callbacks.onFloatingLayoutChanged(latestIsSplit, draft, false)
+                                                val fingerRoot = leftGripCoords.localToRootOrNull(change.position)
+                                                    ?: return@detectDragGestures
+                                                val startRoot = startFingerRoot ?: fingerRoot.also { startFingerRoot = it }
+                                                draft = FloatingKeyboardResizer.resizeCompactOppositeCorner(
+                                                    startLayout = startLayout,
+                                                    startCardWidthPx = startW,
+                                                    startCardHeightPx = startH,
+                                                    anchorLeftPx = anchorLeft,
+                                                    anchorRightPx = anchorRight,
+                                                    anchorTopPx = anchorTop,
+                                                    totalDxPx = fingerRoot.x - startRoot.x,
+                                                    totalDyPx = fingerRoot.y - startRoot.y,
+                                                    rootWidthPx = latestRootW,
+                                                    minCardWidthPx = latestMinCardW,
+                                                    maxCardWidthPx = latestMaxCardW,
+                                                    topSafePx = latestTopSafePx,
+                                                    bottomSafePx = latestBottomSafePx,
+                                                    fixedChromeHeightPx = fixedChromeHeightPx,
+                                                    dragFromRightCorner = false,
+                                                )
+                                                callbacks.onFloatingLayoutChanged(false, draft, false)
                                             },
                                             onDragEnd = {
-                                                callbacks.onFloatingLayoutChanged(latestIsSplit, draft, true)
+                                                callbacks.onFloatingLayoutChanged(false, draft, true)
                                                 callbacks.onFloatingManipulationChanged(false)
                                             },
                                             onDragCancel = {
-                                                callbacks.onFloatingLayoutChanged(latestIsSplit, draft, true)
+                                                callbacks.onFloatingLayoutChanged(false, draft, true)
                                                 callbacks.onFloatingManipulationChanged(false)
                                             },
                                         )
@@ -1041,46 +1092,62 @@ fun VoidInputImeRootView(
                                         }
                                         callbacks.onToggleMode()
                                     }
-                                    .padding(horizontal = 9.dp, vertical = 3.dp),
+                                    .padding(horizontal = 8.dp, vertical = 3.dp),
                             )
 
-                            // Center Drag-to-Move Pill
+                            // Center Drag-to-Move Pill (zero-lag live LayoutCoordinates root delta)
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(26.dp)
                                     .clip(RoundedCornerShape(10.dp))
+                                    .onGloballyPositioned { moveGripCoords.coords = it }
                                     .pointerInput(Unit) {
+                                        var startLayout = latestLayout
+                                        var startPosX = latestPosX
+                                        var startPosY = latestPosY
+                                        var startFingerRoot: Offset? = null
                                         var draft = latestLayout
                                         detectDragGestures(
-                                            onDragStart = {
+                                            onDragStart = { startOffset ->
+                                                startLayout = latestLayout
+                                                startPosX = latestPosX
+                                                startPosY = latestPosY
+                                                startFingerRoot = moveGripCoords.localToRootOrNull(startOffset)
                                                 draft = latestLayout
                                                 callbacks.onFloatingManipulationChanged(true)
                                             },
-                                            onDrag = { change, dragAmount ->
+                                            onDrag = { change, _ ->
                                                 change.consume()
-                                                val nextOffX = if (latestFreeX > 1f) {
-                                                    draft.offsetXFraction + dragAmount.x / latestFreeX
+                                                val fingerRoot = moveGripCoords.localToRootOrNull(change.position)
+                                                    ?: return@detectDragGestures
+                                                val startRoot = startFingerRoot ?: fingerRoot.also { startFingerRoot = it }
+                                                val dx = fingerRoot.x - startRoot.x
+                                                val dy = fingerRoot.y - startRoot.y
+                                                val curFreeX = (latestRootW - latestCardW).coerceAtLeast(0f)
+                                                val curFreeY = (latestBottomSafePx - latestTopSafePx - latestCardH).coerceAtLeast(0f)
+                                                val nextOffX = if (curFreeX > 1f) {
+                                                    ((startPosX + dx) / curFreeX).coerceIn(0f, 1f)
                                                 } else {
-                                                    draft.offsetXFraction
+                                                    startLayout.offsetXFraction
                                                 }
-                                                val nextOffY = if (latestFreeY > 1f) {
-                                                    draft.offsetYFraction + dragAmount.y / latestFreeY
+                                                val nextOffY = if (curFreeY > 1f) {
+                                                    (((startPosY + dy) - latestTopSafePx) / curFreeY).coerceIn(0f, 1f)
                                                 } else {
-                                                    draft.offsetYFraction
+                                                    startLayout.offsetYFraction
                                                 }
-                                                draft = draft.copy(
+                                                draft = startLayout.copy(
                                                     offsetXFraction = nextOffX,
                                                     offsetYFraction = nextOffY,
                                                 ).clamped()
-                                                callbacks.onFloatingLayoutChanged(latestIsSplit, draft, false)
+                                                callbacks.onFloatingLayoutChanged(false, draft, false)
                                             },
                                             onDragEnd = {
-                                                callbacks.onFloatingLayoutChanged(latestIsSplit, draft, true)
+                                                callbacks.onFloatingLayoutChanged(false, draft, true)
                                                 callbacks.onFloatingManipulationChanged(false)
                                             },
                                             onDragCancel = {
-                                                callbacks.onFloatingLayoutChanged(latestIsSplit, draft, true)
+                                                callbacks.onFloatingLayoutChanged(false, draft, true)
                                                 callbacks.onFloatingManipulationChanged(false)
                                             },
                                         )
@@ -1093,7 +1160,7 @@ fun VoidInputImeRootView(
                                 ) {
                                     Box(
                                         modifier = Modifier
-                                            .width(42.dp)
+                                            .width(34.dp)
                                             .height(4.dp)
                                             .clip(RoundedCornerShape(2.dp))
                                             .background(palette.hintText.copy(alpha = 0.55f))
@@ -1101,11 +1168,27 @@ fun VoidInputImeRootView(
                                 }
                             }
 
-                            // Quick Reset-Size + Dock + Settings buttons
+                            // Quick Split-Toggle + Reset-Size + Dock + Settings buttons
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
                             ) {
+                                Text(
+                                    text = "分",
+                                    color = palette.accentBg,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(palette.accentBg.copy(alpha = 0.14f))
+                                        .clickable {
+                                            if (hapticEnabled) {
+                                                VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.KEY_TAP)
+                                            }
+                                            callbacks.onToggleFloatingSplitStyle(latestPostureIsSplit)
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
                                 Text(
                                     text = "↺",
                                     color = palette.hintText,
@@ -1118,11 +1201,11 @@ fun VoidInputImeRootView(
                                             }
                                             callbacks.onFloatingLayoutChanged(
                                                 false,
-                                                FloatingKeyboardLayout.DEFAULT_COMPACT,
+                                                FloatingKeyboardLayout.defaultCompactForScreen(latestScreenWidthDp),
                                                 true,
                                             )
                                         }
-                                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                                        .padding(horizontal = 4.dp, vertical = 2.dp),
                                 )
                                 Text(
                                     text = "⤓",
@@ -1135,9 +1218,9 @@ fun VoidInputImeRootView(
                                             if (hapticEnabled) {
                                                 VoidKeyHaptics.emit(view, true, VoidKeyHaptics.Kind.KEY_TAP)
                                             }
-                                            callbacks.onToggleFloatingKeyboard(false)
+                                            callbacks.onToggleFloatingKeyboard(latestPostureIsSplit)
                                         }
-                                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                                        .padding(horizontal = 4.dp, vertical = 2.dp),
                                 )
                                 Text(
                                     text = "⚙",
@@ -1151,41 +1234,68 @@ fun VoidInputImeRootView(
                                             }
                                             callbacks.onOpenSettings()
                                         }
-                                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                                        .padding(horizontal = 4.dp, vertical = 2.dp),
                                 )
                             }
 
-                            // Bottom-Right Resize Grip (drag right = wider, drag down = taller)
+                            // Bottom-Right Resize Grip: pins TOP-LEFT opposite corner
                             Box(
                                 modifier = Modifier
-                                    .width(38.dp)
+                                    .width(34.dp)
                                     .height(26.dp)
                                     .clip(RoundedCornerShape(8.dp))
+                                    .onGloballyPositioned { rightGripCoords.coords = it }
                                     .pointerInput(Unit) {
+                                        var startLayout = latestLayout
+                                        var startW = latestCardW
+                                        var startH = latestCardH
+                                        var anchorLeft = latestPosX
+                                        var anchorRight = latestPosX + latestCardW
+                                        var anchorTop = latestPosY
+                                        var startFingerRoot: Offset? = null
                                         var draft = latestLayout
                                         detectDragGestures(
-                                            onDragStart = {
+                                            onDragStart = { startOffset ->
+                                                startLayout = latestLayout
+                                                startW = latestCardW
+                                                startH = latestCardH.coerceAtLeast(160f)
+                                                anchorLeft = latestPosX
+                                                anchorRight = latestPosX + latestCardW
+                                                anchorTop = latestPosY
+                                                startFingerRoot = rightGripCoords.localToRootOrNull(startOffset)
                                                 draft = latestLayout
                                                 callbacks.onFloatingManipulationChanged(true)
                                             },
-                                            onDrag = { change, dragAmount ->
+                                            onDrag = { change, _ ->
                                                 change.consume()
-                                                val rw = latestRootW.coerceAtLeast(300f)
-                                                val ch = latestCardH.coerceAtLeast(180f)
-                                                val dW = dragAmount.x / rw * 1.15f
-                                                val dH = dragAmount.y / ch * 0.9f
-                                                draft = draft.copy(
-                                                    widthFraction = draft.widthFraction + dW,
-                                                    heightScale = draft.heightScale + dH,
-                                                ).clamped()
-                                                callbacks.onFloatingLayoutChanged(latestIsSplit, draft, false)
+                                                val fingerRoot = rightGripCoords.localToRootOrNull(change.position)
+                                                    ?: return@detectDragGestures
+                                                val startRoot = startFingerRoot ?: fingerRoot.also { startFingerRoot = it }
+                                                draft = FloatingKeyboardResizer.resizeCompactOppositeCorner(
+                                                    startLayout = startLayout,
+                                                    startCardWidthPx = startW,
+                                                    startCardHeightPx = startH,
+                                                    anchorLeftPx = anchorLeft,
+                                                    anchorRightPx = anchorRight,
+                                                    anchorTopPx = anchorTop,
+                                                    totalDxPx = fingerRoot.x - startRoot.x,
+                                                    totalDyPx = fingerRoot.y - startRoot.y,
+                                                    rootWidthPx = latestRootW,
+                                                    minCardWidthPx = latestMinCardW,
+                                                    maxCardWidthPx = latestMaxCardW,
+                                                    topSafePx = latestTopSafePx,
+                                                    bottomSafePx = latestBottomSafePx,
+                                                    fixedChromeHeightPx = fixedChromeHeightPx,
+                                                    dragFromRightCorner = true,
+                                                )
+                                                callbacks.onFloatingLayoutChanged(false, draft, false)
                                             },
                                             onDragEnd = {
-                                                callbacks.onFloatingLayoutChanged(latestIsSplit, draft, true)
+                                                callbacks.onFloatingLayoutChanged(false, draft, true)
                                                 callbacks.onFloatingManipulationChanged(false)
                                             },
                                             onDragCancel = {
-                                                callbacks.onFloatingLayoutChanged(latestIsSplit, draft, true)
+                                                callbacks.onFloatingLayoutChanged(false, draft, true)
                                                 callbacks.onFloatingManipulationChanged(false)
                                             },
                                         )
@@ -1647,12 +1757,13 @@ fun VoidInputKeyboardView(
     val config = LocalConfiguration.current
     val view = LocalView.current
 
-    val isSplit = resolveIsSplitKeyboard(state.splitMode, config)
+    // Standalone floating card is ALWAYS a unified single keyboard (no center split gap even on unfolded foldables)
+    val isSplit = if (isFloating) false else resolveIsSplitKeyboard(state.splitMode, config)
     val isDockedSplit = isSplit && !isFloating
     val dockedSplitLayout = state.dockedSplitLayout
     val baseKeyHeight = if (isSplit) 44.dp else 50.dp
     val keyHeight = when {
-        isFloating -> (baseKeyHeight * floatingHeightScale).coerceIn(30.dp, 58.dp)
+        isFloating -> (baseKeyHeight * floatingHeightScale).coerceIn(30.dp, 64.dp)
         isDockedSplit -> (baseKeyHeight * dockedSplitLayout.heightScale).coerceIn(32.dp, 60.dp)
         else -> baseKeyHeight
     }
@@ -2030,7 +2141,11 @@ fun VoidInputKeyboardView(
                             pressedKeys = pressedSet,
                             padRootPos = alphaPadRootPos,
                             spatialModel = spatialModel,
-                            sideInset = if (isSplit || showSemicolonKey) 0.dp else 12.dp,
+                            sideInset = when {
+                                isSplit || showSemicolonKey -> 0.dp
+                                isFloating && floatingWidthFraction < 0.65f -> 6.dp
+                                else -> 12.dp
+                            },
                         )
 
                         // Row 3: Shift + Z X C V | B N M + Backspace
@@ -6200,6 +6315,7 @@ private fun SpaceCursorSliderKey(
 private fun IpadSplitFloatingKeyboard(
     state: KeyboardUiState,
     layout: FloatingKeyboardLayout,
+    postureIsSplit: Boolean,
     spatialModel: SpatialTouchModel,
     hapticEnabled: Boolean,
     palette: KeyboardPalette,
@@ -6229,7 +6345,7 @@ private fun IpadSplitFloatingKeyboard(
     }
 
     val clampedLayout = layout.clampedForSplit()
-    val keyHeight = (46.dp * clampedLayout.heightScale).coerceIn(30.dp, 62.dp)
+    val keyHeight = (46.dp * clampedLayout.heightScale).coerceIn(28.dp, 62.dp)
     val rowGap = if (clampedLayout.heightScale < 0.82f) 3.dp else 5.dp
 
     val minHalfW = with(density) { 165.dp.toPx() }.coerceAtMost(rootWidthPx * 0.44f)
@@ -6288,9 +6404,18 @@ private fun IpadSplitFloatingKeyboard(
     }
 
     val latestLayout by rememberUpdatedState(clampedLayout)
+    val latestPostureIsSplit by rememberUpdatedState(postureIsSplit)
     val latestFreeY by rememberUpdatedState(freeY)
+    val latestPosY by rememberUpdatedState(posY)
+    val latestTopSafePx by rememberUpdatedState(topSafePx)
+    val latestBottomSafePx by rememberUpdatedState(bottomSafePx)
     val latestRootW by rememberUpdatedState(rootWidthPx)
     val latestHalfH by rememberUpdatedState(sharedHalfHeightPx)
+    val splitFixedChromePx = with(density) { 54.dp.toPx() }
+    val leftInnerGripCoords = remember { LiveCoordsRef() }
+    val rightInnerGripCoords = remember { LiveCoordsRef() }
+    val leftMoveGripCoords = remember { LiveCoordsRef() }
+    val rightMoveGripCoords = remember { LiveCoordsRef() }
 
     val borderStroke = BorderStroke(
         width = if (state.isManipulatingFloatingKeyboard) 1.5.dp else 1.dp,
@@ -6464,23 +6589,35 @@ private fun IpadSplitFloatingKeyboard(
                         .weight(1f)
                         .height(26.dp)
                         .clip(RoundedCornerShape(8.dp))
+                        .onGloballyPositioned { leftMoveGripCoords.coords = it }
                         .pointerInput(Unit) {
+                            var startLayout = latestLayout
+                            var startPosY = latestPosY
+                            var startFingerRoot: Offset? = null
                             var draft = latestLayout
                             detectDragGestures(
-                                onDragStart = {
+                                onDragStart = { startOffset ->
+                                    startLayout = latestLayout
+                                    startPosY = latestPosY
+                                    startFingerRoot = leftMoveGripCoords.localToRootOrNull(startOffset)
                                     draft = latestLayout
                                     callbacks.onFloatingManipulationChanged(true)
                                 },
-                                onDrag = { change, dragAmount ->
+                                onDrag = { change, _ ->
                                     change.consume()
+                                    val fingerRoot = leftMoveGripCoords.localToRootOrNull(change.position)
+                                        ?: return@detectDragGestures
+                                    val startRoot = startFingerRoot ?: fingerRoot.also { startFingerRoot = it }
+                                    val dx = fingerRoot.x - startRoot.x
+                                    val dy = fingerRoot.y - startRoot.y
                                     val rw = latestRootW.coerceAtLeast(360f)
-                                    val nextOffX = draft.offsetXFraction + dragAmount.x / rw
+                                    val nextOffX = startLayout.offsetXFraction + dx / rw
                                     val nextOffY = if (latestFreeY > 1f) {
-                                        draft.offsetYFraction + dragAmount.y / latestFreeY
+                                        (((startPosY + dy) - latestTopSafePx) / latestFreeY).coerceIn(0f, 1f)
                                     } else {
-                                        draft.offsetYFraction
+                                        startLayout.offsetYFraction
                                     }
-                                    draft = draft.copy(
+                                    draft = startLayout.copy(
                                         offsetXFraction = nextOffX,
                                         offsetYFraction = nextOffY,
                                     ).clampedForSplit()
@@ -6507,30 +6644,45 @@ private fun IpadSplitFloatingKeyboard(
                     )
                 }
 
-                // Inner Bottom-Right Resize Grip (drag right toward center = wider, drag down = taller!)
+                // Inner Bottom-Right Resize Grip: pins TOP-OUTER corner while resizing both halves
                 // Positioned on inner edge to stay 100% clear of Android's left-edge back gesture!
                 Box(
                     modifier = Modifier
                         .width(34.dp)
                         .height(26.dp)
                         .clip(RoundedCornerShape(8.dp))
+                        .onGloballyPositioned { leftInnerGripCoords.coords = it }
                         .pointerInput(Unit) {
+                            var startLayout = latestLayout
+                            var startH = latestHalfH
+                            var anchorTop = latestPosY
+                            var startFingerRoot: Offset? = null
                             var draft = latestLayout
                             detectDragGestures(
-                                onDragStart = {
+                                onDragStart = { startOffset ->
+                                    startLayout = latestLayout
+                                    startH = latestHalfH.coerceAtLeast(160f)
+                                    anchorTop = latestPosY
+                                    startFingerRoot = leftInnerGripCoords.localToRootOrNull(startOffset)
                                     draft = latestLayout
                                     callbacks.onFloatingManipulationChanged(true)
                                 },
-                                onDrag = { change, dragAmount ->
+                                onDrag = { change, _ ->
                                     change.consume()
-                                    val rw = latestRootW.coerceAtLeast(360f)
-                                    val ch = latestHalfH.coerceAtLeast(180f)
-                                    val dW = dragAmount.x / rw * 1.15f
-                                    val dH = dragAmount.y / ch * 0.9f
-                                    draft = draft.copy(
-                                        widthFraction = draft.widthFraction + dW,
-                                        heightScale = draft.heightScale + dH,
-                                    ).clampedForSplit()
+                                    val fingerRoot = leftInnerGripCoords.localToRootOrNull(change.position)
+                                        ?: return@detectDragGestures
+                                    val startRoot = startFingerRoot ?: fingerRoot.also { startFingerRoot = it }
+                                    draft = FloatingKeyboardResizer.resizeSplitOppositeCorner(
+                                        startLayout = startLayout,
+                                        startHalfHeightPx = startH,
+                                        anchorTopPx = anchorTop,
+                                        totalDxTowardCenterPx = fingerRoot.x - startRoot.x,
+                                        totalDyPx = fingerRoot.y - startRoot.y,
+                                        rootWidthPx = latestRootW,
+                                        topSafePx = latestTopSafePx,
+                                        bottomSafePx = latestBottomSafePx,
+                                        fixedChromeHeightPx = splitFixedChromePx,
+                                    )
                                     callbacks.onFloatingLayoutChanged(true, draft, false)
                                 },
                                 onDragEnd = {
@@ -6617,30 +6769,45 @@ private fun IpadSplitFloatingKeyboard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                // Inner Bottom-Left Resize Grip (drag left toward center = wider, drag down = taller!)
+                // Inner Bottom-Left Resize Grip: pins TOP-OUTER corner while resizing both halves
                 // Positioned on inner edge to stay 100% clear of Android's right-edge back gesture!
                 Box(
                     modifier = Modifier
                         .width(34.dp)
                         .height(26.dp)
                         .clip(RoundedCornerShape(8.dp))
+                        .onGloballyPositioned { rightInnerGripCoords.coords = it }
                         .pointerInput(Unit) {
+                            var startLayout = latestLayout
+                            var startH = latestHalfH
+                            var anchorTop = latestPosY
+                            var startFingerRoot: Offset? = null
                             var draft = latestLayout
                             detectDragGestures(
-                                onDragStart = {
+                                onDragStart = { startOffset ->
+                                    startLayout = latestLayout
+                                    startH = latestHalfH.coerceAtLeast(160f)
+                                    anchorTop = latestPosY
+                                    startFingerRoot = rightInnerGripCoords.localToRootOrNull(startOffset)
                                     draft = latestLayout
                                     callbacks.onFloatingManipulationChanged(true)
                                 },
-                                onDrag = { change, dragAmount ->
+                                onDrag = { change, _ ->
                                     change.consume()
-                                    val rw = latestRootW.coerceAtLeast(360f)
-                                    val ch = latestHalfH.coerceAtLeast(180f)
-                                    val dW = -dragAmount.x / rw * 1.15f
-                                    val dH = dragAmount.y / ch * 0.9f
-                                    draft = draft.copy(
-                                        widthFraction = draft.widthFraction + dW,
-                                        heightScale = draft.heightScale + dH,
-                                    ).clampedForSplit()
+                                    val fingerRoot = rightInnerGripCoords.localToRootOrNull(change.position)
+                                        ?: return@detectDragGestures
+                                    val startRoot = startFingerRoot ?: fingerRoot.also { startFingerRoot = it }
+                                    draft = FloatingKeyboardResizer.resizeSplitOppositeCorner(
+                                        startLayout = startLayout,
+                                        startHalfHeightPx = startH,
+                                        anchorTopPx = anchorTop,
+                                        totalDxTowardCenterPx = -(fingerRoot.x - startRoot.x),
+                                        totalDyPx = fingerRoot.y - startRoot.y,
+                                        rootWidthPx = latestRootW,
+                                        topSafePx = latestTopSafePx,
+                                        bottomSafePx = latestBottomSafePx,
+                                        fixedChromeHeightPx = splitFixedChromePx,
+                                    )
                                     callbacks.onFloatingLayoutChanged(true, draft, false)
                                 },
                                 onDragEnd = {
@@ -6668,23 +6835,35 @@ private fun IpadSplitFloatingKeyboard(
                         .weight(1f)
                         .height(26.dp)
                         .clip(RoundedCornerShape(8.dp))
+                        .onGloballyPositioned { rightMoveGripCoords.coords = it }
                         .pointerInput(Unit) {
+                            var startLayout = latestLayout
+                            var startPosY = latestPosY
+                            var startFingerRoot: Offset? = null
                             var draft = latestLayout
                             detectDragGestures(
-                                onDragStart = {
+                                onDragStart = { startOffset ->
+                                    startLayout = latestLayout
+                                    startPosY = latestPosY
+                                    startFingerRoot = rightMoveGripCoords.localToRootOrNull(startOffset)
                                     draft = latestLayout
                                     callbacks.onFloatingManipulationChanged(true)
                                 },
-                                onDrag = { change, dragAmount ->
+                                onDrag = { change, _ ->
                                     change.consume()
+                                    val fingerRoot = rightMoveGripCoords.localToRootOrNull(change.position)
+                                        ?: return@detectDragGestures
+                                    val startRoot = startFingerRoot ?: fingerRoot.also { startFingerRoot = it }
+                                    val dx = fingerRoot.x - startRoot.x
+                                    val dy = fingerRoot.y - startRoot.y
                                     val rw = latestRootW.coerceAtLeast(360f)
-                                    val nextOffX = draft.offsetXFraction - dragAmount.x / rw
+                                    val nextOffX = startLayout.offsetXFraction - dx / rw
                                     val nextOffY = if (latestFreeY > 1f) {
-                                        draft.offsetYFraction + dragAmount.y / latestFreeY
+                                        (((startPosY + dy) - latestTopSafePx) / latestFreeY).coerceIn(0f, 1f)
                                     } else {
-                                        draft.offsetYFraction
+                                        startLayout.offsetYFraction
                                     }
-                                    draft = draft.copy(
+                                    draft = startLayout.copy(
                                         offsetXFraction = nextOffX,
                                         offsetYFraction = nextOffY,
                                     ).clampedForSplit()
@@ -6704,12 +6883,27 @@ private fun IpadSplitFloatingKeyboard(
                 ) {
                     Box(
                         modifier = Modifier
-                            .width(34.dp)
+                            .width(26.dp)
                             .height(4.dp)
                             .clip(RoundedCornerShape(2.dp))
                             .background(palette.hintText.copy(alpha = 0.55f))
                     )
                 }
+
+                Text(
+                    text = "合",
+                    color = palette.accentBg,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(palette.accentBg.copy(alpha = 0.14f))
+                        .clickable {
+                            tapHaptic()
+                            callbacks.onToggleFloatingSplitStyle(latestPostureIsSplit)
+                        }
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
 
                 Text(
                     text = "↺",
@@ -6725,7 +6919,7 @@ private fun IpadSplitFloatingKeyboard(
                                 true,
                             )
                         }
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                        .padding(horizontal = 3.dp, vertical = 2.dp),
                 )
 
                 Text(
@@ -6737,9 +6931,9 @@ private fun IpadSplitFloatingKeyboard(
                         .clip(RoundedCornerShape(6.dp))
                         .clickable {
                             tapHaptic()
-                            callbacks.onToggleFloatingKeyboard(true)
+                            callbacks.onToggleFloatingKeyboard(latestPostureIsSplit)
                         }
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                        .padding(horizontal = 3.dp, vertical = 2.dp),
                 )
 
                 Text(
@@ -6752,7 +6946,7 @@ private fun IpadSplitFloatingKeyboard(
                             tapHaptic()
                             callbacks.onOpenSettings()
                         }
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                        .padding(horizontal = 3.dp, vertical = 2.dp),
                 )
             }
         }

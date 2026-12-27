@@ -289,6 +289,11 @@ class VoidInputImeService :
         val initialTrackpadHaptic = HapticPolicy.shouldEmitTrackpadHaptic(settings.hapticEnabled)
         val initialSystemDark =
             (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val initialCompactFloating = if (prefs.hasSavedFloatingLayout(isSplit = false)) {
+            prefs.loadFloatingLayout(isSplit = false)
+        } else {
+            FloatingKeyboardLayout.defaultCompactForScreen(resources.configuration.screenWidthDp)
+        }
         uiState = uiState.copy(
             showXiaoheHints = settings.showXiaoheHints,
             schemeShortName = initialScheme.shortName,
@@ -297,7 +302,9 @@ class VoidInputImeService :
             splitMode = settings.splitMode,
             floatingKeyboard = settings.floatingKeyboard,
             splitFloatingKeyboard = settings.splitFloatingKeyboard,
-            floatingCompactLayout = prefs.loadFloatingLayout(isSplit = false),
+            splitFloatingAsSingle = settings.splitFloatingAsSingle,
+            compactFloatingAsSplit = settings.compactFloatingAsSplit,
+            floatingCompactLayout = initialCompactFloating,
             floatingSplitLayout = prefs.loadFloatingLayout(isSplit = true),
             dockedSplitLayout = prefs.loadDockedSplitLayout(),
             effectiveHapticEnabled = initialEffectiveHaptic,
@@ -1562,7 +1569,13 @@ class VoidInputImeService :
             splitMode = settings.splitMode,
             floatingKeyboard = settings.floatingKeyboard,
             splitFloatingKeyboard = settings.splitFloatingKeyboard,
-            floatingCompactLayout = prefs.loadFloatingLayout(isSplit = false),
+            splitFloatingAsSingle = settings.splitFloatingAsSingle,
+            compactFloatingAsSplit = settings.compactFloatingAsSplit,
+            floatingCompactLayout = if (prefs.hasSavedFloatingLayout(isSplit = false)) {
+                prefs.loadFloatingLayout(isSplit = false)
+            } else {
+                FloatingKeyboardLayout.defaultCompactForScreen(resources.configuration.screenWidthDp)
+            },
             floatingSplitLayout = prefs.loadFloatingLayout(isSplit = true),
             dockedSplitLayout = prefs.loadDockedSplitLayout(),
             isManipulatingFloatingKeyboard = false,
@@ -1745,6 +1758,8 @@ class VoidInputImeService :
 
         val layoutChanged = latest.floatingKeyboard != settings.floatingKeyboard ||
             latest.splitFloatingKeyboard != settings.splitFloatingKeyboard ||
+            latest.splitFloatingAsSingle != settings.splitFloatingAsSingle ||
+            latest.compactFloatingAsSplit != settings.compactFloatingAsSplit ||
             latest.splitMode != settings.splitMode
         val themeChanged = latest.themeConfig != settings.themeConfig
         settings = latest
@@ -1759,6 +1774,8 @@ class VoidInputImeService :
             splitMode = settings.splitMode,
             floatingKeyboard = settings.floatingKeyboard,
             splitFloatingKeyboard = settings.splitFloatingKeyboard,
+            splitFloatingAsSingle = settings.splitFloatingAsSingle,
+            compactFloatingAsSplit = settings.compactFloatingAsSplit,
             effectiveHapticEnabled = settings.hapticEnabled && !VoidKeyHaptics.isSystemDndOrSleepActive(this),
             trackpadHapticEnabled = HapticPolicy.shouldEmitTrackpadHaptic(settings.hapticEnabled),
             forceTouchCalibration = settings.forceTouchCalibration,
@@ -4171,6 +4188,34 @@ class VoidInputImeService :
                 floatingTouchableRects = emptyList()
                 uiState = uiState.copy(
                     floatingKeyboard = next,
+                    isManipulatingFloatingKeyboard = false,
+                )
+            }
+            window?.window?.decorView?.requestLayout()
+        }
+
+        override fun onToggleFloatingSplitStyle(postureIsSplit: Boolean) {
+            floatingTouchableRects = emptyList()
+            if (postureIsSplit) {
+                val nextSingle = !uiState.splitFloatingAsSingle
+                settings = settings.copy(splitFloatingAsSingle = nextSingle)
+                prefs.setSplitFloatingAsSingle(nextSingle)
+                val nextCompactLayout = if (nextSingle && !prefs.hasSavedFloatingLayout(isSplit = false)) {
+                    FloatingKeyboardLayout.defaultCompactForScreen(resources.configuration.screenWidthDp)
+                } else {
+                    uiState.floatingCompactLayout
+                }
+                uiState = uiState.copy(
+                    splitFloatingAsSingle = nextSingle,
+                    floatingCompactLayout = nextCompactLayout,
+                    isManipulatingFloatingKeyboard = false,
+                )
+            } else {
+                val nextSplit = !uiState.compactFloatingAsSplit
+                settings = settings.copy(compactFloatingAsSplit = nextSplit)
+                prefs.setCompactFloatingAsSplit(nextSplit)
+                uiState = uiState.copy(
+                    compactFloatingAsSplit = nextSplit,
                     isManipulatingFloatingKeyboard = false,
                 )
             }

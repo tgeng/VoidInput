@@ -4194,6 +4194,127 @@ class SpatialAndHoneycombTest {
             }
         }
     }
+
+    @Test
+    fun floatingKeyboardResizePinsOppositeCornerAndAllowsNarrowStandaloneWidth() {
+        val rootW = 2400f // ~800dp unfolded Pixel Fold at density=3
+        val minW = 588f   // 196dp
+        val maxW = 2364f
+        val topSafe = 120f
+        val bottomSafe = 2200f
+        val chromeH = 84f // 28dp
+
+        // Start centered-ish standalone floating card: width=1080px, height=684px, left=600px, top=900px
+        val startW = 1080f
+        val startH = 684f
+        val startScale = 0.90f
+        val startLeft = 600f
+        val startRight = startLeft + startW
+        val startTop = 900f
+        val startLayout = FloatingKeyboardLayout(
+            widthFraction = startW / rootW,
+            heightScale = startScale,
+            offsetXFraction = startLeft / (rootW - startW),
+            offsetYFraction = (startTop - topSafe) / (bottomSafe - topSafe - startH),
+        )
+
+        // 1. Dragging Bottom-Right grip (+180px right, +100px down) MUST pin Top-Left (600, 900)!
+        val resizedBR = FloatingKeyboardResizer.resizeCompactOppositeCorner(
+            startLayout = startLayout,
+            startCardWidthPx = startW,
+            startCardHeightPx = startH,
+            anchorLeftPx = startLeft,
+            anchorRightPx = startRight,
+            anchorTopPx = startTop,
+            totalDxPx = 180f,
+            totalDyPx = 100f,
+            rootWidthPx = rootW,
+            minCardWidthPx = minW,
+            maxCardWidthPx = maxW,
+            topSafePx = topSafe,
+            bottomSafePx = bottomSafe,
+            fixedChromeHeightPx = chromeH,
+            dragFromRightCorner = true,
+        )
+        val brW = (rootW * resizedBR.widthFraction).coerceIn(minW, maxW)
+        val brLeft = (rootW - brW) * resizedBR.offsetXFraction
+        val brPxPerScale = (startH - chromeH) / startScale
+        val brH = chromeH + brPxPerScale * resizedBR.heightScale
+        val brTop = topSafe + (bottomSafe - topSafe - brH) * resizedBR.offsetYFraction
+        assertEquals(startW + 180f, brW, 1.5f)
+        assertEquals(startLeft, brLeft, 1.0f) // TOP-LEFT X pinned!
+        assertEquals(startTop, brTop, 1.0f)   // TOP-LEFT Y pinned!
+
+        // 2. Dragging Bottom-Left grip (-150px left = wider, -90px up = shorter) MUST pin Top-Right (1680, 900)!
+        val resizedBL = FloatingKeyboardResizer.resizeCompactOppositeCorner(
+            startLayout = startLayout,
+            startCardWidthPx = startW,
+            startCardHeightPx = startH,
+            anchorLeftPx = startLeft,
+            anchorRightPx = startRight,
+            anchorTopPx = startTop,
+            totalDxPx = -150f,
+            totalDyPx = -90f,
+            rootWidthPx = rootW,
+            minCardWidthPx = minW,
+            maxCardWidthPx = maxW,
+            topSafePx = topSafe,
+            bottomSafePx = bottomSafe,
+            fixedChromeHeightPx = chromeH,
+            dragFromRightCorner = false,
+        )
+        val blW = (rootW * resizedBL.widthFraction).coerceIn(minW, maxW)
+        val blLeft = (rootW - blW) * resizedBL.offsetXFraction
+        val blRight = blLeft + blW
+        val blH = chromeH + brPxPerScale * resizedBL.heightScale
+        val blTop = topSafe + (bottomSafe - topSafe - blH) * resizedBL.offsetYFraction
+        assertEquals(startW + 150f, blW, 1.5f)
+        assertEquals(startRight, blRight, 1.0f) // TOP-RIGHT X pinned!
+        assertEquals(startTop, blTop, 1.0f)     // TOP-RIGHT Y pinned!
+
+        // 3. Shrinking far inward allows narrowing all the way to ~196dp (widthFraction ~ 0.245, far below old 0.48 floor!)
+        val narrowed = FloatingKeyboardResizer.resizeCompactOppositeCorner(
+            startLayout = startLayout,
+            startCardWidthPx = startW,
+            startCardHeightPx = startH,
+            anchorLeftPx = startLeft,
+            anchorRightPx = startRight,
+            anchorTopPx = startTop,
+            totalDxPx = -800f,
+            totalDyPx = 0f,
+            rootWidthPx = rootW,
+            minCardWidthPx = minW,
+            maxCardWidthPx = maxW,
+            topSafePx = topSafe,
+            bottomSafePx = bottomSafe,
+            fixedChromeHeightPx = chromeH,
+            dragFromRightCorner = true,
+        )
+        assertTrue(
+            "Expected standalone floating card to shrink below 0.30 on wide screen, got ${narrowed.widthFraction}",
+            narrowed.widthFraction <= 0.26f,
+        )
+
+        // 4. Split floating vertical resize also pins top edge!
+        val splitStart = FloatingKeyboardLayout.DEFAULT_SPLIT.copy(offsetYFraction = 0.50f)
+        val splitStartH = 620f
+        val splitTop = topSafe + (bottomSafe - topSafe - splitStartH) * splitStart.offsetYFraction
+        val splitResized = FloatingKeyboardResizer.resizeSplitOppositeCorner(
+            startLayout = splitStart,
+            startHalfHeightPx = splitStartH,
+            anchorTopPx = splitTop,
+            totalDxTowardCenterPx = 120f,
+            totalDyPx = 80f,
+            rootWidthPx = rootW,
+            topSafePx = topSafe,
+            bottomSafePx = bottomSafe,
+            fixedChromeHeightPx = chromeH,
+        )
+        val splitPxPerScale = (splitStartH - chromeH) / splitStart.heightScale
+        val splitNewH = chromeH + splitPxPerScale * splitResized.heightScale
+        val splitNewTop = topSafe + (bottomSafe - topSafe - splitNewH) * splitResized.offsetYFraction
+        assertEquals(splitTop, splitNewTop, 1.0f)
+    }
 }
 
 

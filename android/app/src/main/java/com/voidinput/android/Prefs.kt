@@ -42,7 +42,7 @@ data class FloatingKeyboardLayout(
     )
 
     companion object {
-        const val MIN_WIDTH_FRACTION = 0.48f
+        const val MIN_WIDTH_FRACTION = 0.24f
         const val MAX_WIDTH_FRACTION = 0.98f
         const val MIN_SPLIT_HALF_WIDTH_FRACTION = 0.24f
         const val MAX_SPLIT_HALF_WIDTH_FRACTION = 0.46f
@@ -62,6 +62,158 @@ data class FloatingKeyboardLayout(
             offsetXFraction = 0.015f,
             offsetYFraction = 0.90f,
         )
+
+        /**
+         * Natural default standalone floating layout adapted to screen width:
+         * compact phone screens use ~88% width, while unfolded foldables / tablets (`>= 600dp`)
+         * default to a comfortable phone-sized ~46% width card instead of stretching across the tablet.
+         */
+        fun defaultCompactForScreen(screenWidthDp: Int): FloatingKeyboardLayout =
+            if (screenWidthDp >= 600) {
+                DEFAULT_COMPACT.copy(widthFraction = 0.46f)
+            } else {
+                DEFAULT_COMPACT
+            }
+    }
+}
+
+/**
+ * Pure-Kotlin opposite-corner-pinned resize math for floating keyboard cards.
+ *
+ * - Bottom-right grip (`dragFromRightCorner = true`): pins the TOP-LEFT corner `(anchorLeftPx, anchorTopPx)`
+ *   so width grows/shrinks rightward and height grows/shrinks downward.
+ * - Bottom-left grip (`dragFromRightCorner = false`): pins the TOP-RIGHT corner `(anchorRightPx, anchorTopPx)`
+ *   so width grows/shrinks leftward and height grows/shrinks downward.
+ */
+object FloatingKeyboardResizer {
+    fun resizeCompactOppositeCorner(
+        startLayout: FloatingKeyboardLayout,
+        startCardWidthPx: Float,
+        startCardHeightPx: Float,
+        anchorLeftPx: Float,
+        anchorRightPx: Float,
+        anchorTopPx: Float,
+        totalDxPx: Float,
+        totalDyPx: Float,
+        rootWidthPx: Float,
+        minCardWidthPx: Float,
+        maxCardWidthPx: Float,
+        topSafePx: Float,
+        bottomSafePx: Float,
+        fixedChromeHeightPx: Float,
+        dragFromRightCorner: Boolean,
+    ): FloatingKeyboardLayout {
+        val safeRootW = rootWidthPx.coerceAtLeast(1f)
+        val rawMinW = minCardWidthPx.coerceIn(1f, safeRootW)
+        val rawMaxW = maxCardWidthPx.coerceIn(rawMinW, safeRootW)
+        val safeMinW = maxOf(rawMinW, safeRootW * FloatingKeyboardLayout.MIN_WIDTH_FRACTION)
+            .coerceAtMost(rawMaxW)
+        val safeMaxW = minOf(rawMaxW, safeRootW * FloatingKeyboardLayout.MAX_WIDTH_FRACTION)
+            .coerceAtLeast(safeMinW)
+
+        val newWidthPx: Float
+        val newLeftPx: Float
+        if (dragFromRightCorner) {
+            val maxFromAnchor = (safeRootW - anchorLeftPx).coerceAtLeast(safeMinW).coerceAtMost(safeMaxW)
+            newWidthPx = (startCardWidthPx + totalDxPx).coerceIn(safeMinW, maxFromAnchor)
+            newLeftPx = anchorLeftPx.coerceIn(0f, (safeRootW - newWidthPx).coerceAtLeast(0f))
+        } else {
+            val maxFromAnchor = anchorRightPx.coerceAtLeast(safeMinW).coerceAtMost(safeMaxW)
+            newWidthPx = (startCardWidthPx - totalDxPx).coerceIn(safeMinW, maxFromAnchor)
+            newLeftPx = (anchorRightPx - newWidthPx).coerceIn(0f, (safeRootW - newWidthPx).coerceAtLeast(0f))
+        }
+
+        val newWidthFraction = (newWidthPx / safeRootW)
+            .coerceIn(FloatingKeyboardLayout.MIN_WIDTH_FRACTION, FloatingKeyboardLayout.MAX_WIDTH_FRACTION)
+        val newFreeX = (safeRootW - newWidthPx).coerceAtLeast(0f)
+        val newOffsetXFraction = if (newFreeX > 0.5f) {
+            (newLeftPx / newFreeX).coerceIn(0f, 1f)
+        } else {
+            0.5f
+        }
+
+        val safeStartScale = startLayout.heightScale.coerceIn(
+            FloatingKeyboardLayout.MIN_HEIGHT_SCALE,
+            FloatingKeyboardLayout.MAX_HEIGHT_SCALE,
+        )
+        val scalableStartH = (startCardHeightPx - fixedChromeHeightPx).coerceAtLeast(80f)
+        val pxPerScale = (scalableStartH / safeStartScale).coerceAtLeast(40f)
+        val newHeightScale = (safeStartScale + totalDyPx / pxPerScale).coerceIn(
+            FloatingKeyboardLayout.MIN_HEIGHT_SCALE,
+            FloatingKeyboardLayout.MAX_HEIGHT_SCALE,
+        )
+        val estimatedNewH = fixedChromeHeightPx + pxPerScale * newHeightScale
+        val availY = (bottomSafePx - topSafePx).coerceAtLeast(1f)
+        val newFreeY = (availY - estimatedNewH).coerceAtLeast(0f)
+        val clampedTopPx = anchorTopPx.coerceIn(
+            topSafePx,
+            (bottomSafePx - estimatedNewH).coerceAtLeast(topSafePx),
+        )
+        val newOffsetYFraction = if (newFreeY > 0.5f) {
+            ((clampedTopPx - topSafePx) / newFreeY).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+
+        return FloatingKeyboardLayout(
+            widthFraction = newWidthFraction,
+            heightScale = newHeightScale,
+            offsetXFraction = newOffsetXFraction,
+            offsetYFraction = newOffsetYFraction,
+        ).clamped()
+    }
+
+    /**
+     * Opposite-corner (top-outer) pinned resize math for iPad-style Split Floating mode:
+     * Outer horizontal edges are already anchored via `offsetXFraction`, and this helper also
+     * keeps the TOP edge (`anchorTopPx`) stationary while dragging either bottom inner grip.
+     */
+    fun resizeSplitOppositeCorner(
+        startLayout: FloatingKeyboardLayout,
+        startHalfHeightPx: Float,
+        anchorTopPx: Float,
+        totalDxTowardCenterPx: Float,
+        totalDyPx: Float,
+        rootWidthPx: Float,
+        topSafePx: Float,
+        bottomSafePx: Float,
+        fixedChromeHeightPx: Float,
+    ): FloatingKeyboardLayout {
+        val safeRootW = rootWidthPx.coerceAtLeast(1f)
+        val newWidthFraction = (startLayout.widthFraction + totalDxTowardCenterPx / safeRootW)
+            .coerceIn(
+                FloatingKeyboardLayout.MIN_SPLIT_HALF_WIDTH_FRACTION,
+                FloatingKeyboardLayout.MAX_SPLIT_HALF_WIDTH_FRACTION,
+            )
+
+        val safeStartScale = startLayout.heightScale.coerceIn(
+            FloatingKeyboardLayout.MIN_HEIGHT_SCALE,
+            FloatingKeyboardLayout.MAX_HEIGHT_SCALE,
+        )
+        val scalableStartH = (startHalfHeightPx - fixedChromeHeightPx).coerceAtLeast(80f)
+        val pxPerScale = (scalableStartH / safeStartScale).coerceAtLeast(40f)
+        val newHeightScale = (safeStartScale + totalDyPx / pxPerScale).coerceIn(
+            FloatingKeyboardLayout.MIN_HEIGHT_SCALE,
+            FloatingKeyboardLayout.MAX_HEIGHT_SCALE,
+        )
+        val estimatedNewH = fixedChromeHeightPx + pxPerScale * newHeightScale
+        val availY = (bottomSafePx - topSafePx).coerceAtLeast(1f)
+        val newFreeY = (availY - estimatedNewH).coerceAtLeast(0f)
+        val clampedTopPx = anchorTopPx.coerceIn(
+            topSafePx,
+            (bottomSafePx - estimatedNewH).coerceAtLeast(topSafePx),
+        )
+        val newOffsetYFraction = if (newFreeY > 0.5f) {
+            ((clampedTopPx - topSafePx) / newFreeY).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+
+        return startLayout.copy(
+            widthFraction = newWidthFraction,
+            heightScale = newHeightScale,
+            offsetYFraction = newOffsetYFraction,
+        ).clampedForSplit()
     }
 }
 
@@ -137,6 +289,10 @@ data class VoidInputAndroidSettings(
     val splitMode: SplitKeyboardMode = SplitKeyboardMode.AUTO,
     val floatingKeyboard: Boolean = false,
     val splitFloatingKeyboard: Boolean = true,
+    /** When true on large/split postures in floating mode, renders as a single standalone floating card. */
+    val splitFloatingAsSingle: Boolean = false,
+    /** When true on compact phone postures in floating mode, renders as left/right split floating halves. */
+    val compactFloatingAsSplit: Boolean = false,
     val hapticEnabled: Boolean = true,
     val autoPunctuation: Boolean = true,
     val autoSpaceCjkLatin: Boolean = true,
@@ -247,6 +403,8 @@ class VoidInputPrefs(context: Context) {
             splitMode = SplitKeyboardMode.fromKey(prefs.getString(KEY_SPLIT_MODE, "auto")),
             floatingKeyboard = prefs.getBoolean(KEY_FLOATING_KEYBOARD, false),
             splitFloatingKeyboard = prefs.getBoolean(KEY_SPLIT_FLOATING_KEYBOARD, true),
+            splitFloatingAsSingle = prefs.getBoolean(KEY_SPLIT_FLOATING_AS_SINGLE, false),
+            compactFloatingAsSplit = prefs.getBoolean(KEY_COMPACT_FLOATING_AS_SPLIT, false),
             hapticEnabled = prefs.getBoolean(KEY_HAPTIC, true),
             autoPunctuation = prefs.getBoolean(KEY_AUTO_PUNCT, true),
             autoSpaceCjkLatin = prefs.getBoolean(KEY_AUTO_SPACE, true),
@@ -286,6 +444,8 @@ class VoidInputPrefs(context: Context) {
             .putString(KEY_SPLIT_MODE, settings.splitMode.key)
             .putBoolean(KEY_FLOATING_KEYBOARD, settings.floatingKeyboard)
             .putBoolean(KEY_SPLIT_FLOATING_KEYBOARD, settings.splitFloatingKeyboard)
+            .putBoolean(KEY_SPLIT_FLOATING_AS_SINGLE, settings.splitFloatingAsSingle)
+            .putBoolean(KEY_COMPACT_FLOATING_AS_SPLIT, settings.compactFloatingAsSplit)
             .putBoolean(KEY_HAPTIC, settings.hapticEnabled)
             .putBoolean(KEY_AUTO_PUNCT, settings.autoPunctuation)
             .putBoolean(KEY_AUTO_SPACE, settings.autoSpaceCjkLatin)
@@ -341,6 +501,19 @@ class VoidInputPrefs(context: Context) {
 
     fun setSplitFloatingKeyboard(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_SPLIT_FLOATING_KEYBOARD, enabled).apply()
+    }
+
+    fun setSplitFloatingAsSingle(asSingle: Boolean) {
+        prefs.edit().putBoolean(KEY_SPLIT_FLOATING_AS_SINGLE, asSingle).apply()
+    }
+
+    fun setCompactFloatingAsSplit(asSplit: Boolean) {
+        prefs.edit().putBoolean(KEY_COMPACT_FLOATING_AS_SPLIT, asSplit).apply()
+    }
+
+    fun hasSavedFloatingLayout(isSplit: Boolean): Boolean {
+        val prefix = if (isSplit) KEY_FLOAT_SPLIT_PREFIX else KEY_FLOAT_COMPACT_PREFIX
+        return prefs.contains("${prefix}w")
     }
 
     fun loadFloatingLayout(isSplit: Boolean): FloatingKeyboardLayout {
@@ -434,6 +607,8 @@ class VoidInputPrefs(context: Context) {
         private const val KEY_SPLIT_MODE = "split_mode"
         private const val KEY_FLOATING_KEYBOARD = "floating_keyboard"
         private const val KEY_SPLIT_FLOATING_KEYBOARD = "split_floating_keyboard"
+        private const val KEY_SPLIT_FLOATING_AS_SINGLE = "split_floating_as_single"
+        private const val KEY_COMPACT_FLOATING_AS_SPLIT = "compact_floating_as_split"
         private const val KEY_FLOAT_COMPACT_PREFIX = "float_compact_"
         private const val KEY_FLOAT_SPLIT_PREFIX = "float_split_v2_"
         private const val KEY_DOCKED_SPLIT_PREFIX = "docked_split_v1_"
